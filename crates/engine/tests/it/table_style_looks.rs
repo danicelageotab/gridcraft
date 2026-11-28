@@ -84,7 +84,7 @@ fn light15_has_a_vertical_grid_and_no_row_lines() {
 }
 
 #[test]
-fn medium2_has_a_pale_accent_frame_and_no_row_lines() {
+fn medium2_has_pale_accent_frame_and_horizontal_rules() {
     let g = grid("Medium2");
     let line = thin(Color::Theme(4, 400));
     assert_eq!(g[0][0].fill.fg, Color::Theme(4, 0));
@@ -94,8 +94,10 @@ fn medium2_has_a_pale_accent_frame_and_no_row_lines() {
     assert_eq!(g[3][0].borders.left, line);
     assert_eq!(g[3][4].borders.right, line);
     assert_eq!(g[5][2].borders.bottom, line);
-    assert_eq!(g[0][2].borders.bottom, NONE, "no header bottom");
-    assert_eq!(g[2][2].borders.bottom, NONE, "no inner horizontal");
+    // ECMA-376 presetTableStyles.xml: wholeTable includes horizontal,
+    // and headerRow does not override that border.
+    assert_eq!(g[0][2].borders.bottom, line, "the horizontal rule under the header");
+    assert_eq!(g[2][2].borders.bottom, line, "the horizontal rule between data rows");
     assert_eq!(g[2][2].borders.right, NONE, "no inner vertical");
     assert_eq!(g[1][2].fill.fg, Color::Theme(4, 800));
     assert_eq!(g[2][2].fill.pattern, PatternType::None);
@@ -171,6 +173,21 @@ fn table_options_change_the_look() {
 }
 
 #[test]
+fn light9_has_a_double_accent_rule_on_top_of_the_totals_row() {
+    // ECMA-376 presetTableStyles.xml: totalRow declares a double accent-1 top
+    // rule; the thin bottom and sides come from wholeTable.
+    let g = grid_with(&session(), "Light9", |t| t.totals_row = true);
+    let accent = Color::Theme(4, 0);
+    assert_eq!(g[4][1].borders.bottom, NONE, "only the totals row owns the shared rule");
+    for cell in &g[5] {
+        assert_eq!(cell.borders.top, BorderLine { style: BorderStyle::Double, color: accent });
+        assert_eq!(cell.borders.bottom, thin(accent));
+    }
+    assert_eq!(g[5][0].borders.left, thin(accent));
+    assert_eq!(g[5][4].borders.right, thin(accent));
+}
+
+#[test]
 fn explicit_formatting_wins() {
     let mut s = session();
     s.execute("home.fillColor", json!({"range": "B3", "color": "#FF0000"})).unwrap();
@@ -220,10 +237,10 @@ fn frame_follows_the_last_visible_row_and_column() {
     for (r, row) in g.iter().take(4).enumerate() {
         assert_eq!(row[3].borders.right, frame, "right frame on col D, row {r}");
     }
-    // Rows above the last visible one keep their inner look (Medium 2 has no row lines).
-    assert_eq!(g[2][1].borders.bottom, NONE);
+    // Rows above the last visible one keep their inner look.
+    assert_eq!(g[2][1].borders.bottom, frame);
     // Convert to Range and friends still see the table as it is.
-    assert_eq!(grid_with(&s, "Medium2", |_| {})[3][1].borders.bottom, NONE);
+    assert_eq!(grid_with(&s, "Medium2", |_| {})[3][3].borders.right, NONE);
     // Header off and the first data row filtered out: the top line moves down.
     let mut s = session();
     s.execute("home.hideRows", json!({"rows": "1:1"})).unwrap();

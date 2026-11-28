@@ -1042,3 +1042,18 @@ The XLSX unit suite passed all 838 tests. The missing-path regression fails with
 ## Formula memory budget
 
 `Formula` is limited to 56 bytes on 64-bit targets by a compile-time assertion (it was 64 bytes at `21d2c18f`; 32-bit targets such as WASM are not checked). Canonical text and shared templates retain their existing inline representation for formulas without imported spelling. A formula that stores a separate formula-bar spelling keeps it alongside the representation in one box, without materializing a shared template. That box is 56 bytes where the old spelling box was 24, so each formula with imported spelling costs 24 bytes more than before and every other formula 8 bytes less; `Formula::owned_text_len`, which undo-memory accounting uses, counts the whole box. JSON fields and XLSX formula-writing behavior are unchanged.
+
+## X71 — Built-in pivot row labels and table borders
+
+Source: [ECMA-376 Part 1, fifth edition (2016)](https://ecma-international.org/wp-content/uploads/ECMA-376-1_5th_edition_december_2016.zip), `OfficeOpenXML-SpreadsheetMLStyles.zip` → `presetTableStyles.xml`. References below are the literal `dxfId` values in that file (the two table-preset lists are numbered from 1 in the annex; the pivot list is numbered from 0).
+
+| Preset and element | Spec reference and property checked | Previous behavior | New behavior |
+| --- | --- | --- | --- |
+| `PivotStyleLight16` `firstColumn` | Element absent; no additional bold for leaf row labels | Mismatch: Show Row Headers added bold to ordinary first-column items | No style-derived bold on leaf labels; explicit cell bold still wins |
+| `PivotStyleLight16` `firstRowSubheading`, `secondRowSubheading` | DXFs 3, 2: bold font | Match for bold | Unchanged |
+| `PivotStyleLight16` `headerRow`, `totalRow` | DXFs 10, 9: bold font | Match for bold | Unchanged |
+| `TableStyleMedium2` `wholeTable` | DXF 7: thin perimeter and inner horizontals, both accent 1 at +40% tint; no inner verticals | Perimeter and absent inner verticals match; missing inner horizontals | Retain the perimeter and add the missing horizontal rules |
+| `TableStyleMedium2` `headerRow`, `totalRow` | DXFs 6, 5: header has no border override; totals override the top edge with double, untinted accent 1 | Missing horizontal under the header; totals top matches | Header inherits whole-table horizontal; totals top unchanged |
+| `TableStyleLight9` `wholeTable`, `totalRow` | DXFs 9, 7: thin untinted accent-1 perimeter, and a double untinted accent-1 top on totals | Match | Unchanged |
+
+Excel for Mac 16.115.2, object-model measurement: three compact pivot leaf labels had `bold: false`. The absence of a `firstColumn` element is a preset rule, not a compact-layout exception. The table border findings are spec-only: the Mac object model does not measure style-derived borders. Effective `display` font bold and borders, and rendered cells, follow the corrected presets; direct formatting and XLSX style names are unchanged. This checks the listed properties, not the entire built-in style catalog.
