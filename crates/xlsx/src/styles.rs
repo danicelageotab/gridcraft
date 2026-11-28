@@ -198,9 +198,11 @@ pub fn read_fill(e: &El, palette: &[u32], dxf: bool) -> Fill {
         return Fill { pattern, fg, bg, gradient: false };
     }
     if let Some(g) = e.child("gradientFill") {
-        // Approximated by the first stop's colour; `gradient` records what the source was.
+        // Approximated by the first stop's colour; `gradient` records what a cell fill's source
+        // was. A differential fill keeps no flag: its rule is compared whole after a save, which
+        // writes the approximation as a solid fill.
         if let Some(c) = g.kids("stop").next().and_then(|s| s.child("color")) {
-            return Fill { gradient: true, ..Fill::solid(read_color(c, palette)) };
+            return Fill { gradient: !dxf, ..Fill::solid(read_color(c, palette)) };
         }
     }
     Fill::default()

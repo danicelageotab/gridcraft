@@ -283,9 +283,6 @@ struct CellRecord<'a> {
     direct_borders: Option<Borders>,
     alignment: Alignment,
     painted_horizontal: Option<HAlign>,
-    /// The text colour, where a number-format section colour makes it differ from `font.color`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    painted_color: Option<[u8; 3]>,
 }
 
 impl<'a> CellRecord<'a> {
@@ -298,13 +295,13 @@ impl<'a> CellRecord<'a> {
         theme: &Theme,
     ) -> Self {
         let s = &look.style;
-        let font = FontRecord::new(&s.font, theme);
-        let (text, painted_horizontal, painted_color) = match text {
+        let mut font = FontRecord::new(&s.font, theme);
+        let (text, painted_horizontal) = match text {
             Some(t) => {
-                let color = (t.color != font.color).then_some(t.color);
-                (t.text, Some(t.horizontal), color)
+                font.color = t.color;
+                (t.text, Some(t.horizontal))
             }
-            None => (String::new(), None, None),
+            None => (String::new(), None),
         };
         // A colour scale replaces the fill, gradient or not.
         let gradient = s.fill.gradient && look.conditional.as_ref().is_none_or(|cf| cf.scale_fill.is_none());
@@ -323,7 +320,6 @@ impl<'a> CellRecord<'a> {
             borders,
             alignment: s.align,
             painted_horizontal,
-            painted_color,
         }
     }
 }
@@ -582,11 +578,10 @@ mod tests {
         let cells = result["sheets"][0]["cells"].as_array().unwrap();
         assert_eq!(cells.len(), 9);
         assert_eq!(cells[0]["text"], "2024-01-02");
-        assert!(cells[0].get("painted_color").is_none() && cells[0].get("direct_borders").is_none(), "{}", cells[0]);
+        assert!(cells[0].get("direct_borders").is_none(), "{}", cells[0]);
         assert_eq!(cells[1]["text"], "$1,234.50");
         assert_eq!(cells[2]["text"], "2.50 km");
-        assert_eq!(cells[2]["font"]["color"], json!([0, 0, 0]));
-        assert_eq!(cells[2]["painted_color"], json!([255, 0, 0]));
+        assert_eq!(cells[2]["font"]["color"], json!([255, 0, 0]));
         let fill = cells[3]["text"].as_str().unwrap();
         assert!(fill.starts_with("2..") && fill.ends_with('x'), "{fill:?}");
         let hash = cells[4]["text"].as_str().unwrap();
@@ -684,24 +679,6 @@ mod tests {
                 "painted_horizontal": "Left"
             })
         );
-    }
-
-    /// Excel for Mac 16.115.2, object-model measurement: -46.5 in `#,##0.00_);[Red](#,##0.00)`
-    /// with a black font reports a black display font; the red comes from the number format.
-    #[test]
-    fn display_number_format_colour_is_painted_not_the_font_colour() {
-        let mut wb = Workbook::new();
-        let style = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new("#,##0.00_);[Red](#,##0.00)"));
-        let sh = Arc::make_mut(&mut wb.sheets[0]);
-        sh.set_cell(address("A1"), Cell::styled(Value::Number(-46.5), style));
-        sh.set_cell(address("A2"), Cell::styled(Value::Number(46.5), style));
-        let result = render(&wb, None);
-        let cells = result["sheets"][0]["cells"].as_array().unwrap();
-        assert_eq!(cells[0]["text"], "(46.50)");
-        assert_eq!(cells[0]["font"]["color"], json!([0, 0, 0]));
-        assert_eq!(cells[0]["painted_color"], json!([255, 0, 0]));
-        assert_eq!(cells[1]["font"]["color"], json!([0, 0, 0]));
-        assert!(cells[1].get("painted_color").is_none(), "{}", cells[1]);
     }
 
     fn cells_of(s: &Session, sheet: usize) -> Vec<Json> {
