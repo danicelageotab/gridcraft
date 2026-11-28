@@ -51,6 +51,15 @@ pub struct CellLook {
     pub conditional: Option<crate::cf::CfLook>,
 }
 
+/// A conditional format's fill as painted: a solid differential fill without a colour paints
+/// the window colour, white (Excel for Mac 16.115.2, object-model measurement).
+pub(crate) fn conditional_fill(mut fill: gridcraft_model::Fill) -> gridcraft_model::Fill {
+    if fill.pattern == gridcraft_model::PatternType::Solid && fill.fg == gridcraft_model::Color::Auto {
+        fill.fg = gridcraft_model::Color::Rgb(0xFFFFFF);
+    }
+    fill
+}
+
 /// Resolves the base, table or PivotTable, and conditional styles in the order used by the grid.
 /// Use a separate conditional-format cache for each sheet.
 pub fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crate::cf::CfCache) -> CellLook {
@@ -66,7 +75,7 @@ pub fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crat
     let conditional = cf.look(wb, si, c);
     if let Some(st) = conditional.as_ref().and_then(|l| l.style.as_ref()) {
         if st.fill.pattern != PatternType::None {
-            style.fill = st.fill;
+            style.fill = conditional_fill(st.fill);
         }
         if st.font.color != Color::Auto {
             style.font.color = st.font.color;
@@ -556,5 +565,33 @@ mod tests {
         let vals = crate::cmd::data::filter_values(&wb, 0, 0);
         assert_eq!(vals.len(), 39);
         assert_eq!(crate::cf::scanned_count(), 40, "filter_values must reuse one CfCache across all rows");
+    }
+
+    /// Excel for Mac 16.115.2, object-model measurement: a conditional format whose differential
+    /// fill is `patternType="solid"` with no colour paints white, and a stated Text 1 font colour
+    /// paints black over a white cell font.
+    #[test]
+    fn conditional_solid_fill_without_colour_paints_white_and_text_1_overrides() {
+        use gridcraft_model::{CfRule, Color, CondFormat, Fill, Style};
+        let mut wb = Workbook::new();
+        let mut white = wb.styles.get(gridcraft_model::StyleId::DEFAULT).clone();
+        white.font.color = Color::Theme(0, 0);
+        let white = wb.styles.intern(white);
+        let sh = wb.sheet_mut(0).unwrap();
+        let c = CellRef::new(0, 0);
+        sh.set_value(c, Value::Number(1.0));
+        sh.set_style(c, white);
+        let mut dxf = Style { fill: Fill::solid(Color::Auto), ..Style::default() };
+        dxf.font.color = Color::Theme(1, 0);
+        sh.cond_formats.push(CondFormat {
+            ranges: vec![RangeRef::cell(c)],
+            priority: 1,
+            stop_if_true: false,
+            rule: CfRule::Expression { formula: "TRUE".into(), style: Box::new(dxf) },
+        });
+        let sh = wb.sheet(0).unwrap();
+        let look = cell_look(&wb, 0, sh, c, &mut crate::cf::CfCache::new());
+        assert_eq!(look.fill, Some([255, 255, 255]));
+        assert_eq!(look.text_color, [0, 0, 0]);
     }
 }

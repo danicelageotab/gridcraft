@@ -50,6 +50,13 @@ fn typeface<'a>(fs: &'a El, font: &str, kind: &str) -> Option<&'a str> {
     fs.path(&[font, kind]).and_then(|e| e.attr("typeface")).filter(|f| !f.is_empty())
 }
 
+/// The `<a:latin>` typefaces the theme part itself states for the body and heading fonts.
+pub fn scheme_faces(root: &El) -> crate::styles::SchemeFaces {
+    let fs = root.path(&["themeElements", "fontScheme"]);
+    let latin = |font| fs.and_then(|fs| typeface(fs, font, "latin")).map(str::to_string);
+    crate::styles::SchemeFaces { minor: latin("minorFont"), major: latin("majorFont") }
+}
+
 pub fn read_theme(root: &El) -> Theme {
     let mut t = Theme::default();
     if let Some(n) = root.attr("name") {

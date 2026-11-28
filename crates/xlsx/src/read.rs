@@ -48,6 +48,8 @@ pub struct Ctx<'a> {
     pub next_id: u32,
     /// Custom number formats from the styles part, by id.
     pub num_fmts: std::collections::HashMap<u32, String>,
+    /// The theme part's typefaces, which scheme-linked fonts (inline differential ones too) show.
+    pub scheme_faces: crate::styles::SchemeFaces,
     /// Value metadata blocks, indexed by the worksheet's one-based `vm` attribute.
     pub cell_pictures: Vec<Option<Arc<CellPicture>>>,
     /// Cells of the worksheet being read whose value metadata (`vm`) is not a cell picture, with
@@ -287,11 +289,12 @@ fn select_geometry(cx: &mut Ctx<'_>, wb: &Workbook, profile: fn(&gridcraft_model
 }
 
 fn read_workbook_styles(cx: &mut Ctx<'_>, wb: &mut Workbook, wb_rels: &[Rel]) -> Result<(), IoError> {
-    // Theme, then styles: a font's link to the theme's body font is read against it.
+    // Theme, then styles: a font's link to the theme's body or heading font is read against it.
     if let Some(r) = find_rel(wb_rels, "theme").cloned()
         && let Some(x) = cx.optional_xml(&r.target)?
     {
         wb.theme = crate::theme::read_theme(&x);
+        cx.scheme_faces = crate::theme::scheme_faces(&x);
     }
     // Cell checkboxes live in the feature property bags, which styles refer to.
     let mut checkboxes = Vec::new();
@@ -302,7 +305,7 @@ fn read_workbook_styles(cx: &mut Ctx<'_>, wb: &mut Workbook, wb_rels: &[Rel]) ->
     }
     if let Some(r) = find_rel(wb_rels, "styles").cloned() {
         if let Some(x) = cx.optional_xml(&r.target)? {
-            let StylesIn { width_font, xfs, dxfs, palette, named, num_fmts } = read_styles(&x, &checkboxes, &wb.theme.minor_font);
+            let StylesIn { width_font, xfs, dxfs, palette, named, num_fmts } = read_styles(&x, &checkboxes, &wb.theme.minor_font, &cx.scheme_faces);
             cx.num_fmts = num_fmts;
             // Cell format 0 is the Normal cell format: everything on it (font, number format,
             // fill, borders, alignment, protection) is what a cell without its own format shows
@@ -482,6 +485,7 @@ pub fn read_xlsx<'a>(
         persons: Default::default(),
         next_id: 1,
         num_fmts: Default::default(),
+        scheme_faces: Default::default(),
         cell_pictures: vec![],
         value_meta: vec![],
         rich_errors: vec![],

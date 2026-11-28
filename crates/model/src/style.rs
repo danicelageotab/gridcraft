@@ -197,6 +197,14 @@ pub struct Font {
     /// theme's minor font. Fonts derived from it (bold, a colour, a size) keep the link.
     #[serde(default = "default_minor")]
     pub minor: bool,
+    /// The font follows the theme's heading font (`<scheme val="major"/>`) while its face is the
+    /// theme's major font.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub major: bool,
+    /// The `<name>` a theme-linked font had in the file, when it differs from the theme
+    /// typeface `name` shows; written back while the link holds, so an unedited save keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_name: Option<Arc<str>>,
     /// Outlined (hollow) letters: an XLSX `<outline/>`. Kept and saved; GridCraft does not
     /// draw it yet (the letters render solid). Always serialized, like the other flags, so a
     /// whole style sent back through `home.formatCells` (the Format Cells dialog) clears it.
@@ -231,6 +239,8 @@ impl Default for Font {
             charset: None,
             family: None,
             minor: true,
+            major: false,
+            stored_name: None,
             outline: false,
         }
     }

@@ -1042,3 +1042,16 @@ The XLSX unit suite passed all 838 tests. The missing-path regression fails with
 ## Formula memory budget
 
 `Formula` is limited to 56 bytes on 64-bit targets by a compile-time assertion (it was 64 bytes at `21d2c18f`; 32-bit targets such as WASM are not checked). Canonical text and shared templates retain their existing inline representation for formulas without imported spelling. A formula that stores a separate formula-bar spelling keeps it alongside the representation in one box, without materializing a shared template. That box is 56 bytes where the old spelling box was 24, so each formula with imported spelling costs 24 bytes more than before and every other formula 8 bytes less; `Formula::owned_text_len`, which undo-memory accounting uses, counts the whole box. JSON fields and XLSX formula-writing behavior are unchanged.
+
+## Theme fonts and differential colours
+
+Measured on Excel for Mac 16.115.2 (en_CA), object model: a font with `<scheme val="minor"/>` or `<scheme val="major"/>` shows the theme part's `<a:minorFont>` or `<a:majorFont>` `<a:latin>` typeface, whatever its `<name>` says (`等线`/`宋体` under a Calibri or Cambria theme show Calibri or Cambria; `Calibri` under an Aptos Narrow theme shows Aptos Narrow). A font without `<scheme>` keeps its `<name>`.
+
+- Old rule: a font's face was its `<name>`; only `minor` was modelled. New rule: on read, cell fonts, cell-style fonts and the Normal font (which sets the column geometry) take the theme typeface; `Font::major` models the heading link next to `Font::minor`; the file's `<name>` is kept in `Font::stored_name` and written back while the font still follows the theme, with its `<scheme>`, so an unedited save keeps both. Differential fonts that state a `<name>` with a scheme take the theme typeface the same way and write their stored name back.
+- [inference] Where the workbook has no theme part, or the theme states no `<a:latin>` for that font, the `<name>` is kept (unmeasured). Script-specific theme fonts (`<a:font script="Hans"/"Jpan">`), which another UI language may show, are unmeasured and not used. Shared-string rich-text runs carry no font in the model, so nothing changes there.
+- `home.fontName` clears the stored name: a font the user names is written with that name.
+
+Differential colours, same measurement:
+
+- Old rule: a differential font's `<color theme="1"/>` read as automatic, which a conditional format treats as unset, so a white cell font stayed white. New rule: a differential font keeps a stated Text 1 (`Color::Theme(1, 0)`), which overrides the cell's colour and is written back. Cell fonts still read Text 1 as automatic; an AutoFilter font-colour criterion keeps matching them by reading its Text 1 the same way. [inference] `auto="1"` in a differential font is unmeasured and still reads as unset.
+- Old rule: a conditional format's `patternType="solid"` fill without a colour painted nothing. New rule: it paints the window colour, white, on screen, in `display` and in print. The model keeps the fill as read.

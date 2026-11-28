@@ -44,7 +44,7 @@ fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crate::c
             style.align.reading_order = st.align.reading_order;
         }
         if st.fill.pattern != PatternType::None {
-            style.fill = st.fill;
+            style.fill = crate::display::conditional_fill(st.fill);
         }
         if st.font.color != Color::Auto {
             style.font.color = st.font.color;
