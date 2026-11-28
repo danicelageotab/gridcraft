@@ -886,7 +886,7 @@ pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, 
             if s.in_sheet_data
                 && let Some(root) = s.stack.first()
             {
-                apply_sheet_columns(cx, root, &root.children[applied_children..], &mut remaining_cols, sheet)?;
+                apply_sheet_columns(cx, root, root.children.get(applied_children..).unwrap_or_default(), &mut remaining_cols, sheet)?;
                 applied_children = root.children.len();
             }
         }
@@ -900,7 +900,7 @@ pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, 
         }
     }
     if let Some(root) = &s.root {
-        apply_sheet_columns(cx, root, &root.children[applied_children.min(root.children.len())..], &mut remaining_cols, sheet)?;
+        apply_sheet_columns(cx, root, root.children.get(applied_children..).unwrap_or_default(), &mut remaining_cols, sheet)?;
     }
 
     Ok(StreamResult {
