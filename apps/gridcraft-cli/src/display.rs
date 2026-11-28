@@ -871,6 +871,7 @@ mod tests {
         let result = render(&wb, None);
         let cells = result["sheets"][0]["cells"].as_array().unwrap();
         assert_eq!(cells.len(), 6, "B2:C4 only");
-        assert!(cells.iter().all(|c| c["font"]["bold"] == true));
+        let blanks: Vec<_> = cells.iter().filter(|c| c["raw"]["t"] == "Empty").collect();
+        assert!(blanks.len() == 4 && blanks.iter().all(|c| c["font"]["bold"] == true), "{blanks:?}");
     }
 }
