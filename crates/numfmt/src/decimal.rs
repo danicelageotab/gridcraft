@@ -219,7 +219,8 @@ pub(crate) fn fixed(a: f64, decimals: usize) -> (String, String) {
 
 /// Fixed notation of `digits × 10^x` in at most `max_chars` characters, sign included, with as
 /// many decimals as fit. `None` when the integer part alone is too wide or the number rounds to
-/// zero. Each width only re-rounds the digits, into strings that are reused.
+/// zero. Each width only re-rounds the digits, into strings that are reused, and `fits` sees each
+/// distinct candidate once.
 fn general_fixed(sign: &str, digits: &[u8; 15], x: i32, max_chars: usize, fits: &mut impl FnMut(&str) -> bool) -> Option<String> {
     // The widest fixed rendering of a double is about 330 characters; a larger request only
     // pads zero decimals the trim below throws away.
@@ -248,18 +249,17 @@ fn general_fixed(sign: &str, digits: &[u8; 15], x: i32, max_chars: usize, fits: 
         if s.len() <= max_chars && fits(&s) {
             return Some(s);
         }
-        if decimals == 0 {
-            return None;
-        }
-        decimals -= 1;
+        // Rounding to any count of decimals down to the ones shown gives this same text again.
+        decimals = decimals.min(ft.len()).checked_sub(1)?;
     }
 }
 
 /// Scientific notation (`1.2345E+11`) of `digits × 10^x` in at most `max_chars` characters, sign
-/// included, with as many mantissa digits as fit.
+/// included, with as many mantissa digits as fit. `fits` sees each distinct candidate once.
 fn general_scientific(sign: &str, digits: &[u8; 15], x: i32, max_chars: usize, fits: &mut impl FnMut(&str) -> bool) -> Option<String> {
     let (mut i, mut f, mut s) = (String::new(), String::new(), String::new());
-    for md in (0..=max_chars.min(14)).rev() {
+    let mut md = max_chars.min(14);
+    loop {
         let mut e = x;
         fixed_into(digits, 0, md, &mut i, &mut f);
         if i.len() > 1 {
@@ -278,8 +278,8 @@ fn general_scientific(sign: &str, digits: &[u8; 15], x: i32, max_chars: usize, f
         if s.len() <= max_chars && fits(&s) {
             return Some(s);
         }
+        md = md.min(ft.len()).checked_sub(1)?;
     }
-    None
 }
 
 /// General format squeezed into `max_chars` characters. Excel shows fewer decimals, then
@@ -388,6 +388,34 @@ mod tests {
         assert_eq!(format_general_fit(9.99999999999, 5).as_deref(), Some("10"));
         assert_eq!(format_general_fit(f64::NAN, 11), None);
         assert_eq!(format_general_fit(1.7976931348623157e308, 11).as_deref(), Some("1.7977E+308"));
+    }
+
+    /// The grid lays out every candidate it is offered, so an unchanged rounding is not offered again.
+    #[test]
+    fn general_layout_measures_each_candidate_once() {
+        let mut offered = vec![];
+        assert_eq!(
+            format_general_layout(7.0, |s| {
+                offered.push(s.to_owned());
+                false
+            }),
+            None
+        );
+        assert_eq!(offered, ["7", "7E+00"]);
+        offered.clear();
+        assert_eq!(
+            format_general_layout(-3.421666666666667, |s| {
+                offered.push(s.to_owned());
+                s.len() <= 6
+            })
+            .as_deref(),
+            Some("-3.422")
+        );
+        assert_eq!(offered, ["-3.421666667", "-3.42166667", "-3.4216667", "-3.421667", "-3.42167", "-3.4217", "-3.422"]);
+        // The same answers as offering every rounding: a carry still changes the text.
+        for (n, width, want) in [(9.96, 3, Some("10")), (9.99999999999, 5, Some("10")), (1234.5678, 4, Some("1235")), (123456.0, 5, Some("1E+05"))] {
+            assert_eq!(format_general_fit(n, width).as_deref(), want, "{n} in {width}");
+        }
     }
 
     /// Excel-authored poi GeneralFormatTests.xlsx (`TEXT(value,"General")`, every row of the
