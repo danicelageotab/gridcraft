@@ -122,10 +122,42 @@ pub fn read_font(e: &El, palette: &[u32]) -> Font {
         .and_then(|v| u8::try_from(v).ok())
         .filter(|v| *v <= MAX_FONT_FAMILY && *v != DEFAULT_FONT_FAMILY);
     f.minor = e.child_val("scheme") == Some("minor");
-    f.color = opt_color(e.child("color"), palette);
-    // Text 1 (dk1) is what "automatic" font colour means in practice.
-    if f.color == Color::Theme(1, 0) {
-        f.color = Color::Auto;
+    f.major = e.child_val("scheme") == Some("major");
+    f.color = cell_font_color(opt_color(e.child("color"), palette));
+    f
+}
+
+/// A cell font's colour as the model keeps it: Text 1 (dk1) is what "automatic" font colour
+/// means in practice. A differential format keeps a stated Text 1 instead: there it overrides
+/// the cell's own colour.
+pub fn cell_font_color(c: Color) -> Color {
+    if c == Color::Theme(1, 0) { Color::Auto } else { c }
+}
+
+/// The theme part's `<a:latin>` typefaces, which fonts with a `<scheme>` show; `None` where
+/// the file states none.
+#[derive(Clone, Debug, Default)]
+pub struct SchemeFaces {
+    pub minor: Option<String>,
+    pub major: Option<String>,
+}
+
+/// A font linked to the theme's body (`minor`) or heading (`major`) font shows the theme's
+/// `<a:latin>` typeface whatever its own `<name>` says (Excel for Mac 16.115.2, object-model
+/// measurement: `<name val="等线"/><scheme val="minor"/>` under a Calibri theme shows Calibri).
+/// The file's name is kept in `stored_name` for saving.
+fn follow_scheme(f: &mut Font, faces: &SchemeFaces) {
+    let face = if f.major {
+        &faces.major
+    } else if f.minor {
+        &faces.minor
+    } else {
+        &None
+    };
+    if let Some(face) = face
+        && f.name != *face
+    {
+        f.stored_name = Some(Arc::from(std::mem::replace(&mut f.name, face.clone())));
     }
 }
 
@@ -417,7 +449,8 @@ pub fn read_styles(root: &El, checkboxes: &[bool], minor_font: &str, faces: &Sch
     }
     // Inline dxf format codes are interned: a code repeated by many dxfs is one allocation.
     let mut inline_fmts = HashMap::new();
-    let dxfs = root.child("dxfs").map(|d| d.kids("dxf").map(|x| read_dxf(x, &palette, &shared_fmts, &mut inline_fmts)).collect()).unwrap_or_default();
+    let dxfs =
+        root.child("dxfs").map(|d| d.kids("dxf").map(|x| read_dxf(x, &palette, &shared_fmts, &mut inline_fmts, faces)).collect()).unwrap_or_default();
     StylesIn { width_font: fonts.into_iter().next(), xfs, dxfs, palette, named, num_fmts: fmts }
 }
 

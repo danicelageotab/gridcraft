@@ -227,7 +227,8 @@ pub(super) fn read_x14_cf(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, kept_rang
                 cx.warn(format!("Excel 2010 conditional format extension \"{ty}\" was skipped"));
                 continue;
             }
-            let style = Box::new(r.child("dxf").map(|x| crate::styles::read_x14_dxf(x, &cx.palette, &cx.num_fmts)).unwrap_or_default());
+            let style =
+                Box::new(r.child("dxf").map(|x| crate::styles::read_x14_dxf(x, &cx.palette, &cx.num_fmts, &cx.scheme_faces)).unwrap_or_default());
             let formulas: Vec<String> = r.kids("f").map(|f| from_file(f.text.trim())).collect();
             if let Some(rule) = cf_rule(cx, r, ty, formulas, style)
                 && !push_cf(cx, sheet, &ranges, r, rule, kept_ranges)

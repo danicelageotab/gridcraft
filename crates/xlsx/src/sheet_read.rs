@@ -1247,6 +1247,7 @@ mod tests {
             persons: Default::default(),
             next_id: 1,
             num_fmts: Default::default(),
+            scheme_faces: Default::default(),
             cell_pictures: vec![],
             value_meta: vec![],
             rich_errors: vec![],
