@@ -1018,13 +1018,11 @@ pub(crate) fn fit_row_height_with_cf(wb: &mut Workbook, si: usize, row: u32, swe
         }
         return;
     }
-    // Excel for Mac floors the fit at the font of the column-style default (the style of a
-    // `<col>` range reaching the last column), not the Normal font, when one is set.
-    let floor_style = if mac { sh.cols.get(&(gridcraft_core::MAX_COLS - 1)).and_then(|i| i.style) } else { None };
-    let mut need = if let Some(style) = floor_style {
-        gridcraft_model::geometry::mac_line_height_pt(&wb.styles.get(style).font) * (4.0 / 3.0)
-    } else if custom_sheet_height {
+    // On noncustom Mac sheets the trailing column's style supplies the floor when present.
+    let mut need = if custom_sheet_height {
         gridcraft_model::geometry::mac_line_height_pt(&wb.styles.get(gridcraft_model::StyleId::DEFAULT).font) * (4.0 / 3.0)
+    } else if mac && let Some(style) = sh.cols.get(&(gridcraft_core::MAX_COLS - 1)).and_then(|i| i.style) {
+        gridcraft_model::geometry::mac_line_height_pt(&wb.styles.get(style).font) * (4.0 / 3.0)
     } else {
         default
     };
@@ -1160,6 +1158,33 @@ mod merge_sweep_tests {
         sh.saved_geometry = Some(SavedSheetGeometry { custom_height: Some(true), default_row_height: Some(21.75), ..Default::default() });
         fit_row_height(&mut wb, 0, 2, &mut sweep);
         assert_eq!(wb.sheet(0).unwrap().row_height(2), 28.0);
+    }
+
+    #[test]
+    fn mac_custom_sheet_keeps_its_existing_autofit_floor() {
+        use gridcraft_core::Value;
+        use gridcraft_model::{Geometry, LineInfo, SavedSheetGeometry, StyleId};
+
+        let mut wb = Workbook::new();
+        let small = wb.styles.derive(StyleId::DEFAULT, |s| s.font.size = 8.0);
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.geometry = Geometry::Mac { digit_pt: 6 };
+        sh.default_row_height = 40.0;
+        sh.saved_geometry =
+            Some(SavedSheetGeometry { custom_height: Some(true), default_row_height: Some(30.0), fit_automatic_rows: true, ..Default::default() });
+        sh.cols.insert(gridcraft_core::MAX_COLS - 1, LineInfo { style: Some(small), ..Default::default() });
+        for row in [0, 1] {
+            sh.set_value(CellRef::new(row, 0), Value::text("ab"));
+            sh.set_style(CellRef::new(row, 0), small);
+        }
+        sh.rows.insert(1, LineInfo { size: Some(32.0), custom: true, ..Default::default() });
+        let mut sweep = MergeSweep::new(MERGE_FIT_WORK);
+        fit_row_height(&mut wb, 0, 0, &mut sweep);
+        fit_row_height(&mut wb, 0, 1, &mut sweep);
+        let sh = wb.sheet(0).unwrap();
+        assert_eq!(sh.row_height(0), 20.0); // existing 15 pt Normal-font floor
+        assert_eq!(sh.row_height(1), 32.0); // manual row height
+        assert_eq!(sh.row_height(2), 40.0); // inherited sheet height
     }
 
     #[test]

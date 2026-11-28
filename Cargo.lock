@@ -2985,7 +2985,6 @@ version = "0.19.1"
 dependencies = [
  "craft-pdf",
  "craft-stream-codecs",
- "gridcraft-fontmetrics",
  "harfrust 0.12.0",
  "sha2 0.11.1",
  "skrifa 0.44.0",
