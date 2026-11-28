@@ -1580,18 +1580,15 @@ mod tests {
     }
 
     #[test]
-    fn moved_blank_cell_clears_its_destination() {
+    fn moved_explicit_blank_replaces_its_destination() {
         let mut s = CellStore::new();
         s.set(c(3, 0), Cell::value(1.0.into()));
-        s.set(c(5, 0), Cell::value(2.0.into()));
+        s.set(c(5, 0), Cell::default());
         s.set(c(5, 1), Cell::value(3.0.into()));
-        if let Some(cell) = s.get_mut(c(5, 0)) {
-            *cell = Cell::default();
-        }
         s.shift_rows(5, -2);
-        assert!(s.get(c(3, 0)).is_none());
+        assert_eq!(s.get(c(3, 0)), Some(&Cell::default()));
         assert_eq!(s.get(c(3, 1)).map(|x| x.value.clone()), Some(Value::Number(3.0)));
-        assert_eq!(s.len(), 1);
+        assert_eq!(s.len(), 2);
     }
 
     #[test]
