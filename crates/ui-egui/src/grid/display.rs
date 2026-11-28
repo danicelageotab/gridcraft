@@ -186,5 +186,6 @@ mod tests {
             style.align.rotation = rotation;
             assert_eq!(text(&frame, &wb, style, 1234.0, 100.0, 20.0), "1234", "rotation {rotation}");
         }
+        assert_eq!(text_extent(100.0, 20.0, i16::MIN), 100.0);
     }
 }
