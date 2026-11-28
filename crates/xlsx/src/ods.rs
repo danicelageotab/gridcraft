@@ -1300,7 +1300,11 @@ impl Import {
                 };
                 for at in followers {
                     let style = sheet.style_id(at);
-                    sheet.cells.set(at, Cell { value: Value::Empty, formula: None, style, py: None });
+                    if style == StyleId::DEFAULT {
+                        sheet.cells.remove(at);
+                    } else {
+                        sheet.cells.set(at, Cell::styled(Value::Empty, style));
+                    }
                 }
                 f.array = Some(range);
             }

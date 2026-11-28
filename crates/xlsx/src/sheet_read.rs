@@ -270,6 +270,30 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
     Ok((sheet, read_controls))
 }
 
+fn apply_sheet_columns(cx: &Ctx<'_>, root: &El, children: &[El], remaining: &mut u64, sheet: &mut Sheet) -> Result<(), IoError> {
+    let format = root.child("sheetFormatPr");
+    let base = format.and_then(|f| f.attr_u32("baseColWidth"));
+    let width = format.and_then(|f| f.attr_f64("defaultColWidth"));
+    let default_width = sheet.geometry.inherited_width_px(format.is_some(), base, width);
+    for cols in children.iter().filter(|e| e.name == "cols") {
+        for c in cols.kids("col") {
+            let raw = RawCol {
+                min: c.attr_u32("min").unwrap_or(0),
+                max: c.attr_u32("max").unwrap_or(0),
+                width: c.attr_f64("width"),
+                custom_width: c.flag("customWidth", false),
+                best_fit: c.flag("bestFit", false),
+                hidden: c.flag("hidden", false),
+                outline_level: c.attr_u32("outlineLevel").unwrap_or(0).min(7) as u8,
+                collapsed: c.flag("collapsed", false),
+                style: c.attr_u32("style"),
+            };
+            apply_col_entry(cx, raw, remaining, sheet, default_width)?;
+        }
+    }
+    Ok(())
+}
+
 fn apply_sheet_root_xml(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], name: &str, sheet: &mut Sheet) -> Result<(), IoError> {
     let mut rel_by_id: HashMap<&str, &Rel> = HashMap::with_capacity(rels.len());
     for r in rels {
@@ -283,6 +307,7 @@ fn apply_sheet_root_xml(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], name: &str, s
     let custom = format.and_then(|f| f.attr("customHeight")).map(|v| matches!(v.trim(), "1" | "true"));
     sheet.default_row_height_custom = custom == Some(true);
     sheet.default_col_width = sheet.geometry.inherited_width_px(format.is_some(), base, width);
+
     let mut saved = gridcraft_model::SavedSheetGeometry {
         has_format: format.is_some(),
         base_col_width: base,
@@ -304,23 +329,6 @@ fn apply_sheet_root_xml(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], name: &str, s
     }
     saved.original_height_px = sheet.default_row_height;
     sheet.saved_geometry = Some(saved);
-    let mut remaining_cols = MAX_COLUMN_ASSIGNMENTS;
-    for cols in root.kids("cols") {
-        for c in cols.kids("col") {
-            let raw = RawCol {
-                min: c.attr_u32("min").unwrap_or(0),
-                max: c.attr_u32("max").unwrap_or(0),
-                width: c.attr_f64("width"),
-                custom_width: c.flag("customWidth", false),
-                best_fit: c.flag("bestFit", false),
-                hidden: c.flag("hidden", false),
-                outline_level: c.attr_u32("outlineLevel").unwrap_or(0).min(7) as u8,
-                collapsed: c.flag("collapsed", false),
-                style: c.attr_u32("style"),
-            };
-            apply_col_entry(cx, raw, &mut remaining_cols, sheet)?;
-        }
-    }
     if let Some(mc) = root.child("mergeCells") {
         let count = mc.kids("mergeCell").count();
         if count > crate::xml::MAX_XML_NODES {
@@ -567,7 +575,7 @@ pub(super) fn apply_streamed_cell(
     {
         sheet.spill_ranges.insert(pos, *r);
     }
-    sheet.cells.set(pos, Cell { value, formula: formula.map(Arc::new), style, py });
+    sheet.set_cell_record(pos, Cell { value, formula: formula.map(Arc::new), style, py });
 }
 
 /// Whether `e` contains no `Name`, `Struct`, or `LinkedRefError` whose identifier case is
@@ -884,7 +892,7 @@ struct RawCol {
     style: Option<u32>,
 }
 
-fn apply_col_entry(cx: &Ctx<'_>, c: RawCol, remaining: &mut u64, sheet: &mut Sheet) -> Result<(), IoError> {
+fn apply_col_entry(cx: &Ctx<'_>, c: RawCol, remaining: &mut u64, sheet: &mut Sheet, default_width: f32) -> Result<(), IoError> {
     let min = c.min;
     let max = c.max.min(MAX_COLS);
     if min == 0 || min > MAX_COLS || max < min {
@@ -896,7 +904,7 @@ fn apply_col_entry(cx: &Ctx<'_>, c: RawCol, remaining: &mut u64, sheet: &mut She
         // Excel writes customWidth for every width it stores, and bestFit as well for one that
         // AutoFit or a number format sized: only customWidth without bestFit was set by hand.
         info.custom = c.custom_width && !c.best_fit;
-        if c.custom_width || px != sheet.default_col_width || matches!(sheet.geometry, gridcraft_model::Geometry::Mac { .. }) {
+        if c.custom_width || px != default_width || matches!(sheet.geometry, gridcraft_model::Geometry::Mac { .. }) {
             info.size = Some(px);
         }
     }

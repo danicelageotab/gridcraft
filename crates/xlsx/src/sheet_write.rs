@@ -1006,8 +1006,17 @@ fn stream_sheet_data(data: SheetCellData<'_>, sid: &dyn Fn(gridcraft_model::Styl
     aux_keys.extend(extra.keys().copied());
     aux_keys.extend(overrides.keys().copied());
 
-    let mut main_it = sheet.cells.iter().peekable();
-    let mut aux_it = aux_keys.into_iter().peekable();
+    let mut main_it = sheet
+        .cells
+        .iter()
+        .filter(|&(c, cell)| {
+            cell.has_content()
+                || !cell.is_redundant(sheet.inherited_style_id(c))
+                || aux_keys.contains(&c)
+                || metas.get(&c).is_some_and(|m| crate::passthrough::cell_meta_holds(m, Some(cell)))
+        })
+        .peekable();
+    let mut aux_it = aux_keys.iter().copied().peekable();
     let mut row_infos = sheet.rows.iter().peekable();
 
     let mut s = String::with_capacity(sheet.cells.len().saturating_mul(28).min(64 * 1024 * 1024) + 64);

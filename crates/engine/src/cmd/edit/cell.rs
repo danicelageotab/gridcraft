@@ -413,7 +413,11 @@ pub(super) fn cell_set(s: &mut Session, p: &Json) -> Result<Json> {
             let cleared: Vec<(CellRef, StyleId)> =
                 sh.cells.iter_range(range).filter(|(c, x)| *c != range.start && x.has_content()).map(|(c, x)| (c, x.style)).collect();
             for &(c, style) in &cleared {
-                sh.set_cell(c, Cell { style, ..Cell::default() });
+                if style == StyleId::DEFAULT {
+                    sh.remove_cell(c);
+                } else {
+                    sh.set_cell(c, Cell::styled(Value::Empty, style));
+                }
             }
             sh.set_cell(range.start, cell);
             cx.touch(sheet, range.start);

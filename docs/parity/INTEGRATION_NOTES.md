@@ -1042,3 +1042,11 @@ The XLSX unit suite passed all 838 tests. The missing-path regression fails with
 ## Formula memory budget
 
 `Formula` is limited to 56 bytes on 64-bit targets by a compile-time assertion (it was 64 bytes at `21d2c18f`; 32-bit targets such as WASM are not checked). Canonical text and shared templates retain their existing inline representation for formulas without imported spelling. A formula that stores a separate formula-bar spelling keeps it alongside the representation in one box, without materializing a shared template. That box is 56 bytes where the old spelling box was 24, so each formula with imported spelling costs 24 bytes more than before and every other formula 8 bytes less; `Formula::owned_text_len`, which undo-memory accounting uses, counts the whole box. JSON fields and XLSX formula-writing behavior are unchanged.
+
+## Explicit blank cell formatting
+
+Excel for Mac 16.115.2, object-model measurement: a valueless cell with a Normal XF can have no fill or General formatting even when its column has a fill or a text number format. The measurements also include a valueless cell with no `s` attribute overriding inherited formatting; ECMA-376 defaults its XF index to zero.
+
+Previously, GridCraft dropped all valueless Normal records, exposing the row or column format. Now an empty record is redundant only if its interned style equals the style the address would inherit: a custom row format first, then the column format, then Normal. Import and save use that test; the sparse store moves and restores explicit records without guessing their inherited style. [inference] The same rule applies when the differing explicit XF is not Normal. The source XF index is not preserved when multiple XFs resolve to the same style.
+
+Clear Formats, Clear All and Delete keep their previous results. In particular, an empty Normal result of Clear Formats or Delete reverts to the line style; undo restores the imported record. [inference] Microsoft's description of Clear Contents as retaining formatting suggests Excel may instead keep explicit Normal in this case; these commands have not been measured on styled lines.

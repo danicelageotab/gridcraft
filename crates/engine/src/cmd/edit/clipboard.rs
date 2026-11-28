@@ -179,11 +179,22 @@ fn slide_together(wb: &gridcraft_model::Workbook, sheet: usize, areas: &[RangeRe
         let (dr, dc) = shifts[area_of(c)?];
         c.offset(dr, dc)
     };
+    // Pack line records along the same axis and with the same offsets as the cells. Read the
+    // sparse maps independently of the cell store so lines with only metadata still travel.
     for (a, &(dr, dc)) in sorted.iter().zip(&shifts) {
-        for (c, _) in src.cells.iter_range(*a) {
+        if across {
+            dst.cols.extend(src.cols.range(a.start.col..=a.end.col).map(|(&col, &info)| ((i64::from(col) + dc) as u32, info)));
+        } else {
+            dst.rows.extend(src.rows.range(a.start.row..=a.end.row).map(|(&row, &info)| ((i64::from(row) + dr) as u32, info)));
+        }
+    }
+    for (a, &(dr, dc)) in sorted.iter().zip(&shifts) {
+        for (c, src_cell) in src.cells.iter_range(*a) {
             let Some(to) = c.offset(dr, dc) else { continue };
-            let style = src.cell(c).map(|x| x.style).unwrap_or_default();
-            dst.set_cell(to, Cell { value: src.value(c), formula: None, style, py: None });
+            let cell = Cell::styled(src.value(c), src_cell.style);
+            if !cell.is_blank() || src_cell.is_blank() {
+                dst.set_cell(to, cell);
+            }
             if let Some(picture) = src.cell_pictures.get(&c) {
                 dst.cell_pictures.insert(to, picture.clone());
             }
@@ -192,7 +203,10 @@ fn slide_together(wb: &gridcraft_model::Workbook, sheet: usize, areas: &[RangeRe
     for c in src.spill.keys().copied() {
         let Some(to) = moved(c) else { continue };
         let style = src.cell(c).map(|x| x.style).unwrap_or_default();
-        dst.set_cell(to, Cell { value: src.value(c), formula: None, style, py: None });
+        let cell = Cell::styled(src.value(c), style);
+        if !cell.is_blank() {
+            dst.set_cell(to, cell);
+        }
         if let Some(picture) = src.cell_pictures.get(&c) {
             dst.cell_pictures.insert(to, picture.clone());
         }
@@ -215,15 +229,6 @@ fn slide_together(wb: &gridcraft_model::Workbook, sheet: usize, areas: &[RangeRe
         let (dr, dc) = shifts[i];
         if let (Some(s), Some(e)) = (m.start.offset(dr, dc), m.end.offset(dr, dc)) {
             dst.merges.push(RangeRef::new(s, e));
-        }
-    }
-    // Pack line records along the same axis and with the same offsets as the cells. Read the
-    // sparse maps independently of the cell store so lines with only metadata still travel.
-    for (a, &(dr, dc)) in sorted.iter().zip(&shifts) {
-        if across {
-            dst.cols.extend(src.cols.range(a.start.col..=a.end.col).map(|(&col, &info)| ((i64::from(col) + dc) as u32, info)));
-        } else {
-            dst.rows.extend(src.rows.range(a.start.row..=a.end.row).map(|(&row, &info)| ((i64::from(row) + dr) as u32, info)));
         }
     }
     dst.validations.extend(packed_rules);

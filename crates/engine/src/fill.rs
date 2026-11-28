@@ -287,7 +287,7 @@ fn fill_impl(
             match mode {
                 FillMode::Formats => {
                     let mut existing = sh.cell(*t).cloned().unwrap_or_default();
-                    existing.style = format_fill_style(sh, sc, scell.as_ref(), &existing, whole_line);
+                    existing.style = format_fill_style(sh, sc, *t, scell.as_ref(), &existing, whole_line);
                     writes.push((*t, Some(existing)));
                     continue;
                 }
@@ -320,13 +320,14 @@ fn fill_impl(
             if let Some(picture) = sh.cell_pictures.get(&sc) {
                 pictures.push((*t, picture.clone()));
             }
-            writes.push((*t, if cell.is_blank() { None } else { Some(cell) }));
+            let explicit_normal = mode != FillMode::ValuesOnly && scell.as_ref().is_some_and(Cell::is_blank);
+            writes.push((*t, if cell.is_blank() && !explicit_normal { None } else { Some(cell) }));
         }
     }
     let sh = cx.sheet_mut(sheet)?;
     for (c, cell) in &writes {
         match cell {
-            Some(x) if mode == FillMode::Formats => sh.cells.set(*c, x.clone()),
+            Some(x) if mode == FillMode::Formats => sh.set_cell_record(*c, x.clone()),
             Some(x) => sh.set_cell(*c, x.clone()),
             None => {
                 sh.remove_cell(*c);
@@ -340,10 +341,18 @@ fn fill_impl(
     Ok(())
 }
 
-fn format_fill_style(sh: &gridcraft_model::Sheet, at: CellRef, source: Option<&Cell>, dest: &Cell, whole_line: bool) -> gridcraft_model::StyleId {
+fn format_fill_style(
+    sh: &gridcraft_model::Sheet,
+    at: CellRef,
+    target: CellRef,
+    source: Option<&Cell>,
+    dest: &Cell,
+    whole_line: bool,
+) -> gridcraft_model::StyleId {
     match source {
         Some(cell) => cell.style,
         None if whole_line && dest.has_content() => sh.style_id(at),
+        None if !dest.has_content() => sh.inherited_style_id(target),
         None => Default::default(),
     }
 }

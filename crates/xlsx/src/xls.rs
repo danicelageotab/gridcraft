@@ -266,7 +266,10 @@ fn sheet_of(s: &x::Sheet, styles: &[StyleId], names: &[x::DefinedName], unparsed
             parsed.array = f.array.map(range);
             Some(Arc::new(parsed))
         });
-        sheet.cells.set(cell_ref(*at), Cell { value: value(&c.value), formula, style: style(c.format), py: None });
+        let cell = Cell { value: value(&c.value), formula, style: style(c.format), py: None };
+        if !cell.is_blank() {
+            sheet.cells.set(cell_ref(*at), cell);
+        }
     }
     sheet.merges = s.merges.iter().map(|r| range(*r)).collect();
     if let Some(h) = s.default_row_height {

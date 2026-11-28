@@ -384,7 +384,7 @@ pub fn read_csv_with_report(bytes: &[u8], opts: &CsvOptions) -> Result<(Workbook
             } else {
                 Cell::value(Value::Text(Arc::from(gridcraft_core::cap_text(f))))
             };
-            sheet.cells.set(pos, cell);
+            sheet.set_cell_record(pos, cell);
         }
         // Stop at the first record that takes the used range past the limit, before more is stored.
         if let (Some(max), Some((r0, c0, r1, c1))) = (opts.max_used_cells, used)

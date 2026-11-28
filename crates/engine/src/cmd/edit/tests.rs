@@ -1,5 +1,68 @@
 use super::*;
 
+#[test]
+fn clear_commands_keep_their_existing_styled_line_results() {
+    use gridcraft_model::{Cell, LineInfo, NumFmt, StyleId};
+
+    let at = CellRef::new(1, 1);
+    for is_row in [false, true] {
+        for has_value in [false, true] {
+            for command in ["edit.clearFormats", "edit.clearContents", "edit.clearAll"] {
+                let mut session = Session::new();
+                session.new_workbook();
+                let wb = std::sync::Arc::make_mut(&mut session.doc_mut().unwrap().wb);
+                let inherited = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new("0.00"));
+                let individual = wb.styles.derive(StyleId::DEFAULT, |s| s.font.bold = true);
+                let sheet = wb.sheet_mut(0).unwrap();
+                let info = LineInfo { style: Some(inherited), ..Default::default() };
+                if is_row {
+                    sheet.rows.insert(at.row, info);
+                } else {
+                    sheet.cols.insert(at.col, info);
+                }
+                let start_style = if has_value { StyleId::DEFAULT } else { individual };
+                let start_value = if has_value { Value::Number(42.0) } else { Value::Empty };
+                sheet.set_cell(at, Cell::styled(start_value, start_style));
+
+                session.execute(command, json!({"range": "B2"})).unwrap();
+                let sheet = session.doc().unwrap().wb.sheet(0).unwrap();
+                let (style, stored, value) = match (command, has_value) {
+                    ("edit.clearFormats", true) => (StyleId::DEFAULT, true, Value::Number(42.0)),
+                    ("edit.clearContents", false) => (individual, true, Value::Empty),
+                    _ => (inherited, false, Value::Empty),
+                };
+                assert_eq!(sheet.style_id(at), style, "{command}: row={is_row}, valued={has_value}");
+                assert_eq!(sheet.cells.get(at).is_some(), stored, "{command}: row={is_row}, valued={has_value}");
+                assert_eq!(sheet.value(at), value, "{command}: row={is_row}, valued={has_value}");
+            }
+        }
+    }
+}
+
+#[test]
+fn undo_clear_formats_restores_an_imported_normal_blank() {
+    use gridcraft_model::{Cell, LineInfo, StyleId, Workbook};
+
+    let at = CellRef::new(1, 1);
+    let mut wb = Workbook::new();
+    let inherited = wb.styles.derive(StyleId::DEFAULT, |s| s.font.bold = true);
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.cols.insert(at.col, LineInfo { style: Some(inherited), ..Default::default() });
+    sh.set_cell(at, Cell::default());
+    let bytes = gridcraft_xlsx::write_xlsx(&wb).unwrap();
+    let mut session = Session::new();
+    session.execute("file.open", json!({"name": "blank.xlsx", "base64": crate::io::base64_encode(&bytes)})).unwrap();
+    let record = |session: &Session| session.doc().unwrap().wb.sheet(0).unwrap().cells.get(at).cloned();
+    let imported = record(&session).expect("XLSX open retains the explicit blank");
+    assert!(imported.is_blank());
+    session.execute("edit.clearFormats", json!({"range": "B2"})).unwrap();
+    let sh = session.doc().unwrap().wb.sheet(0).unwrap();
+    assert!(sh.cells.get(at).is_none());
+    assert!(session.doc().unwrap().wb.styles.get(sh.style_id(at)).font.bold);
+    session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(record(&session), Some(imported));
+}
+
 /// Sheet1 and Sheet2 with a workbook range name, a name scoped to each sheet, a constant, a
 /// formula and a hidden name.
 fn go_to_workbook() -> Session {

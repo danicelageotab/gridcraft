@@ -665,8 +665,13 @@ fn merge(s: &mut Session, p: &Json, how: &str) -> Result<Json> {
                             let others: Vec<CellRef> = sh.cells.iter_range(m).map(|(c, _)| c).filter(|c| *c != m.start).collect();
                             for c in others {
                                 if let Some(mut cell) = sh.cells.get(c).cloned() {
+                                    let was_blank = cell.is_blank();
                                     cell.clear_content();
-                                    sh.set_cell(c, cell);
+                                    if cell.is_blank() && !was_blank {
+                                        sh.remove_cell(c);
+                                    } else {
+                                        sh.set_cell(c, cell);
+                                    }
                                 }
                                 touched.push((sheet, c));
                             }
@@ -682,8 +687,13 @@ fn merge(s: &mut Session, p: &Json, how: &str) -> Result<Json> {
                         let others: Vec<CellRef> = sh.cells.iter_range(*r).map(|(c, _)| c).filter(|c| *c != r.start).collect();
                         for c in others {
                             if let Some(mut cell) = sh.cells.get(c).cloned() {
+                                let was_blank = cell.is_blank();
                                 cell.clear_content();
-                                sh.set_cell(c, cell);
+                                if cell.is_blank() && !was_blank {
+                                    sh.remove_cell(c);
+                                } else {
+                                    sh.set_cell(c, cell);
+                                }
                             }
                             touched.push((sheet, c));
                         }
