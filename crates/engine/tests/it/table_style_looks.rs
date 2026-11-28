@@ -1,7 +1,7 @@
 //! Table styles look like the Format as Table gallery: every row of the gallery (Light 1-7, 8-14,
 //! 15-21, Medium 1-7, …) has its own fills and lines, as recorded in plan/excel/table-style-spec.json.
 
-use gridcraft_core::CellRef;
+use gridcraft_core::{CellRef, RangeRef};
 use gridcraft_engine::Session;
 use gridcraft_engine::model::*;
 use gridcraft_engine::tables::{ShownEdges, shown_edges, table_cell_shown_style, table_cell_style};
@@ -188,6 +188,20 @@ fn light9_has_a_double_accent_rule_on_top_of_the_totals_row() {
 }
 
 #[test]
+fn totals_row_owns_its_top_rule_directly_under_the_header() {
+    // ECMA-376 §18.8.41 applies Total Row after Whole Table and Header Row, so in a
+    // header + totals table the totals row's double top replaces the Medium2 horizontal.
+    let g = grid_with(&session(), "Medium2", |t| {
+        t.range = RangeRef::new(CellRef::new(0, 0), CellRef::new(1, 4));
+        t.totals_row = true;
+    });
+    for (c, (header, total)) in g[0].iter().zip(&g[1]).enumerate() {
+        assert_eq!(header.borders.bottom, NONE, "no header rule beside the totals rule, col {c}");
+        assert_eq!(total.borders.top, BorderLine { style: BorderStyle::Double, color: Color::Theme(4, 0) }, "col {c}");
+    }
+}
+
+#[test]
 fn explicit_formatting_wins() {
     let mut s = session();
     s.execute("home.fillColor", json!({"range": "B3", "color": "#FF0000"})).unwrap();
@@ -241,6 +255,14 @@ fn frame_follows_the_last_visible_row_and_column() {
     assert_eq!(g[2][1].borders.bottom, frame);
     // Convert to Range and friends still see the table as it is.
     assert_eq!(grid_with(&s, "Medium2", |_| {})[3][3].borders.right, NONE);
+    // Medium2's horizontal rules match its frame; Light2 has a bottom rule and no inner ones.
+    let rule = thin(Color::Theme(4, 0));
+    let g = shown_with(&s, "Light2", |_| {});
+    for (c, cell) in g[3].iter().take(4).enumerate() {
+        assert_eq!(cell.borders.bottom, rule, "Light2 bottom rule on row 4, col {c}");
+    }
+    assert_eq!(g[2][1].borders.bottom, NONE);
+    assert_eq!(grid_with(&s, "Light2", |_| {})[3][1].borders.bottom, NONE);
     // Header off and the first data row filtered out: the top line moves down.
     let mut s = session();
     s.execute("home.hideRows", json!({"rows": "1:1"})).unwrap();
@@ -254,7 +276,7 @@ fn frame_follows_the_last_visible_row_and_column() {
     s.execute("home.fillColor", json!({"range": "B5", "color": "#FF0000"})).unwrap();
     s.execute("home.borders", json!({"range": "C5", "preset": "bottom"})).unwrap();
     s.execute("home.hideRows", json!({"rows": "6:6"})).unwrap();
-    let g = shown_with(&s, "Medium2", |_| {});
-    assert_eq!(g[4][1].borders.bottom, frame);
+    let g = shown_with(&s, "Light2", |_| {});
+    assert_eq!(g[4][1].borders.bottom, thin(Color::Theme(4, 0)));
     assert_eq!(g[4][2].borders.bottom.color, Color::Auto);
 }

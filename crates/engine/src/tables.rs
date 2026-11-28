@@ -193,10 +193,12 @@ pub fn cell_look(lk: &TableLook, p: TableParts, row: u32, col: u32, rows: u32, c
     }
     b.bottom = thin(if row == last_row {
         lk.bottom
+    } else if p.totals_row && row.saturating_add(1) == last_row {
+        // The totals row draws its own top rule, even under the header: ECMA-376 applies
+        // Total Row after Whole Table and Header Row.
+        None
     } else if is_header {
         lk.header_bottom
-    } else if p.totals_row && row.saturating_add(1) == last_row {
-        None // the totals row draws its own top rule
     } else {
         lk.inner_h
     });
