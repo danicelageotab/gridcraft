@@ -174,4 +174,17 @@ mod tests {
         style.align.rotation = -90;
         assert!(text(&frame, &wb, style, 44445.0, 100.0, 20.0).chars().all(|c| c == '#'));
     }
+
+    #[test]
+    fn other_rotations_keep_the_horizontal_span() {
+        let wb = Workbook::new();
+        let mut context = TextContext::new(&wb);
+        let frame = context.frame();
+        // A 45° number in a short, wide cell shows as it did before rotated overflow was measured.
+        for rotation in [45, -45, 255] {
+            let mut style = Style::default();
+            style.align.rotation = rotation;
+            assert_eq!(text(&frame, &wb, style, 1234.0, 100.0, 20.0), "1234", "rotation {rotation}");
+        }
+    }
 }

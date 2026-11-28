@@ -376,15 +376,10 @@ pub(super) fn wraps_across_column(align: gridcraft_engine::model::Alignment) -> 
     matches!(align.rotation, 0 | 255) && (align.wrap || align.h == HAlign::Justify)
 }
 
+/// Room along the writing direction: the row height for upright (±90°) text, measured in Excel;
+/// the horizontal span for every other angle, which is unmeasured, and for stacked text.
 pub(super) fn text_extent(width: f32, height: f32, rotation: i16) -> f32 {
-    match rotation {
-        0 | 255 => width,
-        -90 | 90 => height,
-        angle => {
-            let (sin, cos) = (angle as f32).to_radians().sin_cos();
-            (width / cos.abs()).min(height / sin.abs())
-        }
-    }
+    if rotation.abs() == 90 { height } else { width }
 }
 
 fn overflow_text(p: &Painter, font: &FontId, room: f32) -> String {
