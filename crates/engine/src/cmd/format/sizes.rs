@@ -136,7 +136,17 @@ pub fn chars_to_points(c: f64) -> f64 {
 /// Average-glyph width estimate in pixels for autofit; a front end with fonts can measure instead
 /// (see `Session::text_width`).
 pub fn approx_text_width(text: &str, size: f32, bold: bool) -> f32 {
-    text.chars().map(approx_em).sum::<f32>() * size * if bold { 1.07 } else { 1.0 } * 96.0 / 72.0
+    let mut em = 0.0;
+    for c in text.chars() {
+        em += approx_em(c);
+    }
+    em * size * if bold { 1.07 } else { 1.0 } * 96.0 / 72.0
+}
+
+#[cfg(test)]
+#[test]
+fn empty_autofit_width_stays_positive_zero() {
+    assert_eq!(approx_text_width("", 11.0, false).to_bits(), 0);
 }
 
 /// [`approx_text_width`]'s average advance of `c`, in em.
