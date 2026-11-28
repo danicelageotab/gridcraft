@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use gridcraft_core::{CellError, DateSystem, Value};
 
-pub use decimal::format_general_fit;
+pub use decimal::{format_general_fit, format_general_layout};
 
 use parse::{DatePart, SecKind, Section, Tok};
 use render::Out;
@@ -92,6 +92,8 @@ pub struct Formatted {
     /// Repeat-fill char from `*x` and its byte position in `text`, for the renderer to expand to
     /// the cell width.
     pub fill: Option<(char, usize)>,
+    /// Reserved glyphs from `_x`; each byte offset points at its plain-text space in `text`.
+    pub reserves: Vec<(char, usize)>,
     /// True when the result should be right-aligned by default (numbers); General text is left
     /// aligned.
     pub numeric: bool,
@@ -330,7 +332,7 @@ impl NumberFormat {
             s.map(|s| if point != '.' && s.contains('.') { s.replace('.', point.encode_utf8(&mut [0; 4])) } else { s })
         };
         let general =
-            |n: f64| Formatted { text: general_text(n, GENERAL_WIDTH).unwrap_or_else(|| OVERFLOW.into()), color: None, fill: None, numeric: true };
+            |n: f64| Formatted { text: general_text(n, GENERAL_WIDTH).unwrap_or_else(|| OVERFLOW.into()), numeric: true, ..Formatted::default() };
         if self.is_general() {
             return (general(n), false);
         }
@@ -353,13 +355,13 @@ impl NumberFormat {
             SecKind::Number => Some(render::render_number(sec, n.abs())),
         };
         let Some(mut out) = out else {
-            return (Formatted { text: OVERFLOW.into(), color: sec.color, fill: None, numeric: true }, true);
+            return (Formatted { text: OVERFLOW.into(), color: sec.color, numeric: true, ..Formatted::default() }, true);
         };
         // Excel drops the minus sign when the first section shows a negative number as all zeros.
         if minus && sec.kind != SecKind::Text && !out.zero {
             out.prepend("-");
         }
-        (Formatted { text: out.text, color: sec.color, fill: out.fill, numeric: true }, false)
+        (Formatted { text: out.text, color: sec.color, fill: out.fill, reserves: out.reserves, numeric: true }, false)
     }
 
     /// The number `n` as this format displays it: what Excel stores when "Set precision as
@@ -420,9 +422,9 @@ impl NumberFormat {
         match self.inner.text_section.and_then(|i| self.inner.sections.get(i)) {
             Some(sec) => {
                 let out = render::render_text(sec, t);
-                Formatted { text: out.text, color: sec.color, fill: out.fill, numeric: false }
+                Formatted { text: out.text, color: sec.color, fill: out.fill, reserves: out.reserves, numeric: false }
             }
-            None => Formatted { text: t.to_string(), color: None, fill: None, numeric: false },
+            None => Formatted { text: t.to_string(), ..Formatted::default() },
         }
     }
 

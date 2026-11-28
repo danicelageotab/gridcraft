@@ -1042,3 +1042,10 @@ The XLSX unit suite passed all 838 tests. The missing-path regression fails with
 ## Formula memory budget
 
 `Formula` is limited to 56 bytes on 64-bit targets by a compile-time assertion (it was 64 bytes at `21d2c18f`; 32-bit targets such as WASM are not checked). Canonical text and shared templates retain their existing inline representation for formulas without imported spelling. A formula that stores a separate formula-bar spelling keeps it alongside the representation in one box, without materializing a shared template. That box is 56 bytes where the old spelling box was 24, so each formula with imported spelling costs 24 bytes more than before and every other formula 8 bytes less; `Formula::owned_text_len`, which undo-memory accounting uses, counts the whole box. JSON fields and XLSX formula-writing behavior are unchanged.
+
+## X69 — Number format alignment and fit
+
+- Grid and `display` text retain a space for `_x`, but layout gives that space the reserved glyph's advance. Imported built-in IDs 37, 38 and 40 now expose `_)` in the positive section instead of a literal space or no padding, preserving their saved IDs. This follows Excel for Mac 16.115.2, object-model measurement. Built-in 39 and the date formats are unchanged; custom codes are not rewritten.
+- An explicitly empty XLSX ID 0 on an XF that explicitly disables number formatting reports effective `General`, not an empty format. Saving retains the empty ID 0 declaration separately; explicitly empty custom formats still retain their empty sections.
+- Grid and `display` General numbers now fit their laid-out text, including the sign once. The renderer can retain more or fewer digits than the old digit-budget estimate, depending on the installed font. `TEXT` and print retain their own formatting rules.
+- Numeric overflow in rotated cells uses the room along the writing direction instead of the horizontal span. Vertical rotations use the row height; [inference] intermediate angles use the length of a line through the centre of the cell in the direction of rotation.

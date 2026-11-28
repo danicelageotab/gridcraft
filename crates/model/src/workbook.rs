@@ -593,6 +593,9 @@ pub struct Workbook {
     /// XLSX font-table entry zero when it differs from the default cell format's font.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xlsx_width_font: Option<crate::Font>,
+    /// The XLSX number-format table explicitly declares built-in ID 0 with an empty code.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub xlsx_empty_general_declaration: bool,
     /// Phonetic (furigana) data of shared strings (`xl/sharedStrings.xml`), one entry per distinct
     /// reading of a text, so that an open + save keeps a Japanese workbook's readings. A text cell
     /// takes the first entry with its text, unless its sheet names another one (or none) for it
@@ -950,6 +953,7 @@ impl Workbook {
             custom_lists: vec![],
             cell_styles: vec![],
             xlsx_width_font: None,
+            xlsx_empty_general_declaration: false,
             phonetics: vec![],
             vba_project: None,
             csv_delimiter: None,

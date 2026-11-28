@@ -334,6 +334,9 @@ fn read_xf(xf: &El, fonts: &[Font], fills: &[Fill], borders: &[Borders], fmts: &
         s.borders = *b;
     }
     s.num_fmt = num_fmt_code(xf.attr_u32("numFmtId").unwrap_or(0), fmts);
+    if xf.attr_u32("numFmtId") == Some(0) && xf.attr_bool("applyNumberFormat") == Some(false) && s.num_fmt.as_str().is_empty() {
+        s.num_fmt = NumFmt::default();
+    }
     // A checkbox cell control (Insert › Checkbox) is a feature-property-bag complement on the xf.
     if crate::feature_bags::xf_is_checkbox(xf, checkboxes) {
         s.num_fmt = NumFmt::new("checkbox");
@@ -726,6 +729,8 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
         let _ = write!(xfs, "<xf numFmtId=\"{fmt}\" fontId=\"{font}\" fillId=\"{fill}\" borderId=\"{border}\" xfId=\"0\"");
         if fmt != 0 {
             xfs.push_str(" applyNumberFormat=\"1\"");
+        } else if wb.xlsx_empty_general_declaration {
+            xfs.push_str(" applyNumberFormat=\"0\"");
         }
         if font != normal_font_id {
             xfs.push_str(" applyFont=\"1\"");
@@ -759,7 +764,11 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
     }
 
     // Named cell styles.
-    let mut style_xfs = format!("<xf numFmtId=\"0\" fontId=\"{normal_font_id}\" fillId=\"0\" borderId=\"0\"/>");
+    let mut style_xfs = format!("<xf numFmtId=\"0\" fontId=\"{normal_font_id}\" fillId=\"0\" borderId=\"0\"");
+    if wb.xlsx_empty_general_declaration {
+        style_xfs.push_str(" applyNumberFormat=\"0\"");
+    }
+    style_xfs.push_str("/>");
     let mut cell_styles = String::from("<cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/>");
     let mut named = 1;
     for (name, st) in &wb.cell_styles {
@@ -771,6 +780,9 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
         let border = intern(&mut borders, &mut border_map, &st.borders);
         let fmt = nf.id(st.num_fmt.as_str());
         let _ = write!(style_xfs, "<xf numFmtId=\"{fmt}\" fontId=\"{font}\" fillId=\"{fill}\" borderId=\"{border}\"");
+        if fmt == 0 && wb.xlsx_empty_general_declaration {
+            style_xfs.push_str(" applyNumberFormat=\"0\"");
+        }
         let al = alignment_xml(&st.align);
         let pr = protection_xml(&st.protection);
         if al.is_none() && pr.is_none() {
@@ -793,8 +805,11 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
     let mut s = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
     );
-    if !nf.custom.is_empty() {
-        let _ = write!(s, "<numFmts count=\"{}\">", nf.custom.len());
+    if !nf.custom.is_empty() || wb.xlsx_empty_general_declaration {
+        let _ = write!(s, "<numFmts count=\"{}\">", nf.custom.len() + usize::from(wb.xlsx_empty_general_declaration));
+        if wb.xlsx_empty_general_declaration {
+            s.push_str("<numFmt numFmtId=\"0\" formatCode=\"\"/>");
+        }
         for (id, code) in &nf.custom {
             let _ = write!(s, "<numFmt numFmtId=\"{id}\" formatCode=\"{}\"/>", esc_attr(code));
         }

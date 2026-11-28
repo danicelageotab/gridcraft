@@ -1,12 +1,12 @@
 //! Read-only access to the same glyph layout the desktop and web grids use.
 
 use egui::{Context, Id, LayerId, Order, Painter, RawInput};
-use gridcraft_engine::core::{CellRef, MAX_COLS, Value};
+use gridcraft_engine::core::{CellRef, MAX_COLS, MAX_ROWS, Value};
 use gridcraft_engine::display::CellLook;
 use gridcraft_engine::model::{HAlign, LineIndex, Sheet, Workbook};
 
 use super::cell_paint::painted_halign;
-use super::quadrant::{CellTextInput, wraps_across_column};
+use super::quadrant::{CellTextInput, text_extent, wraps_across_column};
 use super::theme;
 
 /// Maps worksheet coordinates to text widths, without a viewport or a surface to paint.
@@ -15,6 +15,7 @@ pub struct SheetText<'a> {
     sheet: &'a Sheet,
     index: usize,
     columns: LineIndex,
+    rows: LineIndex,
     z: f32,
 }
 
@@ -28,7 +29,14 @@ pub struct DisplayText {
 
 impl<'a> SheetText<'a> {
     pub fn new(wb: &'a Workbook, index: usize, sheet: &'a Sheet) -> Self {
-        Self { wb, sheet, index, columns: LineIndex::new(&sheet.cols, sheet.default_col_width, MAX_COLS), z: super::geo::sheet_scale(sheet) }
+        Self {
+            wb,
+            sheet,
+            index,
+            columns: LineIndex::new(&sheet.cols, sheet.default_col_width, MAX_COLS),
+            rows: LineIndex::new(&sheet.rows, sheet.default_row_height, MAX_ROWS),
+            z: super::geo::sheet_scale(sheet),
+        }
     }
 
     pub fn cell(&self, frame: &TextFrame, c: CellRef, value: &Value, lk: &CellLook) -> Option<DisplayText> {
@@ -45,7 +53,8 @@ impl<'a> SheetText<'a> {
         let width = merge.map_or_else(|| sh.col_width(c.col), |m| (self.columns.start(m.end.col + 1) - self.columns.start(m.start.col)) as f32);
         let filter = sh.filter_button_space(c);
         let icon = if lk.conditional.as_ref().is_some_and(|cf| cf.icon.is_some()) { 15.0 } else { 0.0 };
-        let width = ((width - filter).max(0.0) - icon) * self.z;
+        let height = merge.map_or_else(|| sh.row_height(c.row), |m| (self.rows.start(m.end.row + 1) - self.rows.start(m.start.row)) as f32);
+        let width = text_extent((width - filter).max(0.0) - icon, height, lk.style.align.rotation) * self.z;
         let text = CellTextInput {
             wb: self.wb,
             si: self.index,
@@ -98,5 +107,71 @@ pub struct TextFrame<'a> {
 impl Drop for TextFrame<'_> {
     fn drop(&mut self) {
         self.context.0.end_pass().textures_delta.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gridcraft_engine::model::{NumFmt, Style};
+
+    fn text(frame: &TextFrame, wb: &Workbook, style: Style, n: f64, width: f32, height: f32) -> String {
+        let mut sh = Sheet::new("Sheet1");
+        sh.default_col_width = width;
+        sh.default_row_height = height;
+        let lk = CellLook { style, fill: None, text_color: [0, 0, 0], conditional: None };
+        SheetText::new(wb, 0, &sh).cell(frame, CellRef::new(0, 0), &Value::Number(n), &lk).unwrap().text
+    }
+
+    fn width(frame: &TextFrame, style: &Style, s: &str) -> f32 {
+        let z = super::super::geo::sheet_scale(&Sheet::new("Sheet1"));
+        let font = egui::FontId::new(style.font.size * 96.0 / 72.0 * z, theme::cell_family(&style.font.name, false, false));
+        frame.painter.layout_no_wrap(s.into(), font, egui::Color32::BLACK).size().x / z + 5.1
+    }
+
+    #[test]
+    fn number_format_reserve_fits_by_the_unpainted_glyph() {
+        let wb = Workbook::new();
+        let mut context = TextContext::new(&wb);
+        let frame = context.frame();
+        // Excel for Mac 16.115.2, object-model measurement: positive/zero reserve
+        // a closing parenthesis; negative values already have a painted one.
+        let mut style = Style { num_fmt: NumFmt::new("#,##0.00_);[Red](#,##0.00)"), ..Style::default() };
+        for (n, want) in [(43.5, "43.50 "), (0.0, "0.00 "), (-43.5, "(43.50)")] {
+            assert_eq!(text(&frame, &wb, style.clone(), n, 140.0, 20.0), want);
+            assert!(text(&frame, &wb, style.clone(), n, 12.0, 20.0).chars().all(|c| c == '#'));
+        }
+        // A custom reserve must not have the width of a literal space.
+        style.num_fmt = NumFmt::new("0_W");
+        let mut literal = style.clone();
+        literal.num_fmt = NumFmt::new("0\" \"");
+        let narrow = width(&frame, &style, "1 ");
+        assert_eq!(text(&frame, &wb, literal, 1.0, narrow, 20.0), "1 ");
+        assert_ne!(text(&frame, &wb, style, 1.0, narrow, 20.0), "1 ");
+    }
+
+    #[test]
+    fn general_fit_keeps_a_narrow_minus_and_decimal_point() {
+        let wb = Workbook::new();
+        let mut context = TextContext::new(&wb);
+        let frame = context.frame();
+        let style = Style::default();
+        for (n, expected) in [(-1e10, "-10000000000"), (3.421666666666667, "3.4216667")] {
+            let room = width(&frame, &style, expected);
+            assert_eq!(text(&frame, &wb, style.clone(), n, room, 20.0), expected);
+        }
+    }
+
+    #[test]
+    fn rotated_number_overflow_uses_the_rows_height() {
+        let wb = Workbook::new();
+        let mut context = TextContext::new(&wb);
+        let frame = context.frame();
+        // Excel for Mac 16.115.2, object-model measurement.
+        let mut style = Style { num_fmt: NumFmt::new("dd-mmm-yy"), ..Style::default() };
+        style.align.rotation = 90;
+        assert_eq!(text(&frame, &wb, style.clone(), 44445.0, 22.0, 81.6), "06-Sep-21");
+        style.align.rotation = -90;
+        assert!(text(&frame, &wb, style, 44445.0, 100.0, 20.0).chars().all(|c| c == '#'));
     }
 }

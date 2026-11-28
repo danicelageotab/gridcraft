@@ -220,7 +220,7 @@ pub(crate) fn fixed(a: f64, decimals: usize) -> (String, String) {
 /// Fixed notation of `digits × 10^x` in at most `max_chars` characters, sign included, with as
 /// many decimals as fit. `None` when the integer part alone is too wide or the number rounds to
 /// zero. Each width only re-rounds the digits, into strings that are reused.
-fn general_fixed(sign: &str, digits: &[u8; 15], x: i32, max_chars: usize) -> Option<String> {
+fn general_fixed(sign: &str, digits: &[u8; 15], x: i32, max_chars: usize, fits: &mut impl FnMut(&str) -> bool) -> Option<String> {
     // The widest fixed rendering of a double is about 330 characters; a larger request only
     // pads zero decimals the trim below throws away.
     let max_chars = max_chars.min(1024);
@@ -245,7 +245,7 @@ fn general_fixed(sign: &str, digits: &[u8; 15], x: i32, max_chars: usize) -> Opt
             s.push('.');
             s.push_str(ft);
         }
-        if s.chars().count() <= max_chars {
+        if s.len() <= max_chars && fits(&s) {
             return Some(s);
         }
         if decimals == 0 {
@@ -257,7 +257,7 @@ fn general_fixed(sign: &str, digits: &[u8; 15], x: i32, max_chars: usize) -> Opt
 
 /// Scientific notation (`1.2345E+11`) of `digits × 10^x` in at most `max_chars` characters, sign
 /// included, with as many mantissa digits as fit.
-fn general_scientific(sign: &str, digits: &[u8; 15], x: i32, max_chars: usize) -> Option<String> {
+fn general_scientific(sign: &str, digits: &[u8; 15], x: i32, max_chars: usize, fits: &mut impl FnMut(&str) -> bool) -> Option<String> {
     let (mut i, mut f, mut s) = (String::new(), String::new(), String::new());
     for md in (0..=max_chars.min(14)).rev() {
         let mut e = x;
@@ -275,7 +275,7 @@ fn general_scientific(sign: &str, digits: &[u8; 15], x: i32, max_chars: usize) -
             s.push_str(ft);
         }
         let _ = write!(s, "E{}{:02}", if e < 0 { '-' } else { '+' }, e.unsigned_abs());
-        if s.chars().count() <= max_chars {
+        if s.len() <= max_chars && fits(&s) {
             return Some(s);
         }
     }
@@ -285,21 +285,31 @@ fn general_scientific(sign: &str, digits: &[u8; 15], x: i32, max_chars: usize) -
 /// General format squeezed into `max_chars` characters. Excel shows fewer decimals, then
 /// scientific notation, then "####" when a column is narrow; `None` means the caller paints "####".
 pub fn format_general_fit(n: f64, max_chars: usize) -> Option<String> {
+    general_fit(n, max_chars, |_| true)
+}
+
+/// General grid display: the unsigned notation has the normal 11-character cap;
+/// `fits` measures the entire candidate, including the minus sign if present.
+pub fn format_general_layout(n: f64, fits: impl FnMut(&str) -> bool) -> Option<String> {
+    general_fit(n, crate::GENERAL_WIDTH + usize::from(n < 0.0), fits)
+}
+
+fn general_fit(n: f64, max_chars: usize, mut fits: impl FnMut(&str) -> bool) -> Option<String> {
     if !n.is_finite() {
         return None;
     }
     if n == 0.0 {
-        return (max_chars >= 1).then(|| "0".to_string());
+        return (max_chars >= 1 && fits("0")).then(|| "0".to_string());
     }
     let sign = if n < 0.0 { "-" } else { "" };
     let (digits, x) = decimal_digits(n.abs());
     // Fixed notation for magnitudes from 1E-4 up to what fits.
     if x >= -4
-        && let Some(s) = general_fixed(sign, &digits, x, max_chars)
+        && let Some(s) = general_fixed(sign, &digits, x, max_chars, &mut fits)
     {
         return Some(s);
     }
-    general_scientific(sign, &digits, x, max_chars)
+    general_scientific(sign, &digits, x, max_chars, &mut fits)
 }
 
 /// How many significant digits a General rendering shows: the digits of its mantissa from the
@@ -325,7 +335,7 @@ pub(crate) fn format_general_text(n: f64, width: usize) -> Option<String> {
         return Some("0".to_string());
     }
     let (digits, x) = decimal_digits(n.abs());
-    let body = match (general_fixed("", &digits, x, width), general_scientific("", &digits, x, width)) {
+    let body = match (general_fixed("", &digits, x, width, &mut |_| true), general_scientific("", &digits, x, width, &mut |_| true)) {
         (Some(f), Some(s)) if significant_digits_shown(&f) >= significant_digits_shown(&s) => f,
         (Some(_), Some(s)) => s,
         (Some(s), None) | (None, Some(s)) => s,
