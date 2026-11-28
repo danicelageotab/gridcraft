@@ -235,31 +235,26 @@ impl Font {
         if self == Font::Symbol {
             return symbol_code(c).and_then(symbol_width).unwrap_or(500);
         }
-        let table: Option<&[u16; 95]> = match self {
-            Font::Helvetica | Font::HelveticaOblique => Some(&metrics::HELVETICA),
-            Font::HelveticaBold | Font::HelveticaBoldOblique => Some(&metrics::HELVETICA_BOLD),
-            Font::TimesRoman | Font::TimesItalic => Some(&metrics::TIMES),
-            Font::TimesBold | Font::TimesBoldItalic => Some(&metrics::TIMES_BOLD),
+        use gridcraft_fontmetrics::Face;
+        let face = match self {
+            Font::Helvetica | Font::HelveticaOblique => Some(Face::Helvetica),
+            Font::HelveticaBold | Font::HelveticaBoldOblique => Some(Face::HelveticaBold),
+            Font::TimesRoman | Font::TimesItalic => Some(Face::TimesRoman),
+            Font::TimesBold | Font::TimesBoldItalic => Some(Face::TimesBold),
             _ => None,
         };
         if needs_cid(c) {
             return CID_WIDTH;
         }
-        let Some(table) = table else { return 600 };
-        let ascii = |c: char| -> Option<u16> {
-            let i = (c as u32).checked_sub(32)? as usize;
-            table.get(i).copied()
-        };
-        if let Some(w) = ascii(c) {
+        let Some(face) = face else { return 600 };
+        if let Some(w) = face.advance(c) {
             return w;
         }
-        match c {
-            '—' | '…' | '‰' | '™' => 1000,
-            _ => metrics::fold(c).and_then(ascii).unwrap_or(match self {
-                Font::TimesRoman | Font::TimesItalic | Font::TimesBold | Font::TimesBoldItalic => 500,
-                _ => 556,
-            }),
-        }
+        // Latin Extended-A letters take their base letter's width.
+        metrics::latin_ext_a(c).and_then(|(_, base)| face.advance(base)).unwrap_or(match face {
+            Face::TimesRoman | Face::TimesBold => 500,
+            _ => 556,
+        })
     }
 }
 

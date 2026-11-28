@@ -136,20 +136,59 @@ pub fn chars_to_points(c: f64) -> f64 {
 /// Approximate text width in points for autofit (no font metrics in the engine: average glyph
 /// widths for the default font; a front end with fonts measures instead, see `Session::text_width`).
 pub fn approx_text_width(text: &str, size: f32, bold: bool) -> f32 {
-    let mut w = 0.0;
-    for c in text.chars() {
-        w += match c {
-            'i' | 'l' | 'j' | '\'' | '.' | ',' | ':' | ';' | '!' | '|' => 0.28,
-            'f' | 't' | 'r' | 'I' | ' ' | '(' | ')' | '-' => 0.38,
-            'm' | 'w' | 'M' | 'W' => 0.85,
-            c if c.is_ascii_uppercase() => 0.65,
-            c if c.is_ascii_digit() => 0.56,
-            c if c.is_ascii() => 0.52,
-            c if is_zero_width(c) => 0.0,
-            c => arabic_em(c).unwrap_or(1.0),
-        };
+    text.chars().map(approx_em).sum::<f32>() * size * if bold { 1.07 } else { 1.0 } * 96.0 / 72.0
+}
+
+/// [`approx_text_width`]'s average advance of `c`, in em.
+fn approx_em(c: char) -> f32 {
+    match c {
+        'i' | 'l' | 'j' | '\'' | '.' | ',' | ':' | ';' | '!' | '|' => 0.28,
+        'f' | 't' | 'r' | 'I' | ' ' | '(' | ')' | '-' => 0.38,
+        'm' | 'w' | 'M' | 'W' => 0.85,
+        c if c.is_ascii_uppercase() => 0.65,
+        c if c.is_ascii_digit() => 0.56,
+        c if c.is_ascii() => 0.52,
+        c if is_zero_width(c) => 0.0,
+        c => arabic_em(c).unwrap_or(1.0),
     }
-    w * size * if bold { 1.07 } else { 1.0 } * 96.0 / 72.0
+}
+
+/// Points Excel for Mac's wrap leaves unused at a column's edges, and how much wider than the sum
+/// of its whole-point glyph advances it lays a line out. [inference] Calibrated on Excel for Mac
+/// 16.115.2 object-model measurements of wrapped Calibri 11 rows: a line wraps exactly when
+/// `MAC_WRAP_SCALE` × its advances, each rounded to a whole point, passes the column width less
+/// `MAC_WRAP_INSET_PT`. Unrounded advances fit no single inset or scale.
+pub(crate) const MAC_WRAP_INSET_PT: f32 = 3.0;
+const MAC_WRAP_SCALE: f32 = 1.04;
+
+/// The measured face Excel for Mac's wrap uses for `font`, if it has one. Aptos takes Calibri's
+/// advances [inference]: unmeasured, and no openly licensed face shares Aptos's metrics.
+/// Italic faces use the upright advances.
+pub(crate) fn mac_wrap_face(font: &gridcraft_model::Font) -> Option<gridcraft_fontmetrics::Face> {
+    use gridcraft_fontmetrics::Face;
+    const FAMILIES: [(&str, Face, Face); 4] = [
+        ("Calibri", Face::Carlito, Face::CarlitoBold),
+        ("Aptos", Face::Carlito, Face::CarlitoBold),
+        ("Arial", Face::Helvetica, Face::HelveticaBold),
+        ("Times New Roman", Face::TimesRoman, Face::TimesBold),
+    ];
+    let &(_, regular, bold) = FAMILIES.iter().find(|(name, ..)| font.name.eq_ignore_ascii_case(name))?;
+    Some(if font.bold { bold } else { regular })
+}
+
+/// Width in points Excel for Mac's wrap gives `text` set in `face` at `size` points: whole-point
+/// advances scaled by `MAC_WRAP_SCALE`. Characters the face's table lacks take
+/// [`approx_text_width`]'s estimate.
+pub(crate) fn mac_wrap_width(text: &str, face: gridcraft_fontmetrics::Face, size: f32) -> f32 {
+    let per_unit = f64::from(size) / f64::from(face.units_per_em());
+    let points: f64 = text
+        .chars()
+        .map(|c| match face.advance(c) {
+            Some(units) => (f64::from(units) * per_unit).round(),
+            None => (f64::from(approx_em(c)) * f64::from(size)).round(),
+        })
+        .sum();
+    points as f32 * MAC_WRAP_SCALE
 }
 
 /// Arabic vowel and Quranic marks, which sit on the previous letter, and invisible format

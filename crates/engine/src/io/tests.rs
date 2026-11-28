@@ -2037,3 +2037,118 @@ fn the_merge_index_holds_a_bounded_number_of_cells() {
     sh.merges = vec![RangeRef::new(CellRef::new(0, 0), CellRef::new(1_000_000, 0))];
     assert!(merge_index(&sh, rect).is_none());
 }
+
+/// A Mac sheet with the given column widths in points and wrapped Calibri 11 text per row.
+fn mac_wrapped_rows(cols_pt: &[f32], rows: &[(u32, u32, &str)]) -> Workbook {
+    use gridcraft_model::{Geometry, LineInfo, StyleId};
+    let mut wb = Workbook::new();
+    let wrap = wb.styles.derive(StyleId::DEFAULT, |s| s.align.wrap = true);
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.geometry = Geometry::Mac { digit_pt: 6 };
+    for (c, &pt) in cols_pt.iter().enumerate() {
+        sh.cols.insert(c as u32, LineInfo { size: Some(pt * (4.0 / 3.0)), ..Default::default() });
+    }
+    for &(r, c, text) in rows {
+        sh.set_value(CellRef::new(r, c), gridcraft_core::Value::text(text));
+        sh.set_style(CellRef::new(r, c), wrap);
+    }
+    fit_imported_rows(&mut wb);
+    wb
+}
+
+#[test]
+fn mac_wrap_breaks_where_whole_point_calibri_advances_do() {
+    // Excel for Mac 16.115.2, object-model measurement: wrapped Calibri 11 rows read 16 pt for one
+    // line and 32 pt for two. Latin-1 letters take their measured advances, not a full em.
+    let wb = mac_wrapped_rows(
+        &[176.0, 96.0],
+        &[
+            (0, 0, "Auditing Principles and Procedures"),
+            (1, 0, "Introduction to Financial Accounting"),
+            (2, 1, "Hjällnäs Nolgård"),
+            (3, 1, "Hedvig El Stockholm"),
+            (4, 1, "Sålanda Skepplanda"),
+        ],
+    );
+    let sh = wb.sheet(0).unwrap();
+    assert_eq!((0..5).map(|r| (sh.row_height(r) * 0.75).round()).collect::<Vec<_>>(), [16., 32., 16., 32., 16.]);
+}
+
+#[test]
+fn mac_wrap_of_unmeasured_fonts_keeps_the_estimate() {
+    // A face outside the advance tables wraps by the average-glyph estimate, as before: the same
+    // text in Calibri fits on one line, in Arial Narrow the estimate folds it.
+    use gridcraft_model::{Geometry, LineInfo, StyleId};
+    let mut wb = Workbook::new();
+    let narrow = wb.styles.derive(StyleId::DEFAULT, |s| {
+        s.align.wrap = true;
+        s.font.name = "Arial Narrow".into();
+    });
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.geometry = Geometry::Mac { digit_pt: 6 };
+    sh.cols.insert(0, LineInfo { size: Some(176.0 * (4.0 / 3.0)), ..Default::default() });
+    sh.set_value(CellRef::new(0, 0), gridcraft_core::Value::text("Auditing Principles and Procedures"));
+    sh.set_style(CellRef::new(0, 0), narrow);
+    fit_imported_rows(&mut wb);
+    assert_eq!((wb.sheet(0).unwrap().row_height(0) * 0.75).round(), 32.);
+}
+
+#[test]
+fn mac_one_row_merges_fit_their_anchor_and_covered_fonts() {
+    // Excel for Mac 16.115.2, object-model measurement: B1:D1 merged with Arial 14 text reads the
+    // Arial 14 height (18 pt); A2:H2 with a Calibri 16 anchor and Calibri 18 covered blanks reads
+    // Calibri 18's (24 pt). Wrap does not fold merged text. A merge over two rows stays out.
+    use gridcraft_model::{Geometry, StyleId};
+    let mut wb = Workbook::new();
+    let arial = wb.styles.derive(StyleId::DEFAULT, |s| {
+        s.font.name = "Arial".into();
+        s.font.size = 14.0;
+        s.align.wrap = true;
+    });
+    let c16 = wb.styles.derive(StyleId::DEFAULT, |s| s.font.size = 16.0);
+    let c18 = wb.styles.derive(StyleId::DEFAULT, |s| s.font.size = 18.0);
+    let c36 = wb.styles.derive(StyleId::DEFAULT, |s| s.font.size = 36.0);
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.geometry = Geometry::Mac { digit_pt: 6 };
+    sh.set_value(CellRef::new(0, 1), gridcraft_core::Value::text("Retainers and Identified Needs, a title far wider than the merge"));
+    for c in 1..=3 {
+        sh.set_style(CellRef::new(0, c), arial);
+    }
+    sh.merges.push(RangeRef::parse("B1:D1").unwrap());
+    sh.set_value(CellRef::new(1, 0), gridcraft_core::Value::text("Additional General Education"));
+    sh.set_style(CellRef::new(1, 0), c16);
+    for c in 1..=7 {
+        sh.set_style(CellRef::new(1, c), c18);
+    }
+    sh.merges.push(RangeRef::parse("A2:H2").unwrap());
+    sh.set_value(CellRef::new(3, 0), gridcraft_core::Value::text("Two rows"));
+    sh.set_style(CellRef::new(3, 0), c36);
+    sh.merges.push(RangeRef::parse("A4:A5").unwrap());
+    fit_imported_rows(&mut wb);
+    let sh = wb.sheet(0).unwrap();
+    assert_eq!([0, 1, 3, 4].map(|r| (sh.row_height(r) * 0.75).round()), [18., 24., 15., 15.]);
+}
+
+#[test]
+fn mac_fit_floor_is_the_column_style_font() {
+    // Excel for Mac 16.115.2, object-model measurement: with every cell and the `<col>` range that
+    // reaches the last column in Arial 8 (11 pt), a row with a thick bottom edge reads 12 pt and a
+    // plain row 11 pt, below the Normal font's 15 pt.
+    use gridcraft_model::{Geometry, LineInfo, StyleId};
+    let mut wb = Workbook::new();
+    let small = wb.styles.derive(StyleId::DEFAULT, |s| {
+        s.font.name = "Arial".into();
+        s.font.size = 8.0;
+    });
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.geometry = Geometry::Mac { digit_pt: 6 };
+    for c in 13..gridcraft_core::MAX_COLS {
+        sh.cols.insert(c, LineInfo { style: Some(small), ..Default::default() });
+    }
+    sh.set_style(CellRef::new(0, 1), small);
+    sh.set_style(CellRef::new(1, 1), small);
+    sh.rows.insert(1, LineInfo { thick_edges: (false, true), ..Default::default() });
+    fit_imported_rows(&mut wb);
+    let sh = wb.sheet(0).unwrap();
+    assert_eq!([0, 1].map(|r| (sh.row_height(r) * 0.75).round()), [11., 12.]);
+}

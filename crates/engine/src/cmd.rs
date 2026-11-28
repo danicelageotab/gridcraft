@@ -845,12 +845,11 @@ fn same_content(a: Option<&gridcraft_model::Cell>, b: Option<&gridcraft_model::C
     }
 }
 
-/// Lines a single text line needs when word-wrapped into `width` points. The grid wraps whole
-/// words (egui's LayoutJob), so dividing the total width by the column width undercounts: each
-/// drawn line ends early at the last word that fits. A word wider than the column breaks
-/// mid-word, the way egui does. (#1969)
-fn wrapped_line_count(line: &str, width: f32, size: f32, bold: bool, mac: bool) -> f32 {
-    let word_w = |w: &str| crate::cmd::format::approx_text_width(w, size, bold);
+/// Lines a single text line needs when word-wrapped into `width`, measuring words with `word_w`
+/// in the same unit. The grid wraps whole words (egui's LayoutJob), so dividing the total width
+/// by the column width undercounts: each drawn line ends early at the last word that fits. A word
+/// wider than the column breaks mid-word, the way egui does. (#1969)
+fn wrapped_line_count(line: &str, width: f32, word_w: impl Fn(&str) -> f32, mac: bool) -> f32 {
     let space_w = word_w(" ");
     let mut lines = 1.0f32;
     let mut used = 0.0f32;
@@ -1019,7 +1018,12 @@ pub(crate) fn fit_row_height_with_cf(wb: &mut Workbook, si: usize, row: u32, swe
         }
         return;
     }
-    let mut need = if custom_sheet_height {
+    // Excel for Mac floors the fit at the font of the column-style default (the style of a
+    // `<col>` range reaching the last column), not the Normal font, when one is set.
+    let floor_style = if mac { sh.cols.get(&(gridcraft_core::MAX_COLS - 1)).and_then(|i| i.style) } else { None };
+    let mut need = if let Some(style) = floor_style {
+        gridcraft_model::geometry::mac_line_height_pt(&wb.styles.get(style).font) * (4.0 / 3.0)
+    } else if custom_sheet_height {
         gridcraft_model::geometry::mac_line_height_pt(&wb.styles.get(gridcraft_model::StyleId::DEFAULT).font) * (4.0 / 3.0)
     } else {
         default
@@ -1042,28 +1046,43 @@ pub(crate) fn fit_row_height_with_cf(wb: &mut Workbook, si: usize, row: u32, swe
         if !sweep.charge(row_merges.len()) {
             return;
         }
-        // Merged cells never auto-fit their rows, like Excel (column autofit skips them too).
-        if row_merges.iter().any(|m| m.contains(CellRef::new(row, c))) {
+        // Merged cells never auto-fit their rows on Legacy (column autofit skips them too). Excel
+        // for Mac counts the anchor and covered cells of a one-row merge at their unwrapped font
+        // height; taller merges stay out of the fit.
+        let merged = row_merges.iter().find(|m| m.contains(CellRef::new(row, c)));
+        if merged.is_some_and(|m| !mac || m.start.row != m.end.row) {
             continue;
         }
         let st = wb.styles.get(cell.style);
+        let wrap = merged.is_none() && st.align.wrap;
         let size = st.font.size;
         let mut lines = 1.0f32;
         if !cell.value.is_empty() || cell.formula.is_some() {
             // Only a wrapping cell is laid out over several lines: each explicit line break
             // starts one, and each line folds at the column width.
-            if st.align.wrap {
+            if wrap {
                 // Hidden columns return 0.0 from col_width(); wrapping at 0px clamps to 1px
                 // and inflates the row to 546px (409.5pt). Measure at the column's stored
                 // unhidden width (matching Excel AutoFit), skipping wrap only if that is <= 0.
                 let col_w = sh.cols.get(&c).and_then(|i| i.size).unwrap_or(sh.default_col_width);
                 if col_w > 0.0 {
                     let text = crate::display::cell_text_with_cf(wb, si, sh, CellRef::new(row, c), cf);
-                    let width = (col_w - 6.0).max(1.0);
-                    lines = if mac {
-                        text.split('\n').map(|l| wrapped_line_count(l, width, size, st.font.bold, true)).sum::<f32>()
-                    } else {
-                        text.lines().map(|l| wrapped_line_count(l, width, size, st.font.bold, false)).sum::<f32>().max(1.0)
+                    let bold = st.font.bold;
+                    lines = match (mac, if mac { crate::cmd::format::mac_wrap_face(&st.font) } else { None }) {
+                        // Measured faces wrap in points at Excel for Mac's whole-point advances.
+                        (true, Some(face)) => {
+                            let width = (col_w * 0.75 - crate::cmd::format::MAC_WRAP_INSET_PT).max(1.0);
+                            let word_w = |w: &str| crate::cmd::format::mac_wrap_width(w, face, size);
+                            text.split('\n').map(|l| wrapped_line_count(l, width, word_w, true)).sum::<f32>()
+                        }
+                        (true, None) => {
+                            let word_w = |w: &str| crate::cmd::format::approx_text_width(w, size, bold);
+                            text.split('\n').map(|l| wrapped_line_count(l, (col_w - 6.0).max(1.0), word_w, true)).sum::<f32>()
+                        }
+                        (false, _) => {
+                            let word_w = |w: &str| crate::cmd::format::approx_text_width(w, size, bold);
+                            text.lines().map(|l| wrapped_line_count(l, (col_w - 6.0).max(1.0), word_w, false)).sum::<f32>().max(1.0)
+                        }
                     };
                 }
             }
@@ -1073,7 +1092,7 @@ pub(crate) fn fit_row_height_with_cf(wb: &mut Workbook, si: usize, row: u32, swe
         let h = if mac {
             let points = gridcraft_model::geometry::mac_line_height_pt(&st.font);
             let text = !cell.value.is_empty() || cell.formula.is_some();
-            let points = if st.align.wrap && text { (points + 1.0) * lines } else { points };
+            let points = if wrap && text { (points + 1.0) * lines } else { points };
             points * (4.0 / 3.0)
         } else if lines > 1.0 {
             (size * 96.0 / 72.0 * 1.22 * lines + 5.0).ceil()
