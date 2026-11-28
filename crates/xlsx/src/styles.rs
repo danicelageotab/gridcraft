@@ -195,12 +195,12 @@ pub fn read_fill(e: &El, palette: &[u32], dxf: bool) -> Fill {
         if pattern == PatternType::None {
             return Fill::default();
         }
-        return Fill { pattern, fg, bg };
+        return Fill { pattern, fg, bg, gradient: false };
     }
     if let Some(g) = e.child("gradientFill") {
-        // Approximated by the first stop's colour.
+        // Approximated by the first stop's colour; `gradient` records what the source was.
         if let Some(c) = g.kids("stop").next().and_then(|s| s.child("color")) {
-            return Fill::solid(read_color(c, palette));
+            return Fill { gradient: true, ..Fill::solid(read_color(c, palette)) };
         }
     }
     Fill::default()
@@ -706,7 +706,7 @@ impl NumFmts {
 pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf: NumFmts) -> (String, HashMap<String, u32>) {
     let mut fonts: Vec<Font> = vec![];
     let mut font_map = HashMap::new();
-    let mut fills: Vec<Fill> = vec![Fill::default(), Fill { pattern: PatternType::Gray125, fg: Color::Auto, bg: Color::Auto }];
+    let mut fills: Vec<Fill> = vec![Fill::default(), Fill { pattern: PatternType::Gray125, fg: Color::Auto, bg: Color::Auto, gradient: false }];
     let mut fill_map: HashMap<Fill, u32> = fills.iter().enumerate().map(|(i, f)| (*f, i as u32)).collect();
     let mut borders: Vec<Borders> = vec![Borders::default()];
     let mut border_map: HashMap<Borders, u32> = HashMap::from([(Borders::default(), 0)]);

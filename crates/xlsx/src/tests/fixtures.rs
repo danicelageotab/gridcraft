@@ -156,6 +156,7 @@ fn assert_style_definitions(wb: &gridcraft_model::Workbook, s: &gridcraft_model:
     assert_eq!(st3.num_fmt.as_str(), "0.00%");
     assert_eq!(st3.fill.pattern, PatternType::DarkGrid);
     assert_eq!(st3.fill.fg, Color::Theme(5, 0));
+    assert!(st2.fill.gradient && !st1.fill.gradient && !st3.fill.gradient);
     assert_eq!(wb.styles.get(s.cell(at("D1")).unwrap().style).num_fmt.as_str(), "General");
 }
 

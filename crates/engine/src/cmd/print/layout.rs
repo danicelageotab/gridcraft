@@ -977,10 +977,7 @@ mod tests {
     #[test]
     fn repeated_cf_ranges_finish_print_layout_within_budget() {
         let mut wb = Workbook::new();
-        let fill = gridcraft_model::Style {
-            fill: gridcraft_model::Fill { pattern: PatternType::Solid, fg: gridcraft_model::Color::Rgb(0xFFCC00), bg: gridcraft_model::Color::Auto },
-            ..Default::default()
-        };
+        let fill = gridcraft_model::Style { fill: gridcraft_model::Fill::solid(gridcraft_model::Color::Rgb(0xFFCC00)), ..Default::default() };
         let sh = wb.sheet_mut(0).unwrap();
         sh.set_value(CellRef::new(0, 0), gridcraft_core::Value::Number(1.0));
         let block = RangeRef::new(CellRef::new(0, 0), CellRef::new(1999, 24)); // A1:Y2000 (50,000 cells)
@@ -1009,10 +1006,9 @@ mod tests {
     #[test]
     fn hidden_styled_rows_do_not_expand_print_range_or_keep_blank_pages() {
         let mut wb = Workbook::new();
-        let fill = wb.styles.intern(gridcraft_model::Style {
-            fill: gridcraft_model::Fill { pattern: PatternType::Solid, fg: gridcraft_model::Color::Rgb(0xEEEEEE), bg: gridcraft_model::Color::Auto },
-            ..Default::default()
-        });
+        let fill = wb
+            .styles
+            .intern(gridcraft_model::Style { fill: gridcraft_model::Fill::solid(gridcraft_model::Color::Rgb(0xEEEEEE)), ..Default::default() });
         let sh = wb.sheet_mut(0).unwrap();
         sh.set_value(CellRef::new(0, 0), gridcraft_core::Value::text("Visible"));
         sh.rows.insert(150, gridcraft_model::LineInfo { size: None, hidden: true, style: Some(fill), ..Default::default() });
@@ -1080,10 +1076,7 @@ mod tests {
 
         // (2) Directly in Workbook model (bypassing parse cap): all 400 rules x 10,000 single cells = 4,000,000 range entries.
         let mut wb_direct = Workbook::new();
-        let fill = gridcraft_model::Style {
-            fill: gridcraft_model::Fill { pattern: PatternType::Solid, fg: gridcraft_model::Color::Rgb(0xFFCC00), bg: gridcraft_model::Color::Auto },
-            ..Default::default()
-        };
+        let fill = gridcraft_model::Style { fill: gridcraft_model::Fill::solid(gridcraft_model::Color::Rgb(0xFFCC00)), ..Default::default() };
         let ranges: Vec<RangeRef> = (0..10_000).map(|r| RangeRef::cell(CellRef::new(r, 0))).collect();
         let sh = wb_direct.sheet_mut(0).unwrap();
         sh.set_value(CellRef::new(0, 1), gridcraft_core::Value::Number(42.0));

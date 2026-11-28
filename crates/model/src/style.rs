@@ -266,11 +266,15 @@ pub struct Fill {
     /// Pattern foreground (the solid colour for `Solid`).
     pub fg: Color,
     pub bg: Color,
+    /// Read from a `<gradientFill>`, which is modelled and painted as a solid fill of its first
+    /// stop's colour (`pattern` is `Solid`, `fg` the stop colour).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gradient: bool,
 }
 
 impl Fill {
     pub fn solid(c: Color) -> Fill {
-        Fill { pattern: PatternType::Solid, fg: c, bg: Color::Auto }
+        Fill { pattern: PatternType::Solid, fg: c, bg: Color::Auto, gradient: false }
     }
 }
 

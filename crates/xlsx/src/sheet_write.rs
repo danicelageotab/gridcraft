@@ -10,10 +10,10 @@ use craft_xlsx::{
     Pane as CraftPane, Print as CraftPrint, PrintOptions as CraftPrintOptions, Range as CraftRange, Selection as CraftSelection,
     SheetFormat as CraftSheetFormat, SheetPart as CraftSheetPart, SheetView as CraftSheetView,
 };
-use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
+use gridcraft_core::{CellError, CellRef, RangeRef, Value};
 use gridcraft_model::{
-    Cell, CfOperator, CfRule, CfValueKind, Color, CondFormat, ErrorStyle, FilterCriterion, FormControl, LineInfo, NoteBox, NoteCorner, Orientation,
-    PageOrder, Sheet, SparklineKind, Style, Table, TotalsFn, Validation, ValidationKind, Workbook, default_icon_thresholds, icon_count,
+    Cell, CfOperator, CfRule, CfValueKind, Color, CondFormat, ErrorStyle, FilterCriterion, FormControl, LineInfo, NoteBox, Orientation, PageOrder,
+    Sheet, SparklineKind, Style, Table, TotalsFn, Validation, ValidationKind, Workbook, default_icon_thresholds, icon_count,
 };
 
 use crate::drawing::{Obj, image_content_type, image_ext};
@@ -1483,15 +1483,6 @@ fn write_plain_value_tail(s: &mut String, value: &Value, inline_str_as_str: bool
 }
 const X14_NS: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
 const XM_NS: &str = "http://schemas.microsoft.com/office/excel/2006/main";
-
-/// The box a note made here gets: two columns right of its cell, four rows tall, 108 x 59.25 pt.
-/// A box read from a file that equals it is kept as `None`, so a note's model survives a save.
-pub(crate) const DEFAULT_NOTE_BOX: NoteBox = NoteBox {
-    from: NoteCorner { col: 1, col_px: 15, row: 0, row_px: 2 },
-    to: NoteCorner { col: 3, col_px: 15, row: 4, row_px: 16 },
-    size_pt: Some(DEFAULT_NOTE_SIZE_PT),
-};
-const DEFAULT_NOTE_SIZE_PT: (f64, f64) = (108.0, 59.25);
 
 #[cfg(test)]
 mod tests {
