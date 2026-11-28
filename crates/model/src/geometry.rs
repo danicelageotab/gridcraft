@@ -89,10 +89,13 @@ impl Geometry {
             Self::Legacy => (7.0, 1.0),
             Self::Mac { digit_pt } => (f64::from(digit_pt.max(1)), 4.0 / 3.0),
         };
-        ((((256.0 * width.min(255.0) + (128.0 / digit).trunc()) / 256.0) * digit).trunc() * scale) as f32
+        let px = ((((256.0 * width + (128.0 / digit).trunc()) / 256.0) * digit).trunc() * scale) as f32;
+        if px.is_finite() { px } else { 0.0 }
     }
 
     pub fn inherited_width_px(self, has_format: bool, base: Option<u32>, width: Option<f64>) -> f32 {
+        // Do not extend the stored <col width> rule to sheetFormatPr's defaultColWidth.
+        let width = width.map(|w| if w.is_finite() { w.min(255.0) } else { w });
         match self {
             Self::Legacy => {
                 if let Some(w) = width {

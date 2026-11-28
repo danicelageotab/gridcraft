@@ -174,14 +174,25 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
 
     let max_row_outline = sheet.rows.values().map(|r| r.outline).max().unwrap_or(0);
     let max_col_outline = sheet.cols.values().map(|r| r.outline).max().unwrap_or(0);
-    let geometry = gridcraft_model::Geometry::host(wb.xlsx_width_font.as_ref().unwrap_or(&wb.styles.get(gridcraft_model::StyleId::DEFAULT).font));
+    let geometry = match sheet.geometry {
+        gridcraft_model::Geometry::Legacy => {
+            gridcraft_model::Geometry::host(wb.xlsx_width_font.as_ref().unwrap_or(&wb.styles.get(gridcraft_model::StyleId::DEFAULT).font))
+        }
+        mac => mac,
+    };
     let saved = sheet.saved_geometry;
     let width_unchanged = saved.is_some_and(|g| g.original_width_px == sheet.default_col_width);
     let height_unchanged = saved.is_some_and(|g| g.original_height_px == sheet.default_row_height);
-    if saved.is_none_or(|g| g.has_format) || !width_unchanged || !height_unchanged || max_row_outline != 0 || max_col_outline != 0 {
+    let omit_xfd_width = sheet.geometry != gridcraft_model::Geometry::Legacy
+        && sheet.cols.get(&(gridcraft_core::MAX_COLS - 1)).and_then(|i| i.size).is_some_and(|px| px != sheet.default_col_width);
+    let keep_format_width = width_unchanged
+        && (!omit_xfd_width
+            || saved
+                .is_some_and(|g| sheet.geometry.inherited_width_px(g.has_format, g.base_col_width, g.default_col_width) == sheet.default_col_width));
+    if saved.is_none_or(|g| g.has_format) || !keep_format_width || !height_unchanged || max_row_outline != 0 || max_col_outline != 0 {
         part.features.format = Some(CraftSheetFormat {
-            base_col_width: saved.filter(|_| width_unchanged).and_then(|g| g.base_col_width),
-            default_col_width: if width_unchanged {
+            base_col_width: saved.filter(|_| keep_format_width).and_then(|g| g.base_col_width),
+            default_col_width: if keep_format_width {
                 saved.and_then(|g| g.default_col_width)
             } else {
                 (geometry != gridcraft_model::Geometry::Legacy || (sheet.default_col_width - gridcraft_model::DEFAULT_COL_WIDTH).abs() > 0.01)
@@ -200,7 +211,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
     }
 
     part.features.views = vec![build_craft_view(sheet, selected)];
-    part.columns = build_craft_cols(sheet, geometry, &sid);
+    part.columns = build_craft_cols(sheet, geometry, &sid, omit_xfd_width);
     part.merges = sheet.merges.iter().filter(|m| !m.is_single()).copied().map(to_craft_range).collect();
 
     // Register preserved parts before building the sheet elements that reference them.
@@ -287,7 +298,18 @@ fn stored_width(geometry: gridcraft_model::Geometry, px: f32) -> f64 {
     }
 }
 
-fn build_craft_cols(sheet: &Sheet, geometry: gridcraft_model::Geometry, sid: &dyn Fn(gridcraft_model::StyleId) -> u32) -> Vec<CraftColumn> {
+fn build_craft_cols(
+    sheet: &Sheet,
+    geometry: gridcraft_model::Geometry,
+    sid: &dyn Fn(gridcraft_model::StyleId) -> u32,
+    omit_xfd_width: bool,
+) -> Vec<CraftColumn> {
+    // For unchanged sheet defaults, continue deriving flags against the sheet-format
+    // width so that shadowing that width on read doesn't change the saved columns.
+    let format_width = sheet
+        .saved_geometry
+        .filter(|g| g.original_width_px == sheet.default_col_width)
+        .map_or(sheet.default_col_width, |g| sheet.geometry.inherited_width_px(g.has_format, g.base_col_width, g.default_col_width));
     // The stored width and its `customWidth`/`bestFit` flags. An unchanged column keeps the
     // file's width; a stored width carries its flags as Excel writes them: a width that AutoFit
     // or a number format sized is bestFit too, so it keeps widening when the file is opened
@@ -302,7 +324,7 @@ fn build_craft_cols(sheet: &Sheet, geometry: gridcraft_model::Geometry, sid: &dy
         if let (None, Some((custom, best_fit))) = (width, i.saved_col_flags) {
             return (None, custom, best_fit);
         }
-        let stored = i.size.is_some_and(|px| i.custom || px != sheet.default_col_width || i.saved_col_flags.is_some_and(|(custom, _)| custom));
+        let stored = i.size.is_some_and(|px| i.custom || px != format_width || i.saved_col_flags.is_some_and(|(custom, _)| custom));
         (width, stored, stored && !i.custom)
     };
     let mut cols = Vec::new();
@@ -329,6 +351,18 @@ fn build_craft_cols(sheet: &Sheet, geometry: gridcraft_model::Geometry, sid: &dy
         if c >= gridcraft_core::MAX_COLS {
             continue;
         }
+        // XFD's width overrides the sheet default on Mac import. Save the default rather
+        // than a conflicting explicit width for XFD, but keep other column metadata.
+        let adjusted;
+        let info = if omit_xfd_width && c == gridcraft_core::MAX_COLS - 1 {
+            adjusted = LineInfo { size: None, saved_size: None, saved_col_flags: None, custom: false, ..*info };
+            if adjusted == LineInfo::default() {
+                break;
+            }
+            &adjusted
+        } else {
+            info
+        };
         run = match run {
             Some((a, b, i)) if b + 1 == c && same_col(&i, info) => Some((a, c, i)),
             Some(r) => {
