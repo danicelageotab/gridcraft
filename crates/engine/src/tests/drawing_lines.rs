@@ -85,6 +85,96 @@ fn open_places_a_chart_over_rows_the_open_fits() {
     }
 }
 
+/// Opening may fit rows under a chart, but this is not an edit to its annotation.
+#[test]
+fn open_row_fit_preserves_chart_user_shapes() {
+    use std::io::{Cursor, Read, Write};
+    use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+    const SHAPES: &str = r#"<c:userShapes xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:cdr="http://schemas.openxmlformats.org/drawingml/2006/chartDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><cdr:relSizeAnchor><cdr:from><cdr:x>0.2</cdr:x><cdr:y>0.2</cdr:y></cdr:from><cdr:to><cdr:x>0.8</cdr:x><cdr:y>0.8</cdr:y></cdr:to><cdr:sp><cdr:nvSpPr><cdr:cNvPr id="2" name="Callout"/><cdr:cNvSpPr/></cdr:nvSpPr><cdr:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></cdr:spPr></cdr:sp></cdr:relSizeAnchor></c:userShapes>"#;
+    const RELS: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartUserShapes" Target="../drawings/drawing2.xml"/></Relationships>"#;
+    const CHART: &str = "xl/charts/chart1.xml";
+    const DRAWING: &str = "xl/drawings/drawing2.xml";
+    const CHART_RELS: &str = "xl/charts/_rels/chart1.xml.rels";
+    let part = |zip: &mut ZipArchive<Cursor<&[u8]>>, name: &str| {
+        let mut xml = String::new();
+        zip.by_name(name).unwrap().read_to_string(&mut xml).unwrap();
+        xml
+    };
+
+    for (case, col, fit) in [("width-only", r#"width="9.140625""#, false), ("style-only", r#"style="1""#, true), ("tall cell", "", true)] {
+        let mut s = chart_session("moveAndSize");
+        let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+        let style = wb.styles.derive(StyleId::DEFAULT, |st| {
+            if case == "tall cell" {
+                st.font.size = 36.0;
+            } else {
+                st.font.name = "Arial".into();
+                st.font.size = 8.0;
+                st.font.minor = false;
+            }
+        });
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.set_value(CellRef::new(3, 1), Value::text("fit this row"));
+        // The style-only range lowers the sheet default; the plain cell then needs a taller row.
+        sh.set_style(CellRef::new(3, 1), style);
+        let bytes = crate::io::save_bytes(wb, "chart.xlsx").unwrap();
+        let mut source = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let mut target = ZipWriter::new(Cursor::new(Vec::new()));
+        let chart = part(&mut source, CHART).replace("</c:chartSpace>", r#"<c:userShapes r:id="rId1"/></c:chartSpace>"#);
+        for i in 0..source.len() {
+            let mut file = source.by_index(i).unwrap();
+            let name = file.name().unwrap().to_string();
+            target.start_file(&name, SimpleFileOptions::default()).unwrap();
+            let mut xml = String::new();
+            file.read_to_string(&mut xml).unwrap();
+            match name.as_str() {
+                CHART => xml.clone_from(&chart),
+                "[Content_Types].xml" => {
+                    xml = xml.replace("</Types>", r#"<Override PartName="/xl/drawings/drawing2.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chartshapes+xml"/></Types>"#);
+                }
+                "xl/worksheets/sheet1.xml" => {
+                    if !col.is_empty() {
+                        xml = xml.replace("<sheetData>", &format!(r#"<cols><col min="16384" max="16384" {col}/></cols><sheetData>"#));
+                    }
+                    if case != "tall cell" {
+                        xml = xml.replace(r#" r="B4" s="1""#, r#" r="B4""#);
+                        xml = xml.replace(r#"<row r="4">"#, r#"<row r="4" ht="15">"#);
+                    }
+                }
+                _ => {}
+            }
+            target.write_all(xml.as_bytes()).unwrap();
+        }
+        for (name, xml) in [(DRAWING, SHAPES), (CHART_RELS, RELS)] {
+            target.start_file(name, SimpleFileOptions::default()).unwrap();
+            target.write_all(xml.as_bytes()).unwrap();
+        }
+        let source = target.finish().unwrap().into_inner();
+        let (raw, _) = gridcraft_xlsx::read_xlsx(&source).unwrap();
+        if case == "style-only" && raw.sheets[0].geometry == gridcraft_model::Geometry::Legacy {
+            continue;
+        }
+        let (mut opened, _) = crate::io::open_bytes("chart.xlsx", &source).unwrap();
+        let (raw, opened_sheet) = (&raw.sheets[0], &opened.sheets[0]);
+        assert_eq!(raw.row_height(3) != opened_sheet.row_height(3), fit, "{case}");
+        assert_eq!(raw.shapes[0].anchor != opened_sheet.shapes[0].anchor, fit, "{case}");
+        let saved = crate::io::save_bytes(&opened, "chart.xlsx").unwrap();
+        let mut out = ZipArchive::new(Cursor::new(saved.as_slice())).unwrap();
+        assert_eq!(part(&mut out, CHART), chart, "{case}: chart XML");
+        let rels = part(&mut out, CHART_RELS);
+        let (_, shapes_target) = rels.split_once(r#"/chartUserShapes" Target="/"#).expect("chart user shapes relationship");
+        let (shapes_name, _) = shapes_target.split_once('"').unwrap();
+        assert_eq!(part(&mut out, shapes_name), SHAPES, "{case}: annotation XML");
+        assert_eq!(first_anchor_markers(&saved), first_anchor_markers(&source), "{case}: sheet drawing markers");
+
+        opened.sheet_mut(0).unwrap().shapes[0].anchor.dx += 1.0;
+        let edited = crate::io::save_bytes(&opened, "chart.xlsx").unwrap();
+        let mut out = ZipArchive::new(Cursor::new(edited.as_slice())).unwrap();
+        assert!(!part(&mut out, CHART).contains("<c:userShapes"), "{case}: an edited mirror must not keep the original annotation");
+    }
+}
+
 /// Excel's Format Shape ▸ Properties: resizing a row or column inside a chart sizes a "move and
 /// size with cells" chart only; resizing one before it moves both kinds that move with cells;
 /// "don't move or size with cells" stays where it is either way. Undo puts each back.

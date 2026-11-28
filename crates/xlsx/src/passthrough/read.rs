@@ -1035,9 +1035,8 @@ impl KeptReader {
             match self.keep_through(cx, &mut q, std::slice::from_ref(&entry.rel), seen, &["chartUserShapes"]) {
                 Ok(()) => {
                     p.parts.extend(q.parts);
-                    let imgs = entry.mirrored_images.iter().map(|(id, fp)| format!("{id}:{fp:032x}")).collect::<Vec<_>>().join(",");
-                    let shapes = entry.mirrored_shapes.iter().map(|(id, fp)| format!("{id}:{fp:032x}")).collect::<Vec<_>>().join(",");
-                    let xml = format!("{}\t{}\t{imgs}\t{shapes}", entry.chart_id, entry.rel.target);
+                    let xml =
+                        super::write::format_user_shapes_meta(entry.chart_id, &entry.rel.target, &entry.mirrored_images, &entry.mirrored_shapes);
                     p.elements.push(PreservedXml { slot: SLOT_CHART_USER_SHAPES.into(), xml });
                     // The kept part belongs to this chart and its mirrored objects: their ids stay
                     // reserved, so a new object can never match it.
