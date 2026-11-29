@@ -1135,6 +1135,41 @@ fn round_trip_of_a_simple_book_is_clean() {
     assert!(rt.categories.iter().any(|c| c.name == "package"));
 }
 
+#[test]
+fn number_format_fidelity_uses_inherited_styles_for_absent_cells() {
+    use gridcraft_engine::model::{Cell, LineInfo, NumFmt, Style};
+
+    let mut base = Workbook::new();
+    let row_style = base.styles.intern(Style { num_fmt: NumFmt::new("0.00"), ..Style::default() });
+    let col_style = base.styles.intern(Style { num_fmt: NumFmt::new("@"), ..Style::default() });
+    let sh = base.sheet_mut(0).unwrap();
+    sh.rows.insert(0, LineInfo { style: Some(row_style), ..LineInfo::default() });
+    sh.cols.insert(0, LineInfo { style: Some(col_style), ..LineInfo::default() });
+
+    for (address, style, remove_row, reverse, expected) in [
+        ("B1", row_style, false, false, 0),
+        ("A2", col_style, false, false, 0),
+        ("B1", row_style, true, false, 1),
+        ("A2", col_style, false, true, 0),
+        ("A2", row_style, false, true, 1),
+        ("A1", row_style, false, false, 0),
+        ("A1", col_style, false, false, 1),
+        ("A1", row_style, false, true, 0),
+    ] {
+        let mut stored = base.clone();
+        let at = at(address);
+        stored.sheet_mut(0).unwrap().cells.set(at, Cell::styled(Value::Empty, style));
+        let mut inherited = base.clone();
+        if remove_row {
+            inherited.sheet_mut(0).unwrap().rows.remove(&at.row);
+        }
+        let (a, b) = if reverse { (&inherited, &stored) } else { (&stored, &inherited) };
+        let cats = diff_workbooks(a, b, &Options::default());
+        let formats = cats.iter().find(|c| c.name == "numFmts").unwrap();
+        assert_eq!(formats.diffs, expected, "{address}, style {style:?}, remove row {remove_row}, reverse {reverse}: {formats:?}");
+    }
+}
+
 /// An `.xls` name on the legacy grid is saved with XLSX offsets (X60): reading back that saved
 /// form is not a lost name.
 #[test]
