@@ -283,11 +283,10 @@ fn recovered_worksheet_identifies_header_footer_and_custom_sheet_views() {
     assert!(!sheet.contains("<customSheetViews") && !sheet.contains("<legacyDrawingHF"));
 }
 
-/// A sheet whose stream breaks off is recovered up to the damage, so its metadata doesn't say
-/// what the rest attached: a VML drawing and the workbook's custom views are then possible
-/// losses, as for a sheet with no metadata at all.
+/// Only incomplete worksheet metadata warrants possible-loss warnings; legal trailing XML
+/// whitespace, comments and processing instructions do not make the metadata incomplete.
 #[test]
-fn a_sheet_recovered_up_to_its_damage_reports_possible_losses() {
+fn only_incomplete_sheet_metadata_reports_possible_losses() {
     let workbook = format!(
         r#"<workbook xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets><customWorkbookViews><customWorkbookView name="Print" guid="{{B71C7875-0893-4D0D-802A-951C1F8094C6}}"/></customWorkbookViews></workbook>"#
     );
@@ -299,16 +298,10 @@ fn a_sheet_recovered_up_to_its_damage_reports_possible_losses() {
     let head = format!(r#"<worksheet xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheetData><row r="1"><c r="A1"><v>1</v></c></row>"#);
     let prefix = format!("{head}</sheetData>");
     let sheet_rels = rels(&[("rId9", "vmlDrawing", "../drawings/vmlDrawing1.vml")]);
-    for sheet in [
-        format!(r#"{prefix}<customSheetViews guid="{{"#),
-        format!("{prefix}<headerFooter>"),
-        format!(r#"{head}<row r="2">"#),
-        format!(
-            r#"{prefix}</stray><customSheetViews><customSheetView guid="{{B71C7875-0893-4D0D-802A-951C1F8094C6}}"/></customSheetViews></worksheet>"#
-        ),
-    ] {
-        let suffix = &sheet[head.len()..];
-        let (_, report) = read_xlsx(&damaged_zip(&[
+    let unterminated_view = r#"<customSheetViews guid="{"#;
+    let view = r#"<customSheetViews><customSheetView guid="{B71C7875-0893-4D0D-802A-951C1F8094C6}"/></customSheetViews>"#;
+    let read = |sheet: &str| {
+        read_xlsx(&damaged_zip(&[
             Entry::Intact("[Content_Types].xml", CONTENT_TYPES.as_bytes()),
             Entry::Intact("_rels/.rels", root.as_bytes()),
             Entry::Intact("xl/workbook.xml", workbook.as_bytes()),
@@ -317,7 +310,20 @@ fn a_sheet_recovered_up_to_its_damage_reports_possible_losses() {
             Entry::Intact("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()),
             Entry::Intact("xl/drawings/vmlDrawing1.vml", VML.as_bytes()),
         ]))
-        .unwrap();
+        .unwrap()
+        .1
+    };
+    for sheet in [
+        format!("{prefix}{unterminated_view}"),
+        format!("{prefix}<headerFooter>"),
+        format!(r#"{head}<row r="2">"#),
+        format!("{prefix}</stray>{view}</worksheet>"),
+        // The strict scanner fails inside the first root. The recovered metadata omits
+        // the second root, even though the first root has a matching end tag here.
+        format!("{prefix}<extra></mismatched></worksheet>{view}"),
+    ] {
+        let suffix = &sheet[head.len()..];
+        let report = read(&sheet);
         let about = about_data(&report.warnings);
         assert!(
             about.iter().any(
@@ -325,5 +331,14 @@ fn a_sheet_recovered_up_to_its_damage_reports_possible_losses() {
             ),
             "{suffix}: {about:?}"
         );
+    }
+
+    for trailer in ["", " \r\n\t", "<!-- trailing comment -->", "<?test trailing?>"] {
+        // Check a clean worksheet and force the warning decision on metadata recovered
+        // whole by the lenient reader. A clean sheet alone bypasses that decision.
+        for end in ["</worksheet>", "<extra></mismatched></worksheet>"] {
+            let report = read(&format!("{prefix}{end}{trailer}"));
+            assert!(about_data(&report.warnings).is_empty(), "{end}{trailer}: {:?}", report.warnings);
+        }
     }
 }
