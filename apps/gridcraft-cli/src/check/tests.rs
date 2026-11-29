@@ -1135,6 +1135,83 @@ fn round_trip_of_a_simple_book_is_clean() {
     assert!(rt.categories.iter().any(|c| c.name == "package"));
 }
 
+const SHEET1: &str = "xl/worksheets/sheet1.xml";
+
+/// A package whose B1 and C1 formulas are spelled with spaces, as Excel keeps what was typed:
+/// `A1 * 3` and `SUM( A1, 1 )` for the canonical `A1*3` and `SUM(A1,1)`. D1 has no spelling of
+/// its own.
+fn spaced_formulas() -> Vec<u8> {
+    let wb = book(&[("A1", "2", n(2.0)), ("B1", "=A1*3", n(6.0)), ("C1", "=SUM(A1,1)", n(3.0)), ("D1", "=A1+1", n(3.0))]);
+    let bytes = gridcraft_engine::io::save_bytes(&wb, "t.xlsx").unwrap();
+    let bytes = patched(&bytes, SHEET1, "<f>A1*3</f>", "<f>A1 * 3</f>");
+    patched(&bytes, SHEET1, "<f>SUM(A1,1)</f>", "<f>SUM( A1, 1 )</f>")
+}
+
+/// GridCraft's writer saves the canonical text, so the spaced spellings don't come back. That is
+/// listed as `formulaSpelling`, apart from the categories that gate: the formulas are the same.
+#[test]
+fn a_save_that_loses_imported_formula_spelling_is_listed_and_does_not_gate() {
+    let r = check_bytes("t.xlsx", &spaced_formulas(), &Options::default());
+    assert!(r.is_clean(), "{r:?}");
+    let v = report_json(std::slice::from_ref(&r), &Options::default());
+    let rt = &v["files"][0]["roundTrip"];
+    assert_eq!(rt["differing"], json!([]));
+    assert_eq!(
+        rt["nonGating"]["formulaSpelling"],
+        json!({"equal": false, "diffs": 2, "examples": ["Sheet1!B1: =A1 * 3 → =A1*3", "Sheet1!C1: =SUM( A1, 1 ) → =SUM(A1,1)"]})
+    );
+    assert_eq!(v["totals"]["nonGatingDiffering"], json!({"formulaSpelling": 1}));
+    assert_eq!(v["totals"]["roundTripDiffering"], json!(0));
+}
+
+/// What the saved file holds decides: the source's own spelling back is no difference, a dropped,
+/// changed or gained spelling is one, and a changed formula is the formulas category's alone.
+#[test]
+fn formula_spelling_compares_what_the_saved_file_kept() {
+    let read = |bytes: &[u8]| gridcraft_engine::io::open_bytes("t.xlsx", bytes).unwrap().0;
+    let counts = |a: &Workbook, b: &Workbook| {
+        let cats = diff_workbooks(a, b, &Options::default());
+        let diffs = |name: &str| cats.iter().find(|c| c.name == name).unwrap().diffs;
+        (diffs("formulas"), diffs("formulaSpelling"))
+    };
+    let source = read(&spaced_formulas());
+    // A writer that keeps the spelling.
+    assert_eq!(counts(&source, &read(&spaced_formulas())), (0, 0));
+    // GridCraft's writer, which drops it.
+    let written = gridcraft_engine::io::save_bytes(&source, "t.xlsx").unwrap();
+    assert_eq!(counts(&source, &read(&written)), (0, 2));
+    // A spelling the source didn't have.
+    assert_eq!(counts(&read(&written), &source), (0, 2));
+    // Another spelling of B1; C1 still dropped.
+    assert_eq!(counts(&source, &read(&patched(&written, SHEET1, "<f>A1*3</f>", "<f>A1  *  3</f>"))), (0, 2));
+    // A changed formula: reported once, as a formula.
+    assert_eq!(counts(&source, &read(&patched(&spaced_formulas(), SHEET1, "<f>A1 * 3</f>", "<f>A1 * 4</f>"))), (1, 0));
+}
+
+/// A shared formula's master carries the spelling and its followers carry none: only the master
+/// is compared, and its loss is listed once.
+#[test]
+fn a_shared_master_s_lost_spelling_is_listed_once() {
+    let base = Arc::new(gridcraft_engine::formula::parse("A1*3").unwrap());
+    let with = |spelled: bool| {
+        let mut wb = Workbook::new();
+        let sh = wb.sheet_mut(0).unwrap();
+        for row in 0..3 {
+            let mut f = Formula::from_shared(Arc::clone(&base), row, 0);
+            if spelled && row == 0 {
+                f.set_display_text("A1 * 3".into());
+            }
+            sh.set_cell(CellRef::new(u32::try_from(row).unwrap(), 1), Cell::formula(f));
+        }
+        wb
+    };
+    let cats = diff_workbooks(&with(true), &with(false), &Options::default());
+    let get = |name: &str| cats.iter().find(|c| c.name == name).unwrap();
+    assert_eq!(get("formulas").diffs, 0);
+    assert_eq!(get("formulaSpelling").examples, ["Sheet1!B1: =A1 * 3 → =A1*3"]);
+    assert_eq!(get("formulaSpelling").diffs, 1);
+}
+
 #[test]
 fn number_format_fidelity_uses_inherited_styles_for_absent_cells() {
     use gridcraft_engine::model::{Cell, LineInfo, NumFmt, Style};
@@ -1996,7 +2073,8 @@ fn json_schema_keys() {
     assert_eq!(keys(&f["calc"]["mismatches"][0]), set(&["cell", "formula", "expected", "actual", "kind", "functions", "primary", "class"]));
     assert_eq!(keys(&f["calc"]["calcPr"]), set(&["mode", "calcCompleted", "fullCalcOnLoad", "iterate", "calcId"]));
     assert_eq!(f["calc"]["mismatches"][0]["expected"], json!(3.0));
-    assert_eq!(keys(&f["roundTrip"]), set(&["error", "differing", "categories"]));
+    assert_eq!(keys(&f["roundTrip"]), set(&["error", "differing", "categories", "nonGating"]));
+    assert_eq!(keys(&f["roundTrip"]["nonGating"]), set(&["formulaSpelling"]));
     assert_eq!(
         keys(&f["roundTrip"]["categories"]),
         set(&[
@@ -2048,6 +2126,7 @@ fn json_schema_keys() {
             "roundTripFailed",
             "roundTripDiffering",
             "categoriesDiffering",
+            "nonGatingDiffering",
             "producers"
         ])
     );

@@ -38,6 +38,8 @@ struct Totals {
     round_trip_failed: usize,
     round_trip_differing: usize,
     categories: BTreeMap<&'static str, usize>,
+    /// Files per non-gating round-trip category with a difference.
+    non_gating: BTreeMap<&'static str, usize>,
     /// Files by the kind of producer the package names.
     producers: BTreeMap<&'static str, usize>,
     functions: BTreeMap<String, FnStat>,
@@ -97,6 +99,9 @@ fn totals(reports: &[FileReport]) -> Totals {
         for c in r.round_trip.differing() {
             *t.categories.entry(c).or_default() += 1;
         }
+        for c in r.round_trip.non_gating.iter().filter(|c| c.diffs > 0) {
+            *t.non_gating.entry(c.name).or_default() += 1;
+        }
         for (n, s) in &r.calc.functions {
             t.functions.entry(n.clone()).or_default().add(s);
         }
@@ -141,6 +146,14 @@ fn untrusted_json(t: &Totals) -> Json {
     Json::Object(by_class)
 }
 
+fn categories_json(categories: &[Category]) -> Json {
+    let by_name: serde_json::Map<String, Json> = categories
+        .iter()
+        .map(|cat| (cat.name.to_string(), json!({"equal": cat.diffs == 0, "diffs": cat.diffs, "examples": cat.examples})))
+        .collect();
+    Json::Object(by_name)
+}
+
 pub fn report_json(reports: &[FileReport], opts: &Options) -> Json {
     let files: Vec<Json> = reports
         .iter()
@@ -155,12 +168,6 @@ pub fn report_json(reports: &[FileReport], opts: &Options) -> Json {
                         "kind": m.kind, "functions": m.functions, "primary": m.primary, "class": m.class.as_str(),
                     })
                 })
-                .collect();
-            let categories: serde_json::Map<String, Json> = r
-                .round_trip
-                .categories
-                .iter()
-                .map(|cat| (cat.name.to_string(), json!({"equal": cat.diffs == 0, "diffs": cat.diffs, "examples": cat.examples})))
                 .collect();
             let mut file = json!({
                 "path": r.path,
@@ -182,7 +189,10 @@ pub fn report_json(reports: &[FileReport], opts: &Options) -> Json {
                     "mismatches": mismatches, "functions": functions_json(&c.functions),
                     "signatures": c.signatures, "untrustedSignatures": c.untrusted_signatures,
                 },
-                "roundTrip": {"error": r.round_trip.error, "differing": r.round_trip.differing(), "categories": categories},
+                "roundTrip": {
+                    "error": r.round_trip.error, "differing": r.round_trip.differing(),
+                    "categories": categories_json(&r.round_trip.categories), "nonGating": categories_json(&r.round_trip.non_gating),
+                },
             });
             if opts.cells {
                 let cells: serde_json::Map<String, Json> = c.cells.iter().map(|(cell, bucket)| (cell.clone(), Json::from(bucket.as_str()))).collect();
@@ -207,6 +217,7 @@ pub fn report_json(reports: &[FileReport], opts: &Options) -> Json {
             "legacyExcelVersion": t.legacy_excel_version, "circularReference": t.circular_reference,
             "untrustedMatched": t.untrusted_matched(), "untrustedMismatched": t.untrusted_mismatched(), "untrusted": untrusted_json(&t),
             "roundTripFailed": t.round_trip_failed, "roundTripDiffering": t.round_trip_differing, "categoriesDiffering": t.categories,
+            "nonGatingDiffering": t.non_gating,
             "producers": t.producers,
         },
         "functions": functions_json(&t.functions),
@@ -337,13 +348,20 @@ fn print_round_trip(rt: &RoundTrip) {
         outln!("  round trip: all equal");
     }
     for cat in differing {
-        outln!("  round trip {}: {} difference(s)", cat.name, cat.diffs);
-        for e in &cat.examples {
-            outln!("    {}", one_line(e));
-        }
-        if cat.diffs > cat.examples.len() {
-            outln!("    … {} more", cat.diffs - cat.examples.len());
-        }
+        print_category(cat, "");
+    }
+    for cat in rt.non_gating.iter().filter(|c| c.diffs > 0) {
+        print_category(cat, " (listed, not gating)");
+    }
+}
+
+fn print_category(cat: &Category, note: &str) {
+    outln!("  round trip {}{note}: {} difference(s)", cat.name, cat.diffs);
+    for e in &cat.examples {
+        outln!("    {}", one_line(e));
+    }
+    if cat.diffs > cat.examples.len() {
+        outln!("    … {} more", cat.diffs - cat.examples.len());
     }
 }
 
@@ -506,6 +524,10 @@ fn print_totals(t: &Totals) {
         if t.round_trip_failed > 0 { format!(" ({} failed)", t.round_trip_failed) } else { String::new() },
         if cats.is_empty() { String::new() } else { format!("; categories (files): {}", cats.join(", ")) }
     );
+    if !t.non_gating.is_empty() {
+        let listed: Vec<String> = t.non_gating.iter().map(|(c, n)| format!("{c} {n}")).collect();
+        outln!("round trip, listed but not gating: categories (files): {}", listed.join(", "));
+    }
 }
 
 pub(super) fn print_human(reports: &[FileReport], opts: &Options) {
