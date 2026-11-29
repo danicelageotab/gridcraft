@@ -79,7 +79,19 @@ pub fn look(style: &str) -> TableLook {
         }
         ("Medium", 0) => {
             let line = Some(a(400, black));
-            TableLook { header_fill: Some(main), header_font: white, band1: Some(a(800, grey)), top: line, sides: line, bottom: line, ..plain }
+            // The Medium2 wholeTable border includes horizontal rules as well as the frame.
+            let horizontal = if n == 2 { line } else { None };
+            TableLook {
+                header_fill: Some(main),
+                header_font: white,
+                band1: Some(a(800, grey)),
+                top: line,
+                header_bottom: horizontal,
+                inner_h: horizontal,
+                sides: line,
+                bottom: line,
+                ..plain
+            }
         }
         ("Medium", 1) => TableLook {
             header_fill: Some(main),
@@ -181,10 +193,12 @@ pub fn cell_look(lk: &TableLook, p: TableParts, row: u32, col: u32, rows: u32, c
     }
     b.bottom = thin(if row == last_row {
         lk.bottom
+    } else if p.totals_row && row.saturating_add(1) == last_row {
+        // The totals row draws its own top rule, even under the header: ECMA-376 applies
+        // Total Row after Whole Table and Header Row.
+        None
     } else if is_header {
         lk.header_bottom
-    } else if p.totals_row && row.saturating_add(1) == last_row {
-        None // the totals row draws its own top rule
     } else {
         lk.inner_h
     });

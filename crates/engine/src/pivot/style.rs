@@ -419,6 +419,10 @@ pub struct BuiltinPivotLook {
 /// Built-in palette for a PivotTable style name (`None` for unrecognized/custom names).
 pub fn builtin_look(style: &str) -> Option<BuiltinPivotLook> {
     let (fam, n) = parse_pivot_style_name(style)?;
+    Some(builtin_look_for(fam, n))
+}
+
+fn builtin_look_for(fam: &str, n: u32) -> BuiltinPivotLook {
     let k = n.saturating_sub(1) % 7;
     let acc = if k == 0 { None } else { Some(3 + k as u8) };
     let a = |tint: i16, neutral: Color| acc.map_or(neutral, |a| Color::Theme(a, tint));
@@ -433,7 +437,7 @@ pub fn builtin_look(style: &str) -> Option<BuiltinPivotLook> {
     let line = a(400, dark_grey);
     let group = (n.saturating_sub(1) / 7).min(3);
 
-    let lk = match (fam, group) {
+    match (fam, group) {
         // Light 1-7: clean header with top/bottom rules, subtle banded rows.
         ("Light", 0) => BuiltinPivotLook {
             whole_table: None,
@@ -674,8 +678,7 @@ pub fn builtin_look(style: &str) -> Option<BuiltinPivotLook> {
             inner_v: None,
             filter_fill: Some(mid),
         },
-    };
-    Some(lk)
+    }
 }
 
 fn thin(c: Option<Color>) -> BorderLine {
@@ -684,7 +687,8 @@ fn thin(c: Option<Color>) -> BorderLine {
 
 fn resolve_builtin_style(name: &str, pt: &PivotTable, layout: &PivotStyleLayout, body: RangeRef, c: CellRef) -> Option<Style> {
     let role = classify_cell(pt, layout, body, c)?;
-    let lk = builtin_look(name)?;
+    let (family, number) = parse_pivot_style_name(name)?;
+    let lk = builtin_look_for(family, number);
     let opts = pt.style_options;
     let mut s = Style::default();
 
@@ -703,7 +707,9 @@ fn resolve_builtin_style(name: &str, pt: &PivotTable, layout: &PivotStyleLayout,
     }
 
     apply_builtin_borders(&mut s.borders, &lk, body, c, &role, opts);
-    apply_builtin_fill_and_font(&mut s, &lk, &role, opts);
+    // ECMA-376 presetTableStyles.xml: Light16 has row subheadings but no firstColumn element.
+    let bold_first_column = (family, number) != ("Light", 16);
+    apply_builtin_fill_and_font(&mut s, &lk, &role, opts, bold_first_column);
     Some(s)
 }
 
@@ -744,7 +750,7 @@ fn apply_builtin_borders(b: &mut Borders, lk: &BuiltinPivotLook, body: RangeRef,
     }
 }
 
-fn apply_builtin_fill_and_font(s: &mut Style, lk: &BuiltinPivotLook, role: &CellRole, opts: PivotStyleOptions) {
+fn apply_builtin_fill_and_font(s: &mut Style, lk: &BuiltinPivotLook, role: &CellRole, opts: PivotStyleOptions, bold_first_column: bool) {
     s.font.color = lk.body_font;
     if role.is_header && opts.show_col_headers {
         s.font.bold = true;
@@ -784,7 +790,7 @@ fn apply_builtin_fill_and_font(s: &mut Style, lk: &BuiltinPivotLook, role: &Cell
     {
         s.fill = Fill::solid(f);
     }
-    if (opts.show_row_headers && (role.is_first_col || role.row_subheading.is_some()))
+    if (opts.show_row_headers && ((bold_first_column && role.is_first_col) || role.row_subheading.is_some()))
         || (opts.show_last_column && role.is_total_col)
         || role.subtotal_col.is_some()
     {
@@ -840,10 +846,43 @@ mod tests {
                 PivotRowRole::Blank,
                 PivotRowRole::GrandTotal,
             ],
-            row_subheading: vec![None; 6],
+            row_subheading: vec![None, Some(0), None, None, None, None],
             col_roles: vec![PivotColRole::Data, PivotColRole::Subtotal(0), PivotColRole::GrandTotal],
             col_subheading: vec![None; 3],
         }
+    }
+
+    #[test]
+    fn light16_compact_leaf_labels_are_not_bold() {
+        // Excel for Mac 16.115.2, object-model measurement: three leaf labels
+        // in a compact, single-row-field PivotTable with row headers enabled.
+        let body = RangeRef::new(CellRef::new(0, 0), CellRef::new(4, 1));
+        let pt = PivotTable {
+            style: "PivotStyleLight16".into(),
+            rows: vec![gridcraft_model::PivotField { source_col: "Item".into(), ..Default::default() }],
+            last_range: Some(body),
+            style_grid: PivotStyleGrid(Some(Arc::new(PivotStyleLayout {
+                body_range: Some(body),
+                first_data_row: 1,
+                first_data_col: 1,
+                row_roles: vec![PivotRowRole::Data, PivotRowRole::Data, PivotRowRole::Data, PivotRowRole::GrandTotal],
+                ..PivotStyleLayout::default()
+            }))),
+            ..PivotTable::default()
+        };
+        let mut wb = sample_workbook_with_pivot(pt);
+        let sh = wb.sheet(0).unwrap();
+        let pt = &sh.pivots[0];
+        let bold = |row| pivot_cell_style(&wb, sh, pt, CellRef::new(row, 0)).font.bold;
+        assert!(bold(0), "column header remains bold");
+        assert_eq!([bold(1), bold(2), bold(3)], [false; 3]);
+        assert!(bold(4), "grand total remains bold");
+
+        let label = CellRef::new(1, 0);
+        let own = wb.styles.derive(gridcraft_model::StyleId::DEFAULT, |s| s.font.bold = true);
+        wb.sheet_mut(0).unwrap().set_style(label, own);
+        let sh = wb.sheet(0).unwrap();
+        assert!(pivot_cell_style(&wb, sh, &sh.pivots[0], label).font.bold, "explicit bold remains");
     }
 
     #[test]
@@ -890,8 +929,10 @@ mod tests {
             assert_eq!(r0.fill.pattern, PatternType::Solid, "{name}: even row stripe has fill");
             assert_ne!(r0.fill, r1.fill, "{name}: alternating row stripes differ");
 
-            // Row header column (col 0) bold when show_row_headers=true; grand total column (col 3) bold.
-            assert!(pivot_cell_style(&wb, sh, p, CellRef::new(3, 0)).font.bold);
+            // Row subheading and grand total column still receive bold.
+            assert!(pivot_cell_style(&wb, sh, p, CellRef::new(4, 0)).font.bold, "{name}: parent row subheading");
+            // Only styles with first-column bold also give it to leaf labels.
+            assert_eq!(pivot_cell_style(&wb, sh, p, CellRef::new(3, 0)).font.bold, name != "PivotStyleLight16");
             assert!(pivot_cell_style(&wb, sh, p, CellRef::new(3, 3)).font.bold);
             assert!(!r0.font.bold, "{name}: ordinary data cell not bold");
 
