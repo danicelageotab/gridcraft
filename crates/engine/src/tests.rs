@@ -7759,7 +7759,7 @@ fn icon_set_thresholds_from_files_pick_the_icon() {
 /// keys they would drop, and keep a text criterion already written as a string literal.
 #[test]
 fn conditional_format_styles_take_hex_colours_and_quoted_values() {
-    use gridcraft_model::{CfRule, Color, Fill, PatternType};
+    use gridcraft_model::{CfRule, Color, Fill};
     let mut s = s();
     s.execute("range.setValues", json!({"range": "A1", "values": [["Open"], ["Closed"], ["Blocked"]]})).unwrap();
     let rule = |s: &Session, i: usize| s.doc().unwrap().wb.active().unwrap().cond_formats[i].rule.clone();
@@ -7781,7 +7781,7 @@ fn conditional_format_styles_take_hex_colours_and_quoted_values() {
         json!({"range": "A1", "rule": {"type": "expression", "formula": "=TRUE", "style": {"fill": {"fg": "C6EFCE"}}}}),
     )
     .unwrap();
-    assert_eq!(style(&rule(&s, 0)).fill, Fill { pattern: PatternType::Solid, fg: Color::Rgb(0xC6EFCE), bg: Color::Auto });
+    assert_eq!(style(&rule(&s, 0)).fill, Fill::solid(Color::Rgb(0xC6EFCE)));
     let internal = json!({"fill": {"pattern": "Solid", "fg": {"Rgb": 16773836}}, "borders": {"left": {"style": "Thin", "color": "#C00000"}}});
     s.execute("home.conditionalFormat", json!({"range": "A1", "rule": {"type": "expression", "formula": "=TRUE", "style": internal}})).unwrap();
     let st = style(&rule(&s, 0));

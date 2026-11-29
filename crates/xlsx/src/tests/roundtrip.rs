@@ -72,7 +72,7 @@ fn sample() -> Workbook {
             vert: VertAlign::Subscript,
             ..Font::default()
         };
-        s.fill = Fill { pattern: PatternType::LightTrellis, fg: Color::Theme(5, -250), bg: Color::Rgb(0x00FF00) };
+        s.fill = Fill { pattern: PatternType::LightTrellis, fg: Color::Theme(5, -250), bg: Color::Rgb(0x00FF00), gradient: false };
     });
     let red = Style {
         font: Font { color: Color::Rgb(0x9C0006), bold: true, ..Font::default() },

@@ -4,7 +4,8 @@ use gridcraft_engine::cf::{CfCache, CfLook};
 use gridcraft_engine::core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, col_to_letters};
 use gridcraft_engine::display::{CellLook, cell_look};
 use gridcraft_engine::model::{
-    Alignment, Anchor, AnchorMode, BorderLine, BorderStyle, Color, Font, HAlign, LineIndex, Sheet, StyleId, Theme, Underline, Workbook,
+    Alignment, Anchor, AnchorMode, BorderLine, BorderStyle, Color, Font, HAlign, LineIndex, LineInfo, NoteBox, Sheet, StyleId, Theme, Underline,
+    Workbook,
 };
 use gridcraft_ui_egui::grid::display::{DisplayText, SheetText, TextContext};
 use serde::Serialize;
@@ -72,7 +73,36 @@ fn coordinates(sh: &Sheet, r: RangeRef) -> impl Iterator<Item = CellRef> + '_ {
             }
         }
     });
-    union(stored, spills)
+    union(union(stored, spills), styled_blanks(sh, r))
+}
+
+/// Positions inside both `r` and the stored extent whose only style is a row style (`customFormat`)
+/// or a column style other than the default, in row-major order. Stored positions may repeat;
+/// [`union`] coalesces them. Bounded by the extent, even under a whole-width column style.
+fn styled_blanks(sh: &Sheet, r: RangeRef) -> impl Iterator<Item = CellRef> + '_ {
+    let b = sh.used_range().and_then(|u| u.intersection(&r));
+    let styled = |l: &LineInfo| l.style.is_some_and(|s| s != StyleId::DEFAULT);
+    let cols: std::rc::Rc<[u32]> = match b {
+        Some(b) => sh.cols.range(b.start.col..=b.end.col).filter(|(_, l)| styled(l)).map(|(&c, _)| c).collect(),
+        None => std::rc::Rc::new([]),
+    };
+    // Without styled columns only styled rows can contribute, so skip the others.
+    let (every_row, styled_rows) = match b {
+        Some(b) if !cols.is_empty() => (Some(b.start.row..=b.end.row), None),
+        Some(b) => (None, Some(sh.rows.range(b.start.row..=b.end.row).filter(|(_, l)| l.style.is_some()).map(|(&row, _)| row))),
+        None => (None, None),
+    };
+    every_row.into_iter().flatten().chain(styled_rows.into_iter().flatten()).flat_map(move |row| {
+        let b = b.unwrap_or(r);
+        let cols = std::rc::Rc::clone(&cols);
+        // A row style replaces the column styles across the row, the default style included.
+        let (whole, own) = match sh.rows.get(&row).and_then(|l| l.style) {
+            Some(s) if s != StyleId::DEFAULT => (Some(b.start.col..=b.end.col), 0),
+            Some(_) => (None, 0),
+            None => (None, cols.len()),
+        };
+        whole.into_iter().flatten().chain((0..own).map(move |i| cols[i])).map(move |col| CellRef::new(row, col))
+    })
 }
 
 fn dump(out: &mut impl Write, wb: &Workbook, index: Option<usize>, selection: Option<RangeRef>) -> io::Result<()> {
@@ -135,8 +165,9 @@ fn dump_sheet(out: &mut impl Write, wb: &Workbook, si: usize, sh: &Sheet, select
             let raw = sh.value_ref(c).unwrap_or(&Value::Empty);
             let look = cell_look(wb, si, sh, c, &mut cf);
             let text = layout.cell(&frame, c, raw, &look);
+            let direct = &wb.styles.get(sh.style_id(c)).borders;
             comma(out, &mut first)?;
-            serde_json::to_writer(&mut *out, &CellRecord::new(c, raw, &look, text, &wb.theme))?;
+            serde_json::to_writer(&mut *out, &CellRecord::new(c, raw, &look, direct, text, &wb.theme))?;
         }
     }
     write!(out, "],\"columns\":")?;
@@ -242,14 +273,27 @@ struct CellRecord<'a> {
     number_format: &'a str,
     font: FontRecord<'a>,
     fill: Option<[u8; 3]>,
+    /// `"gradient"` for a gradient fill (`fill` is its first stop's colour); absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fill_pattern: Option<&'static str>,
     conditional: Option<Conditional<'a>>,
     borders: Borders,
+    /// The cell's own borders, where a table, PivotTable or conditional format changes a side.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct_borders: Option<Borders>,
     alignment: Alignment,
     painted_horizontal: Option<HAlign>,
 }
 
 impl<'a> CellRecord<'a> {
-    fn new(c: CellRef, raw: &'a Value, look: &'a CellLook, text: Option<DisplayText>, theme: &Theme) -> Self {
+    fn new(
+        c: CellRef,
+        raw: &'a Value,
+        look: &'a CellLook,
+        direct: &gridcraft_engine::model::Borders,
+        text: Option<DisplayText>,
+        theme: &Theme,
+    ) -> Self {
         let s = &look.style;
         let mut font = FontRecord::new(&s.font, theme);
         let (text, painted_horizontal) = match text {
@@ -259,7 +303,9 @@ impl<'a> CellRecord<'a> {
             }
             None => (String::new(), None),
         };
-        let b = s.borders;
+        // A colour scale replaces the fill, gradient or not.
+        let gradient = s.fill.gradient && look.conditional.as_ref().is_none_or(|cf| cf.scale_fill.is_none());
+        let (borders, direct) = (sides(&s.borders, theme), sides(direct, theme));
         Self {
             a1: c.a1(),
             text,
@@ -267,18 +313,25 @@ impl<'a> CellRecord<'a> {
             number_format: s.num_fmt.as_str(),
             font,
             fill: look.fill,
+            fill_pattern: gradient.then_some("gradient"),
             conditional: look.conditional.as_ref().map(Conditional::from),
-            borders: Borders {
-                left: border(b.left, theme),
-                right: border(b.right, theme),
-                top: border(b.top, theme),
-                bottom: border(b.bottom, theme),
-                diagonal_up: border(b.diag_up, theme),
-                diagonal_down: border(b.diag_down, theme),
-            },
+            // Only table, PivotTable and conditional styles make the effective borders differ from the cell's own.
+            direct_borders: (direct != borders).then_some(direct),
+            borders,
             alignment: s.align,
             painted_horizontal,
         }
+    }
+}
+
+fn sides(b: &gridcraft_engine::model::Borders, theme: &Theme) -> Borders {
+    Borders {
+        left: border(b.left, theme),
+        right: border(b.right, theme),
+        top: border(b.top, theme),
+        bottom: border(b.bottom, theme),
+        diagonal_up: border(b.diag_up, theme),
+        diagonal_down: border(b.diag_down, theme),
     }
 }
 
@@ -303,7 +356,7 @@ fn rgb(color: Color, theme: &Theme) -> [u8; 3] {
     color.resolve(theme).unwrap_or([0, 0, 0])
 }
 
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 struct Borders {
     left: Option<Border>,
     right: Option<Border>,
@@ -313,7 +366,7 @@ struct Borders {
     diagonal_down: Option<Border>,
 }
 
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 struct Border {
     style: BorderStyle,
     color: [u8; 3],
@@ -420,13 +473,39 @@ fn drawings(out: &mut impl Write, sh: &Sheet, selection: Option<RangeRef>) -> io
             emit("group", Some(obj.id), None, a)?;
         }
     }
+    // Visible notes, as Excel lists them among the sheet's shapes; hidden notes aren't listed.
+    for (&cell, cm) in sh.comments.iter().filter(|(_, cm)| cm.visible && !cm.threaded) {
+        let [(from, dx, dy), (to, tx, ty)] = cm.note_box.as_ref().unwrap_or(&NoteBox::DEFAULT).corners(cell);
+        // Excel for Mac measures legacy note offsets as points. A default box is written with the
+        // same `<x:Anchor>` numbers as an imported one, so both use that unit; the model and the
+        // workbook writer keep their original units, and only this projection uses the profile.
+        let unit = if matches!(sh.geometry, gridcraft_engine::model::Geometry::Mac { .. }) { 1.0 / PT } else { 1.0 };
+        let (x1, y1) = (cols.start(from.col) + f64::from(dx) * unit, rows.start(from.row) + f64::from(dy) * unit);
+        let (x2, y2) = (cols.start(to.col) + f64::from(tx) * unit, rows.start(to.row) + f64::from(ty) * unit);
+        // Offsets can run past a line (or across hidden lines); report the actual corner cell.
+        let corner = CellRef::new(rows.at(y1), cols.at(x1));
+        let anchor = Anchor {
+            cell: corner,
+            dx: (x1 - cols.start(corner.col)) as f32,
+            dy: (y1 - rows.start(corner.row)) as f32,
+            width: (x2 - x1).max(0.0) as f32,
+            height: (y2 - y1).max(0.0) as f32,
+            // Notes are saved with `<x:MoveWithCells/>` and `<x:SizeWithCells/>`, which Excel
+            // reads reversed (MS-OI29500): neither moved nor sized with cells.
+            mode: AnchorMode::Absolute,
+        };
+        emit("note", None, None, anchor)?;
+    }
     write!(out, "]")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gridcraft_engine::model::{Cell, CfOperator, CfRule, CfValueKind, CondFormat, FormControl, LineInfo, NumFmt, Style};
+    use gridcraft_engine::Session;
+    use gridcraft_engine::model::{
+        Cell, CfOperator, CfRule, CfValueKind, Comment, CondFormat, Fill, FormControl, NoteCorner, NumFmt, PatternType, Style,
+    };
     use serde_json::Value as Json;
     use std::sync::Arc;
 
@@ -461,6 +540,11 @@ mod tests {
             ("I1", "General", 7.0),
         ] {
             let style = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new(code));
+            let style = if col == "F1" {
+                wb.styles.derive(style, |s| s.borders.bottom = BorderLine { style: BorderStyle::Double, color: Color::Auto })
+            } else {
+                style
+            };
             values.push((address(col), Cell::styled(Value::Number(value), style)));
         }
         let sh = Arc::make_mut(&mut wb.sheets[0]);
@@ -505,6 +589,7 @@ mod tests {
         let cells = result["sheets"][0]["cells"].as_array().unwrap();
         assert_eq!(cells.len(), 9);
         assert_eq!(cells[0]["text"], "2024-01-02");
+        assert!(cells[0].get("direct_borders").is_none(), "{}", cells[0]);
         assert_eq!(cells[1]["text"], "$1,234.50");
         assert_eq!(cells[2]["text"], "2.50 km");
         assert_eq!(cells[2]["font"]["color"], json!([255, 0, 0]));
@@ -518,6 +603,7 @@ mod tests {
         assert_eq!(cells[5]["font"]["underline"], "Single");
         assert_eq!(cells[5]["font"]["color"], json!([15, 16, 17]));
         assert_eq!(cells[5]["borders"]["bottom"]["style"], "Thin");
+        assert_eq!(cells[5]["direct_borders"]["bottom"]["style"], "Double", "the conditional format did not change the direct border");
         assert_eq!(cells[6]["fill"], json!([255, 0, 0]));
         assert_eq!(cells[7]["conditional"]["bar"], json!({"fraction": 0.55, "color": [0, 0, 255], "gradient": true}));
         assert_eq!(cells[7]["text"], "");
@@ -604,5 +690,179 @@ mod tests {
                 "painted_horizontal": "Left"
             })
         );
+    }
+
+    fn cells_of(s: &Session, sheet: usize) -> Vec<Json> {
+        let wb = &s.doc().unwrap().wb;
+        let mut out = Vec::new();
+        dump(&mut out, wb, Some(sheet), None).unwrap();
+        let result: Json = serde_json::from_slice(&out).unwrap();
+        result["sheets"][0]["cells"].as_array().unwrap().clone()
+    }
+
+    /// Cells with a direct-borders record: each has every own side empty and an effective side drawn.
+    fn style_bordered(cells: &[Json]) -> Vec<&str> {
+        let sides = ["left", "right", "top", "bottom", "diagonal_up", "diagonal_down"];
+        let styled: Vec<_> = cells.iter().filter(|c| c.get("direct_borders").is_some()).collect();
+        for c in &styled {
+            assert!(sides.iter().all(|k| c["direct_borders"][k].is_null()), "{c}");
+            assert!(sides.iter().any(|k| !c["borders"][k].is_null()), "{c}");
+        }
+        styled.iter().map(|c| c["a1"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn display_direct_borders_where_a_table_style_draws_a_side() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Sales"], ["East", 1], ["West", 2]]})).unwrap();
+        s.execute("insert.table", json!({"range": "A1:B3", "header": true, "style": "TableStyleLight9"})).unwrap();
+        let wb = Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+        let own = wb.styles.derive(StyleId::DEFAULT, |s| s.borders.bottom = BorderLine::thin());
+        Arc::make_mut(&mut wb.sheets[0]).set_cell(address("D1"), Cell::styled(Value::text("own"), own));
+        let cells = cells_of(&s, 0);
+        let styled = style_bordered(&cells);
+        assert!(!styled.is_empty() && styled.iter().all(|a1| range("A1:B3").contains(address(a1))), "{styled:?}");
+        let d1 = cells.iter().find(|c| c["a1"] == "D1").unwrap();
+        assert_eq!(d1["borders"]["bottom"]["style"], "Thin");
+        assert!(d1.get("direct_borders").is_none(), "{d1}");
+    }
+
+    #[test]
+    fn display_direct_borders_where_a_pivot_style_draws_a_side() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Sales"], ["East", 1], ["West", 2], ["East", 3]]})).unwrap();
+        s.execute("selection.set", json!({"range": "A1"})).unwrap();
+        s.execute("insert.pivotTable", json!({})).unwrap();
+        s.execute("pivot.addField", json!({"field": "Region", "area": "rows"})).unwrap();
+        s.execute("pivot.addField", json!({"field": "Sales", "area": "values"})).unwrap();
+        let at = s.doc().unwrap().wb.active_sheet();
+        let range = s.doc().unwrap().wb.sheets[at].pivots[0].last_range.unwrap();
+        let cells = cells_of(&s, at);
+        let styled = style_bordered(&cells);
+        assert!(!styled.is_empty() && styled.iter().all(|a1| range.contains(address(a1))), "{styled:?} outside {}", range.a1());
+    }
+
+    #[test]
+    fn display_gradient_fills_report_their_pattern() {
+        let mut wb = Workbook::new();
+        let gradient = wb.styles.derive(StyleId::DEFAULT, |s| s.fill = Fill { gradient: true, ..Fill::solid(Color::rgb(10, 20, 30)) });
+        let solid = wb.styles.derive(StyleId::DEFAULT, |s| s.fill = Fill::solid(Color::rgb(10, 20, 30)));
+        let pattern = wb.styles.derive(StyleId::DEFAULT, |s| {
+            s.fill = Fill { pattern: PatternType::Gray125, fg: Color::rgb(0, 0, 0), bg: Color::rgb(255, 255, 255), gradient: false }
+        });
+        let sh = Arc::make_mut(&mut wb.sheets[0]);
+        for (a1, style) in [("A1", gradient), ("A2", solid), ("A3", pattern), ("B1", gradient), ("B2", gradient)] {
+            sh.set_cell(address(a1), Cell::styled(Value::Number(1.0), style));
+        }
+        // A colour scale paints over the gradient.
+        let rule = CfRule::ColorScale { stops: vec![(CfValueKind::Min, Color::rgb(255, 0, 0)), (CfValueKind::Max, Color::rgb(0, 255, 0))] };
+        sh.cond_formats.push(CondFormat { ranges: vec![range("B1:B2")], rule, priority: 1, stop_if_true: false });
+        let result = render(&wb, None);
+        let cells = result["sheets"][0]["cells"].as_array().unwrap();
+        let by = |a1: &str| cells.iter().find(|c| c["a1"] == a1).unwrap();
+        assert_eq!(by("A1")["fill_pattern"], "gradient");
+        assert_eq!(by("A1")["fill"], json!([10, 20, 30]), "the first stop's colour");
+        for a1 in ["A2", "A3", "B1", "B2"] {
+            assert!(by(a1).get("fill_pattern").is_none(), "{}", by(a1));
+        }
+    }
+
+    /// Excel for Mac 16.115.2, object-model measurement: a note whose VML has `<x:Visible/>` is a
+    /// shape anchored at its box's top-left cell, sized by the box corners; hidden notes aren't listed.
+    #[test]
+    fn display_lists_visible_notes_as_drawings() {
+        let mut wb = Workbook::new();
+        let sh = Arc::make_mut(&mut wb.sheets[0]);
+        sh.geometry = gridcraft_engine::model::Geometry::Mac { digit_pt: 6 };
+        sh.default_col_width = 72.0;
+        sh.default_row_height = 20.0;
+        let note = |visible, note_box| Comment {
+            author: "A".into(),
+            text: "note".into(),
+            replies: vec![],
+            threaded: false,
+            resolved: false,
+            visible,
+            dates: vec![],
+            note_box,
+        };
+        // Synthetic VML corners; deliberately give the CSS size different dimensions.
+        let imported = NoteBox {
+            from: NoteCorner { col: 0, col_px: 18, row: 2, row_px: 7 },
+            to: NoteCorner { col: 2, col_px: 21, row: 6, row_px: 11 },
+            size_pt: Some((95.0, 61.0)),
+        };
+        sh.comments.insert(address("A1"), note(true, Some(imported)));
+        sh.comments.insert(address("E1"), note(false, Some(imported)));
+        sh.comments.insert(address("H10"), note(true, None));
+        sh.comments.insert(address("K1"), Comment { threaded: true, ..note(true, None) });
+        // An imported top offset can extend beyond the marker row.
+        sh.comments.insert(address("K2"), note(true, Some(NoteBox { from: NoteCorner { row_px: 17, ..imported.from }, ..imported })));
+        let result = render(&wb, None);
+        assert_eq!(
+            result["sheets"][0]["drawings"],
+            json!([
+                {"kind": "note", "id": null, "title": null,
+                    "anchor": {"cell": "A3", "dx_pt": 18.0, "dy_pt": 7.0, "width_pt": 111.0, "height_pt": 64.0, "mode": "Absolute"}},
+                {"kind": "note", "id": null, "title": null,
+                    "anchor": {"cell": "K5", "dx_pt": 18.0, "dy_pt": 2.0, "width_pt": 111.0, "height_pt": 54.0, "mode": "Absolute"}},
+                {"kind": "note", "id": null, "title": null,
+                    "anchor": {"cell": "I10", "dx_pt": 15.0, "dy_pt": 2.0, "width_pt": 108.0, "height_pt": 74.0, "mode": "Absolute"}}
+            ])
+        );
+        // A selection keeps the notes whose box it meets.
+        assert_eq!(render(&wb, Some("A3"))["sheets"][0]["drawings"].as_array().unwrap().len(), 1);
+        assert_eq!(render(&wb, Some("K4"))["sheets"][0]["drawings"], json!([]));
+        assert_eq!(render(&wb, Some("K5"))["sheets"][0]["drawings"].as_array().unwrap().len(), 1);
+        assert_eq!(render(&wb, Some("A1:A2"))["sheets"][0]["drawings"], json!([]));
+    }
+
+    // A formatted row lists cells without a stored cell record; a side does not propagate to its neighbour.
+    #[test]
+    fn display_emits_positions_styled_by_a_row_or_column_style() {
+        let mut wb = Workbook::new();
+        let bottom = wb.styles.derive(StyleId::DEFAULT, |s| s.borders.bottom = BorderLine { style: BorderStyle::Double, color: Color::Auto });
+        let bold = wb.styles.derive(StyleId::DEFAULT, |s| s.font.bold = true);
+        let sh = Arc::make_mut(&mut wb.sheets[0]);
+        sh.set_cell(address("A39"), Cell::value(Value::Number(1.0)));
+        sh.set_cell(address("H42"), Cell::value(Value::Number(2.0)));
+        sh.rows.insert(39, LineInfo { style: Some(bottom), ..LineInfo::default() });
+        sh.rows.insert(40, LineInfo { style: Some(bold), ..LineInfo::default() });
+        // A row whose style is the default one shows nothing, even over a styled column.
+        sh.rows.insert(41, LineInfo { style: Some(StyleId::DEFAULT), ..LineInfo::default() });
+        sh.cols.insert(2, LineInfo { style: Some(bottom), ..LineInfo::default() });
+        let result = render(&wb, Some("F38:F42"));
+        let cells = result["sheets"][0]["cells"].as_array().unwrap();
+        assert_eq!(cells.iter().map(|c| c["a1"].as_str().unwrap()).collect::<Vec<_>>(), ["F40", "F41"]);
+        assert_eq!(cells[0]["borders"]["bottom"]["style"], "Double");
+        assert_eq!(cells[1]["borders"]["top"], Json::Null, "F40's bottom does not become F41's top");
+        assert_eq!(cells[1]["font"]["bold"], true);
+        assert_eq!(cells[0]["raw"], json!({"t": "Empty"}));
+        let rows = result["sheets"][0]["rows"].as_array().unwrap();
+        assert_eq!(rows.iter().map(|r| r["row"].as_u64().unwrap()).collect::<Vec<_>>(), [40, 41, 42]);
+        // Only inside the stored extent A39:H42: the styled column adds C39 but nothing below row 42.
+        let all = render(&wb, None);
+        let a1s: Vec<_> = all["sheets"][0]["cells"].as_array().unwrap().iter().map(|c| c["a1"].as_str().unwrap().to_string()).collect();
+        assert_eq!(a1s.iter().filter(|a| a.starts_with('C')).collect::<Vec<_>>(), ["C39", "C40", "C41"]);
+        assert_eq!(a1s.len(), 2 + 8 + 8 + 1, "{a1s:?}");
+    }
+
+    #[test]
+    fn display_bounds_a_whole_width_column_style_by_the_stored_extent() {
+        let mut wb = Workbook::new();
+        let bold = wb.styles.derive(StyleId::DEFAULT, |s| s.font.bold = true);
+        let sh = Arc::make_mut(&mut wb.sheets[0]);
+        for col in 0..MAX_COLS {
+            sh.cols.insert(col, LineInfo { style: Some(bold), ..LineInfo::default() });
+        }
+        sh.set_cell(address("B2"), Cell::value(Value::Number(1.0)));
+        sh.set_cell(address("C4"), Cell::value(Value::Number(2.0)));
+        let result = render(&wb, None);
+        let cells = result["sheets"][0]["cells"].as_array().unwrap();
+        assert_eq!(cells.len(), 6, "B2:C4 only");
+        let blanks: Vec<_> = cells.iter().filter(|c| c["raw"]["t"] == "Empty").collect();
+        assert!(blanks.len() == 4 && blanks.iter().all(|c| c["font"]["bold"] == true), "{blanks:?}");
     }
 }

@@ -1403,10 +1403,7 @@ mod tests {
     #[test]
     fn spatial_index_handles_interval_tree_single_cells_numfmt_and_budget() {
         let mut wb = Workbook::new();
-        let mk_fill = |rgb: u32| Style {
-            fill: gridcraft_model::Fill { pattern: PatternType::Solid, fg: Color::Rgb(rgb), bg: Color::Auto },
-            ..Default::default()
-        };
+        let mk_fill = |rgb: u32| Style { fill: gridcraft_model::Fill::solid(Color::Rgb(rgb)), ..Default::default() };
         let mut num_style = mk_fill(0x112233);
         num_style.num_fmt = gridcraft_model::NumFmt("0.00%".into());
         let sh = wb.sheet_mut(0).unwrap();
@@ -1461,8 +1458,7 @@ mod tests {
     #[allow(clippy::disallowed_methods)] // tests run only off wasm, where the clock exists
     fn duplicate_stats_rules_share_group_cache_and_cap_total_scan_budget() {
         let mut wb = Workbook::new();
-        let red_fill =
-            Style { fill: gridcraft_model::Fill { pattern: PatternType::Solid, fg: Color::Rgb(0xFF0000), bg: Color::Auto }, ..Default::default() };
+        let red_fill = Style { fill: gridcraft_model::Fill::solid(Color::Rgb(0xFF0000)), ..Default::default() };
         let sh = wb.sheet_mut(0).unwrap();
         for r in 0..100_000u32 {
             sh.set_value(CellRef::new(r, 0), Value::text(format!("k{}", r % 1000)));

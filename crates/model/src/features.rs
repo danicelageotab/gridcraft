@@ -455,6 +455,27 @@ pub struct NoteBox {
     pub size_pt: Option<(f64, f64)>,
 }
 
+impl NoteBox {
+    /// The box a note made here gets: two columns right of its cell, four rows tall, 108 x 59.25 pt.
+    /// A box read from a file that equals it is kept as `None`, so a note's model survives a save.
+    pub const DEFAULT: NoteBox = NoteBox {
+        from: NoteCorner { col: 1, col_px: 15, row: 0, row_px: 2 },
+        to: NoteCorner { col: 3, col_px: 15, row: 4, row_px: 16 },
+        size_pt: Some(NoteBox::DEFAULT_SIZE_PT),
+    };
+    pub const DEFAULT_SIZE_PT: (f64, f64) = (108.0, 59.25);
+
+    /// The top-left and bottom-right corners of the box of a note at `cell`: each corner's cell,
+    /// kept on the sheet, and its column and row pixel offsets into that cell.
+    pub fn corners(&self, cell: CellRef) -> [(CellRef, u32, u32); 2] {
+        let at = |base: u32, d: i64, max: u32| (i64::from(base) + d).clamp(0, i64::from(max) - 1) as u32;
+        let corner = |k: &NoteCorner| {
+            (CellRef::new(at(cell.row, k.row, gridcraft_core::MAX_ROWS), at(cell.col, k.col, gridcraft_core::MAX_COLS)), k.col_px, k.row_px)
+        };
+        [corner(&self.from), corner(&self.to)]
+    }
+}
+
 /// One corner of a [`NoteBox`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteCorner {
