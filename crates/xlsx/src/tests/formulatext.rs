@@ -1,5 +1,150 @@
 use gridcraft_core::CellRef;
 
+fn formula_at<'a>(book: &'a gridcraft_model::Workbook, at: &str) -> &'a gridcraft_model::Formula {
+    book.sheet(0).unwrap().cell(CellRef::parse(at).unwrap()).unwrap().formula.as_deref().unwrap()
+}
+
+fn written_formula<'a>(sheet: &'a crate::xml::El, at: &str) -> &'a crate::xml::El {
+    sheet.child("sheetData").unwrap().kids("row").flat_map(|r| r.kids("c")).find(|c| c.attr("r") == Some(at)).unwrap().child("f").unwrap()
+}
+
+fn save_sheet(book: &gridcraft_model::Workbook) -> (Vec<u8>, crate::xml::El) {
+    let bytes = crate::write_xlsx(book).unwrap();
+    let sheet = crate::package::Package::open(&bytes).unwrap().read_xml("xl/worksheets/sheet1.xml").unwrap().unwrap();
+    (bytes, sheet)
+}
+
+fn assert_saved_spelling(file: &str, bar: &str) {
+    let body = format!(r#"<sheetData><row r="1"><c r="A1" cm="1"><f>{}</f><v>0</v></c></row></sheetData>"#, crate::xml::esc(file));
+    let (book, _) = crate::read_xlsx(&super::minimal(&body, &[], "", "")).unwrap();
+    let before = formula_at(&book, "A1");
+    assert_eq!(before.display_text(), Some(bar));
+    let (bytes, sheet) = save_sheet(&book);
+    assert_eq!(written_formula(&sheet, "A1").text, file);
+    let (saved, _) = crate::read_xlsx(&bytes).unwrap();
+    let after = formula_at(&saved, "A1");
+    assert_eq!(after.text(), before.text());
+    assert_eq!(after.display_text(), Some(bar));
+}
+
+#[test]
+fn save_spelling_keeps_whitespace() {
+    assert_saved_spelling("A2  * 2", "A2  * 2");
+}
+
+#[test]
+fn save_spelling_keeps_number_literal() {
+    assert_saved_spelling("0.0000000001", "0.0000000001");
+}
+
+#[test]
+fn save_spelling_keeps_quoted_external_sheet() {
+    assert_saved_spelling("'[2]Data'!V18", "'[2]Data'!V18");
+}
+
+#[test]
+fn save_spelling_keeps_future_function_prefix_and_layout() {
+    assert_saved_spelling("_xlfn._xlws.SORT(A2:A4 + B2:B4)", "SORT(A2:A4 + B2:B4)");
+}
+
+#[test]
+fn save_spelling_keeps_let_parameter_prefixes() {
+    assert_saved_spelling("_xlfn.LET(_xlpm.worker, _xlfn.LAMBDA(_xlpm.x, _xlpm.x + 1), _xlpm.Worker(2))", "LET(worker, LAMBDA(x, x + 1), Worker(2))");
+}
+
+#[test]
+fn save_spelling_keeps_single_and_spill_wrappers() {
+    assert_saved_spelling("_xlfn.SINGLE(A2:A4 * 2) + SUM(_xlfn.ANCHORARRAY(Data!B2), B3)", "@(A2:A4 * 2) + SUM(Data!B2#, B3)");
+}
+
+#[test]
+fn save_spelling_keeps_deleted_sheet_before_ref_error() {
+    assert_saved_spelling("'Deleted Sheet'!#REF! + 1", "'Deleted Sheet'!#REF! + 1");
+}
+
+#[test]
+fn save_spelling_does_not_hide_individual_text_in_a_shared_run() {
+    use std::fmt::Write as _;
+
+    let mut body = String::from("<sheetData>");
+    for row in 1..=65 {
+        let op = if row == 2 { " * " } else { "*" };
+        write!(body, r#"<row r="{row}"><c r="A{row}"><f>B{row}{op}3</f><v>0</v></c></row>"#).unwrap();
+    }
+    body.push_str("</sheetData>");
+    let (mut book, _) = crate::read_xlsx(&super::minimal(&body, &[], "", "")).unwrap();
+    let cell = book.sheet_mut(0).unwrap().cells.get_mut(CellRef::new(2, 0)).unwrap();
+    std::sync::Arc::make_mut(cell.formula.as_mut().unwrap()).set_display_text("B3*3".into());
+    assert_eq!(formula_at(&book, "A2").display_text(), Some("B2 * 3"));
+    let (_, sheet) = save_sheet(&book);
+    let master = written_formula(&sheet, "A2");
+    assert_eq!(master.text, "B2 * 3");
+    assert_eq!(master.attr("ref"), Some("A2:A65"));
+    assert!(written_formula(&sheet, "A3").text.is_empty());
+}
+
+#[test]
+fn save_spelling_keeps_shared_master_not_followers() {
+    use std::fmt::Write as _;
+
+    let mut body = String::from(r#"<sheetData><row r="1"><c r="A1"><f t="shared" si="0" ref="A1:A64">B1 * 3</f><v>0</v></c></row>"#);
+    for row in 2..=64 {
+        write!(body, r#"<row r="{row}"><c r="A{row}"><f t="shared" si="0"/><v>0</v></c></row>"#).unwrap();
+    }
+    body.push_str("</sheetData>");
+    let (book, _) = crate::read_xlsx(&super::minimal(&body, &[], "", "")).unwrap();
+    assert_eq!(formula_at(&book, "A1").display_text(), Some("B1 * 3"));
+    assert_eq!(formula_at(&book, "A2").display_text(), None);
+    let (bytes, sheet) = save_sheet(&book);
+    let master = written_formula(&sheet, "A1");
+    let follower = written_formula(&sheet, "A2");
+    assert_eq!(master.attr("t"), Some("shared"));
+    assert_eq!(master.attr("ref"), Some("A1:A64"));
+    assert_eq!(master.text, "B1 * 3");
+    assert_eq!(follower.attr("si"), master.attr("si"));
+    assert!(follower.text.is_empty());
+    let (saved, _) = crate::read_xlsx(&bytes).unwrap();
+    assert_eq!(formula_at(&saved, "A1").display_text(), Some("B1 * 3"));
+    assert_eq!(formula_at(&saved, "A2").text(), "B2*3");
+}
+
+#[test]
+fn save_spelling_keeps_array_anchor() {
+    let body = r#"<sheetData><row r="1"><c r="A1"><f t="array" ref="A1:A2">B1:B2 * 3</f><v>0</v></c></row></sheetData>"#;
+    let (book, _) = crate::read_xlsx(&super::minimal(body, &[], "", "")).unwrap();
+    assert_eq!(formula_at(&book, "A1").display_text(), Some("B1:B2 * 3"));
+    let (bytes, sheet) = save_sheet(&book);
+    let anchor = written_formula(&sheet, "A1");
+    assert_eq!(anchor.attr("t"), Some("array"));
+    assert_eq!(anchor.attr("ref"), Some("A1:A2"));
+    assert_eq!(anchor.text, "B1:B2 * 3");
+    let (saved, _) = crate::read_xlsx(&bytes).unwrap();
+    assert_eq!(formula_at(&saved, "A1").display_text(), Some("B1:B2 * 3"));
+}
+
+#[test]
+fn save_spelling_rejects_stale_or_unparseable_text_after_edit() {
+    use gridcraft_model::{Cell, Formula, Workbook};
+
+    let mut book = Workbook::new();
+    let sheet = book.sheet_mut(0).unwrap();
+    for (col, display) in ["A2 + 3", "A2 + 2", "A2 + ("].into_iter().enumerate() {
+        // Exercise the writer's guard even if a model caller attaches stale presentation to
+        // the edited expression. The ordinary typed-edit command does not do that.
+        let mut edited = Formula::new("A2+3");
+        edited.set_display_text(display.into());
+        sheet.set_cell(CellRef::new(0, col as u32), Cell::formula(edited));
+    }
+    let (bytes, sheet) = save_sheet(&book);
+    assert_eq!(written_formula(&sheet, "B1").text, "A2+3");
+    assert_eq!(written_formula(&sheet, "C1").text, "A2+3");
+    assert_eq!(written_formula(&sheet, "A1").text, "A2 + 3");
+    let (saved, _) = crate::read_xlsx(&bytes).unwrap();
+    for at in ["A1", "B1", "C1"] {
+        assert_eq!(formula_at(&saved, at).text(), "A2+3");
+    }
+}
+
 #[test]
 fn imported_formulatext_keeps_layout_and_displays_compatibility_operators() {
     let body = r#"<sheetData><row r="1">

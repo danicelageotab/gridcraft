@@ -958,7 +958,8 @@ fn shared_run_bounds(e: &gridcraft_formula::Expr) -> Option<(i64, i64, i64, i64)
 
 /// Finds contiguous vertical shared-formula runs of length >= 64 that can be emitted as
 /// `<f t="shared" ref="..." si="..."/>` without changing any formula's exported spelling or
-/// metadata. Assigns `si = 0, 1, 2, ...` strictly monotonically in `(start_row, col)` order so
+/// metadata. A formula with its own presentation can start a run but cannot be a follower.
+/// Assigns `si = 0, 1, 2, ...` strictly monotonically in `(start_row, col)` order so
 /// every master appears in ascending `si` document order in `<sheetData>` (required by Excel).
 fn collect_shared_runs(data: &SheetCellData<'_>, out: &mut Out) -> HashMap<u32, Vec<SharedRun>> {
     let SheetCellData { workbook, index, sheet, overrides, dynamic, .. } = data;
@@ -1016,6 +1017,7 @@ fn collect_shared_runs(data: &SheetCellData<'_>, out: &mut Out) -> HashMap<u32, 
                 && cur.dc == dc
                 && cur.dr_minus_row == dr_minus_row
                 && cur.end_row + 1 == pos.row
+                && !cell.formula.as_ref().is_some_and(|f| f.display_text().is_some_and(|text| text != f.text()))
             {
                 cur.end_row = pos.row;
                 continue;
@@ -1385,7 +1387,10 @@ fn write_streamed_cell(
         None
     };
 
-    let text = legacy_override.or_else(|| formula.map(|f| crate::fmla::to_file(f))).or(py_text).unwrap_or_default();
+    let text = match formula {
+        Some(f) => crate::fmla::cell_to_file(f, legacy_override),
+        None => std::borrow::Cow::Owned(py_text.unwrap_or_default()),
+    };
 
     s.push_str("<c r=\"");
     push_a1(s, c);

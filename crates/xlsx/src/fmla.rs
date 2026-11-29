@@ -1,8 +1,159 @@
 //! Formula text conversion between the model (canonical text, no `=`) and files (`_xlfn.`
 //! prefixes for newer functions).
 
+use std::borrow::Cow;
+
 use gridcraft_formula::Expr;
 use gridcraft_model::Formula;
+
+/// Cell formula spelling, keeping the canonical export path (including legacy intersection)
+/// unless the stored presentation can be written in file syntax and reads back unchanged.
+pub(crate) fn cell_to_file(f: &Formula, legacy: Option<String>) -> Cow<'_, str> {
+    let Some(display) = f.display_text() else {
+        return Cow::Owned(legacy.unwrap_or_else(|| to_file(f)));
+    };
+    let canonical = f.text();
+    let mut file = legacy;
+    let candidate = if file.is_some() || f.expr_shifted().is_none_or(|(e, _, _)| needs_file_spelling(e)) {
+        apply_file_spelling(display, file.get_or_insert_with(|| to_file(f)))
+    } else {
+        Some(Cow::Borrowed(display))
+    };
+    if let Some(candidate) = candidate
+        && !candidate.starts_with('=')
+        && gridcraft_formula::parse(&candidate).is_ok_and(|e| {
+            let e = if candidate.as_bytes().windows(PARAM_PREFIX.len()).any(|w| w.eq_ignore_ascii_case(PARAM_PREFIX.as_bytes())) {
+                strip_param_prefixes(e)
+            } else {
+                e
+            };
+            gridcraft_formula::print(&e) == canonical
+        })
+    {
+        return candidate;
+    }
+    Cow::Owned(file.unwrap_or_else(|| to_file(f)))
+}
+
+/// Transfer the canonical writer's compatibility tokens onto the formula-bar spelling. Align
+/// tokens rather than bytes so that spaces, literal spelling and sheet quoting are left alone.
+/// If the two spellings cannot be aligned (e.g. a trim operator becomes a call with extra
+/// arguments), leave the decision to the canonical path rather than guessing.
+fn apply_file_spelling<'a>(display: &'a str, file: &str) -> Option<Cow<'a, str>> {
+    use gridcraft_formula::lexer::{Tok, tokenize};
+
+    // Bound tokenization even when a model caller attached an arbitrary presentation string.
+    let max = gridcraft_formula::MAX_FORMULA_LEN;
+    if display.len() > max && display.chars().count() > max {
+        return None;
+    }
+    let source = tokenize(display).ok()?;
+    let mut source = source.iter().filter(|t| t.tok != Tok::Space).peekable();
+    let mut stack = Vec::new();
+    let mut output = String::new();
+    let mut pos = 0;
+    let mut write = |start: usize, end: usize, replacement: &str| {
+        output.push_str(&display[pos..start]);
+        output.push_str(replacement);
+        pos = end;
+    };
+    let file = tokenize(file).ok()?;
+    let mut file = file.iter().filter(|t| t.tok != Tok::Space).peekable();
+    // Track the original source delimiters as well as the wrappers added by file syntax.
+    enum Delimiter {
+        Ordinary,
+        Single { grouped: bool },
+        Spill,
+    }
+    let mut source_end = 0;
+    while let Some(token) = file.next() {
+        match &token.tok {
+            Tok::Func(n) if n == "_xlfn.SINGLE" && source.peek().is_some_and(|t| t.tok == Tok::Op("@")) => {
+                let at = source.next()?;
+                let grouped = source.peek().is_some_and(|t| t.tok == Tok::LParen) && file.peek().is_some_and(|t| t.tok != Tok::LParen);
+                write(at.start, at.end, "_xlfn.SINGLE(");
+                source_end = at.end;
+                if grouped {
+                    let open = source.next()?;
+                    write(open.start, open.end, "");
+                    source_end = open.end;
+                }
+                stack.push(Delimiter::Single { grouped });
+                continue;
+            }
+            Tok::Func(n)
+                if n == "_xlfn.ANCHORARRAY"
+                    && !matches!(source.peek().map(|t| &t.tok), Some(Tok::Func(n)) if split_file_prefix(n).1.eq_ignore_ascii_case("ANCHORARRAY")) =>
+            {
+                let start = source.peek()?.start;
+                write(start, start, "_xlfn.ANCHORARRAY(");
+                stack.push(Delimiter::Spill);
+                continue;
+            }
+            Tok::RParen => match stack.pop()? {
+                Delimiter::Single { grouped: true } => {
+                    source_end = source.next().filter(|t| t.tok == Tok::RParen)?.end;
+                    continue;
+                }
+                Delimiter::Single { grouped: false } => {
+                    write(source_end, source_end, ")");
+                    continue;
+                }
+                Delimiter::Spill => {
+                    let hash = source.next().filter(|t| t.tok == Tok::Op("#"))?;
+                    write(hash.start, hash.end, ")");
+                    source_end = hash.end;
+                    continue;
+                }
+                Delimiter::Ordinary => {}
+            },
+            Tok::LParen | Tok::Func(_) => stack.push(Delimiter::Ordinary),
+            _ => {}
+        }
+        // The canonical printer elides a deleted local sheet and the `[0]!` qualifier for a
+        // local name. Leave both in the source and let the re-parse check their meaning.
+        if source.peek().is_some_and(|t| matches!(&t.tok, Tok::Sheet(..))) && !matches!(token.tok, Tok::Sheet(..)) {
+            source.next()?;
+        }
+        let t = source.next()?;
+        source_end = t.end;
+        match (&token.tok, &t.tok) {
+            (Tok::Func(name), Tok::Func(spelling)) | (Tok::Word(name), Tok::Word(spelling)) => {
+                let (prefix, name) = split_file_prefix(name);
+                let (old, bare) = split_file_prefix(spelling);
+                if !name.eq_ignore_ascii_case(bare) {
+                    return None;
+                }
+                if prefix != old {
+                    write(t.start, t.start + old.len(), prefix);
+                }
+            }
+            (Tok::Struct(file), Tok::Struct(src)) if src.trim_start().starts_with('@') => {
+                write(t.start + 1, t.end - 1, file);
+            }
+            (Tok::Struct(_), Tok::Struct(_)) | (Tok::Sheet(..), Tok::Sheet(..)) => {}
+            (file, display) if file == display => {}
+            _ => return None,
+        }
+    }
+    if source.next().is_some() || !stack.is_empty() {
+        return None;
+    }
+    if output.is_empty() && pos == 0 {
+        return Some(Cow::Borrowed(display));
+    }
+    output.push_str(&display[pos..]);
+    Some(Cow::Owned(output))
+}
+
+fn split_file_prefix(name: &str) -> (&str, &str) {
+    for prefix in ["_xlfn._xlws.", "_xlfn.", "_xlws.", "_xlpm.", "_xludf."] {
+        if let Some(bare) = unprefix(name, prefix) {
+            return (&name[..prefix.len()], bare);
+        }
+    }
+    ("", name)
+}
 
 /// Formula text for a file.
 pub fn to_file(f: &Formula) -> String {
