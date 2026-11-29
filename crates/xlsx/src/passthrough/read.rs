@@ -1184,9 +1184,9 @@ impl KeptReader {
         }
         let mut possible = Vec::new();
         if possible_vml {
-            possible.push("VML content");
+            possible.push("shapes of a legacy drawing (buttons, pictures, controls)");
         }
-        if self.custom_views && !controls.recovered_sheet {
+        if self.custom_views && !controls.recovered_sheet && !controls.custom_sheet_views {
             possible.push("custom sheet views");
         }
         let join = |last: &str, rest: &[&str]| {

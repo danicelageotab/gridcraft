@@ -1007,12 +1007,19 @@ pub struct ReadControls {
     /// The relationship ids (`<control r:id>`) of the controls read into the model: GridCraft
     /// writes their properties parts itself.
     pub modelled_rels: HashSet<String>,
-    /// The recovered sheet's legacy drawing id and whether its parsed VML has unmodelled shapes.
+    /// The relationship id of the sheet's legacy drawing (`<legacyDrawing r:id>`), whose shapes
+    /// `modelled` numbers.
     pub vml: Option<String>,
+    /// Whether that drawing, as parsed, has shapes other than notes and the modelled controls;
+    /// `None` when it wasn't parsed.
     pub unmodelled_vml: Option<bool>,
-    /// Which attachments were found in the recovered worksheet metadata.
+    /// Whether the sheet's metadata was recovered whole, so that `vml`, `header_footer_vml` and
+    /// `custom_sheet_views` say what the sheet attached.
     pub recovered_sheet: bool,
+    /// The relationship id of the header and footer drawing (`<legacyDrawingHF r:id>`), when it
+    /// isn't the legacy drawing.
     pub header_footer_vml: Option<String>,
+    /// Whether the sheet has `<customSheetViews>`.
     pub custom_sheet_views: bool,
     /// Sheet controls, not necessarily modeled. The name confirms proxies without compatExt.
     pub known: HashMap<u64, Option<String>>,

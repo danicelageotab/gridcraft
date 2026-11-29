@@ -168,7 +168,10 @@ fn a_damaged_sheet_names_every_kind_of_content_it_drops_once() {
     let expected = "sheet \"Data\": embedded objects, pictures and printer settings could not be read and were dropped";
     assert!(about.iter().any(|w| *w == expected), "{about:?}");
     // There is a VML relationship, but the damaged worksheet did not actually reference it.
-    assert!(about.iter().any(|w| w.contains("VML content may also have been dropped")), "{about:?}");
+    assert!(
+        about.iter().any(|w| *w == "sheet \"Data\": shapes of a legacy drawing (buttons, pictures, controls) may also have been dropped"),
+        "{about:?}"
+    );
     assert!(about.iter().all(|w| !w.contains("shapes of the legacy drawing")), "{about:?}");
 }
 
@@ -250,4 +253,40 @@ fn recovered_worksheet_identifies_header_footer_and_custom_sheet_views() {
     assert!(saved.text("xl/workbook.xml").contains("<customWorkbookViews"));
     let sheet = saved.text("xl/worksheets/sheet1.xml");
     assert!(!sheet.contains("<customSheetViews") && !sheet.contains("<legacyDrawingHF"));
+}
+
+/// A sheet whose stream breaks off is recovered up to the damage, so its metadata doesn't say
+/// what the rest attached: a VML drawing and the workbook's custom views are then possible
+/// losses, as for a sheet with no metadata at all.
+#[test]
+fn a_sheet_recovered_up_to_its_damage_reports_possible_losses() {
+    let workbook = format!(
+        r#"<workbook xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets><customWorkbookViews><customWorkbookView name="Print" guid="{{B71C7875-0893-4D0D-802A-951C1F8094C6}}"/></customWorkbookViews></workbook>"#
+    );
+    let root = rels(&[("rId1", "officeDocument", "xl/workbook.xml")]);
+    let wb_rels = rels(&[("rId1", "worksheet", "worksheets/sheet1.xml")]);
+    // The tag after the cells never closes: the rest of the sheet (its custom views and legacy
+    // drawing) is lost to both readers.
+    let sheet = format!(
+        r#"<worksheet xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><customSheetViews guid="{{B71C7875"#
+    );
+    let sheet_rels = rels(&[("rId9", "vmlDrawing", "../drawings/vmlDrawing1.vml")]);
+    let (_, report) = read_xlsx(&damaged_zip(&[
+        Entry::Intact("[Content_Types].xml", CONTENT_TYPES.as_bytes()),
+        Entry::Intact("_rels/.rels", root.as_bytes()),
+        Entry::Intact("xl/workbook.xml", workbook.as_bytes()),
+        Entry::Intact("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+        Entry::Intact("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+        Entry::Intact("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()),
+        Entry::Intact("xl/drawings/vmlDrawing1.vml", VML.as_bytes()),
+    ]))
+    .unwrap();
+    let about = about_data(&report.warnings);
+    assert!(about.iter().any(|w| w.starts_with("sheet \"Data\" is damaged (")), "{about:?}");
+    assert!(
+        about
+            .iter()
+            .any(|w| *w == "sheet \"Data\": shapes of a legacy drawing (buttons, pictures, controls) and custom sheet views may have been dropped"),
+        "{about:?}"
+    );
 }
