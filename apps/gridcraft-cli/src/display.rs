@@ -476,9 +476,10 @@ fn drawings(out: &mut impl Write, sh: &Sheet, selection: Option<RangeRef>) -> io
     // Visible notes, as Excel lists them among the sheet's shapes; hidden notes aren't listed.
     for (&cell, cm) in sh.comments.iter().filter(|(_, cm)| cm.visible && !cm.threaded) {
         let [(from, dx, dy), (to, tx, ty)] = cm.note_box.as_ref().unwrap_or(&NoteBox::DEFAULT).corners(cell);
-        // Excel for Mac measures imported legacy note offsets as points. Keep the model and
-        // the workbook writer in their original units; only this projection uses that profile.
-        let unit = if cm.note_box.is_some() && matches!(sh.geometry, gridcraft_engine::model::Geometry::Mac { .. }) { 1.0 / PT } else { 1.0 };
+        // Excel for Mac measures legacy note offsets as points. A default box is written with the
+        // same `<x:Anchor>` numbers as an imported one, so both use that unit; the model and the
+        // workbook writer keep their original units, and only this projection uses the profile.
+        let unit = if matches!(sh.geometry, gridcraft_engine::model::Geometry::Mac { .. }) { 1.0 / PT } else { 1.0 };
         let (x1, y1) = (cols.start(from.col) + f64::from(dx) * unit, rows.start(from.row) + f64::from(dy) * unit);
         let (x2, y2) = (cols.start(to.col) + f64::from(tx) * unit, rows.start(to.row) + f64::from(ty) * unit);
         // Offsets can run past a line (or across hidden lines); report the actual corner cell.
@@ -808,7 +809,7 @@ mod tests {
                 {"kind": "note", "id": null, "title": null,
                     "anchor": {"cell": "K5", "dx_pt": 18.0, "dy_pt": 2.0, "width_pt": 111.0, "height_pt": 54.0, "mode": "Absolute"}},
                 {"kind": "note", "id": null, "title": null,
-                    "anchor": {"cell": "I10", "dx_pt": 11.25, "dy_pt": 1.5, "width_pt": 108.0, "height_pt": 70.5, "mode": "Absolute"}}
+                    "anchor": {"cell": "I10", "dx_pt": 15.0, "dy_pt": 2.0, "width_pt": 108.0, "height_pt": 74.0, "mode": "Absolute"}}
             ])
         );
         // A selection keeps the notes whose box it meets.
