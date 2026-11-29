@@ -2814,3 +2814,91 @@ fn shared_formula_export_skips_cross_sheet_and_disallowed_shared_ptgs() {
     assert_eq!(sh.cell(at("L70")).unwrap().formula.as_ref().unwrap().text(), "SUM(A70:INDEX(A:A,3))");
     assert_eq!(sh.cell(at("M70")).unwrap().formula.as_ref().unwrap().text(), "LAMBDA(x,x+1)(A70)");
 }
+
+#[test]
+fn shared_formula_export_stays_within_workbook_expansion_budget() {
+    use crate::fmla::to_file_shifted;
+    use crate::sheet_read::{MAX_SHARED_FORMULA_BYTES, shared_master_extra_cost};
+
+    let mut wb = Workbook::new();
+    wb.sheets.push(Arc::new(Sheet::new("More")));
+    // A large parsed AST, with LET parameter and function spelling different on disk.
+    let sum = vec![format!("SUM({}1)", "1,".repeat(199)); 12].join("+");
+    let long = Arc::new(gridcraft_formula::parse(&format!("LET(item,A1,{sum}+item)")).unwrap());
+    let short = Arc::new(gridcraft_formula::parse("A1+1").unwrap());
+    let charge = |dr| shared_master_extra_cost(&to_file_shifted(&long, dr, 0), &long, dr, 0).unwrap();
+    let first_cost = charge(0);
+    let first_rows = (MAX_SHARED_FORMULA_BYTES / first_cost / 2) as u32 + 1;
+    let remaining = MAX_SHARED_FORMULA_BYTES - first_cost * u64::from(first_rows - 1);
+    let second_start = 9;
+    let second_shared_rows = (remaining / charge(second_start as i32)) as u32 + 1;
+    assert!(first_rows >= 64 && second_shared_rows >= 64);
+    let second_rows = second_shared_rows + 3;
+    let late = second_start + second_rows;
+    let runs = [(0, 1, 0, first_rows, &long), (1, 1, second_start, second_rows, &long), (1, 2, late, 64, &long), (1, 3, late, 80, &short)];
+    for (index, col, start, rows, base) in runs {
+        let sheet = wb.sheet_mut(index).unwrap();
+        for row in start..start + rows {
+            sheet.cells.set(CellRef::new(row, col), Cell::formula(Formula::from_shared(Arc::clone(base), row as i32, 0)));
+        }
+    }
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let (xml, _) = sheet1_xml(&bytes);
+    assert!(xml.contains(&format!(r#"t="shared" ref="B1:B{first_rows}" si="0""#)));
+    let mut pkg = Package::open(&bytes).unwrap();
+    let sheet = pkg.read_xml("xl/worksheets/sheet2.xml").unwrap().unwrap();
+    let f = |address: &str| {
+        sheet.child("sheetData").unwrap().kids("row").flat_map(|r| r.kids("c")).find(|c| c.attr("r") == Some(address)).unwrap().child("f").unwrap()
+    };
+    let master = f("B10");
+    assert_eq!(master.attr("si"), Some("0"));
+    assert!(master.text.starts_with("_xlfn.LET(_xlpm.item,A10,"));
+    let shared = rr(master.attr("ref").unwrap());
+    assert_eq!(shared.height(), second_shared_rows, "the second sheet's run is partially admitted");
+    assert_eq!(f(&shared.end.a1()).attr("si"), Some("0"));
+    let after = CellRef::new(shared.end.row + 1, 1);
+    assert_eq!(f(&after.a1()).attr("t"), None, "the suffix is written as ordinary formulas");
+    assert_eq!(f(&format!("C{}", late + 1)).attr("t"), None, "a later run cannot fit the minimum number of dependents");
+    let free = f(&format!("D{}", late + 1));
+    assert_eq!(free.attr("si"), Some("1"));
+    assert_eq!(free.attr("ref").map(rr).map(|range| range.height()), Some(80), "zero-cost runs can still be shared");
+
+    let (back, report) = read_xlsx(&bytes).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    for (index, source) in wb.sheets.iter().enumerate() {
+        let reopened = back.sheet(index).unwrap();
+        for (pos, cell) in source.cells.iter() {
+            let want = cell.formula.as_ref().unwrap();
+            let got = reopened.cell(pos).unwrap().formula.as_ref().unwrap();
+            assert_eq!(got.text(), want.text(), "sheet {index} cell {pos:?}");
+        }
+    }
+}
+
+#[test]
+fn shared_formula_export_requires_reconstructible_masters() {
+    let mut wb = Workbook::new();
+    let sh = wb.sheet_mut(0).unwrap();
+    let limit = gridcraft_formula::MAX_FORMULA_LEN;
+    // Valid model text; Excel's LET spelling and parameter prefixes take it over the reader limit.
+    let long = format!(r#"LET(item,A1,"{}"&item)"#, "x".repeat(limit - 20));
+    let wrapper = r#"IFERROR(__XLUDF.DUMMYFUNCTION("A1+1"),0)"#;
+    for (col, text) in [(1, long.as_str()), (2, "_xlpm.A1"), (3, wrapper)] {
+        let base = Arc::new(gridcraft_formula::parse(text).unwrap());
+        for row in 0..64 {
+            sh.cells.set(CellRef::new(row, col), Cell::formula(Formula::from_shared(Arc::clone(&base), row as i32, 0)));
+        }
+    }
+    let bytes = write_xlsx(&wb).unwrap();
+    let (xml, _) = sheet1_xml(&bytes);
+    assert!(!xml.contains(r#"t="shared""#));
+    assert!(xml.contains(r#"<c r="B64"><f>_xlfn.LET(_xlpm.item,A64,"#));
+    let (back, report) = crate::read_xlsx_with(&bytes, &crate::fmla::test_known_function).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let sh = back.sheet(0).unwrap();
+    let text = |address| sh.cell(at(address)).unwrap().formula.as_ref().unwrap().text();
+    assert!(text("B64").contains("A64"));
+    assert_eq!(text("C64"), "A1", "file normalization introduces a relative reference that must not shift");
+    assert_eq!(text("D64"), "A1+1", "optional unwrapping does not shift the embedded reference");
+}

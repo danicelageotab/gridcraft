@@ -1565,6 +1565,29 @@ fn a_recursive_lambda_stops_at_the_same_call_on_any_stack_size() {
 }
 
 #[test]
+fn tail_call_uses_defined_name_shift_and_restores_the_shared_formula_shift() {
+    let mut t = T::new();
+    for (at, value) in [("A1", "100"), ("A2", "200"), ("B1", "3"), ("B2", "9")] {
+        t.set(at, value);
+    }
+    t.wb.names.push(gridcraft_model::DefinedName {
+        name: "ADD_STORED".into(),
+        scope: None,
+        formula: "LAMBDA(n,n+$B1)".into(),
+        comment: String::new(),
+        hidden: false,
+    });
+    let sh = t.wb.sheet_mut(0).unwrap();
+    for (at, text) in [("C1", "LAMBDA(x,ADD_STORED(x))(A1)+A1"), ("D1", "LAMBDA(x,0+ADD_STORED(x))(A1)+A1")] {
+        let base = std::sync::Arc::new(gridcraft_formula::parse(text).unwrap());
+        sh.cells.set(c(at), Cell::formula(Formula::from_shared(base, 1, 0)));
+    }
+    t.calc.recalc_all(&mut t.wb);
+    // Both arguments and the caller's final A1 use A2. The defined name's body uses B1.
+    assert_eq!((t.num("C1"), t.num("D1")), (403.0, 403.0));
+}
+
+#[test]
 fn a_tail_recursive_lambda_reaches_excels_depth_on_a_small_stack() {
     // Excel (measured): a tail countdown is 0 at 5,000 and 5,459 and #NUM! at 5,460 and 10,000.
     let run = |stack: usize| {
@@ -4850,4 +4873,29 @@ fn filter_full_column_empty_key_fast_path_preserves_excel_semantics() {
     assert_eq!(t.get("H15"), Value::text("none"));
     assert_eq!(t.num("H16"), 6.0);
     assert_eq!(t.num("H17"), 6.0);
+}
+
+#[test]
+fn countif_sumif_ifs_agree_between_scan_and_index_on_multichar_unicode_lowercase() {
+    let mut t = T::new();
+    for r in 1..=100u32 {
+        t.set(&format!("A{r}"), if r <= 50 { "\u{0130}" } else { "x" });
+        t.set(&format!("B{r}"), &r.to_string());
+        t.set(&format!("C{r}"), if r <= 40 { "i" } else { "y" });
+    }
+    // 1st query scans; 2nd+ queries exercise TextIndex — all must agree on U+0130 `İ` <-> `i`.
+    t.set("D1", r#"=COUNTIF(A1:A100,"i")"#);
+    t.set("D2", r#"=COUNTIF(A1:A100,"i")"#);
+    t.set("D3", r#"=SUMIF(A1:A100,"i",B1:B100)"#);
+    t.set("D4", r#"=COUNTIFS(A1:A100,"i")"#);
+    t.set("D5", r#"=COUNTIF(C1:C100,"İ")"#);
+    t.set("D6", r#"=COUNTIF(C1:C100,"İ")"#);
+
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!(t.num("D1"), 50.0);
+    assert_eq!(t.num("D2"), 50.0);
+    assert_eq!(t.num("D3"), (1..=50).sum::<u32>() as f64);
+    assert_eq!(t.num("D4"), 50.0);
+    assert_eq!(t.num("D5"), 40.0);
+    assert_eq!(t.num("D6"), 40.0);
 }

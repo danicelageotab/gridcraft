@@ -1037,6 +1037,20 @@ fn extra_shared_cost(cost: u64) -> u64 {
     cost.saturating_sub(SHARED_FORMULA_FREE_COST)
 }
 
+/// The reader's charge for each dependent of this emitted master, or `None` when the
+/// reader cannot reconstruct it by shifting the same formula. The worksheet writer
+/// excludes Google Sheets wrappers, whose unwrapping depends on the reader's callback.
+pub(crate) fn shared_master_extra_cost(text: &str, base: &Expr, dr: i32, dc: i32) -> Option<u64> {
+    // `push_esc` drops characters XML cannot carry; all other formula text decodes losslessly.
+    if !text.chars().all(craft_xml::is_xml_char) {
+        return None;
+    }
+    let model = from_file(text.trim());
+    let expr = gridcraft_formula::parse(&model).ok()?;
+    // File normalization can change what parses as a relative reference, e.g. `_xlpm.A1`.
+    expr_eq_shifted(base, i64::from(dr), i64::from(dc), &expr).then(|| extra_shared_cost(shared_cost(&model, Some(&expr))))
+}
+
 /// Adds `cost` to `used` when that stays within `cap`; `false` (and `used` unchanged) otherwise.
 fn charge(used: &mut u64, cost: u64, cap: u64) -> bool {
     match used.checked_add(cost) {
@@ -1326,5 +1340,45 @@ mod tests {
             "{:?}",
             cx.report.warnings
         );
+    }
+
+    #[test]
+    fn stream_truncated_sheet_data_flushes_open_cell_and_warns_damaged() {
+        let sheet_xml = br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>2</v>"#;
+        let wb = br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        let wb_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+        let bytes = crate::tests::make_zip(&[
+            ("[Content_Types].xml", crate::tests::CT.as_bytes()),
+            ("_rels/.rels", crate::tests::ROOT_RELS.as_bytes()),
+            ("xl/workbook.xml", wb),
+            ("xl/_rels/workbook.xml.rels", wb_rels),
+            ("xl/worksheets/sheet1.xml", sheet_xml),
+        ]);
+        let pkg = crate::package::Package::open(&bytes).unwrap();
+        let mut cx = ctx(pkg);
+        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        assert_eq!(sheet.value(CellRef::parse("A1").unwrap()), Value::Number(1.0));
+        assert_eq!(sheet.value(CellRef::parse("A2").unwrap()), Value::Number(2.0));
+        assert!(cx.report.warnings.iter().any(|w| w.contains("is damaged (unexpected end of file)")), "{:?}", cx.report.warnings);
+    }
+
+    #[test]
+    fn stream_truncated_mid_tag_flushes_open_cell_and_warns_damaged() {
+        let sheet_xml = br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>2</v></c"#;
+        let wb = br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        let wb_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+        let bytes = crate::tests::make_zip(&[
+            ("[Content_Types].xml", crate::tests::CT.as_bytes()),
+            ("_rels/.rels", crate::tests::ROOT_RELS.as_bytes()),
+            ("xl/workbook.xml", wb),
+            ("xl/_rels/workbook.xml.rels", wb_rels),
+            ("xl/worksheets/sheet1.xml", sheet_xml),
+        ]);
+        let pkg = crate::package::Package::open(&bytes).unwrap();
+        let mut cx = ctx(pkg);
+        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        assert_eq!(sheet.value(CellRef::parse("A1").unwrap()), Value::Number(1.0));
+        assert_eq!(sheet.value(CellRef::parse("A2").unwrap()), Value::Number(2.0));
+        assert!(cx.report.warnings.iter().any(|w| w.contains("is damaged (")), "{:?}", cx.report.warnings);
     }
 }

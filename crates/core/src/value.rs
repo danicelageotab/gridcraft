@@ -110,6 +110,10 @@ const MAX_TEXT_INDEX_BYTES: usize = 8 * 1024 * 1024;
 #[doc(hidden)]
 pub struct TextIndex {
     by_text: Option<std::collections::HashMap<Arc<str>, Vec<u32>>>,
+    /// True if any text element contains a character whose Unicode `to_lowercase()` expands to
+    /// multiple `char`s (such as U+0130 `İ` -> `"i\u{307}"`), where 1-to-1 char folding used by
+    /// `COUNTIF`/`SUMIF`/`*IFS` differs from multi-char lowercase used by [`compare_text`].
+    has_multichar_lower: bool,
 }
 
 impl TextIndex {
@@ -117,6 +121,7 @@ impl TextIndex {
     fn build(data: &[Value]) -> Self {
         let mut by_text: std::collections::HashMap<Arc<str>, Vec<u32>> = std::collections::HashMap::new();
         let mut key_bytes = 0usize;
+        let mut has_multichar_lower = false;
         for (i, v) in data.iter().enumerate() {
             if let Value::Text(t) = v {
                 if t.is_ascii() && !t.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -126,6 +131,9 @@ impl TextIndex {
                     });
                     entry.push(i as u32);
                 } else {
+                    if !has_multichar_lower && has_multichar_lowercase(t) {
+                        has_multichar_lower = true;
+                    }
                     let k = lower_text_key(t);
                     if let Some(vec) = by_text.get_mut(k.as_str()) {
                         vec.push(i as u32);
@@ -135,11 +143,11 @@ impl TextIndex {
                     }
                 }
                 if key_bytes > MAX_TEXT_INDEX_BYTES {
-                    return Self { by_text: None };
+                    return Self { by_text: None, has_multichar_lower };
                 }
             }
         }
-        Self { by_text: Some(by_text) }
+        Self { by_text: Some(by_text), has_multichar_lower }
     }
 
     /// Returns the 0-based positions whose text matches `pat` case-insensitively, or `None` when
@@ -254,6 +262,13 @@ impl CriteriaNumberIndex {
 /// Lowercases `s` for case-insensitive text indexing.
 fn lower_text_key(s: &str) -> String {
     if s.is_ascii() { s.to_ascii_lowercase() } else { s.chars().flat_map(char::to_lowercase).collect() }
+}
+
+/// Whether `s` contains a non-ASCII character whose Unicode `to_lowercase()` expands to >1 `char`
+/// (for example U+0130 `İ` -> `"i\u{307}"`).
+#[inline]
+fn has_multichar_lowercase(s: &str) -> bool {
+    !s.is_ascii() && s.chars().any(|c| !c.is_ascii() && c.to_lowercase().nth(1).is_some())
 }
 
 /// A 2-D array of values (row-major). Always at least 1×1.
@@ -402,6 +417,23 @@ impl Array {
             return None;
         }
         self.text_index.get_or_init(|| TextIndex::build(&self.data)).positions(pat)
+    }
+    /// Positions (0-based into `data`, ascending) whose `Value::Text` equals `pat` under 1-to-1
+    /// character lowercase folding (`COUNTIF`/`SUMIF`/`*IFS`), or `None` when the array is too
+    /// small, queried once, or either the array or `pat` contains a multi-char Unicode lowercase
+    /// expansion such as U+0130 `İ` -> `"i\u{307}"`.
+    pub fn criteria_text_positions(&self, pat: &str) -> Option<&[u32]> {
+        if self.data.len() < 64 || has_multichar_lowercase(pat) {
+            return None;
+        }
+        if self.text_index.get().is_none() && self.text_queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let idx = self.text_index.get_or_init(|| TextIndex::build(&self.data));
+        if idx.has_multichar_lower {
+            return None;
+        }
+        idx.positions(pat)
     }
     /// Positions (0-based into `data`, ascending) whose value is `Value::Number` equal to `n`
     /// (`0.0 == -0.0`), or `None` when the array is too small to index or only queried once.
@@ -695,25 +727,15 @@ pub fn compare_numbers(a: f64, b: f64) -> Ordering {
 /// break a remaining tie, by every character (Unicode lowercase). Only text that is equal at the
 /// last level compares equal.
 pub fn compare_text(a: &str, b: &str) -> Ordering {
-    if std::ptr::eq(a.as_ptr(), b.as_ptr()) && a.len() == b.len() {
-        return Ordering::Equal;
-    }
-    if a.is_ascii() && b.is_ascii() {
-        for (&x, &y) in a.as_bytes().iter().zip(b.as_bytes()) {
-            let o = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
-            if o != Ordering::Equal {
-                return o;
-            }
+    if !(a.is_ascii() && b.is_ascii()) {
+        let primary = primary_chars(a).cmp(primary_chars(b));
+        if primary != Ordering::Equal {
+            return primary;
         }
-        return a.len().cmp(&b.len());
-    }
-    let primary = primary_chars(a).cmp(primary_chars(b));
-    if primary != Ordering::Equal {
-        return primary;
-    }
-    let secondary = secondary_weights(a).cmp(secondary_weights(b));
-    if secondary != Ordering::Equal {
-        return secondary;
+        let secondary = secondary_weights(a).cmp(secondary_weights(b));
+        if secondary != Ordering::Equal {
+            return secondary;
+        }
     }
     lowercase_chars(a).cmp(lowercase_chars(b))
 }
@@ -783,15 +805,6 @@ fn secondary_weights(s: &str) -> impl Iterator<Item = u16> + '_ {
         })
         .flatten()
         .chain(std::iter::once(0))
-}
-
-/// Case-insensitive text equality (Unicode lowercase).
-#[inline]
-pub fn text_eq(a: &str, b: &str) -> bool {
-    if (std::ptr::eq(a.as_ptr(), b.as_ptr()) && a.len() == b.len()) || a.eq_ignore_ascii_case(b) {
-        return true;
-    }
-    (!a.is_ascii() || !b.is_ascii()) && compare_text(a, b) == Ordering::Equal
 }
 
 /// Sorting order used by Sort (ascending): numbers, text, booleans, errors, then blanks last.

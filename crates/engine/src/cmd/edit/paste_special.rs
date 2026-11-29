@@ -1,7 +1,7 @@
 use super::clipboard::What;
 use super::{
-    Cell, CellRef, EngineError, Formula, Json, RangeRef, Result, Session, StyleId, Value, bad, bool_param, cell_param_on, drop_linked_books, edit,
-    json, shared_links, str_param, target_sheet,
+    Cell, CellRef, EngineError, Formula, Json, RangeRef, Result, Session, StyleId, Value, bad, bool_param, cell_param_on, edit, json, str_param,
+    target_sheet,
 };
 
 #[allow(clippy::cognitive_complexity)] // The command applies the selected paste mode in one atomic edit.
@@ -112,7 +112,6 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
         Some(live) if clip.cut && same_doc => live.name.clone(),
         _ => src_sheet.name.clone(),
     };
-    let shared = if same_doc { vec![] } else { shared_links(&src_wb, &s.doc()?.wb) };
     // A cut moves its block as it is, as Excel's does: it can't be transposed, tiled over a
     // larger selection or pasted skipping blanks (the move's references, rules and arrays follow
     // the whole block unturned, and its rules replace the destination's under every cell).
@@ -215,8 +214,6 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
                     let shift = |cell: &Cell| -> Option<std::sync::Arc<Formula>> {
                         let f = cell.formula.as_ref()?;
                         let e = f.expr()?;
-                        // `[1]…` is the source workbook's first link: kept where this one shares it.
-                        let e = if same_doc { e } else { drop_linked_books(e, &shared) };
                         if cut_move {
                             // A moved formula still reads cells on its original sheet. Qualify
                             // those references before the workbook-wide move adjustment below.
@@ -231,7 +228,7 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
                             } else {
                                 e
                             };
-                            let mut moved = f.rewritten(e);
+                            let mut moved = Formula::from_expr(e);
                             // The array range moves with its formula.
                             let (dr, dc) = (dest.row as i64 - sc.row as i64, dest.col as i64 - sc.col as i64);
                             moved.array = f.array.and_then(|a| Some(RangeRef::new(a.start.offset(dr, dc)?, a.end.offset(dr, dc)?)));
@@ -286,8 +283,7 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
                             What::All | What::AllExceptBorders => {
                                 new_picture = src_picture.clone();
                                 new.formula = shift(&sc_cell);
-                                // Keep cached values for formulas that may read an unavailable link.
-                                new.value = if new.formula.is_some() && !cut_move { Value::Empty } else { sc_cell.value.clone() };
+                                new.value = if new.formula.is_some() { Value::Empty } else { sc_cell.value.clone() };
                                 new.py = moved_py(&sc_cell)?;
                                 let st = map_style(sc_cell.style, &mut cx.wb);
                                 new.style = if what == What::AllExceptBorders {
@@ -300,7 +296,7 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
                             What::Formulas | What::FormulasAndNumberFormats => {
                                 new_picture = src_picture.clone();
                                 new.formula = shift(&sc_cell);
-                                new.value = if new.formula.is_some() && !cut_move { Value::Empty } else { sc_cell.value.clone() };
+                                new.value = if new.formula.is_some() { Value::Empty } else { sc_cell.value.clone() };
                                 new.py = moved_py(&sc_cell)?;
                                 if what == What::FormulasAndNumberFormats {
                                     let nf = src_wb.styles.get(sc_cell.style).num_fmt.clone();
@@ -443,10 +439,7 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
             } else {
                 gridcraft_formula::adjust::Edit::MoveToSheet { from: src, to_sheet: dest_name.clone(), to_row: at.row, to_col: at.col }
             };
-            let (forgotten, moved, changed) = rewrite_all_formulas(&mut cx.wb, &src_sheet_name, &e)?;
-            cx.changed.extend(forgotten);
-            cx.moved_names.extend(moved);
-            cx.changed_names.extend(changed);
+            rewrite_all_formulas(&mut cx.wb, &src_sheet_name, &e)?;
             cx.structural = true;
         }
         let end = at.offset_clamped((tiles_r * h) as i64 - 1, (tiles_c * w) as i64 - 1);
@@ -468,32 +461,6 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
     }
     Ok(json!({"pasted": s.doc()?.selection.a1()}))
 }
-
-/// Whether a structural edit made a formula read other cells than it did, not the same cells
-/// moved: a reference became `#REF!`, or a range grew or shrank.
-pub(crate) fn reads_differently(old: &gridcraft_formula::Expr, new: &gridcraft_formula::Expr) -> bool {
-    fn reads(e: &gridcraft_formula::Expr) -> Vec<Option<(u32, u32)>> {
-        use gridcraft_formula::Expr;
-        let mut out = Vec::new();
-        e.walk(&mut |x| match x {
-            Expr::Ref(r) => out.push(Some((r.range().height(), r.range().width()))),
-            Expr::Error(gridcraft_core::CellError::Ref) | Expr::LinkedRefError(_) => out.push(None),
-            _ => {}
-        });
-        out
-    }
-    reads(old) != reads(new)
-}
-
-/// A formula whose references a structural edit changed no longer shows its value: clearing it
-/// means a formula over a linked name that can't be calculated is calculated again, rather than
-/// keeping the value it had, and the edit counts it as changed for the formulas that read it
-/// (see `Calc::recalc_all_after_edit`).
-pub(crate) fn forget_value(cell: &mut Cell) {
-    cell.value = Value::Empty;
-}
-
-pub(crate) type RewriteChanges = (Vec<(usize, CellRef)>, Vec<String>, Vec<String>);
 
 /// Most cells one Paste Link writes (it writes a formula into every cell of the copied area,
 /// blank ones included).
@@ -708,65 +675,19 @@ pub(crate) fn place_moved_rules(
 
 /// Applies a reference adjustment to every reference the workbook holds
 /// ([`Workbook::rewrite_references`]) and its Python cells, and moves the legacy array ranges
-/// on `target`. Returns formulas whose values were cleared, names whose references only moved,
-/// and names whose references changed (lowercase).
+/// on `target`.
 ///
 /// [`Workbook::rewrite_references`]: gridcraft_model::Workbook::rewrite_references
-pub(crate) fn rewrite_all_formulas(wb: &mut gridcraft_model::Workbook, target: &str, e: &gridcraft_formula::adjust::Edit) -> Result<RewriteChanges> {
+pub(crate) fn rewrite_all_formulas(wb: &mut gridcraft_model::Workbook, target: &str, e: &gridcraft_formula::adjust::Edit) -> Result<()> {
     rewrite_all_formulas_many(wb, target, std::slice::from_ref(e))
 }
 
-/// Applies edits in order while collecting cache invalidation and name changes.
-pub(crate) fn rewrite_all_formulas_many(
-    wb: &mut gridcraft_model::Workbook,
-    target: &str,
-    edits: &[gridcraft_formula::adjust::Edit],
-) -> Result<RewriteChanges> {
+/// [`rewrite_all_formulas`] for several edits applied in order, visiting each formula once.
+pub(crate) fn rewrite_all_formulas_many(wb: &mut gridcraft_model::Workbook, target: &str, edits: &[gridcraft_formula::adjust::Edit]) -> Result<()> {
     use gridcraft_formula::adjust::Edit;
-    let mut forgotten = Vec::new();
-    for (si, sh) in wb.sheets.iter().enumerate() {
-        let host = &sh.name;
-        for (c, cell) in sh.cells.iter() {
-            let Some(f) = cell.formula.as_ref() else { continue };
-            let diff = f.with_expr(|x| {
-                let mut cur: Option<gridcraft_formula::Expr> = None;
-                for e in edits {
-                    if let Some(n) = gridcraft_formula::adjust::adjust_if_changed(cur.as_ref().unwrap_or(x), host, target, e) {
-                        cur = Some(n);
-                    }
-                }
-                cur.is_some_and(|n| reads_differently(x, &n))
-            });
-            if diff == Some(true) {
-                forgotten.push((si, c));
-            }
-        }
-    }
-    let old_names: Vec<(String, String, Option<gridcraft_formula::Expr>)> =
-        wb.names.iter().map(|n| (n.name.to_lowercase(), n.formula.clone(), gridcraft_formula::parse_name(&n.formula).ok())).collect();
     let adjust_all =
         |host: &str, expr: gridcraft_formula::Expr| edits.iter().fold(expr, |expr, e| gridcraft_formula::adjust::adjust(expr, host, target, e));
     wb.rewrite_references(&|host, expr| adjust_all(host.name, expr));
-    for &(si, c) in &forgotten {
-        if let Some(cell) = wb.sheet_mut(si).and_then(|sh| sh.cells.get_mut(c)) {
-            forget_value(cell);
-        }
-    }
-    let mut moved = Vec::new();
-    let mut changed = Vec::new();
-    for (n, (lower, old_formula, old_expr)) in wb.names.iter().zip(old_names) {
-        if n.formula != old_formula {
-            let diff = match (old_expr, gridcraft_formula::parse_name(&n.formula).ok()) {
-                (Some(old_e), Some(new_e)) => reads_differently(&old_e, &new_e),
-                _ => true,
-            };
-            if diff {
-                changed.push(lower);
-            } else {
-                moved.push(lower);
-            }
-        }
-    }
     // Rows and columns inserted or deleted on the target sheet move its legacy array ranges too
     // (a cut moves its arrays itself).
     let moves_arrays = |e: &&Edit| matches!(e, Edit::Insert { .. } | Edit::Delete { .. } | Edit::InsertCells { .. } | Edit::DeleteCells { .. });
@@ -781,44 +702,11 @@ pub(crate) fn rewrite_all_formulas_many(
             if array != f.array
                 && let Some(cell) = sheet.cells.get_mut(c)
             {
-                let mut updated = (*f).clone();
-                updated.array = array;
-                cell.formula = Some(std::sync::Arc::new(updated));
+                cell.formula = Some(std::sync::Arc::new((*f).clone().with_array(array)));
             }
         }
     }
-    rewrite_python_refs(wb, &adjust_all)?;
-    Ok((forgotten, moved, changed))
-}
-
-/// Runs `f` over every reference a floating object holds (a chart's series values, categories,
-/// name and bubble sizes, and the source block it was made from, and a form control's linked
-/// cell). `f` maps a reference held by an object on the sheet named `host` to its new form;
-/// text that does not parse is kept. A source block that no longer exists is dropped.
-#[allow(dead_code)]
-pub(crate) fn rewrite_cell_links(wb: &mut gridcraft_model::Workbook, f: impl Fn(&str, gridcraft_formula::Expr) -> gridcraft_formula::Expr) {
-    for si in 0..wb.sheets.len() {
-        let Some(host) = wb.sheets.get(si).filter(|s| !s.charts.is_empty() || !s.controls.is_empty()).map(|s| s.name.clone()) else { continue };
-        let Some(sh) = wb.sheet_mut(si) else { continue };
-        let fix = |text: &str| -> String {
-            match gridcraft_formula::parse(text) {
-                Ok(expr) => gridcraft_formula::print(&f(&host, expr)),
-                Err(_) => text.to_string(),
-            }
-        };
-        for ch in sh.charts.iter_mut() {
-            ch.source = ch.source.as_deref().map(fix).filter(|s| !s.contains("#REF!"));
-            for se in ch.series.iter_mut() {
-                se.values = fix(&se.values);
-                se.categories = se.categories.as_deref().map(fix);
-                se.name = se.name.as_deref().map(fix);
-                se.bubble_sizes = se.bubble_sizes.as_deref().map(fix);
-            }
-        }
-        for c in sh.controls.iter_mut() {
-            c.link = c.link.as_deref().map(fix);
-        }
-    }
+    rewrite_python_refs(wb, &adjust_all)
 }
 
 /// Rewrites the `xl("…")` literals in every Python cell with `f`, which maps a reference held on

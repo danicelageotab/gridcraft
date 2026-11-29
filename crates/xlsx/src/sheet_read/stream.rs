@@ -823,6 +823,12 @@ pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, 
         let ev = match reader.read_event_into(&mut buf) {
             Ok(ev) => ev,
             Err(e) => {
+                if s.in_sheet_data {
+                    while !s.sd_stack.is_empty() {
+                        s.pop_sd_level(cx, sheet, st)?;
+                    }
+                    s.in_sheet_data = false;
+                }
                 s.damaged = Some(format!("{e} at byte {}", reader.buffer_position()));
                 break;
             }
@@ -850,7 +856,14 @@ pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, 
                     CellSub::Is { in_t: true } => append_general_ref(&mut s.is_buf, &r),
                     _ => {}
                 },
-                Event::Eof => break,
+                Event::Eof => {
+                    while !s.sd_stack.is_empty() {
+                        s.pop_sd_level(cx, sheet, st)?;
+                    }
+                    s.in_sheet_data = false;
+                    s.damaged.get_or_insert_with(|| "unexpected end of file".into());
+                    break;
+                }
                 _ => {}
             }
         } else if !s.handle_meta_event(ev) {

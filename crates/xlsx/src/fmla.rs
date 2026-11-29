@@ -187,7 +187,7 @@ fn strip_param_prefixes(e: Expr) -> Expr {
 
 /// The function Google Sheets' XLSX export wraps formulas in when it thinks Excel lacks one of
 /// their functions.
-const DUMMY_FUNCTION: &str = "__xludf.DUMMYFUNCTION";
+pub(crate) const DUMMY_FUNCTION: &str = "__xludf.DUMMYFUNCTION";
 
 /// Whether `text` may hold Google Sheets' export wrapper: a cheap test before parsing.
 fn mentions_dummy_function(text: &str) -> bool {

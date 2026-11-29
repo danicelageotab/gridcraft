@@ -149,6 +149,8 @@ pub struct Out {
     pub functions: FunctionInfo,
     /// Defined names analysed for implicit intersection, shared by every formula written.
     pub(crate) names: crate::array_formula::NameCache,
+    /// Expansion charge of shared formulas emitted so far, across worksheets.
+    pub(crate) shared_formula_bytes: u64,
     /// The code of the Python cells written so far, in order: script `i` of the Python part.
     pub python_scripts: Vec<String>,
 }
@@ -362,6 +364,7 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
         kept: Default::default(),
         functions,
         names: Default::default(),
+        shared_formula_bytes: 0,
         python_scripts: vec![],
     };
     out.kept.reserve_vml_blocks(wb);
