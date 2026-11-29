@@ -9,6 +9,117 @@ fn at(a: &str) -> CellRef {
     CellRef::parse(a).unwrap()
 }
 
+// Synthetic style definitions shaped like the Excel for Mac 16.115.2 object-model measurements.
+const BLANK_OVERRIDE_STYLES: &str = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts><font><name val="Calibri"/><sz val="11"/></font><font><name val="Calibri"/><sz val="11"/><b/></font></fonts>
+  <fills><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFAA00"/></patternFill></fill></fills>
+  <cellXfs><xf fontId="0" fillId="0"/><xf fillId="1"/><xf numFmtId="49"/><xf fontId="1"/><xf fontId="0" fillId="0" xfId="0"/><xf numFmtId="2"/></cellXfs>
+</styleSheet>"#;
+
+fn blank_override_workbook(body: &str) -> Vec<u8> {
+    let rel = r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#;
+    minimal(body, &[("xl/styles.xml", BLANK_OVERRIDE_STYLES)], rel, "")
+}
+
+fn blank_override_round_trip(body: &str, explicit: &str, neighbor: &str) {
+    let (wb, _) = read_xlsx(&blank_override_workbook(body)).unwrap();
+    let assert_styles = |wb: &gridcraft_model::Workbook| {
+        let sh = wb.sheet(0).unwrap();
+        assert_eq!(sh.cells.get(at(explicit)).map(|c| c.style), Some(StyleId::DEFAULT));
+        assert_eq!(sh.style_id(at(explicit)), StyleId::DEFAULT);
+        assert_ne!(sh.style_id(at(neighbor)), StyleId::DEFAULT);
+        assert!(sh.cells.get(at(neighbor)).is_none());
+    };
+    assert_styles(&wb);
+    let saved = crate::write_xlsx(&wb).unwrap();
+    let xml = crate::package::Package::open(&saved).unwrap().read("xl/worksheets/sheet1.xml").unwrap().unwrap();
+    let xml = String::from_utf8(xml).unwrap();
+    assert!(xml.contains(&format!(r#"<c r="{explicit}"/>"#)), "{xml}");
+    assert_styles(&read_xlsx(&saved).unwrap().0);
+}
+
+#[test]
+fn blank_override_masks_column_fill() {
+    blank_override_round_trip(
+        r#"<cols><col min="1" max="1" style="1"/></cols><sheetData><row r="22"><c r="A22" s="4"/></row></sheetData>"#,
+        "A22",
+        "A23",
+    );
+}
+
+#[test]
+fn blank_override_masks_column_text_number_format() {
+    blank_override_round_trip(
+        r#"<cols><col min="2" max="2" style="2"/></cols><sheetData><row r="3"><c r="B3" s="4"/></row></sheetData>"#,
+        "B3",
+        "B4",
+    );
+}
+
+#[test]
+fn blank_override_without_s_masks_column_font() {
+    blank_override_round_trip(r#"<cols><col min="2" max="2" style="3"/></cols><sheetData><row r="3"><c r="B3"/></row></sheetData>"#, "B3", "B4");
+}
+
+#[test]
+fn blank_override_without_s_masks_custom_row_before_column() {
+    blank_override_round_trip(
+        r#"<cols><col min="1" max="1" style="1"/></cols><sheetData><row r="1" s="3" customFormat="1"><c r="A1"/></row></sheetData>"#,
+        "A1",
+        "B1",
+    );
+}
+
+#[test]
+fn redundant_blanks_do_not_expand_the_store_under_a_whole_width_style() {
+    use std::fmt::Write;
+
+    let mut body = format!(r#"<cols><col min="1" max="{}" style="3"/></cols><sheetData>"#, gridcraft_core::MAX_COLS);
+    for row in 1..=1024 {
+        // A custom Normal row wins over the column style; these explicit Normal cells are redundant.
+        write!(body, r#"<row r="{row}" s="0" customFormat="1">"#).unwrap();
+        for col in 0..64 {
+            let cell = CellRef::new(row - 1, col).a1();
+            write!(body, r#"<c r="{cell}" s="4"/>"#).unwrap();
+        }
+        body.push_str("</row>");
+    }
+    body.push_str(r#"<row r="1025"><c r="A1025" s="4"/><c r="B1025" s="3"/></row></sheetData>"#);
+    let (wb, _) = read_xlsx(&blank_override_workbook(&body)).unwrap();
+    let sh = wb.sheet(0).unwrap();
+    assert_eq!(sh.cells.len(), 1);
+    assert_eq!(sh.style_id(at("A1025")), StyleId::DEFAULT);
+    assert_ne!(sh.style_id(at("B1025")), StyleId::DEFAULT);
+}
+
+#[test]
+fn array_cache_follower_keeps_its_inherited_number_format_when_saved() {
+    let body = r#"<cols><col min="2" max="2" style="2"/></cols><sheetData>
+        <row r="1"><c r="A1"><f t="array" ref="A1:B1">{1,2}</f><v>1</v></c><c r="B1" s="2"><v>2</v></c></row>
+        <row r="2" s="5" customFormat="1"><c r="A2"><f t="array" ref="A2:B2">{1,2}</f><v>1</v></c><c r="B2" s="5"><v>2</v></c></row>
+    </sheetData>"#;
+    let (mut wb, _) = read_xlsx(&blank_override_workbook(body)).unwrap();
+    let assert_followers = |wb: &gridcraft_model::Workbook| {
+        let sheet = &wb.sheets[0];
+        for (address, format) in [("B1", "@"), ("B2", "0.00")] {
+            let follower = at(address);
+            assert!(sheet.cells.get(follower).is_none(), "{address}");
+            assert_eq!(wb.styles.get(sheet.style_id(follower)).num_fmt.as_str(), format, "{address}");
+        }
+    };
+    assert_followers(&wb);
+    // Populate the same calculated-cache maps that a workbook recalculation fills.
+    let sheet = wb.sheet_mut(0).unwrap();
+    for row in 0..2 {
+        let anchor = CellRef::new(row, 0);
+        let follower = CellRef::new(row, 1);
+        sheet.spill_ranges.insert(anchor, RangeRef::new(anchor, follower));
+        sheet.spill.insert(follower, Value::Number(2.0));
+    }
+    let saved = crate::write_xlsx(&wb).unwrap();
+    assert_followers(&read_xlsx(&saved).unwrap().0);
+}
+
 #[test]
 fn shared_formulas_and_value_types() {
     let body = r#"<sheetData>

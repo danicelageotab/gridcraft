@@ -1135,6 +1135,114 @@ fn round_trip_of_a_simple_book_is_clean() {
     assert!(rt.categories.iter().any(|c| c.name == "package"));
 }
 
+#[test]
+fn number_format_fidelity_uses_inherited_styles_for_absent_cells() {
+    use gridcraft_engine::model::{Cell, LineInfo, NumFmt, Style};
+
+    let mut base = Workbook::new();
+    let row_style = base.styles.intern(Style { num_fmt: NumFmt::new("0.00"), ..Style::default() });
+    let col_style = base.styles.intern(Style { num_fmt: NumFmt::new("@"), ..Style::default() });
+    let sh = base.sheet_mut(0).unwrap();
+    sh.rows.insert(0, LineInfo { style: Some(row_style), ..LineInfo::default() });
+    sh.cols.insert(0, LineInfo { style: Some(col_style), ..LineInfo::default() });
+
+    for (address, style, remove_row, reverse, expected) in [
+        ("B1", row_style, false, false, 0),
+        ("A2", col_style, false, false, 0),
+        // The dropped record and the lost row format are both reported.
+        ("B1", row_style, true, false, 2),
+        ("A2", col_style, false, true, 0),
+        ("A2", row_style, false, true, 1),
+        ("A1", row_style, false, false, 0),
+        ("A1", col_style, false, false, 1),
+        ("A1", row_style, false, true, 0),
+    ] {
+        let mut stored = base.clone();
+        let at = at(address);
+        stored.sheet_mut(0).unwrap().cells.set(at, Cell::styled(Value::Empty, style));
+        let mut inherited = base.clone();
+        if remove_row {
+            inherited.sheet_mut(0).unwrap().rows.remove(&at.row);
+        }
+        let (a, b) = if reverse { (&inherited, &stored) } else { (&stored, &inherited) };
+        let cats = diff_workbooks(a, b, &Options::default());
+        let formats = cats.iter().find(|c| c.name == "numFmts").unwrap();
+        assert_eq!(formats.diffs, expected, "{address}, style {style:?}, remove row {remove_row}, reverse {reverse}: {formats:?}");
+    }
+}
+
+/// A lost row or column format is reported even where no cell record sits on the line: every
+/// absent cell there loses the format.
+#[test]
+fn number_format_fidelity_reports_lost_line_formats_without_cell_records() {
+    use gridcraft_engine::model::{LineInfo, NumFmt, Style};
+
+    let mut base = Workbook::new();
+    let text = base.styles.intern(Style { num_fmt: NumFmt::new("@"), ..Style::default() });
+    let sh = base.sheet_mut(0).unwrap();
+    sh.rows.insert(4, LineInfo { style: Some(text), ..LineInfo::default() });
+    sh.cols.insert(2, LineInfo { style: Some(text), ..LineInfo::default() });
+    let formats = |a: &Workbook, b: &Workbook| {
+        let cats = diff_workbooks(a, b, &Options::default());
+        cats.into_iter().find(|c| c.name == "numFmts").unwrap()
+    };
+    assert_eq!(formats(&base, &base.clone()).diffs, 0);
+    let mut lost = base.clone();
+    lost.sheet_mut(0).unwrap().rows.remove(&4);
+    lost.sheet_mut(0).unwrap().cols.get_mut(&2).unwrap().style = None;
+    let lost_cats = formats(&base, &lost);
+    assert_eq!(lost_cats.diffs, 2, "{lost_cats:?}");
+    assert!(lost_cats.examples.iter().any(|e| e == "Sheet1!5:5: @ → General"), "{lost_cats:?}");
+    assert!(lost_cats.examples.iter().any(|e| e == "Sheet1!C:C: @ → General"), "{lost_cats:?}");
+    // A line format that only the saved copy has is reported too.
+    assert_eq!(formats(&lost, &base).diffs, 2);
+}
+
+#[test]
+fn number_format_fidelity_reports_lost_normal_row_override() {
+    use gridcraft_engine::core::MAX_COLS;
+    use gridcraft_engine::model::{LineInfo, NumFmt, Style, StyleId};
+
+    let mut base = Workbook::new();
+    let text = base.styles.intern(Style { num_fmt: NumFmt::new("@"), ..Style::default() });
+    let sh = base.sheet_mut(0).unwrap();
+    sh.rows.insert(4, LineInfo { style: Some(StyleId::DEFAULT), ..Default::default() });
+    sh.cols.extend((0..MAX_COLS).map(|c| (c, LineInfo { style: Some(text), ..Default::default() })));
+    let formats = |a: &Workbook, b: &Workbook| {
+        let opts = Options { max_report: 2, ..Options::default() };
+        diff_workbooks(a, b, &opts).into_iter().find(|c| c.name == "numFmts").unwrap()
+    };
+    let mut lost = base.clone();
+    lost.sheet_mut(0).unwrap().rows.remove(&4);
+    assert_eq!(lost.sheet(0).unwrap().style_id(at("A5")), text);
+    let result = formats(&base, &lost);
+    assert_eq!(result.diffs, 1, "{result:?}");
+    assert_eq!(result.examples, ["Sheet1!5:5: General → @"]);
+    assert_eq!(formats(&lost, &base).examples, ["Sheet1!5:5: @ → General"]);
+
+    let mut explicit_text = base.clone();
+    explicit_text.sheet_mut(0).unwrap().rows.get_mut(&4).unwrap().style = Some(text);
+    assert_eq!(formats(&explicit_text, &lost).diffs, 0);
+
+    // A single unformatted column stops the row fallback from being uniform.
+    let mut mixed = base.clone();
+    mixed.sheet_mut(0).unwrap().cols.remove(&0);
+    let mut mixed_lost = mixed.clone();
+    mixed_lost.sheet_mut(0).unwrap().rows.remove(&4);
+    assert_eq!(formats(&mixed, &mixed_lost).examples, ["Sheet1!5:5: General → inherited"]);
+
+    // With no formatted columns, an absent row and an explicit General row agree.
+    let mut plain = base.clone();
+    plain.sheet_mut(0).unwrap().cols.clear();
+    assert_eq!(formats(&Workbook::new(), &plain).diffs, 0);
+    assert_eq!(formats(&plain, &Workbook::new()).diffs, 0);
+
+    lost.sheet_mut(0).unwrap().cols.clear();
+    let result = formats(&base, &lost);
+    assert_eq!(result.diffs, MAX_COLS as usize);
+    assert_eq!(result.examples, ["Sheet1!A:A: @ → General", "Sheet1!B:B: @ → General"]);
+}
+
 /// An `.xls` name on the legacy grid is saved with XLSX offsets (X60): reading back that saved
 /// form is not a lost name.
 #[test]

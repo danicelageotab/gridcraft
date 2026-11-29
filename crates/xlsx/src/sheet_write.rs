@@ -1058,8 +1058,17 @@ fn stream_sheet_data(data: SheetCellData<'_>, sid: &dyn Fn(gridcraft_model::Styl
     aux_keys.extend(extra.keys().copied());
     aux_keys.extend(overrides.keys().copied());
 
-    let mut main_it = sheet.cells.iter().peekable();
-    let mut aux_it = aux_keys.into_iter().peekable();
+    let mut main_it = sheet
+        .cells
+        .iter()
+        .filter(|&(c, cell)| {
+            cell.has_content()
+                || !cell.is_redundant(sheet.inherited_style_id(c))
+                || aux_keys.contains(&c)
+                || metas.get(&c).is_some_and(|m| crate::passthrough::cell_meta_holds(m, Some(cell)))
+        })
+        .peekable();
+    let mut aux_it = aux_keys.iter().copied().peekable();
     let mut row_infos = sheet.rows.iter().peekable();
 
     let mut s = String::with_capacity(sheet.cells.len().saturating_mul(28).min(64 * 1024 * 1024) + 64);
@@ -1211,7 +1220,9 @@ fn stream_sheet_data(data: SheetCellData<'_>, sid: &dyn Fn(gridcraft_model::Styl
                     reading: if sheet.phonetic_cells.is_empty() { None } else { named_reading(workbook, sheet, cell_ref, cell) },
                 },
                 shared_emit,
-                sid,
+                // An auxiliary value can materialize a position with no stored cell. Its
+                // written record needs an explicit XF to retain the inherited format on read.
+                sid(cell.map_or_else(|| sheet.inherited_style_id(cell_ref), |cell| cell.style)),
                 out,
             );
         }
@@ -1229,11 +1240,10 @@ fn write_streamed_cell(
     index: usize,
     input: CellWriteInput<'_>,
     shared_emit: SharedEmit,
-    sid: &dyn Fn(gridcraft_model::StyleId) -> u32,
+    style: u32,
     out: &mut Out,
 ) {
     let CellWriteInput { reference: c, cell, picture, header_override: ov, spill_value: extra, dynamic_range, value_meta, reading } = input;
-    let style = cell.map(|x| sid(x.style)).unwrap_or(0);
 
     if let Some(picture) = picture {
         let vm = out.cell_pictures.index(picture);

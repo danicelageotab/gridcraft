@@ -254,20 +254,6 @@ fn sheet_of(s: &x::Sheet, styles: &[StyleId], names: &[x::DefinedName], unparsed
         x::Visibility::VeryHidden => Visibility::VeryHidden,
         _ => Visibility::Visible,
     };
-    for (at, c) in &s.cells {
-        let formula = c.formula.as_ref().and_then(|f| {
-            let mut parsed = Formula::new(&with_trim_prefixes(&f.text, names));
-            if !parsed.has_cached_expr() {
-                *unparsed = true;
-                return None;
-            }
-            // A one-cell Ctrl+Shift+Enter array keeps its range, as when an .xlsx is read: it
-            // evaluates as an array, not with implicit intersection.
-            parsed.array = f.array.map(range);
-            Some(Arc::new(parsed))
-        });
-        sheet.cells.set(cell_ref(*at), Cell { value: value(&c.value), formula, style: style(c.format), py: None });
-    }
     sheet.merges = s.merges.iter().map(|r| range(*r)).collect();
     if let Some(h) = s.default_row_height {
         sheet.default_row_height = pt_to_px(f64::from(h) / 20.0);
@@ -303,6 +289,22 @@ fn sheet_of(s: &x::Sheet, styles: &[StyleId], names: &[x::DefinedName], unparsed
         if info != LineInfo::default() {
             sheet.rows.insert(r, info);
         }
+    }
+    for (at, c) in &s.cells {
+        let formula = c.formula.as_ref().and_then(|f| {
+            let mut parsed = Formula::new(&with_trim_prefixes(&f.text, names));
+            if !parsed.has_cached_expr() {
+                *unparsed = true;
+                return None;
+            }
+            // A one-cell Ctrl+Shift+Enter array keeps its range, as when an .xlsx is read: it
+            // evaluates as an array, not with implicit intersection.
+            parsed.array = f.array.map(range);
+            Some(Arc::new(parsed))
+        });
+        // The line formats are in place, so an empty record is kept only where it overrides its
+        // row or column format.
+        sheet.set_cell_record(cell_ref(*at), Cell { value: value(&c.value), formula, style: style(c.format), py: None });
     }
     if let Some(v) = s.view {
         sheet.show_formulas = v.show_formulas;
@@ -510,5 +512,29 @@ fn style_of(f: &x::CellFormat) -> Style {
             p => Fill { pattern: p, fg: color(f.fill.fg), bg: color(f.fill.bg), gradient: false },
         },
         ..Style::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A formatted blank is stored only where its format differs from the one its row (first)
+    /// or column would give it.
+    #[test]
+    fn formatted_blanks_are_kept_only_where_they_override_their_line() {
+        let mut s = x::Sheet::default();
+        s.columns.insert(1, x::Column { format: Some(1), ..Default::default() });
+        s.rows.insert(4, x::Row { format: Some(2), ..Default::default() });
+        for (row, format) in [(0, 1), (1, 2), (4, 2)] {
+            s.cells.insert(x::CellRef::new(row, 1), x::Cell { format: Some(format), ..Default::default() });
+        }
+        let styles = [StyleId::DEFAULT, StyleId(1), StyleId(2)];
+        let sheet = sheet_of(&s, &styles, &[], &mut false);
+        let stored = |row| sheet.cells.get(CellRef::new(row, 1)).map(|c| c.style);
+        assert_eq!(stored(0), None, "the column format already applies");
+        assert_eq!(stored(1), Some(StyleId(2)));
+        assert_eq!(stored(4), None, "the row format already applies");
+        assert_eq!(sheet.cells.len(), 1);
     }
 }

@@ -329,9 +329,13 @@ impl Cell {
     pub fn styled(v: Value, style: StyleId) -> Cell {
         Cell { value: v, formula: None, style, py: None }
     }
-    /// No value, no formula, no Python code and the default style: storing it is pointless.
+    /// An empty Normal cell. This does not say whether it overrides a line style.
     pub fn is_blank(&self) -> bool {
-        self.value.is_empty() && self.formula.is_none() && self.style == StyleId::DEFAULT && self.py.is_none()
+        self.is_redundant(StyleId::DEFAULT)
+    }
+    /// Whether dropping this record leaves both content and effective style unchanged.
+    pub fn is_redundant(&self, inherited_style: StyleId) -> bool {
+        !self.has_content() && self.style == inherited_style
     }
     /// Whether the cell holds content (a value, a formula or Python code), formats aside.
     pub fn has_content(&self) -> bool {

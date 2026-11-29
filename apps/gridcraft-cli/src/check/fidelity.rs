@@ -190,6 +190,8 @@ pub fn diff_workbooks(a: &Workbook, b: &Workbook, opts: &Options) -> Vec<Categor
 struct SheetSnap {
     raw_name: String,
     cells: Vec<(CellRef, Value, gridcraft_engine::model::StyleId, Option<std::sync::Arc<gridcraft_engine::model::Formula>>)>,
+    // Retain only the line metadata, not the original grid, for B-only records.
+    inherited: Sheet,
     merges: BTreeSet<String>,
     tables: BTreeSet<String>,
     cond_formats: Vec<String>,
@@ -257,9 +259,58 @@ impl WorkbookSnap {
             for (c, cell) in sh.cells.iter() {
                 cells.push((c, as_cached(cell.value.scalar()), cell.style, cell.formula.clone()));
             }
-            sheets.push(SheetSnap { raw_name, cells, merges, tables, cond_formats, validations, charts, comments, hyperlinks, pivots });
+            let mut inherited = Sheet::new("");
+            inherited.rows = sh.rows;
+            inherited.cols = sh.cols;
+            sheets.push(SheetSnap { raw_name, cells, inherited, merges, tables, cond_formats, validations, charts, comments, hyperlinks, pivots });
         }
         Self { styles, names, sheets }
+    }
+}
+
+/// Formats inherited by an unformatted row are uniform only if all columns agree, including
+/// implicit Normal columns. A mixed fallback cannot equal any single explicit row format.
+fn uniform_column_format<'a>(sheet: &Sheet, styles: &'a gridcraft_engine::model::StyleTable) -> Option<&'a str> {
+    let normal = styles.get(Default::default()).num_fmt.as_str();
+    let mut formats = sheet.cols.values().map(|info| styles.get(info.style.unwrap_or_default()).num_fmt.as_str());
+    let first = if sheet.cols.len() == gridcraft_engine::core::MAX_COLS as usize { formats.next().unwrap_or(normal) } else { normal };
+    formats.all(|fmt| fmt == first).then_some(first)
+}
+
+/// Compare recorded lines without expanding the grid. Rows without a format on either side
+/// need no separate report: they inherit any differences already reported for columns.
+fn diff_line_number_formats(
+    diffs: &mut Diffs,
+    name: &str,
+    (sa, styles_a): (&Sheet, &gridcraft_engine::model::StyleTable),
+    (sb, styles_b): (&Sheet, &gridcraft_engine::model::StyleTable),
+) {
+    let inherited_a = std::cell::OnceCell::new();
+    let inherited_b = std::cell::OnceCell::new();
+    for (la, lb, rows) in [(&sa.rows, &sb.rows, true), (&sa.cols, &sb.cols, false)] {
+        let style = |m: &BTreeMap<u32, gridcraft_engine::model::LineInfo>, i: u32| m.get(&i).and_then(|x| x.style);
+        for &i in la.keys().chain(lb.keys().filter(|i| !la.contains_key(i))) {
+            let (a, b) = (style(la, i), style(lb, i));
+            if a.is_none() && b.is_none() {
+                continue;
+            }
+            let na = if rows && a.is_none() {
+                *inherited_a.get_or_init(|| uniform_column_format(sa, styles_a))
+            } else {
+                Some(styles_a.get(a.unwrap_or_default()).num_fmt.as_str())
+            };
+            let nb = if rows && b.is_none() {
+                *inherited_b.get_or_init(|| uniform_column_format(sb, styles_b))
+            } else {
+                Some(styles_b.get(b.unwrap_or_default()).num_fmt.as_str())
+            };
+            if na != nb {
+                diffs.push(|| {
+                    let line = if rows { gridcraft_engine::core::RangeRef::rows(i, i) } else { gridcraft_engine::core::RangeRef::cols(i, i) };
+                    format!("{name}!{}: {} → {}", line.a1(), na.unwrap_or("inherited"), nb.unwrap_or("inherited"))
+                });
+            }
+        }
     }
 }
 
@@ -334,7 +385,8 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
                 }
             }
             let na = styles_a.get(style_a).num_fmt.as_str();
-            let nb = styles_b.get(cb.map(|x| x.style).unwrap_or_default()).num_fmt.as_str();
+            let style_b = cb.map_or_else(|| sb.inherited_style_id(c), |x| x.style);
+            let nb = styles_b.get(style_b).num_fmt.as_str();
             if na != nb {
                 num_fmts.push(|| format!("{name}!{}: {na} → {nb}", c.a1()));
             }
@@ -352,13 +404,14 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
                         formulas.push(|| format!("{name}!{}:  → {fb}", c.a1()));
                     }
                 }
-                let na = styles_a.get(Default::default()).num_fmt.as_str();
+                let na = styles_a.get(sa.inherited.inherited_style_id(c)).num_fmt.as_str();
                 let nb = styles_b.get(cb.style).num_fmt.as_str();
                 if na != nb {
                     num_fmts.push(|| format!("{name}!{}: {na} → {nb}", c.a1()));
                 }
             }
         }
+        diff_line_number_formats(&mut num_fmts, &name, (&sa.inherited, &styles_a), (&sb, &styles_b));
         diff_sets(&mut merges, &name, &sa.merges, &sheet_merge_set(&sb));
         diff_sets(&mut tables, &name, &sa.tables, &sheet_table_set(&sb));
         let cfb = cond_format_list(&sb);

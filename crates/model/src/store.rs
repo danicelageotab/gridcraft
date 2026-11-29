@@ -334,8 +334,7 @@ impl Band {
     }
 
     /// Merges strictly ascending `(packed_key, cell)` entries (all `col < MAX_COLS`) into a
-    /// `Band::Flat` in one O(n + m) linear pass without promoting to `Band::Tree`. Blank cells
-    /// clear any existing entry at their key (matching `CellStore::set`).
+    /// `Band::Flat` in one O(n + m) linear pass without promoting to `Band::Tree`.
     fn merge_flat_sorted(&mut self, incoming: impl IntoIterator<Item = (u32, Cell)>, len: &mut usize) {
         let Band::Flat { keys: bkeys, cells: bcells } = self else { return };
         let mut inc = incoming.into_iter().peekable();
@@ -344,11 +343,9 @@ impl Band {
         }
         if bkeys.last().is_none_or(|&last| inc.peek().is_some_and(|&(ik, _)| ik > last)) {
             for (k, cell) in inc {
-                if !cell.is_blank() {
-                    bkeys.push(k);
-                    bcells.push(cell);
-                    *len += 1;
-                }
+                bkeys.push(k);
+                bcells.push(cell);
+                *len += 1;
             }
             return;
         }
@@ -367,9 +364,7 @@ impl Band {
                     }
                 }
                 (Some(ok), Some(ik)) if ok > ik => {
-                    if let Some((k, c)) = inc.next()
-                        && !c.is_blank()
-                    {
+                    if let Some((k, c)) = inc.next() {
                         new_keys.push(k);
                         new_cells.push(c);
                         *len += 1;
@@ -378,12 +373,8 @@ impl Band {
                 (Some(_), Some(_)) => {
                     let _ = old.next();
                     if let Some((k, c)) = inc.next() {
-                        if c.is_blank() {
-                            *len -= 1;
-                        } else {
-                            new_keys.push(k);
-                            new_cells.push(c);
-                        }
+                        new_keys.push(k);
+                        new_cells.push(c);
                     }
                 }
                 (Some(_), None) => {
@@ -395,11 +386,9 @@ impl Band {
                 }
                 (None, Some(_)) => {
                     for (k, c) in inc {
-                        if !c.is_blank() {
-                            new_keys.push(k);
-                            new_cells.push(c);
-                            *len += 1;
-                        }
+                        new_keys.push(k);
+                        new_cells.push(c);
+                        *len += 1;
                     }
                     break;
                 }
@@ -605,12 +594,8 @@ impl CellStore {
         }
         Arc::make_mut(band).get_mut(c)
     }
-    /// Stores a cell; a default (empty, unstyled) cell is removed instead.
+    /// Stores an exact record. The sheet decides whether blank formatting is redundant.
     pub fn set(&mut self, c: CellRef, cell: Cell) {
-        if cell.is_blank() {
-            self.remove(c);
-            return;
-        }
         let band_key = c.row / BAND;
         let band = Arc::make_mut(self.bands.entry(band_key).or_default());
         if band.insert(band_key, c, cell) {
@@ -984,9 +969,7 @@ impl CellStore {
                                     cells.swap(write, read);
                                 }
                                 write += 1;
-                            } else if let Some(new_col) = map(col)
-                                && !cells[read].is_blank()
-                            {
+                            } else if let Some(new_col) = map(col) {
                                 keys[write] = (k & !COL_MASK) | new_col;
                                 if write != read {
                                     cells.swap(write, read);
@@ -1003,9 +986,7 @@ impl CellStore {
                         for cols in brows.values_mut() {
                             let tail = cols.split_off(&first);
                             for (col, cell) in tail {
-                                if let Some(new_col) = map(col)
-                                    && !cell.is_blank()
-                                {
+                                if let Some(new_col) = map(col) {
                                     cols.insert(new_col, cell);
                                 } else {
                                     self.len -= 1;
@@ -1108,9 +1089,7 @@ impl CellStore {
             }
         };
         let mut push_cell = |bands: &mut BTreeMap<u32, Arc<Band>>, len: &mut usize, row: u32, col: u32, cell: Cell| {
-            if let Some(new_row) = map(row)
-                && !cell.is_blank()
-            {
+            if let Some(new_row) = map(row) {
                 let dest_bk = new_row / BAND;
                 if cur_bk != Some(dest_bk) {
                     if let Some(prev_bk) = cur_bk {
@@ -1169,12 +1148,7 @@ impl CellStore {
             while let Some(next) = iter.next_if(|(r, _, _)| r / BAND == key) {
                 group.push(next);
             }
-            let existing = self.bands.get(&key);
-            let writes = group.iter().any(|(r, c, cell)| !cell.is_blank() || existing.is_some_and(|b| b.contains(CellRef::new(*r, *c))));
-            if !writes {
-                continue;
-            }
-            let has_off_grid_col = group.iter().any(|(_, c, cell)| *c >= MAX_COLS && !cell.is_blank());
+            let has_off_grid_col = group.iter().any(|(_, c, _)| *c >= MAX_COLS);
             let band = Arc::make_mut(self.bands.entry(key).or_default());
             if has_off_grid_col {
                 band.promote_to_tree(key);
@@ -1188,16 +1162,7 @@ impl CellStore {
                 }
                 Band::Tree(brows) => {
                     for (r, c, cell) in group.drain(..) {
-                        if cell.is_blank() {
-                            if let Some(cols) = brows.get_mut(&r) {
-                                if cols.remove(&c).is_some() {
-                                    self.len -= 1;
-                                }
-                                if cols.is_empty() {
-                                    brows.remove(&r);
-                                }
-                            }
-                        } else if brows.entry(r).or_default().insert(c, cell).is_none() {
+                        if brows.entry(r).or_default().insert(c, cell).is_none() {
                             self.len += 1;
                         }
                     }
@@ -1287,10 +1252,9 @@ impl CellStore {
         }
         out
     }
-    /// Stores rows of cells (each row at most once) the way `set` stores each cell: a cell
-    /// replaces what is there, and a blank cell clears its destination instead of being stored.
+    /// Stores rows of exact cell records (each row at most once), replacing destination records.
     fn put_rows(&mut self, rows: impl Iterator<Item = (u32, BTreeMap<u32, Cell>)>) {
-        let mut rows = rows.peekable();
+        let mut rows = rows.filter(|(_, cols)| !cols.is_empty()).peekable();
         let mut group = Vec::new();
         while let Some((first, cols)) = rows.next() {
             let key = first / BAND;
@@ -1299,45 +1263,25 @@ impl CellStore {
             while let Some(next) = rows.next_if(|(row, _)| row / BAND == key) {
                 group.push(next);
             }
-            // Leave the band shared when only blank cells land on empty positions.
-            let existing = self.bands.get(&key);
-            let writes = group
-                .iter()
-                .any(|(row, cols)| cols.iter().any(|(&col, cell)| !cell.is_blank() || existing.is_some_and(|b| b.contains(CellRef::new(*row, col)))));
-            if !writes {
-                continue;
-            }
-            let has_off_grid_col = group.iter().any(|(_, cols)| cols.iter().any(|(&c, cell)| c >= MAX_COLS && !cell.is_blank()));
+            let has_off_grid_col = group.iter().any(|(_, cols)| cols.last_key_value().is_some_and(|(&c, _)| c >= MAX_COLS));
             let band = Arc::make_mut(self.bands.entry(key).or_default());
             if has_off_grid_col {
                 band.promote_to_tree(key);
             }
             match band {
                 Band::Tree(brows) => {
-                    for (row, mut cols) in group.drain(..) {
+                    for (row, cols) in group.drain(..) {
                         match brows.entry(row) {
                             Entry::Vacant(slot) => {
-                                if cols.values().any(Cell::is_blank) {
-                                    cols.retain(|_, cell| !cell.is_blank());
-                                }
-                                if !cols.is_empty() {
-                                    self.len += cols.len();
-                                    slot.insert(cols);
-                                }
+                                self.len += cols.len();
+                                slot.insert(cols);
                             }
                             Entry::Occupied(mut slot) => {
                                 let dest = slot.get_mut();
                                 for (col, cell) in cols {
-                                    if cell.is_blank() {
-                                        if dest.remove(&col).is_some() {
-                                            self.len -= 1;
-                                        }
-                                    } else if dest.insert(col, cell).is_none() {
+                                    if dest.insert(col, cell).is_none() {
                                         self.len += 1;
                                     }
-                                }
-                                if dest.is_empty() {
-                                    slot.remove();
                                 }
                             }
                         }
@@ -1393,7 +1337,7 @@ mod tests {
         assert_eq!(s.len(), 2);
         assert_eq!(s.get(c(100, 5)).map(|x| x.value.clone()), Some(Value::from("x")));
         assert_eq!(s.used_range().ok_or("none")?.a1(), "A1:F101");
-        s.set(c(0, 0), Cell::default());
+        s.remove(c(0, 0));
         assert_eq!(s.len(), 1);
         assert!(s.remove(c(100, 5)).is_some());
         assert!(s.is_empty());
@@ -1521,9 +1465,8 @@ mod tests {
         }
     }
 
-    /// Random store with values, styled-only cells, a few cells off the grid, and blank cells left
-    /// behind by `get_mut` (which `set` never stores, but the old shifts dropped and let clear
-    /// their destination).
+    /// Random store with values, styled-only cells, explicit Normal blanks, and a few cells
+    /// off the grid.
     fn random_store(rng: &mut Lcg, max_r: u32, max_c: u32) -> CellStore {
         let row_edges = [0, 1, 62, 63, 64, 65, 127, 128, 129, 191, 192, MAX_ROWS - 64, MAX_ROWS - 1];
         let col_edges = [0, 1, 2, 63, 64, 65, MAX_COLS - 2, MAX_COLS - 1];
@@ -1637,18 +1580,15 @@ mod tests {
     }
 
     #[test]
-    fn moved_blank_cell_clears_its_destination() {
+    fn moved_explicit_blank_replaces_its_destination() {
         let mut s = CellStore::new();
         s.set(c(3, 0), Cell::value(1.0.into()));
-        s.set(c(5, 0), Cell::value(2.0.into()));
+        s.set(c(5, 0), Cell::default());
         s.set(c(5, 1), Cell::value(3.0.into()));
-        if let Some(cell) = s.get_mut(c(5, 0)) {
-            *cell = Cell::default();
-        }
         s.shift_rows(5, -2);
-        assert!(s.get(c(3, 0)).is_none());
+        assert_eq!(s.get(c(3, 0)), Some(&Cell::default()));
         assert_eq!(s.get(c(3, 1)).map(|x| x.value.clone()), Some(Value::Number(3.0)));
-        assert_eq!(s.len(), 1);
+        assert_eq!(s.len(), 2);
     }
 
     #[test]

@@ -298,6 +298,17 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
             }))
         .then(|| Arc::clone(&cx.wb.sheets[sheet]));
         let shm = cx.wb.sheet_mut(sheet).ok_or_else(|| EngineError::Other("no such sheet".into()))?;
+        for (row, h) in heights {
+            // A source row without a record is the default line: it replaces the destination's
+            // settings too, so its outline level and collapsed-summary marker (X44) don't stay
+            // behind while the row they belonged to moves.
+            match h {
+                Some(info) => shm.rows.insert(row, info),
+                None => shm.rows.remove(&row),
+            };
+        }
+        // Rows take their formats before their cells land, so an empty record is kept exactly
+        // where it overrides the row format it moves with.
         for (c, cell) in moved {
             match cell {
                 Some(cell) => shm.set_cell(c, cell),
@@ -323,15 +334,6 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
             shm.hyperlinks.insert(at, h);
         }
         shm.cell_pictures.extend(pictures);
-        for (row, h) in heights {
-            // A source row without a record is the default line: it replaces the destination's
-            // settings too, so its outline level and collapsed-summary marker (X44) don't stay
-            // behind while the row they belonged to moves.
-            match h {
-                Some(info) => shm.rows.insert(row, info),
-                None => shm.rows.remove(&row),
-            };
-        }
         // Re-anchor floating objects on the sorted grid, before automatic row fitting.
         // Only objects anchored inside the sorted block move: within its lines on the sort axis
         // and within its span on the other axis (a picture beside the block stays put).

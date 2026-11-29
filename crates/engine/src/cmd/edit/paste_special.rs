@@ -438,6 +438,18 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
                             }
                         }
                     }
+                    // An absent source or a newly emptied destination is not an explicit blank.
+                    let copies_format = matches!(what, What::All | What::AllExceptBorders | What::Formats);
+                    let copy_explicit_blank = copies_format && src_cell.as_ref().is_some_and(Cell::is_blank);
+                    // A paste that leaves formats alone keeps an empty destination record's own.
+                    let keep_explicit_blank = !copies_format && cx.wb.sheet(dest_sheet).and_then(|sh| sh.cell(dest)).is_some_and(Cell::is_blank);
+                    let write_cell = |sh: &mut gridcraft_model::Sheet, cell: Cell| {
+                        if cell.is_blank() && !copy_explicit_blank && !keep_explicit_blank {
+                            sh.remove_cell(dest);
+                        } else {
+                            sh.set_cell(dest, cell);
+                        }
+                    };
                     match what {
                         What::Comments => {
                             if let Some(cm) = src_sheet.comments.get(&sc).cloned() {
@@ -451,9 +463,9 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
                             if let Some(h) = src_sheet.hyperlinks.get(&sc).cloned() {
                                 cx.sheet_mut(dest_sheet)?.hyperlinks.insert(dest, h);
                             }
-                            cx.sheet_mut(dest_sheet)?.set_cell(dest, new);
+                            write_cell(cx.sheet_mut(dest_sheet)?, new);
                         }
-                        _ => cx.sheet_mut(dest_sheet)?.set_cell(dest, new),
+                        _ => write_cell(cx.sheet_mut(dest_sheet)?, new),
                     }
                     if let Some(picture) = new_picture {
                         cx.sheet_mut(dest_sheet)?.cell_pictures.insert(dest, picture);

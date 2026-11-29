@@ -513,8 +513,12 @@ pub fn check_validation(wb: &Workbook, sheet: usize, at: CellRef, input: &str) -
     } else {
         let mut w = wb.clone();
         if let Some(sh) = w.sheet_mut(sheet) {
-            let style = sh.style_id(at);
-            sh.cells.set(at, Cell { value: v.clone(), style, ..Default::default() });
+            let cell = Cell::styled(v.clone(), sh.style_id(at));
+            if cell.is_blank() {
+                sh.cells.remove(at);
+            } else {
+                sh.set_cell_record(at, cell);
+            }
         }
         entered = w;
         &entered

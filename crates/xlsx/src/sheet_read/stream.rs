@@ -12,7 +12,7 @@ use gridcraft_model::{LineInfo, Sheet};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
-use super::{RowState, StreamedFormula, StreamedFormulaKind, apply_streamed_cell, charge_cells};
+use super::{MAX_COLUMN_ASSIGNMENTS, RowState, StreamedFormula, StreamedFormulaKind, apply_sheet_columns, apply_streamed_cell, charge_cells};
 use crate::IoError;
 use crate::read::Ctx;
 use crate::xml::{self, El, MAX_DEPTH, MAX_XML_NODES};
@@ -838,6 +838,8 @@ pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, 
     }
 
     let mut s = SheetStreamer::new();
+    let mut applied_children = 0;
+    let mut remaining_cols = MAX_COLUMN_ASSIGNMENTS;
     let mut buf = Vec::with_capacity(4096);
 
     loop {
@@ -875,8 +877,18 @@ pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, 
                 Event::Eof => break,
                 _ => {}
             }
-        } else if !s.handle_meta_event(ev) {
-            break;
+        } else {
+            if !s.handle_meta_event(ev) {
+                break;
+            }
+            // In SpreadsheetML, <cols> precedes <sheetData>. Install the column defaults
+            // at this boundary so a blank can be classified without buffering the cells.
+            if s.in_sheet_data
+                && let Some(root) = s.stack.first()
+            {
+                apply_sheet_columns(cx, root, root.children.get(applied_children..).unwrap_or_default(), &mut remaining_cols, sheet)?;
+                applied_children = root.children.len();
+            }
         }
     }
 
@@ -886,6 +898,9 @@ pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, 
             None if s.root.is_none() => s.root = Some(el),
             None => {}
         }
+    }
+    if let Some(root) = &s.root {
+        apply_sheet_columns(cx, root, root.children.get(applied_children..).unwrap_or_default(), &mut remaining_cols, sheet)?;
     }
 
     Ok(StreamResult {

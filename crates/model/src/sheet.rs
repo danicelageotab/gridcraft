@@ -511,9 +511,10 @@ impl Sheet {
         }
     }
     pub fn style_id(&self, c: CellRef) -> StyleId {
-        if let Some(cell) = self.cells.get(c) {
-            return cell.style;
-        }
+        self.cells.get(c).map_or_else(|| self.inherited_style_id(c), |cell| cell.style)
+    }
+    /// The style at this address in the absence of an individual cell record.
+    pub fn inherited_style_id(&self, c: CellRef) -> StyleId {
         if let Some(s) = self.rows.get(&c.row).and_then(|r| r.style) {
             return s;
         }
@@ -526,7 +527,16 @@ impl Sheet {
     /// Replaces content, removing any picture at this address. Style-only edits use set_style.
     pub fn set_cell(&mut self, c: CellRef, cell: Cell) {
         self.cell_pictures.remove(&c);
-        self.cells.set(c, cell);
+        self.set_cell_record(c, cell);
+    }
+    /// Replaces a scalar record without touching pictures. A blank is only needed if its
+    /// style differs from the row or column style that would otherwise apply.
+    pub fn set_cell_record(&mut self, c: CellRef, cell: Cell) {
+        if !cell.has_content() && cell.is_redundant(self.inherited_style_id(c)) {
+            self.cells.remove(c);
+        } else {
+            self.cells.set(c, cell);
+        }
     }
     pub fn remove_cell(&mut self, c: CellRef) -> Option<Cell> {
         self.cell_pictures.remove(&c);
@@ -549,7 +559,7 @@ impl Sheet {
     pub fn set_style(&mut self, c: CellRef, style: StyleId) {
         let mut cell = self.cells.get(c).cloned().unwrap_or_default();
         cell.style = style;
-        self.cells.set(c, cell);
+        self.set_cell_record(c, cell);
     }
 
     // ---- geometry

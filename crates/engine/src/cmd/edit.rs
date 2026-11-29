@@ -340,12 +340,23 @@ fn clear(s: &mut Session, p: &Json, what: &str) -> Result<Json> {
                     "all" => {
                         sh.remove_cell(c);
                     }
+                    // Keep the current command results pending an Excel measurement: a cell
+                    // emptied to Normal reverts to the line style rather than overriding it. A
+                    // record that was already empty has no contents to clear and keeps its format.
                     "contents" => {
-                        sh.set_cell(c, cell);
+                        if cell.is_blank() && sh.cells.get(c).is_some_and(Cell::has_content) {
+                            sh.remove_cell(c);
+                        } else {
+                            sh.set_cell(c, cell);
+                        }
                     }
                     "formats" => {
                         cell.style = StyleId::DEFAULT;
-                        sh.cells.set(c, cell);
+                        if cell.is_blank() {
+                            sh.cells.remove(c);
+                        } else {
+                            sh.set_cell_record(c, cell);
+                        }
                     }
                     _ => {}
                 }
