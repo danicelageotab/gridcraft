@@ -757,15 +757,20 @@ mod tests {
 
     #[test]
     fn spill_references_under_an_anchorarray_variable() {
-        // A LET variable of the same name must not take over the spill operator in the file.
+        // LET and LAMBDA variables must not capture the spill operator in the file.
         for (model, file) in [
             ("LET(anchorarray,1,A1#)", "_xlfn.LET(_xlpm.anchorarray,1,_xlfn.ANCHORARRAY(A1))"),
             ("LET(anchorarray,1,_xlfn.ANCHORARRAY(A1:B2))", "_xlfn.LET(_xlpm.anchorarray,1,_xlfn.ANCHORARRAY(A1:B2))"),
+            ("LAMBDA(anchorarray,A1#)", "_xlfn.LAMBDA(_xlpm.anchorarray,_xlfn.ANCHORARRAY(A1))"),
+            ("LAMBDA(anchorarray,_xlfn.ANCHORARRAY(A1:B2))", "_xlfn.LAMBDA(_xlpm.anchorarray,_xlfn.ANCHORARRAY(A1:B2))"),
+            ("LAMBDA(anchorarray,ANCHORARRAY(A1))", "_xlfn.LAMBDA(_xlpm.anchorarray,_xlpm.ANCHORARRAY(A1))"),
         ] {
             assert_eq!(text_to_file(model), file, "{model}");
             assert_eq!(from_file(file), model, "{file}");
         }
         assert_eq!(text_to_file("LET(anchorarray,1,A1:B2#)"), "_xlfn.LET(_xlpm.anchorarray,1,_xlfn.ANCHORARRAY(A1:B2))");
+        assert_eq!(text_to_file("LAMBDA(anchorarray,A1:B2#)"), "_xlfn.LAMBDA(_xlpm.anchorarray,_xlfn.ANCHORARRAY(A1:B2))");
+        assert_eq!(from_file("_xlfn.LAMBDA(_xlpm.anchorarray,ANCHORARRAY(A1))"), "LAMBDA(anchorarray,ANCHORARRAY(A1))");
     }
 
     #[test]
