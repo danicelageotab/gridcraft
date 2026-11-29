@@ -145,6 +145,64 @@ fn save_spelling_rejects_stale_or_unparseable_text_after_edit() {
     }
 }
 
+/// Saves `(canonical, presentation)` formulas side by side in row 1 and returns the written text.
+fn save_presented(cases: &[(&str, &str)]) -> Vec<String> {
+    use gridcraft_model::{Cell, Formula, Workbook};
+
+    let mut book = Workbook::new();
+    let sheet = book.sheet_mut(0).unwrap();
+    for (col, (canonical, display)) in cases.iter().enumerate() {
+        let mut f = Formula::new(canonical);
+        f.set_display_text((*display).into());
+        sheet.set_cell(CellRef::new(0, col as u32), Cell::formula(f));
+    }
+    let (_, sheet) = save_sheet(&book);
+    (0..cases.len()).map(|col| written_formula(&sheet, &CellRef::new(0, col as u32).a1()).text.clone()).collect()
+}
+
+#[test]
+fn save_spelling_takes_the_writers_prefixes_not_presented_ones() {
+    // The reader strips these prefixes, so they parse to the canonical formula, but Excel reads
+    // `_xlpm.foo` outside a LET, or `_xlfn.SUM`, as a different name.
+    let written = save_presented(&[
+        ("foo+1", "_xlpm.foo + 1"),
+        ("SUM(A1)+1", "_xlfn.SUM(A1) + 1"),
+        ("SUM(A1)", "_xlws.SUM(A1 )"),
+        ("XLOOKUP(1,A:A,B:B)", "_XLFN.xlookup(1, A:A, B:B)"),
+    ]);
+    assert_eq!(written, ["foo + 1", "SUM(A1) + 1", "SUM(A1 )", "_xlfn.xlookup(1, A:A, B:B)"]);
+}
+
+#[test]
+fn save_spelling_writes_this_row_shorthand_in_file_form() {
+    let written = save_presented(&[("Sales[@Units]*2", "Sales[@Units] * 2"), ("Sales[@[Unit Price]]*2", "Sales[ @[Unit Price]] * 2")]);
+    assert_eq!(written, ["Sales[[#This Row],[Units]] * 2", "Sales[[#This Row],[Unit Price]] * 2"]);
+}
+
+#[test]
+fn save_spelling_rejected_or_canonical_presentation_keeps_a_shared_run() {
+    use std::fmt::Write as _;
+
+    let mut body = String::from("<sheetData>");
+    for row in 1..=70 {
+        write!(body, r#"<row r="{row}"><c r="A{row}"><f>B{row}*3</f><v>0</v></c></row>"#).unwrap();
+    }
+    body.push_str("</sheetData>");
+    let (mut book, _) = crate::read_xlsx(&super::minimal(&body, &[], "", "")).unwrap();
+    // A stale presentation is never saved, and one equal to the canonical text changes nothing.
+    for (row, display) in [(9, "B10 * 4"), (19, "B20*3")] {
+        let cell = book.sheet_mut(0).unwrap().cells.get_mut(CellRef::new(row, 0)).unwrap();
+        std::sync::Arc::make_mut(cell.formula.as_mut().unwrap()).set_display_text(display.into());
+    }
+    let (_, sheet) = save_sheet(&book);
+    let master = written_formula(&sheet, "A1");
+    assert_eq!((master.text.as_str(), master.attr("ref")), ("B1*3", Some("A1:A70")));
+    for at in ["A10", "A20"] {
+        let follower = written_formula(&sheet, at);
+        assert_eq!((follower.text.as_str(), follower.attr("si")), ("", master.attr("si")), "{at}");
+    }
+}
+
 #[test]
 fn imported_formulatext_keeps_layout_and_displays_compatibility_operators() {
     let body = r#"<sheetData><row r="1">

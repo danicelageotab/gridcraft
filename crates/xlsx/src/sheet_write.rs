@@ -958,7 +958,8 @@ fn shared_run_bounds(e: &gridcraft_formula::Expr) -> Option<(i64, i64, i64, i64)
 
 /// Finds contiguous vertical shared-formula runs of length >= 64 that can be emitted as
 /// `<f t="shared" ref="..." si="..."/>` without changing any formula's exported spelling or
-/// metadata. A formula with its own presentation can start a run but cannot be a follower.
+/// metadata. A formula saved with its own presentation can start a run but cannot be a follower;
+/// one whose presentation the writer rejects saves the canonical text and still can.
 /// Assigns `si = 0, 1, 2, ...` strictly monotonically in `(start_row, col)` order so
 /// every master appears in ascending `si` document order in `<sheetData>` (required by Excel).
 fn collect_shared_runs(data: &SheetCellData<'_>, out: &mut Out) -> HashMap<u32, Vec<SharedRun>> {
@@ -999,8 +1000,8 @@ fn collect_shared_runs(data: &SheetCellData<'_>, out: &mut Out) -> HashMap<u32, 
                 && (min_dc..=max_dc).contains(&i64::from(dc))
             {
                 match crate::array_formula::export(workbook, *index, pos, f, out.functions, &mut out.names) {
-                    crate::array_formula::Export::Unchanged => Some((base_key, dr, dc)),
-                    crate::array_formula::Export::LegacyShared(b) => Some((Arc::as_ptr(&b) as usize, dr, dc)),
+                    crate::array_formula::Export::Unchanged => Some((base_key, dr, dc, None)),
+                    crate::array_formula::Export::LegacyShared(b) => Some((Arc::as_ptr(&b) as usize, dr, dc, Some(b))),
                     crate::array_formula::Export::Dynamic | crate::array_formula::Export::Legacy(_) => None,
                 }
             } else {
@@ -1010,14 +1011,17 @@ fn collect_shared_runs(data: &SheetCellData<'_>, out: &mut Out) -> HashMap<u32, 
             None
         };
 
-        if let Some((base_ptr, dr, dc)) = eligible {
+        if let Some((base_ptr, dr, dc, legacy)) = eligible {
             let dr_minus_row = i64::from(dr) - i64::from(pos.row);
             if let Some(cur) = open.get_mut(&pos.col)
                 && cur.base_ptr == base_ptr
                 && cur.dc == dc
                 && cur.dr_minus_row == dr_minus_row
                 && cur.end_row + 1 == pos.row
-                && !cell.formula.as_ref().is_some_and(|f| f.display_text().is_some_and(|text| text != f.text()))
+                && cell
+                    .formula
+                    .as_ref()
+                    .is_none_or(|f| crate::fmla::saves_canonical_text(f, || legacy.map(|b| crate::fmla::to_file_shifted(&b, dr, dc))))
             {
                 cur.end_row = pos.row;
                 continue;

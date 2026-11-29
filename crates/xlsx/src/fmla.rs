@@ -9,18 +9,33 @@ use gridcraft_model::Formula;
 /// Cell formula spelling, keeping the canonical export path (including legacy intersection)
 /// unless the stored presentation can be written in file syntax and reads back unchanged.
 pub(crate) fn cell_to_file(f: &Formula, legacy: Option<String>) -> Cow<'_, str> {
-    let Some(display) = f.display_text() else {
-        return Cow::Owned(legacy.unwrap_or_else(|| to_file(f)));
+    let mut file = legacy;
+    if let Some(text) = f.display_text().and_then(|display| presented_file_text(f, display, &mut file)) {
+        return text;
+    }
+    Cow::Owned(file.unwrap_or_else(|| to_file(f)))
+}
+
+/// Whether [`cell_to_file`] saves `f` as its canonical file text (`legacy()` for a legacy
+/// export), so that a shared run can leave it textless. Free for a formula without presentation.
+pub(crate) fn saves_canonical_text(f: &Formula, legacy: impl FnOnce() -> Option<String>) -> bool {
+    let Some(display) = f.display_text() else { return true };
+    let mut file = legacy();
+    presented_file_text(f, display, &mut file).is_none_or(|text| *text == *file.get_or_insert_with(|| to_file(f)))
+}
+
+/// The stored presentation `display` in file form, when it reads back as `f`'s canonical formula.
+/// `file` holds the canonical file text, computed into it when the conversion needs it.
+fn presented_file_text<'a>(f: &Formula, display: &'a str, file: &mut Option<String>) -> Option<Cow<'a, str>> {
+    // Reading strips compatibility prefixes the formula bar may still show, so a presentation
+    // that mentions one must take the canonical writer's prefixes, not keep its own.
+    let candidate = if file.is_some() || mentions_file_prefix(display) || f.expr_shifted().is_none_or(|(e, _, _)| needs_file_spelling(e)) {
+        apply_file_spelling(display, file.get_or_insert_with(|| to_file(f)))?
+    } else {
+        Cow::Borrowed(display)
     };
     let canonical = f.text();
-    let mut file = legacy;
-    let candidate = if file.is_some() || f.expr_shifted().is_none_or(|(e, _, _)| needs_file_spelling(e)) {
-        apply_file_spelling(display, file.get_or_insert_with(|| to_file(f)))
-    } else {
-        Some(Cow::Borrowed(display))
-    };
-    if let Some(candidate) = candidate
-        && !candidate.starts_with('=')
+    (!candidate.starts_with('=')
         && gridcraft_formula::parse(&candidate).is_ok_and(|e| {
             let e = if candidate.as_bytes().windows(PARAM_PREFIX.len()).any(|w| w.eq_ignore_ascii_case(PARAM_PREFIX.as_bytes())) {
                 strip_param_prefixes(e)
@@ -28,11 +43,13 @@ pub(crate) fn cell_to_file(f: &Formula, legacy: Option<String>) -> Cow<'_, str> 
                 e
             };
             gridcraft_formula::print(&e) == canonical
-        })
-    {
-        return candidate;
-    }
-    Cow::Owned(file.unwrap_or_else(|| to_file(f)))
+        }))
+    .then_some(candidate)
+}
+
+/// Whether `text` may hold a compatibility prefix (`_xlfn.`, `_xlws.`, `_xlpm.`, `_xludf.`, …).
+fn mentions_file_prefix(text: &str) -> bool {
+    text.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"_xl"))
 }
 
 /// Transfer the canonical writer's compatibility tokens onto the formula-bar spelling. Align
