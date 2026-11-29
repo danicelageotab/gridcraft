@@ -200,7 +200,8 @@ fn spill_operator() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn spill_anchor_ends_an_intersection_operand() {
     assert_eq!(parse("A1# B1:C2").unwrap(), parse("_xlfn.ANCHORARRAY(A1) B1:C2").unwrap());
-    for (spaced, canonical) in [("A1# + 1", "A1#+1"), ("SUM(A1# )", "SUM(A1#)"), ("SUM(A1# ,1)", "SUM(A1#,1)"), ("A1# ", "A1#")] {
+    for (spaced, canonical) in [("A1# + 1", "A1#+1"), ("A1# -1", "A1#-1"), ("SUM(A1# )", "SUM(A1#)"), ("SUM(A1# ,1)", "SUM(A1#,1)"), ("A1# ", "A1#")]
+    {
         assert_eq!(rt(spaced), canonical, "{spaced}");
     }
 }
@@ -217,8 +218,24 @@ fn evidenced_non_cell_spills_parse_as_anchorarray_calls() {
     ] {
         assert_eq!(parse(shown).unwrap(), parse(file).unwrap(), "{shown}");
     }
-    for unsupported in ["(A1+B2)#", "SUM(A1)#", "(Name)#", "A:B#", "(A1,B2:C3)#", "(A1#)#"] {
+    // Forms the cached formula text doesn't show keep the call spelling.
+    for unsupported in ["(A1+B2)#", "SUM(A1)#", "(Name)#", "A:B#", "(A1,B2:C3)#", "(A1#)#", "(OFFSET(A1,1,1))#", "(INDEX(A1:A4,2))#", "((A1,B2))#"] {
         assert!(parse(unsupported).is_err(), "{unsupported}");
+    }
+}
+
+/// A LET or LAMBDA variable named ANCHORARRAY doesn't capture `#`, and only its unprefixed
+/// call is the variable's.
+#[test]
+fn spill_operator_under_an_anchorarray_variable() {
+    for (src, canonical) in [
+        ("LET(anchorarray,1,A1#)", "LET(anchorarray,1,A1#)"),
+        ("LET(anchorarray,1,_xlfn.ANCHORARRAY(A1))", "LET(anchorarray,1,A1#)"),
+        ("LET(anchorarray,1,A1:B2#)", "LET(anchorarray,1,_xlfn.ANCHORARRAY(A1:B2))"),
+        ("LET(anchorarray,LAMBDA(x,x),ANCHORARRAY(A1))", "LET(anchorarray,LAMBDA(x,x),ANCHORARRAY(A1))"),
+    ] {
+        assert_eq!(rt(src), canonical, "{src}");
+        assert_eq!(rt(canonical), canonical, "{canonical}");
     }
 }
 

@@ -756,6 +756,19 @@ mod tests {
     }
 
     #[test]
+    fn spill_references_under_an_anchorarray_variable() {
+        // A LET variable of the same name must not take over the spill operator in the file.
+        for (model, file) in [
+            ("LET(anchorarray,1,A1#)", "_xlfn.LET(_xlpm.anchorarray,1,_xlfn.ANCHORARRAY(A1))"),
+            ("LET(anchorarray,1,_xlfn.ANCHORARRAY(A1:B2))", "_xlfn.LET(_xlpm.anchorarray,1,_xlfn.ANCHORARRAY(A1:B2))"),
+        ] {
+            assert_eq!(text_to_file(model), file, "{model}");
+            assert_eq!(from_file(file), model, "{file}");
+        }
+        assert_eq!(text_to_file("LET(anchorarray,1,A1:B2#)"), "_xlfn.LET(_xlpm.anchorarray,1,_xlfn.ANCHORARRAY(A1:B2))");
+    }
+
+    #[test]
     fn implicit_intersection() {
         assert_eq!(to_file(&Formula::new("SUM(@A1:A3*B1:B3)")), "SUM(_xlfn.SINGLE(A1:A3)*B1:B3)");
         assert_eq!(to_file(&Formula::new("@A1:A3*2")), "_xlfn.SINGLE(A1:A3)*2");

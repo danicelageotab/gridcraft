@@ -65,7 +65,15 @@ fn save_spelling_keeps_non_cell_anchorarray_layout() {
         let bar = format!("SUM({operand}#)");
         assert_saved_spelling(&file, &bar);
     }
-    assert_saved_spelling("SUM(_xlfn.ANCHORARRAY( SUM(B2, B4) ))", "SUM(ANCHORARRAY( SUM(B2, B4) ))");
+    // Call form for operands the cached formula text doesn't show with `#`.
+    for operand in [" SUM(B2, B4) ", "(OFFSET(B2, 0, 0))"] {
+        assert_saved_spelling(&format!("SUM(_xlfn.ANCHORARRAY({operand}))"), &format!("SUM(ANCHORARRAY({operand}))"));
+    }
+    // The choice is per call: other anchors in the formula keep `#`.
+    assert_saved_spelling(
+        "_xlfn.ANCHORARRAY((OFFSET(B2, 0, 0))) + _xlfn.ANCHORARRAY(B2:B4) + _xlfn.ANCHORARRAY(B2)",
+        "ANCHORARRAY((OFFSET(B2, 0, 0))) + B2:B4# + B2#",
+    );
 }
 
 #[test]
@@ -94,6 +102,7 @@ fn save_prefixes_anchorarray_in_formula_contexts() {
         write!(
             body,
             r#"</sheetData><conditionalFormatting sqref="A1"><cfRule type="expression" priority="1"><formula>{formula}</formula></cfRule></conditionalFormatting>
+            <conditionalFormatting sqref="B1"><cfRule type="colorScale" priority="2"><colorScale><cfvo type="formula" val="{formula}"/><cfvo type="max"/><color rgb="FFFF0000"/><color rgb="FF00FF00"/></colorScale></cfRule></conditionalFormatting>
             <dataValidations count="1"><dataValidation sqref="A1" type="custom"><formula1>{formula}</formula1></dataValidation></dataValidations>"#,
         )
         .unwrap();
@@ -112,7 +121,10 @@ fn save_prefixes_anchorarray_in_formula_contexts() {
         assert!(written_formula(&sheet, "D2").text.is_empty());
         let workbook = crate::package::Package::open(&bytes).unwrap().read_xml("xl/workbook.xml").unwrap().unwrap();
         assert_eq!(workbook.child("definedNames").unwrap().child("definedName").unwrap().text, expected);
-        assert_eq!(sheet.child("conditionalFormatting").unwrap().child("cfRule").unwrap().child("formula").unwrap().text, expected);
+        let mut rules = sheet.kids("conditionalFormatting").map(|cf| cf.child("cfRule").unwrap());
+        assert_eq!(rules.next().unwrap().child("formula").unwrap().text, expected);
+        let threshold = rules.next().unwrap().child("colorScale").unwrap().child("cfvo").unwrap();
+        assert_eq!(threshold.attr("val"), Some(expected.as_str()));
         assert_eq!(sheet.child("dataValidations").unwrap().child("dataValidation").unwrap().child("formula1").unwrap().text, expected);
     }
 }

@@ -181,15 +181,23 @@ fn word_is_cell(w: &str) -> Option<Anchor> {
     Some(Anchor { row, col, row_abs, col_abs })
 }
 
-/// Whether `expr` can be the operand of `#`. Non-cell forms are limited to the
-/// references and reference-returning calls seen in saved Excel formula text.
+/// Whether `expr` can be the operand of `#`. Non-cell forms are limited to those seen in saved
+/// Excel formula text: a range, parentheses around a cell or range, a parenthesized union of
+/// cells, and an `INDEX` or `OFFSET` call.
 pub fn is_spill_anchor(expr: &Expr) -> bool {
     match expr {
-        Expr::Ref(Reference { kind: RefKind::Cell(_) | RefKind::Range(..), .. }) => true,
-        Expr::Paren(inner) => is_spill_anchor(inner) || is_cell_union(inner),
+        Expr::Paren(inner) if is_cell_union(inner) => true,
         Expr::Call(name, _) => matches!(name.as_str(), "INDEX" | "OFFSET"),
-        _ => false,
+        _ => is_spill_anchor_reference(expr),
     }
+}
+
+/// A cell or range reference, possibly in parentheses.
+fn is_spill_anchor_reference(mut expr: &Expr) -> bool {
+    while let Expr::Paren(inner) = expr {
+        expr = inner;
+    }
+    matches!(expr, Expr::Ref(Reference { kind: RefKind::Cell(_) | RefKind::Range(..), .. }))
 }
 
 fn is_cell_union(mut expr: &Expr) -> bool {
@@ -299,7 +307,11 @@ impl Parser<'_> {
         let mut lhs = self.prefix(allow_union)?;
         if *self.peek() == Tok::Op("#") && is_spill_anchor(&lhs) {
             self.next();
-            lhs = if is_single_cell(&lhs) { Expr::Unary(UnOp::Spill, Box::new(lhs)) } else { Expr::Call("ANCHORARRAY".into(), vec![lhs]) };
+            lhs = if is_single_cell(&lhs) {
+                Expr::Unary(UnOp::Spill, Box::new(lhs))
+            } else {
+                Expr::Call(self.call_name("_xlfn.ANCHORARRAY"), vec![lhs])
+            };
         }
         // Postfix operators (`%`, invoking a result) wrap `lhs` without recursing: they count
         // towards the nesting limit, so `1%%%…` can't build a tree deeper than it.
@@ -436,8 +448,10 @@ impl Parser<'_> {
                 let name = self.call_name(&spelling);
                 let key = crate::builtin_identity(&name);
                 let mut args = self.args(Binder::of(key))?;
-                // Files write `A1#` as `_xlfn.ANCHORARRAY(A1)`.
-                if name == "ANCHORARRAY"
+                // Files write `A1#` as `_xlfn.ANCHORARRAY(A1)`. Not a call of a LET or LAMBDA
+                // variable of that name, which only the qualified spelling escapes.
+                if key == "ANCHORARRAY"
+                    && name == self.call_name("_xlfn.ANCHORARRAY")
                     && let [anchor] = args.as_slice()
                     && is_single_cell(anchor)
                     && let Some(r) = args.pop()
