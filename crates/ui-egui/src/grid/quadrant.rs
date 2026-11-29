@@ -9,6 +9,7 @@ use super::{
     CellRef, CfCache, CfLook, Color32, FontId, HAlign, MAX_COLS, Painter, Pos2, RangeRef, Rect, Sheet, Stroke, StrokeKind, Tokens, Underline, VAlign,
     Value, Workbook, pos2, theme, vec2,
 };
+use gridcraft_fontmetrics::Face;
 
 /// Mirror what the grid painted into `layer` (the shape indices in `range`) for a right-to-left
 /// sheet. Geometry is reflected; text and meshes (glyphs, pictures) keep their reading direction
@@ -335,8 +336,26 @@ pub(super) struct CellText {
     numeric: bool,
     fill: Option<(char, usize)>,
     reserves: Vec<(char, usize)>,
+    general_fit_by_table: bool,
     /// Italic in a font without an italic face: drawn oblique (see [`crate::fonts::is_slanted`]).
     slant: bool,
+}
+
+fn general_face(font: &gridcraft_engine::model::Font) -> Option<Face> {
+    if font.italic {
+        return None;
+    }
+    let name = font.name.as_str();
+    let (regular, bold) = if name.eq_ignore_ascii_case("Liberation Sans") {
+        (Face::LiberationSans, Face::LiberationSansBold)
+    } else if name.eq_ignore_ascii_case("Liberation Serif") {
+        (Face::LiberationSerif, Face::LiberationSerifBold)
+    } else if name.eq_ignore_ascii_case("Carlito") {
+        (Face::Carlito, Face::CarlitoBold)
+    } else {
+        return Face::worksheet_substitute(name, font.bold);
+    };
+    Some(if font.bold { bold } else { regular })
 }
 
 impl CellTextInput<'_> {
@@ -344,9 +363,20 @@ impl CellTextInput<'_> {
         let Self { wb, si, sh, c, style: st, text_color, value, width, z } = self;
         let font = FontId::new(st.font.size * 96.0 / 72.0 * z, theme::cell_family(&st.font.name, st.font.bold, st.font.italic));
         let room = width - 5.0 * z;
+        let mut general_fit_by_table = false;
         let formatted = gridcraft_engine::display::grid_text(wb, sh, c, value, st.num_fmt.as_str(), |n| {
-            let fits = |s: &str| p.layout_no_wrap(s.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x <= room;
-            gridcraft_engine::numfmt::format_general_layout(n, fits).unwrap_or_else(|| overflow_text(p, &font, room))
+            let table = general_face(&st.font).map(|face| (face, font.size / f32::from(face.units_per_em())));
+            gridcraft_engine::numfmt::format_general_layout(n, |s| {
+                if let Some((face, unit)) = table
+                    && let Some(advance) = s.chars().try_fold(0u32, |sum, c| face.advance(c).map(|width| sum + u32::from(width)))
+                {
+                    general_fit_by_table = advance as f32 * unit <= room;
+                    return general_fit_by_table;
+                }
+                general_fit_by_table = false;
+                p.layout_no_wrap(s.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x <= room
+            })
+            .unwrap_or_else(|| overflow_text(p, &font, room))
         });
         let gridcraft_engine::numfmt::Formatted { mut text, color: ncolor, numeric, fill, reserves } = formatted;
         if sh.show_formulas && sh.cell(c).is_some_and(|cell| cell.formula.is_some()) {
@@ -368,7 +398,7 @@ impl CellTextInput<'_> {
             h => painted_halign(h, sh.right_to_left),
         };
         let slant = st.font.italic && crate::fonts::is_slanted(&st.font.name, st.font.bold);
-        Some(CellText { text, font, color, direction, halign, numeric, fill, reserves, slant })
+        Some(CellText { text, font, color, direction, halign, numeric, fill, reserves, general_fit_by_table, slant })
     }
 }
 
@@ -433,7 +463,7 @@ impl CellText {
         width: f32,
         z: f32,
     ) -> (std::sync::Arc<egui::Galley>, FontId) {
-        let Self { mut text, mut font, color, direction, numeric, fill, mut reserves, slant, .. } = self;
+        let Self { mut text, mut font, color, direction, numeric, fill, mut reserves, general_fit_by_table, slant, .. } = self;
         let room = width - 5.0 * z;
         // Without Wrap Text the grid ignores line breaks. Adjust the byte offsets first.
         let offset = |pos| pos - text[..pos].matches(['\n', '\r']).count();
@@ -460,8 +490,9 @@ impl CellText {
             galley = layout(galley.job.text.clone(), &font, &reserves);
         }
         let w = galley.size().x;
-        // Numbers and dates never overflow. Measure # itself: it may be wider than 0.
-        if !shrunk && (numeric || matches!(value, Value::Number(_))) && w > room && align.h != HAlign::Fill {
+        // General candidates accepted by the shared advance table must not be rejected by a
+        // different measurement of the painted face. Other numbers and dates never overflow.
+        if !general_fit_by_table && !shrunk && (numeric || matches!(value, Value::Number(_))) && w > room && align.h != HAlign::Fill {
             galley = layout(overflow_text(p, &font, room), &font, &[]);
         } else if let Some((ch, pos)) = fill
             && galley.job.text.is_char_boundary(pos)
@@ -532,7 +563,7 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
     let Some(text_cell) = (CellTextInput { wb, si, sh, c, style: st, text_color: lk.text_color, value: &v, width: avail_line, z }).prepare(p) else {
         return;
     };
-    let CellText { text, font, color, direction, halign, numeric, fill, reserves, slant } = text_cell;
+    let CellText { text, font, color, direction, halign, numeric, fill, reserves, general_fit_by_table, slant } = text_cell;
     let indent = st.align.indent as f32 * 9.0 * z;
     let pad = 2.5 * z;
     let rotated = st.align.rotation != 0 && st.align.rotation != 255;
@@ -561,7 +592,7 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
     }
     let rotated_wrap = (rotated && st.align.wrap && st.align.rotation.abs() == 90)
         .then(|| reserved_job(p, cell_job(text.clone(), font.clone(), color, (rect.height() - 2.0 * pad).max(4.0), slant), &reserves));
-    let line = CellText { text, font, color, direction, halign, numeric, fill, reserves, slant };
+    let line = CellText { text, font, color, direction, halign, numeric, fill, reserves, general_fit_by_table, slant };
     let (galley, font) = line.single_line(p, st.align, &v, avail_line, z);
     let w = galley.size().x;
     // Center Across Selection: the text is centred over this cell and the empty cells to its right that also use it.

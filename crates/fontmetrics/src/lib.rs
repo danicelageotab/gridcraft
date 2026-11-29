@@ -1,4 +1,4 @@
-//! Windows-1252 advance widths for row AutoFit. Liberation Sans, Liberation Serif and Carlito
+//! Windows-1252 advance widths for worksheet text. Liberation Sans, Liberation Serif and Carlito
 //! provide substitutes for Arial, Times New Roman and Calibri, respectively. Only numeric data
 //! is included; exact OFL-1.1 inputs are recorded in `scripts/fontmetrics/generate.py`.
 
@@ -16,6 +16,19 @@ pub enum Face {
 }
 
 impl Face {
+    /// Substitute used for worksheet text in the supported Office families.
+    /// Aptos uses Carlito as an approximation.
+    pub fn worksheet_substitute(name: &str, bold: bool) -> Option<Self> {
+        const FAMILIES: [(&str, Face, Face); 4] = [
+            ("Calibri", Face::Carlito, Face::CarlitoBold),
+            ("Aptos", Face::Carlito, Face::CarlitoBold),
+            ("Arial", Face::LiberationSans, Face::LiberationSansBold),
+            ("Times New Roman", Face::LiberationSerif, Face::LiberationSerifBold),
+        ];
+        let &(_, regular, heavy) = FAMILIES.iter().find(|(family, ..)| name.eq_ignore_ascii_case(family))?;
+        Some(if bold { heavy } else { regular })
+    }
+
     /// Font units per em of [`Face::advance`].
     pub const fn units_per_em(self) -> u16 {
         2048

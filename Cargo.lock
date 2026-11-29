@@ -3020,6 +3020,7 @@ dependencies = [
  "epaint_default_fonts",
  "gridcraft-chart",
  "gridcraft-engine",
+ "gridcraft-fontmetrics",
  "gridcraft-xlsx",
  "image",
  "log",

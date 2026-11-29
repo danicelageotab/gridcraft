@@ -172,15 +172,7 @@ const MAC_WRAP_SCALE: f32 = 1.04;
 /// Substitute face used to estimate wrapping. Aptos uses Carlito and italic uses upright
 /// advances [inference]; neither substitution was calibrated.
 pub(crate) fn mac_wrap_face(font: &gridcraft_model::Font) -> Option<gridcraft_fontmetrics::Face> {
-    use gridcraft_fontmetrics::Face;
-    const FAMILIES: [(&str, Face, Face); 4] = [
-        ("Calibri", Face::Carlito, Face::CarlitoBold),
-        ("Aptos", Face::Carlito, Face::CarlitoBold),
-        ("Arial", Face::LiberationSans, Face::LiberationSansBold),
-        ("Times New Roman", Face::LiberationSerif, Face::LiberationSerifBold),
-    ];
-    let &(_, regular, bold) = FAMILIES.iter().find(|(name, ..)| font.name.eq_ignore_ascii_case(name))?;
-    Some(if font.bold { bold } else { regular })
+    gridcraft_fontmetrics::Face::worksheet_substitute(&font.name, font.bold)
 }
 
 /// Rounded and scaled wrap width in points. A missing glyph uses the average-glyph em estimate

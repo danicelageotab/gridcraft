@@ -155,11 +155,34 @@ mod tests {
         let wb = Workbook::new();
         let mut context = TextContext::new(&wb);
         let frame = context.frame();
-        let style = Style::default();
+        let mut style = Style::default();
+        style.font.name = "Unlisted Sans".into();
         for (n, expected) in [(-1e10, "-10000000000"), (3.421666666666667, "3.4216667")] {
             let room = width(&frame, &style, expected);
             assert_eq!(text(&frame, &wb, style.clone(), n, room, 20.0), expected);
         }
+    }
+
+    #[test]
+    fn general_fit_uses_table_even_when_the_painted_font_is_wider() {
+        use gridcraft_fontmetrics::Face;
+
+        let wb = Workbook::new();
+        let style = Style::default();
+        let family = theme::cell_family(&style.font.name, false, false);
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert("test-monospace".into(), egui::FontData::from_static(epaint_default_fonts::HACK_REGULAR).into());
+        fonts.families.insert(family, vec!["test-monospace".into()]);
+        let ctx = Context::default();
+        ctx.set_fonts(fonts);
+        let mut context = TextContext(ctx);
+        let frame = context.frame();
+        let face = Face::Carlito;
+        let digits = "10000000000";
+        let advance: u32 = digits.chars().map(|ch| u32::from(face.advance(ch).unwrap())).sum();
+        let col_width = advance as f32 / f32::from(face.units_per_em()) * style.font.size * 96.0 / 72.0 + 5.1;
+        assert!(width(&frame, &style, digits) > col_width);
+        assert_eq!(text(&frame, &wb, style, 1e10, col_width, 20.0), digits);
     }
 
     #[test]
