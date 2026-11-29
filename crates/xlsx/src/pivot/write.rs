@@ -164,7 +164,7 @@ pub struct PivotWriter {
     caches: Vec<(u32, String)>,
     /// The caches written from model sources as `(part_num, cache_id, refresh_on_load, cache)`, which pending tables refer to.
     built: Vec<(u32, u32, bool, Cache)>,
-    /// Original normalized cache part path → `(part_num, cache_id)` for preserved raw pivot caches.
+    /// Original normalized cache part path → `(cache_id, file_num)` for preserved raw pivot caches.
     preserved_caches: HashMap<String, (u32, u32)>,
     /// PivotTables (sheet, index) whose shared cache an earlier table wrote: `(part_num, cache_id,
     /// index in built, axis map)`.
@@ -223,7 +223,14 @@ impl PivotWriter {
                 None => match self.write_cache(wb, si, idx, out) {
                     Some(x) => x,
                     None => {
-                        self.write_preserved(sheet, pt, out, rels);
+                        if !self.write_preserved(sheet, pt, out, rels) {
+                            log::warn!(
+                                "sheet \"{}\": PivotTable \"{}\" has unresolvable source \"{}\" and no matching preserved parts; omitted on save",
+                                sheet.name,
+                                pt.name,
+                                pt.source
+                            );
+                        }
                         continue;
                     }
                 },
@@ -251,66 +258,10 @@ impl PivotWriter {
         let Some(cache_part) = p.parts.iter().find(|q| crate::package::normalize(&q.name) == cache_key) else {
             return false;
         };
-        let (n, cache_id) = if let Some(&existing) = self.preserved_caches.get(&cache_key) {
+        let (cache_id, n) = if let Some(&existing) = self.preserved_caches.get(&cache_key) {
             existing
         } else {
-            let n = self.caches.len() as u32 + 1;
-            let cache_id = self.next_cache_id();
-            if !cache_part.rels.is_empty() {
-                let mut rxml = format!("{XML_DECL}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
-                let mut wrote_any_rel = false;
-                let mut wrote_records = false;
-                let mut written_sub: HashMap<String, String> = HashMap::new();
-                for r in &cache_part.rels {
-                    let target = if r.external {
-                        Some(r.target.clone())
-                    } else {
-                        let sub_key = crate::package::normalize(&r.target);
-                        if let Some(existing) = written_sub.get(&sub_key) {
-                            Some(existing.clone())
-                        } else {
-                            p.parts.iter().find(|q| crate::package::normalize(&q.name) == sub_key).map(|sub| {
-                                let is_rec = r.rel_type.rsplit('/').next().is_some_and(|k| k.eq_ignore_ascii_case("pivotCacheRecords"));
-                                let written_target = if is_rec && !wrote_records {
-                                    wrote_records = true;
-                                    let rec_file = format!("pivotCacheRecords{n}.xml");
-                                    let rec_part = format!("xl/pivotCache/{rec_file}");
-                                    let ct = if sub.content_type.is_empty() { CT_PIVOT_CACHE_REC } else { &sub.content_type };
-                                    out.part(&rec_part, Some(ct), sub.data.to_vec());
-                                    rec_file
-                                } else {
-                                    let claimed = out.kept.claim(&sub.name);
-                                    let ct = if sub.content_type.is_empty() && is_rec { CT_PIVOT_CACHE_REC } else { &sub.content_type };
-                                    out.part(&claimed, Some(ct), sub.data.to_vec());
-                                    format!("/{claimed}")
-                                };
-                                written_sub.insert(sub_key, written_target.clone());
-                                written_target
-                            })
-                        }
-                    };
-                    if let Some(target) = target {
-                        let _ = write!(
-                            rxml,
-                            "<Relationship Id=\"{}\" Type=\"{}\" Target=\"{}\"{}/>",
-                            esc_attr(&r.id),
-                            esc_attr(&r.rel_type),
-                            esc_attr(&target),
-                            if r.external { " TargetMode=\"External\"" } else { "" }
-                        );
-                        wrote_any_rel = true;
-                    }
-                }
-                if wrote_any_rel {
-                    rxml.push_str("</Relationships>");
-                    out.part(&format!("xl/pivotCache/_rels/pivotCacheDefinition{n}.xml.rels"), None, rxml.into_bytes());
-                }
-            }
-            let ct = if cache_part.content_type.is_empty() { CT_PIVOT_CACHE_DEF } else { &cache_part.content_type };
-            out.part(&format!("xl/pivotCache/pivotCacheDefinition{n}.xml"), Some(ct), cache_part.data.to_vec());
-            self.caches.push((cache_id, format!("pivotCache/pivotCacheDefinition{n}.xml")));
-            self.preserved_caches.insert(cache_key, (n, cache_id));
-            (n, cache_id)
+            self.write_preserved_cache(p, cache_key, cache_part, out)
         };
         self.tables += 1;
         let t = self.tables;
@@ -347,10 +298,85 @@ impl PivotWriter {
             tr_xml.push_str("</Relationships>");
         }
         out.part(&format!("xl/pivotTables/_rels/pivotTable{t}.xml.rels"), None, tr_xml.into_bytes());
+        let table_name = format!("xl/pivotTables/pivotTable{t}.xml");
         let ct = if table_part.content_type.is_empty() { CT_PIVOT_TABLE } else { &table_part.content_type };
         let patched_table = rewrite_preserved_pivot_table(&table_part.data, pt, cache_id);
-        out.part(&format!("xl/pivotTables/pivotTable{t}.xml"), Some(ct), patched_table);
+        if !table_part.dxfs.is_empty() || !table_part.num_fmts.is_empty() {
+            let patched_arc: std::sync::Arc<[u8]> = std::sync::Arc::from(patched_table);
+            out.part(&table_name, Some(ct), patched_arc.to_vec());
+            out.kept.queue_style_patch(&mut out.dxfs, table_name, patched_arc, table_part);
+        } else {
+            out.part(&table_name, Some(ct), patched_table);
+        }
         true
+    }
+
+    fn write_preserved_cache(
+        &mut self,
+        p: &gridcraft_model::Preserved,
+        cache_key: String,
+        cache_part: &gridcraft_model::PreservedPart,
+        out: &mut Out,
+    ) -> (u32, u32) {
+        let n = self.caches.len() as u32 + 1;
+        let cache_id = self.next_cache_id();
+        if !cache_part.rels.is_empty() {
+            let mut rxml = format!("{XML_DECL}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
+            let mut wrote_any_rel = false;
+            let mut wrote_records = false;
+            let mut written_sub: HashMap<String, String> = HashMap::new();
+            for r in &cache_part.rels {
+                let target = if r.external {
+                    Some(r.target.clone())
+                } else {
+                    let sub_key = crate::package::normalize(&r.target);
+                    if let Some(existing) = written_sub.get(&sub_key) {
+                        Some(existing.clone())
+                    } else {
+                        p.parts.iter().find(|q| crate::package::normalize(&q.name) == sub_key).map(|sub| {
+                            let is_rec = r.rel_type.rsplit('/').next().is_some_and(|k| k.eq_ignore_ascii_case("pivotCacheRecords"));
+                            let written_target = if is_rec && !wrote_records {
+                                wrote_records = true;
+                                let rec_file = format!("pivotCacheRecords{n}.xml");
+                                let rec_part = format!("xl/pivotCache/{rec_file}");
+                                let ct = if sub.content_type.is_empty() { CT_PIVOT_CACHE_REC } else { &sub.content_type };
+                                out.part(&rec_part, Some(ct), sub.data.to_vec());
+                                rec_file
+                            } else {
+                                let claimed = out.kept.claim(&sub.name);
+                                let ct = if sub.content_type.is_empty() && is_rec { CT_PIVOT_CACHE_REC } else { &sub.content_type };
+                                out.part(&claimed, Some(ct), sub.data.to_vec());
+                                format!("/{claimed}")
+                            };
+                            written_sub.insert(sub_key, written_target.clone());
+                            written_target
+                        })
+                    }
+                };
+                if let Some(target) = target {
+                    let _ = write!(
+                        rxml,
+                        "<Relationship Id=\"{}\" Type=\"{}\" Target=\"{}\"{}/>",
+                        esc_attr(&r.id),
+                        esc_attr(&r.rel_type),
+                        esc_attr(&target),
+                        if r.external { " TargetMode=\"External\"" } else { "" }
+                    );
+                    wrote_any_rel = true;
+                }
+            }
+            if wrote_any_rel {
+                rxml.push_str("</Relationships>");
+                out.part(&format!("xl/pivotCache/_rels/pivotCacheDefinition{n}.xml.rels"), None, rxml.into_bytes());
+            }
+        }
+        let cache_name = format!("xl/pivotCache/pivotCacheDefinition{n}.xml");
+        let ct = if cache_part.content_type.is_empty() { CT_PIVOT_CACHE_DEF } else { &cache_part.content_type };
+        out.part(&cache_name, Some(ct), cache_part.data.to_vec());
+        out.kept.queue_style_patch(&mut out.dxfs, cache_name, cache_part.data.clone(), cache_part);
+        self.caches.push((cache_id, format!("pivotCache/pivotCacheDefinition{n}.xml")));
+        self.preserved_caches.insert(cache_key, (cache_id, n));
+        (cache_id, n)
     }
 
     /// Writes the cache of PivotTable `idx` on sheet `si` (shared with the PivotTables its

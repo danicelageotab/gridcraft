@@ -163,11 +163,12 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
 
     let max_row_outline = sheet.rows.values().map(|r| r.outline).max().unwrap_or(0);
     let max_col_outline = sheet.cols.values().map(|r| r.outline).max().unwrap_or(0);
+    let custom_height = sheet.default_row_height_custom.unwrap_or((sheet.default_row_height - gridcraft_model::DEFAULT_ROW_HEIGHT).abs() > 0.01);
     part.features.format = Some(CraftSheetFormat {
         default_col_width: ((sheet.default_col_width - gridcraft_model::DEFAULT_COL_WIDTH).abs() > 0.01)
             .then(|| px_to_col_width(sheet.default_col_width)),
         default_row_height: Some(px_to_pt(sheet.default_row_height)),
-        custom_height: sheet.default_row_height_custom.then_some(true),
+        custom_height: custom_height.then_some(true),
         outline_level_row: (max_row_outline > 0).then_some(u32::from(max_row_outline)),
         outline_level_col: (max_col_outline > 0).then_some(u32::from(max_col_outline)),
         ..Default::default()

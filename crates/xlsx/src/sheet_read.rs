@@ -272,7 +272,7 @@ fn apply_sheet_root_xml(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], name: &str, s
                 sheet.default_row_height = px;
             }
         }
-        sheet.default_row_height_custom = fmt.flag("customHeight", false);
+        sheet.default_row_height_custom = Some(fmt.flag("customHeight", false));
         if let Some(w) = fmt.attr_f64("defaultColWidth") {
             let px = col_width_to_px(w);
             if px > 0.0 {
