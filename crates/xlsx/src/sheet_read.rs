@@ -270,7 +270,14 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
     Ok((sheet, read_controls))
 }
 
-fn apply_sheet_columns(cx: &Ctx<'_>, root: &El, children: &[El], remaining: &mut u64, sheet: &mut Sheet, has_trailing_col: &mut bool) -> Result<(), IoError> {
+fn apply_sheet_columns(
+    cx: &Ctx<'_>,
+    root: &El,
+    children: &[El],
+    remaining: &mut u64,
+    sheet: &mut Sheet,
+    has_trailing_col: &mut bool,
+) -> Result<(), IoError> {
     let format = root.child("sheetFormatPr");
     let base = format.and_then(|f| f.attr_u32("baseColWidth"));
     let width = format.and_then(|f| f.attr_f64("defaultColWidth"));
