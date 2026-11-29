@@ -245,7 +245,7 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
     sheet.cells.shrink_to_fit();
 
     let root = streamed.root;
-    apply_sheet_root_xml(cx, &root, &rels, name, &mut sheet)?;
+    apply_sheet_root_xml(cx, &root, &rels, name, &mut sheet, streamed.has_trailing_col)?;
     // Read the controls first to separate their stand-ins from editable DrawingML shapes.
     let mut read_controls = read_form_controls(cx, &root, &rels, &mut sheet);
     if let Some(id) = root.child("drawing").and_then(|d| d.attr("id"))
@@ -270,7 +270,7 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
     Ok((sheet, read_controls))
 }
 
-fn apply_sheet_columns(cx: &Ctx<'_>, root: &El, children: &[El], remaining: &mut u64, sheet: &mut Sheet) -> Result<(), IoError> {
+fn apply_sheet_columns(cx: &Ctx<'_>, root: &El, children: &[El], remaining: &mut u64, sheet: &mut Sheet, has_trailing_col: &mut bool) -> Result<(), IoError> {
     let format = root.child("sheetFormatPr");
     let base = format.and_then(|f| f.attr_u32("baseColWidth"));
     let width = format.and_then(|f| f.attr_f64("defaultColWidth"));
@@ -288,13 +288,16 @@ fn apply_sheet_columns(cx: &Ctx<'_>, root: &El, children: &[El], remaining: &mut
                 collapsed: c.flag("collapsed", false),
                 style: c.attr_u32("style"),
             };
-            apply_col_entry(cx, raw, remaining, sheet, default_width)?;
+            let max = raw.max;
+            if apply_col_entry(cx, raw, remaining, sheet, default_width)? && max >= MAX_COLS {
+                *has_trailing_col = max == MAX_COLS;
+            }
         }
     }
     Ok(())
 }
 
-fn apply_sheet_root_xml(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], name: &str, sheet: &mut Sheet) -> Result<(), IoError> {
+fn apply_sheet_root_xml(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], name: &str, sheet: &mut Sheet, has_trailing_col: bool) -> Result<(), IoError> {
     let mut rel_by_id: HashMap<&str, &Rel> = HashMap::with_capacity(rels.len());
     for r in rels {
         rel_by_id.entry(r.id.as_str()).or_insert(r);
@@ -313,7 +316,6 @@ fn apply_sheet_root_xml(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], name: &str, s
         base_col_width: base,
         default_col_width: width,
         default_row_height: height,
-        original_width_px: sheet.default_col_width,
         custom_height: custom,
         ..Default::default()
     };
@@ -327,6 +329,24 @@ fn apply_sheet_root_xml(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], name: &str, s
         // switches a custom sheet default to fitting its automatic rows.
         saved.fit_automatic_rows = sheet.rows.values().any(|info| info.saved_size.is_some());
     }
+    // On Mac, the last column's stored width takes precedence over sheetFormatPr.
+    // Its font supplies the automatic height instead of cellXfs[0] (H4).
+    if sheet.geometry != gridcraft_model::Geometry::Legacy
+        && has_trailing_col
+        && let Some(info) = sheet.cols.get(&(MAX_COLS - 1))
+    {
+        if let Some(px) = info.size {
+            sheet.default_col_width = px;
+            sheet.xlsx_base_col_width = None;
+        }
+        if saved.effective_custom_row_height_pt().is_none()
+            && let Some(id) = info.style
+        {
+            let font = &cx.styles.get(id).font;
+            sheet.default_row_height = gridcraft_model::geometry::mac_line_height_pt(font) * (4.0 / 3.0);
+        }
+    }
+    saved.original_width_px = sheet.default_col_width;
     saved.original_height_px = sheet.default_row_height;
     sheet.saved_geometry = Some(saved);
     if let Some(mc) = root.child("mergeCells") {
@@ -892,11 +912,11 @@ struct RawCol {
     style: Option<u32>,
 }
 
-fn apply_col_entry(cx: &Ctx<'_>, c: RawCol, remaining: &mut u64, sheet: &mut Sheet, default_width: f32) -> Result<(), IoError> {
+fn apply_col_entry(cx: &Ctx<'_>, c: RawCol, remaining: &mut u64, sheet: &mut Sheet, default_width: f32) -> Result<bool, IoError> {
     let min = c.min;
     let max = c.max.min(MAX_COLS);
     if min == 0 || min > MAX_COLS || max < min {
-        return Ok(());
+        return Ok(false);
     }
     let mut info = LineInfo { saved_size: c.width.filter(|w| w.is_finite()), ..Default::default() };
     if let Some(w) = c.width {
@@ -918,7 +938,7 @@ fn apply_col_entry(cx: &Ctx<'_>, c: RawCol, remaining: &mut u64, sheet: &mut She
         }
     }
     if info == LineInfo::default() && !c.custom_width && !c.best_fit {
-        return Ok(());
+        return Ok(false);
     }
     info.saved_col_flags = Some((c.custom_width, c.best_fit));
     *remaining = remaining
@@ -927,7 +947,7 @@ fn apply_col_entry(cx: &Ctx<'_>, c: RawCol, remaining: &mut u64, sheet: &mut She
     for col in (min - 1)..max {
         sheet.cols.insert(col, info);
     }
-    Ok(())
+    Ok(true)
 }
 
 struct RawHyperlink<'a> {

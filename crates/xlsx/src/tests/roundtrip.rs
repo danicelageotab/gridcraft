@@ -1001,13 +1001,16 @@ fn mac_trailing_column_style_sets_automatic_standard_height() {
         let body = format!(
             r#"<sheetFormatPr defaultRowHeight="{height}" customHeight="{custom}"/>
               <cols><col min="6" max="16384" width="9.140625" style="{style}"/></cols>
-              <sheetData><row r="2" ht="25.5" customHeight="1"/></sheetData>"#,
+              <sheetData><row r="2" ht="25.5" customHeight="1"><c r="F2"/></row></sheetData>"#,
         );
         let wb = read(&super::minimal(&body, &[("xl/styles.xml", styles)], styles_rel, ""));
         let reopened = read(&write_xlsx(&wb).unwrap());
         for book in [&wb, &reopened] {
             let sh = &book.sheets[0];
             assert_eq!(sh.default_row_height, points * (4.0 / 3.0));
+            assert_eq!(sh.default_col_width, 55.0 * (4.0 / 3.0));
+            let blank = sh.cells.get(gridcraft_core::CellPos::new(1, 5)).expect("explicit blank masks the column font");
+            assert_eq!(blank.style, gridcraft_model::StyleId::DEFAULT);
             assert_eq!(sh.row_height(1), (25.0_f64 * (4.0 / 3.0)) as f32);
             assert_eq!(sh.saved_geometry.unwrap().default_row_height, Some(height));
         }

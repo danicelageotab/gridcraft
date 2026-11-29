@@ -290,6 +290,7 @@ impl CellAcc {
 
 pub(super) struct StreamResult {
     pub root: El,
+    pub has_trailing_col: bool,
     pub rows_read: u64,
     pub total_cells: u64,
     pub dropped: u64,
@@ -840,6 +841,7 @@ pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, 
     let mut s = SheetStreamer::new();
     let mut applied_children = 0;
     let mut remaining_cols = MAX_COLUMN_ASSIGNMENTS;
+    let mut has_trailing_col = false;
     let mut buf = Vec::with_capacity(4096);
 
     loop {
@@ -886,7 +888,7 @@ pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, 
             if s.in_sheet_data
                 && let Some(root) = s.stack.first()
             {
-                apply_sheet_columns(cx, root, root.children.get(applied_children..).unwrap_or_default(), &mut remaining_cols, sheet)?;
+                apply_sheet_columns(cx, root, root.children.get(applied_children..).unwrap_or_default(), &mut remaining_cols, sheet, &mut has_trailing_col)?;
                 applied_children = root.children.len();
             }
         }
@@ -900,11 +902,12 @@ pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, 
         }
     }
     if let Some(root) = &s.root {
-        apply_sheet_columns(cx, root, root.children.get(applied_children..).unwrap_or_default(), &mut remaining_cols, sheet)?;
+        apply_sheet_columns(cx, root, root.children.get(applied_children..).unwrap_or_default(), &mut remaining_cols, sheet, &mut has_trailing_col)?;
     }
 
     Ok(StreamResult {
         root: s.root.unwrap_or_default(),
+        has_trailing_col,
         rows_read: s.rows_read,
         total_cells: s.total_cells,
         dropped: s.dropped,
