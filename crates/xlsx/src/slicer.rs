@@ -21,7 +21,7 @@
 //! tables are written with; [`SlicerWriter::finish`] writes the caches. A table slicer whose table
 //! or column is not written is dropped with a warning.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use gridcraft_model::{
@@ -93,10 +93,15 @@ pub struct SlicersIn {
     frames: Vec<(String, String, Anchor, u32)>,
     /// (sheet name, slicer) of the slicers the sheets list.
     parts: Vec<(String, PartIn)>,
-    /// (sheet name, part name, why) of the slicer parts the sheets name that could not be read.
-    unreadable: Vec<(String, String, String)>,
+    /// By sheet: whether more than one part was referenced, and the distinct unreadable parts.
+    unreadable: HashMap<String, UnreadableParts>,
     /// Table slicers joined with their caches, to bind once table names are repaired.
     tables: Vec<TableIn>,
+}
+
+struct UnreadableParts {
+    multiple_targets: bool,
+    parts: Vec<(String, String)>,
 }
 
 /// One `<slicer>` of a slicer part.
@@ -183,20 +188,33 @@ pub fn read_frame(cx: &mut Ctx<'_>, sheet: &str, gd: &El, anchor: Anchor) -> Opt
 /// `slicerList`s list). A part that can't be read is skipped and noted for [`resolve`] to warn
 /// about; only a part over the size limit fails the read.
 pub fn read_sheet_parts(cx: &mut Ctx<'_>, rels: &[Rel], sheet: &str) -> Result<(), crate::IoError> {
-    for rel in rels.iter().filter(|r| !r.external && r.kind.eq_ignore_ascii_case("slicer")) {
-        let target = rel.target.clone();
-        let why = match cx.pkg.read_xml(&target) {
+    let targets = || rels.iter().filter(|r| !r.external && r.kind.eq_ignore_ascii_case("slicer")).map(|r| r.target.as_str());
+    let mut unreadable = Vec::new();
+    let mut seen = HashSet::new();
+    for target in targets() {
+        let why = match cx.pkg.read_xml(target) {
             Ok(Some(x)) => {
                 if !cx.slicers.read_part(&x, sheet) {
-                    return Ok(());
+                    break;
                 }
                 continue;
             }
             Err(crate::IoError::TooLarge(m)) => return Err(crate::IoError::TooLarge(m)),
             Ok(None) => "is missing".to_string(),
+            Err(crate::IoError::Zip(why) | crate::IoError::Xml(why)) => {
+                let detail = why.strip_prefix(target).and_then(|why| why.strip_prefix(": ")).unwrap_or(&why);
+                format!("could not be read ({detail})")
+            }
             Err(e) => format!("could not be read ({e})"),
         };
-        cx.slicers.unreadable.push((sheet.to_string(), target, why));
+        if seen.insert(crate::package::normalize(target)) {
+            unreadable.push((target.to_string(), why));
+        }
+    }
+    if let Some((first, _)) = unreadable.first() {
+        let first_key = crate::package::normalize(first);
+        let multiple_targets = targets().any(|target| target != first && crate::package::normalize(target) != first_key);
+        cx.slicers.unreadable.insert(sheet.to_string(), UnreadableParts { multiple_targets, parts: unreadable });
     }
     Ok(())
 }
@@ -431,32 +449,41 @@ pub fn resolve(
     cx.slicers.tables = tables;
 }
 
-/// Warns about the slicers skipped for want of a slicer part: those of each drawing frame left
-/// without one (`used` says which frames were not), and those of each slicer part that could not
-/// be read (`unreadable`). Which frames an unreadable part's slicers had can't be told (their
-/// names are in the part), so on a sheet with at least as many frames left over as unreadable
-/// parts each such frame warns; on any other sheet each unreadable part warns once instead, naming
-/// the part, for its slicers and the frames left over.
-fn warn_unattached(cx: &mut Ctx<'_>, frames: &[(String, String, Anchor, u32)], used: &[bool], unreadable: &[(String, String, String)]) {
-    // (frames left over, unreadable parts) by sheet, when any part could not be read.
-    let mut by_sheet: HashMap<String, (usize, usize)> = HashMap::new();
-    if !unreadable.is_empty() {
-        for ((sheet, ..), _) in frames.iter().zip(used).filter(|(_, u)| !**u) {
-            by_sheet.entry(sheet.to_ascii_lowercase()).or_default().0 += 1;
-        }
-        for (sheet, ..) in unreadable {
-            by_sheet.entry(sheet.to_ascii_lowercase()).or_default().1 += 1;
-        }
-    }
-    let parts_warn = |sheet: &str| !by_sheet.is_empty() && by_sheet.get(&sheet.to_ascii_lowercase()).is_some_and(|&(left, unread)| unread > left);
+/// With a single target, unmatched frames stand in for the unreadable part. With several, their
+/// counts say nothing about ownership: report every broken part and list the unmatched frames
+/// alongside the first part warning without assigning those frames to it.
+fn warn_unattached(cx: &mut Ctx<'_>, frames: &[(String, String, Anchor, u32)], used: &[bool], unreadable: &HashMap<String, UnreadableParts>) {
+    let mut named_parts: Vec<_> = unreadable.iter().collect();
+    named_parts.sort_unstable_by_key(|(sheet, _)| *sheet);
+    let mut unmatched: HashMap<&str, Vec<&str>> = HashMap::new();
     for ((sheet, name, _, _), u) in frames.iter().zip(used) {
-        if !u && !parts_warn(sheet) {
-            cx.warn(format!("slicer \"{name}\" has no slicer part and was skipped"));
+        if !u {
+            if unreadable.get(sheet).is_some_and(|parts| parts.multiple_targets) {
+                unmatched.entry(sheet).or_default().push(name);
+            } else {
+                if unreadable.contains_key(sheet) {
+                    unmatched.entry(sheet).or_default();
+                }
+                cx.warn(format!("slicer \"{name}\" has no slicer part and was skipped on sheet \"{sheet}\""));
+            }
         }
     }
-    for (sheet, part, why) in unreadable {
-        if parts_warn(sheet) {
-            cx.warn(format!("slicer part {part} on sheet \"{sheet}\" {why}; its slicers were skipped"));
+    for (sheet, p) in named_parts {
+        let frames = unmatched.remove(sheet.as_str());
+        if !p.multiple_targets && frames.is_some() {
+            continue;
+        }
+        for (i, (part, why)) in p.parts.iter().enumerate() {
+            let mut warning = format!("slicer part {part} on sheet \"{sheet}\" {why}; its slicers were skipped");
+            if i == 0
+                && let Some(frames) = &frames
+            {
+                warning.push_str("; unmatched slicer frames skipped on this sheet:");
+                for name in frames {
+                    let _ = write!(warning, " {name:?}");
+                }
+            }
+            cx.warn(warning);
         }
     }
 }

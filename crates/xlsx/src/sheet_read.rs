@@ -1036,7 +1036,12 @@ fn push_hyperlink(cx: &mut Ctx<'_>, name: &str, h: RawHyperlink<'_>, rels: &Hash
 fn read_form_controls(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], sheet: &mut Sheet) -> crate::controls::ReadControls {
     let controls = root.children.iter().filter_map(crate::controls::controls_of).next_back();
     let vml = root.child("legacyDrawing").and_then(|e| e.attr("id"));
-    if controls.is_some() || vml.is_some() { crate::controls::read(cx, controls, vml, rels, sheet) } else { Default::default() }
+    let mut read = if controls.is_some() || vml.is_some() { crate::controls::read(cx, controls, vml, rels, sheet) } else { Default::default() };
+    read.recovered_sheet = root.name == "worksheet";
+    read.vml = vml.map(str::to_string);
+    read.header_footer_vml = root.child("legacyDrawingHF").and_then(|e| e.attr("id")).filter(|id| Some(*id) != vml).map(str::to_string);
+    read.custom_sheet_views = root.child("customSheetViews").is_some();
+    read
 }
 
 /// A protection password hash: the iterated attributes (`algorithmName`, `hashValue`,

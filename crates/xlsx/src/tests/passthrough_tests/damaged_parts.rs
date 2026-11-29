@@ -141,9 +141,8 @@ fn a_damaged_sheet_names_the_printer_settings_it_drops() {
     assert!(u.parts.keys().all(|p| !p.contains("printerSettings")), "{:?}", u.parts.keys().collect::<Vec<_>>());
 }
 
-/// Each kind of content the damaged sheet's relationships held is named once, in one warning:
-/// embedded objects (an OLE object and a package), their preview picture, the printer settings
-/// and a legacy drawing that draws more than notes.
+/// Each relationship-backed kind is named once. An orphan VML part is only a possible loss:
+/// with an unreadable sheet the VML relationship alone does not establish an attachment.
 #[test]
 fn a_damaged_sheet_names_every_kind_of_content_it_drops_once() {
     let sheet =
@@ -166,8 +165,11 @@ fn a_damaged_sheet_names_every_kind_of_content_it_drops_once() {
     ];
     let (_, rep) = read_xlsx(&package_with_damaged_sheet(&sheet, &sheet_rels, extra)).unwrap();
     let about = about_data(&rep.warnings);
-    let expected = "sheet \"Data\": embedded objects, pictures, printer settings and shapes of the legacy drawing could not be read and were dropped";
-    assert_eq!(about.iter().filter(|w| w.contains("were dropped")).collect::<Vec<_>>(), [&&expected.to_string()], "{about:?}");
+    let expected = "sheet \"Data\": embedded objects, pictures and printer settings could not be read and were dropped";
+    assert!(about.iter().any(|w| *w == expected), "{about:?}");
+    // There is a VML relationship, but the damaged worksheet did not actually reference it.
+    assert!(about.iter().any(|w| w.contains("VML content may also have been dropped")), "{about:?}");
+    assert!(about.iter().all(|w| !w.contains("shapes of the legacy drawing")), "{about:?}");
 }
 
 /// Form controls read into the model are written by GridCraft, so a sheet whose XML the sheet
@@ -213,4 +215,39 @@ fn a_damaged_sheet_does_not_name_the_controls_it_reads() {
     assert_eq!(back.sheet(0).unwrap().controls.len(), 1, "the control is read from the recovered sheet");
     let dropped: Vec<_> = about_data(&rep.warnings).into_iter().filter(|w| w.contains("were dropped")).collect();
     assert_eq!(dropped, [&"sheet \"Data\": printer settings could not be read and were dropped".to_string()], "{:?}", rep.warnings);
+}
+
+/// Recovered worksheet metadata distinguishes the header/footer drawing from an orphan VML part.
+#[test]
+fn recovered_worksheet_identifies_header_footer_and_custom_sheet_views() {
+    let workbook = format!(
+        r#"<workbook xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets><customWorkbookViews><customWorkbookView name="Print" guid="{{B71C7875-0893-4D0D-802A-951C1F8094C6}}"/></customWorkbookViews></workbook>"#
+    );
+    let root = rels(&[("rId1", "officeDocument", "xl/workbook.xml")]);
+    let wb_rels = rels(&[("rId1", "worksheet", "worksheets/sheet1.xml")]);
+    let sheet = format!(
+        r#"<worksheet xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheetData/><customSheetViews><customSheetView guid="{{B71C7875-0893-4D0D-802A-951C1F8094C6}}"/></customSheetViews><legacyDrawingHF r:id="header"/><extra></mismatched></worksheet>"#
+    );
+    let sheet_rels = rels(&[("header", "vmlDrawing", "../drawings/header.vml"), ("orphan", "vmlDrawing", "../drawings/orphan.vml")]);
+    let (wb, report) = read_xlsx(&damaged_zip(&[
+        Entry::Intact("[Content_Types].xml", CONTENT_TYPES.as_bytes()),
+        Entry::Intact("_rels/.rels", root.as_bytes()),
+        Entry::Intact("xl/workbook.xml", workbook.as_bytes()),
+        Entry::Intact("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+        Entry::Intact("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+        Entry::Intact("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()),
+        Entry::Intact("xl/drawings/header.vml", VML.as_bytes()),
+        Entry::Intact("xl/drawings/orphan.vml", VML.as_bytes()),
+    ]))
+    .unwrap();
+    assert_eq!(
+        about_data(&report.warnings),
+        ["sheet \"Data\": header and footer pictures and custom sheet views could not be read and were dropped"],
+        "{:?}",
+        report.warnings
+    );
+    let saved = Unpacked::new(&write_xlsx(&wb).unwrap());
+    assert!(saved.text("xl/workbook.xml").contains("<customWorkbookViews"));
+    let sheet = saved.text("xl/worksheets/sheet1.xml");
+    assert!(!sheet.contains("<customSheetViews") && !sheet.contains("<legacyDrawingHF"));
 }

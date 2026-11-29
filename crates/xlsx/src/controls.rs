@@ -1007,9 +1007,13 @@ pub struct ReadControls {
     /// The relationship ids (`<control r:id>`) of the controls read into the model: GridCraft
     /// writes their properties parts itself.
     pub modelled_rels: HashSet<String>,
-    /// The relationship id of the VML drawing whose shapes `modelled` numbers
-    /// (`<legacyDrawing r:id>`).
+    /// The recovered sheet's legacy drawing id and whether its parsed VML has unmodelled shapes.
     pub vml: Option<String>,
+    pub unmodelled_vml: Option<bool>,
+    /// Which attachments were found in the recovered worksheet metadata.
+    pub recovered_sheet: bool,
+    pub header_footer_vml: Option<String>,
+    pub custom_sheet_views: bool,
     /// Sheet controls, not necessarily modeled. The name confirms proxies without compatExt.
     pub known: HashMap<u64, Option<String>>,
     pub drawing: Option<crate::drawing::KeptProxies>,
@@ -1072,6 +1076,7 @@ pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels
                 .clone(),
             None => None,
         };
+        let read_properties = file_props.is_some();
         let pr = ctl.child("controlPr");
         let mut p = match (file_props, vml_props) {
             (Some(mut f), v) => {
@@ -1148,7 +1153,7 @@ pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels
         let name = ctl.attr("name").or_else(|| if kind == ControlKind::Check { shape.and_then(vml_name) } else { None });
         sheet.controls.push(build(p, kind, anchor, name, id));
         read.insert(n);
-        if let Some(rid) = ctl.attr("id") {
+        if read_properties && let Some(rid) = ctl.attr("id") {
             read_rels.insert(rid.to_string());
         }
     }
@@ -1176,7 +1181,16 @@ pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels
             Some(())
         });
     }
-    ReadControls { modelled: read, modelled_rels: read_rels, vml: vml_rid.map(str::to_string), known, drawing: None }
+    let unmodelled_vml = vml.as_ref().map(|v| has_unmodelled_vml(v, &read));
+    ReadControls { modelled: read, modelled_rels: read_rels, unmodelled_vml, known, ..Default::default() }
+}
+
+/// The control reader models top-level shapes; pass-through can also keep shapes in groups.
+fn has_unmodelled_vml(e: &El, modelled: &HashSet<u64>) -> bool {
+    if e.name == "shape" && !e.child("ClientData").is_some_and(is_note_data) && !number_of(e).is_some_and(|n| modelled.contains(&n)) {
+        return true;
+    }
+    e.children.iter().any(|c| has_unmodelled_vml(c, modelled))
 }
 
 fn anchor_from_markers(a: &El, sheet: &Sheet) -> Option<Anchor> {
