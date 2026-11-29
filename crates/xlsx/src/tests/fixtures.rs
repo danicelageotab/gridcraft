@@ -109,11 +109,12 @@ fn array_cache_follower_keeps_its_inherited_number_format_when_saved() {
     };
     assert_followers(&wb);
     // Populate the same calculated-cache maps that a workbook recalculation fills.
+    let sheet = wb.sheet_mut(0).unwrap();
     for row in 0..2 {
         let anchor = CellRef::new(row, 0);
         let follower = CellRef::new(row, 1);
-        wb.sheets[0].spill_ranges.insert(anchor, RangeRef::new(anchor, follower));
-        wb.sheets[0].spill.insert(follower, Value::Number(2.0));
+        sheet.spill_ranges.insert(anchor, RangeRef::new(anchor, follower));
+        sheet.spill.insert(follower, Value::Number(2.0));
     }
     let saved = crate::write_xlsx(&wb).unwrap();
     assert_followers(&read_xlsx(&saved).unwrap().0);
