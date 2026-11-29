@@ -198,6 +198,14 @@ fn spill_operator() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn spill_anchor_ends_an_intersection_operand() {
+    assert_eq!(parse("A1# B1:C2").unwrap(), parse("_xlfn.ANCHORARRAY(A1) B1:C2").unwrap());
+    for (spaced, canonical) in [("A1# + 1", "A1#+1"), ("SUM(A1# )", "SUM(A1#)"), ("SUM(A1# ,1)", "SUM(A1#,1)"), ("A1# ", "A1#")] {
+        assert_eq!(rt(spaced), canonical, "{spaced}");
+    }
+}
+
+#[test]
 fn evidenced_non_cell_spills_parse_as_anchorarray_calls() {
     for (shown, file) in [
         ("A1:B2#", "_xlfn.ANCHORARRAY(A1:B2)"),
