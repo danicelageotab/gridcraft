@@ -41,6 +41,9 @@ fn sample() -> Workbook {
     };
     wb.theme.colors[4] = 0x112233;
     wb.theme.minor_font = "Aptos".into();
+    let mut normal = Style::default();
+    normal.font.minor = false;
+    wb.styles = gridcraft_model::StyleTable::with_default(normal);
 
     let bold = wb.styles.derive(StyleId::DEFAULT, |s| {
         s.font.bold = true;

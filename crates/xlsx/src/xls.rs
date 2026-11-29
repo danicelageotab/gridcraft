@@ -381,7 +381,8 @@ fn color(c: x::Color) -> Color {
 }
 
 fn font_of(f: &x::Font) -> Font {
-    let mut font = Font::default();
+    // BIFF fonts name a fixed face; there is no DrawingML font scheme link.
+    let mut font = Font { minor: false, ..Font::default() };
     if let Some(name) = &f.name {
         font.name = name.clone();
     }
