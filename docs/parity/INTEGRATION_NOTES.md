@@ -1182,3 +1182,5 @@ Previously the worksheet writer always emitted the canonical file spelling. It n
 **Tests.** Synthetic workbooks check ordinary whitespace, numeric literal spelling, external-sheet quoting, deleted-sheet `#REF!` spelling, function and parameter prefixes, compatibility wrappers, shared masters and followers, and array anchors. The edited-formula fixture checks that stale or unparseable presentation falls back to the edited canonical formula, while correct presentation is kept. The XLSX suite passed 891 tests; the CLI suite passed 172.
 
 **Fail-before.** On the pre-writer-change base, all 11 new regressions and the three updated save assertions fail with the tests alone applied. The stale/unparseable fallback already worked on the base; that regression fails because the valid presentation in the same workbook is also discarded.
+
+**Corpus gate.** Across 7,833 public workbooks, including 3,000 guard files, every gating result was unchanged: 0 worse, 0 guard regressions, and 0 missing results.
