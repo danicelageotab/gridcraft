@@ -1198,6 +1198,51 @@ fn number_format_fidelity_reports_lost_line_formats_without_cell_records() {
     assert_eq!(formats(&lost, &base).diffs, 2);
 }
 
+#[test]
+fn number_format_fidelity_reports_lost_normal_row_override() {
+    use gridcraft_engine::core::MAX_COLS;
+    use gridcraft_engine::model::{LineInfo, NumFmt, Style, StyleId};
+
+    let mut base = Workbook::new();
+    let text = base.styles.intern(Style { num_fmt: NumFmt::new("@"), ..Style::default() });
+    let sh = base.sheet_mut(0).unwrap();
+    sh.rows.insert(4, LineInfo { style: Some(StyleId::DEFAULT), ..Default::default() });
+    sh.cols.extend((0..MAX_COLS).map(|c| (c, LineInfo { style: Some(text), ..Default::default() })));
+    let formats = |a: &Workbook, b: &Workbook| {
+        let opts = Options { max_report: 2, ..Options::default() };
+        diff_workbooks(a, b, &opts).into_iter().find(|c| c.name == "numFmts").unwrap()
+    };
+    let mut lost = base.clone();
+    lost.sheet_mut(0).unwrap().rows.remove(&4);
+    assert_eq!(lost.sheet(0).unwrap().style_id(at("A5")), text);
+    let result = formats(&base, &lost);
+    assert_eq!(result.diffs, 1, "{result:?}");
+    assert_eq!(result.examples, ["Sheet1!5:5: General → @"]);
+    assert_eq!(formats(&lost, &base).examples, ["Sheet1!5:5: @ → General"]);
+
+    let mut explicit_text = base.clone();
+    explicit_text.sheet_mut(0).unwrap().rows.get_mut(&4).unwrap().style = Some(text);
+    assert_eq!(formats(&explicit_text, &lost).diffs, 0);
+
+    // A single unformatted column stops the row fallback from being uniform.
+    let mut mixed = base.clone();
+    mixed.sheet_mut(0).unwrap().cols.remove(&0);
+    let mut mixed_lost = mixed.clone();
+    mixed_lost.sheet_mut(0).unwrap().rows.remove(&4);
+    assert_eq!(formats(&mixed, &mixed_lost).examples, ["Sheet1!5:5: General → inherited"]);
+
+    // With no formatted columns, an absent row and an explicit General row agree.
+    let mut plain = base.clone();
+    plain.sheet_mut(0).unwrap().cols.clear();
+    assert_eq!(formats(&Workbook::new(), &plain).diffs, 0);
+    assert_eq!(formats(&plain, &Workbook::new()).diffs, 0);
+
+    lost.sheet_mut(0).unwrap().cols.clear();
+    let result = formats(&base, &lost);
+    assert_eq!(result.diffs, MAX_COLS as usize);
+    assert_eq!(result.examples, ["Sheet1!A:A: @ → General", "Sheet1!B:B: @ → General"]);
+}
+
 /// An `.xls` name on the legacy grid is saved with XLSX offsets (X60): reading back that saved
 /// form is not a lost name.
 #[test]
