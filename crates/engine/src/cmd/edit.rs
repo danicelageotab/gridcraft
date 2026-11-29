@@ -343,7 +343,6 @@ fn clear(s: &mut Session, p: &Json, what: &str) -> Result<Json> {
                     // Keep the current command results pending an Excel measurement: empty
                     // Normal results revert to the line style rather than overriding it.
                     "contents" => {
-                        cell.clear_content();
                         if cell.is_blank() {
                             sh.remove_cell(c);
                         } else {
