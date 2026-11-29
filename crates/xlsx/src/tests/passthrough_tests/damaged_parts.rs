@@ -92,3 +92,125 @@ fn an_unreadable_thumbnail_is_dropped_with_a_warning_and_costs_the_budget_nothin
         assert_properties_kept(&u);
     }
 }
+
+/// The worksheet `sheet` (sheet "Data") with a wrong checksum, its relationships `sheet_rels` and
+/// the parts `extra` beside it.
+fn package_with_damaged_sheet(sheet: &str, sheet_rels: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
+    let workbook = format!(
+        r#"<?xml version="1.0"?><workbook xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    );
+    let root = rels(&[("rId1", "officeDocument", "xl/workbook.xml")]);
+    let wb_rels = rels(&[("rId1", "worksheet", "worksheets/sheet1.xml")]);
+    let mut entries = vec![
+        Entry::Intact("[Content_Types].xml", CONTENT_TYPES.as_bytes()),
+        Entry::Intact("_rels/.rels", root.as_bytes()),
+        Entry::Intact("xl/workbook.xml", workbook.as_bytes()),
+        Entry::Intact("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+        Entry::BadChecksum("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+        Entry::Intact("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()),
+    ];
+    entries.extend(extra.iter().map(|&(name, data)| Entry::Intact(name, data)));
+    damaged_zip(&entries)
+}
+
+/// The warnings about sheet "Data".
+fn about_data(warnings: &[String]) -> Vec<&String> {
+    warnings.iter().filter(|w| w.contains("sheet \"Data\"")).collect()
+}
+
+/// A worksheet whose entry can't be read (a wrong checksum) opens as an empty sheet, and what only
+/// its XML places is dropped. The warning names what the sheet's relationships held there and
+/// nothing else: a sheet whose only such relationship is its printer settings loses those, and no
+/// controls, embedded objects or custom views.
+#[test]
+fn a_damaged_sheet_names_the_printer_settings_it_drops() {
+    let sheet = format!(
+        r#"<?xml version="1.0"?><worksheet xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><pageSetup orientation="landscape" r:id="rId1"/></worksheet>"#
+    );
+    let sheet_rels = rels(&[("rId1", "printerSettings", "../printerSettings/printerSettings1.bin")]);
+    let (wb, rep) = read_xlsx(&package_with_damaged_sheet(&sheet, &sheet_rels, &[("xl/printerSettings/printerSettings1.bin", PRINTER)])).unwrap();
+    let about = about_data(&rep.warnings);
+    assert!(about.iter().any(|w| w.starts_with("sheet \"Data\" could not be read: ")), "the damage is reported: {about:?}");
+    assert!(about.iter().any(|w| *w == "sheet \"Data\": printer settings could not be read and were dropped"), "{about:?}");
+    assert!(about.iter().all(|w| !w.contains("controls") && !w.contains("embedded objects") && !w.contains("custom views")), "{about:?}");
+    assert_eq!(about.len(), 2, "{about:?}");
+    // The saved workbook has the sheet and no printer settings, as before.
+    assert_eq!(wb.sheets.len(), 1);
+    let u = Unpacked::new(&write_xlsx(&wb).unwrap());
+    u.assert_valid();
+    assert!(u.parts.keys().all(|p| !p.contains("printerSettings")), "{:?}", u.parts.keys().collect::<Vec<_>>());
+}
+
+/// Each kind of content the damaged sheet's relationships held is named once, in one warning:
+/// embedded objects (an OLE object and a package), their preview picture, the printer settings
+/// and a legacy drawing that draws more than notes.
+#[test]
+fn a_damaged_sheet_names_every_kind_of_content_it_drops_once() {
+    let sheet =
+        format!(r#"<?xml version="1.0"?><worksheet xmlns="{NS_MAIN}"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#);
+    let sheet_rels = rels(&[
+        ("rId1", "printerSettings", "../printerSettings/printerSettings1.bin"),
+        ("rId2", "oleObject", "../embeddings/oleObject1.bin"),
+        ("rId3", "package", "../embeddings/Doc1.docx"),
+        ("rId4", "image", "../media/image1.emf"),
+        ("rId5", "oleObject", "../embeddings/oleObject2.bin"),
+        ("rId6", "vmlDrawing", "../drawings/vmlDrawing1.vml"),
+    ]);
+    let extra: &[(&str, &[u8])] = &[
+        ("xl/printerSettings/printerSettings1.bin", PRINTER),
+        ("xl/embeddings/oleObject1.bin", OLE),
+        ("xl/embeddings/oleObject2.bin", OLE),
+        ("xl/embeddings/Doc1.docx", OLE),
+        ("xl/media/image1.emf", EMF),
+        ("xl/drawings/vmlDrawing1.vml", VML.as_bytes()),
+    ];
+    let (_, rep) = read_xlsx(&package_with_damaged_sheet(&sheet, &sheet_rels, extra)).unwrap();
+    let about = about_data(&rep.warnings);
+    let expected = "sheet \"Data\": embedded objects, pictures, printer settings and shapes of the legacy drawing could not be read and were dropped";
+    assert_eq!(about.iter().filter(|w| w.contains("were dropped")).collect::<Vec<_>>(), [&&expected.to_string()], "{about:?}");
+}
+
+/// Form controls read into the model are written by GridCraft, so a sheet whose XML the sheet
+/// reader recovers but pass-through can't read (an end tag that doesn't match, after the controls)
+/// doesn't drop them: neither their properties parts nor their shapes in the legacy drawing are
+/// named, only the printer settings beside them.
+#[test]
+fn a_damaged_sheet_does_not_name_the_controls_it_reads() {
+    use gridcraft_core::CellRef;
+    use gridcraft_model::{Anchor, ControlKind, FormControl, Workbook};
+    let mut wb = Workbook::default();
+    let mut sh = Sheet::new("Data");
+    sh.set_value(CellRef::new(0, 0), gridcraft_core::Value::Number(1.0));
+    sh.controls.push(FormControl {
+        id: 1,
+        kind: ControlKind::Slider,
+        anchor: Anchor { cell: CellRef::new(2, 2), width: 150.0, height: 20.0, ..Default::default() },
+        link: Some("$B$1".into()),
+        max: 100,
+        step: 1,
+        page: 10,
+        name: "Rate".into(),
+        ..Default::default()
+    });
+    wb.sheets = vec![Arc::new(sh)];
+    let written = Unpacked::new(&write_xlsx(&wb).unwrap());
+    let rels_part = "xl/worksheets/_rels/sheet1.xml.rels";
+    let sheet_rels = written.text(rels_part).replace(
+        "</Relationships>",
+        &format!(r#"<Relationship Id="rIdP" Type="{NS_R}/printerSettings" Target="../printerSettings/printerSettings1.bin"/></Relationships>"#),
+    );
+    assert!(sheet_rels.contains("/ctrlProp\"") && sheet_rels.contains("/vmlDrawing\""), "{sheet_rels}");
+    let sheet = written.text("xl/worksheets/sheet1.xml").replace("</worksheet>", "<extra></mismatched></worksheet>");
+    let mut kept: Vec<_> = written.parts.iter().filter(|(name, _)| !name.starts_with("xl/worksheets/")).collect();
+    kept.sort();
+    let mut entries: Vec<Entry<'_>> = kept.into_iter().map(|(name, data)| Entry::Intact(name, data)).collect();
+    entries.extend([
+        Entry::Intact("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+        Entry::Intact(rels_part, sheet_rels.as_bytes()),
+        Entry::Intact("xl/printerSettings/printerSettings1.bin", PRINTER),
+    ]);
+    let (back, rep) = read_xlsx(&damaged_zip(&entries)).unwrap();
+    assert_eq!(back.sheet(0).unwrap().controls.len(), 1, "the control is read from the recovered sheet");
+    let dropped: Vec<_> = about_data(&rep.warnings).into_iter().filter(|w| w.contains("were dropped")).collect();
+    assert_eq!(dropped, [&"sheet \"Data\": printer settings could not be read and were dropped".to_string()], "{:?}", rep.warnings);
+}

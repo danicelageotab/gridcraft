@@ -1004,6 +1004,12 @@ pub struct ReadControls {
     /// The VML shape numbers of the controls read into the model: GridCraft writes those, so they
     /// are left out of the kept content.
     pub modelled: HashSet<u64>,
+    /// The relationship ids (`<control r:id>`) of the controls read into the model: GridCraft
+    /// writes their properties parts itself.
+    pub modelled_rels: HashSet<String>,
+    /// The relationship id of the VML drawing whose shapes `modelled` numbers
+    /// (`<legacyDrawing r:id>`).
+    pub vml: Option<String>,
     /// Sheet controls, not necessarily modeled. The name confirms proxies without compatExt.
     pub known: HashMap<u64, Option<String>>,
     pub drawing: Option<crate::drawing::KeptProxies>,
@@ -1021,6 +1027,7 @@ pub(crate) fn is_note_data(data: &El) -> bool {
 /// Returns the shape numbers of the controls it read, so pass-through keeps only the others.
 pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels: &[Rel], sheet: &mut Sheet) -> ReadControls {
     let mut read = HashSet::new();
+    let mut read_rels = HashSet::new();
     let vml = match vml_rid.and_then(|id| rels.iter().find(|r| r.id == id && r.kind == "vmlDrawing")) {
         Some(r) => cx.pkg.read_xml(&r.target).ok().flatten(),
         None => None,
@@ -1141,6 +1148,9 @@ pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels
         let name = ctl.attr("name").or_else(|| if kind == ControlKind::Check { shape.and_then(vml_name) } else { None });
         sheet.controls.push(build(p, kind, anchor, name, id));
         read.insert(n);
+        if let Some(rid) = ctl.attr("id") {
+            read_rels.insert(rid.to_string());
+        }
     }
     // Controls known only from the VML. The ones not read (an option button, or past the limit)
     // stay in the kept drawing. A shape's name is its `id` when that isn't the `_x0000_s` number
@@ -1166,7 +1176,7 @@ pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels
             Some(())
         });
     }
-    ReadControls { modelled: read, known, drawing: None }
+    ReadControls { modelled: read, modelled_rels: read_rels, vml: vml_rid.map(str::to_string), known, drawing: None }
 }
 
 fn anchor_from_markers(a: &El, sheet: &Sheet) -> Option<Anchor> {

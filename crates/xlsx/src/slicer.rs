@@ -21,6 +21,7 @@
 //! tables are written with; [`SlicerWriter::finish`] writes the caches. A table slicer whose table
 //! or column is not written is dropped with a warning.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use gridcraft_model::{
@@ -92,6 +93,8 @@ pub struct SlicersIn {
     frames: Vec<(String, String, Anchor, u32)>,
     /// (sheet name, slicer) of the slicers the sheets list.
     parts: Vec<(String, PartIn)>,
+    /// (sheet name, part name, why) of the slicer parts the sheets name that could not be read.
+    unreadable: Vec<(String, String, String)>,
     /// Table slicers joined with their caches, to bind once table names are repaired.
     tables: Vec<TableIn>,
 }
@@ -177,19 +180,34 @@ pub fn read_frame(cx: &mut Ctx<'_>, sheet: &str, gd: &El, anchor: Anchor) -> Opt
 }
 
 /// Reads a worksheet's slicer parts: those its relationships name (which its `x14` and `x15`
-/// `slicerList`s list). A part that can't be read is skipped (its frame then warns); only a part
-/// over the size limit fails the read.
+/// `slicerList`s list). A part that can't be read is skipped and noted for [`resolve`] to warn
+/// about; only a part over the size limit fails the read.
 pub fn read_sheet_parts(cx: &mut Ctx<'_>, rels: &[Rel], sheet: &str) -> Result<(), crate::IoError> {
     for rel in rels.iter().filter(|r| !r.external && r.kind.eq_ignore_ascii_case("slicer")) {
         let target = rel.target.clone();
-        let x = match cx.optional_xml(&target) {
-            Ok(Some(x)) => x,
+        let why = match cx.pkg.read_xml(&target) {
+            Ok(Some(x)) => {
+                if !cx.slicers.read_part(&x, sheet) {
+                    return Ok(());
+                }
+                continue;
+            }
             Err(crate::IoError::TooLarge(m)) => return Err(crate::IoError::TooLarge(m)),
-            Ok(None) | Err(_) => continue,
+            Ok(None) => "is missing".to_string(),
+            Err(e) => format!("could not be read ({e})"),
         };
+        cx.slicers.unreadable.push((sheet.to_string(), target, why));
+    }
+    Ok(())
+}
+
+impl SlicersIn {
+    /// Notes the `<slicer>`s of the slicer part `x` of the sheet `sheet`; `false` once there are
+    /// too many to note more.
+    fn read_part(&mut self, x: &El, sheet: &str) -> bool {
         for s in x.kids("slicer") {
-            if cx.slicers.parts.len() >= MAX_SLICERS {
-                return Ok(());
+            if self.parts.len() >= MAX_SLICERS {
+                return false;
             }
             let part = PartIn {
                 name: s.attr("name").unwrap_or("").to_string(),
@@ -199,10 +217,10 @@ pub fn read_sheet_parts(cx: &mut Ctx<'_>, rels: &[Rel], sheet: &str) -> Result<(
                 style: s.attr("style").unwrap_or("").to_string(),
                 row_height: s.attr_u32("rowHeight").filter(|h| *h > 0).map(|h| (h as f64 / EMU_PER_PX) as f32),
             };
-            cx.slicers.parts.push((sheet.to_string(), part));
+            self.parts.push((sheet.to_string(), part));
         }
+        true
     }
-    Ok(())
 }
 
 fn read_cache_def(x: &El) -> Option<CacheDef> {
@@ -263,6 +281,7 @@ pub fn resolve(
 ) {
     let found = std::mem::take(&mut cx.slicers);
     if found.frames.is_empty() && found.parts.is_empty() {
+        warn_unattached(cx, &[], &[], &found.unreadable);
         return;
     }
     // The caches the workbook's relationships name (which its `x14` and `x15` `slicerCaches`
@@ -408,12 +427,38 @@ pub fn resolve(
             sh.slicers.push(slicer);
         }
     }
-    for ((_, name, _, _), u) in found.frames.iter().zip(used) {
-        if !u {
+    warn_unattached(cx, &found.frames, &used, &found.unreadable);
+    cx.slicers.tables = tables;
+}
+
+/// Warns about the slicers skipped for want of a slicer part: those of each drawing frame left
+/// without one (`used` says which frames were not), and those of each slicer part that could not
+/// be read (`unreadable`). Which frames an unreadable part's slicers had can't be told (their
+/// names are in the part), so on a sheet with at least as many frames left over as unreadable
+/// parts each such frame warns; on any other sheet each unreadable part warns once instead, naming
+/// the part, for its slicers and the frames left over.
+fn warn_unattached(cx: &mut Ctx<'_>, frames: &[(String, String, Anchor, u32)], used: &[bool], unreadable: &[(String, String, String)]) {
+    // (frames left over, unreadable parts) by sheet, when any part could not be read.
+    let mut by_sheet: HashMap<String, (usize, usize)> = HashMap::new();
+    if !unreadable.is_empty() {
+        for ((sheet, ..), _) in frames.iter().zip(used).filter(|(_, u)| !**u) {
+            by_sheet.entry(sheet.to_ascii_lowercase()).or_default().0 += 1;
+        }
+        for (sheet, ..) in unreadable {
+            by_sheet.entry(sheet.to_ascii_lowercase()).or_default().1 += 1;
+        }
+    }
+    let parts_warn = |sheet: &str| !by_sheet.is_empty() && by_sheet.get(&sheet.to_ascii_lowercase()).is_some_and(|&(left, unread)| unread > left);
+    for ((sheet, name, _, _), u) in frames.iter().zip(used) {
+        if !u && !parts_warn(sheet) {
             cx.warn(format!("slicer \"{name}\" has no slicer part and was skipped"));
         }
     }
-    cx.slicers.tables = tables;
+    for (sheet, part, why) in unreadable {
+        if parts_warn(sheet) {
+            cx.warn(format!("slicer part {part} on sheet \"{sheet}\" {why}; its slicers were skipped"));
+        }
+    }
 }
 
 /// Binds the table slicers [`resolve`] found to their tables, once the tables have their repaired

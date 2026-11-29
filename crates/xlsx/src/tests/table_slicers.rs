@@ -208,6 +208,35 @@ fn table_slicers_sharing_a_frame_name_keep_distinct_ids() -> TestResult {
     Ok(())
 }
 
+/// A slicer part whose XML is damaged is skipped with its slicers, and warned about once. The
+/// slicer names are in the part, so on a sheet without a drawing frame the warning names the part;
+/// with the frame, the frame's warning names the slicer and is the only one.
+#[test]
+fn an_unreadable_slicer_part_warns_once_with_or_without_its_frame() -> TestResult {
+    let (bytes, _) = save(&workbook())?;
+    let mut parts = unzip(&bytes)?;
+    parts.insert("xl/slicers/slicer1.xml".into(), "<slicers><slicer name=\"Region 1\" cache=\"Slicer_Region\"".into());
+    let dash = parts.get("xl/worksheets/sheet2.xml").cloned().ok_or("slicer sheet")?;
+    let start = dash.find("<drawing ").ok_or("drawing element")?;
+    let end = start + dash[start..].find("/>").ok_or("drawing element end")? + "/>".len();
+    let frameless = format!("{}{}", &dash[..start], &dash[end..]);
+    for (framed, sheet) in [(true, dash), (false, frameless)] {
+        parts.insert("xl/worksheets/sheet2.xml".into(), sheet);
+        let entries: Vec<(&str, &[u8])> = parts.iter().map(|(k, v)| (k.as_str(), v.as_bytes())).collect();
+        let (back, report) = read_xlsx(&make_zip(&entries))?;
+        assert!(back.sheets[1].slicers.is_empty(), "framed: {framed}");
+        let about: Vec<&String> = report.warnings.iter().filter(|w| w.contains("slicer1.xml") || w.contains("Region 1")).collect();
+        assert_eq!(about.len(), 1, "framed: {framed}: {:?}", report.warnings);
+        if framed {
+            assert_eq!(about[0], "slicer \"Region 1\" has no slicer part and was skipped");
+        } else {
+            assert!(about[0].starts_with("slicer part xl/slicers/slicer1.xml on sheet \"Dash\" could not be read ("), "{about:?}");
+            assert!(about[0].ends_with("; its slicers were skipped"), "{about:?}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn renamed_table_keeps_its_slicer() -> TestResult {
     let mut wb = workbook();

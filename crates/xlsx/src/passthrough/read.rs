@@ -265,8 +265,9 @@ pub struct KeptReader {
     overrides: HashMap<String, String>,
     budget: usize,
     parts_left: usize,
-    /// Whether a VML drawing draws more than notes, by part name: many sheets can point at one.
-    vml_objects: HashMap<String, Result<bool, String>>,
+    /// The shapes a VML drawing draws besides notes, by part name ([`object_shapes`]): many sheets
+    /// can point at one.
+    vml_objects: HashMap<String, Result<Vec<Option<u64>>, String>>,
     /// Whether the workbook lists custom views: only then can its sheets hold `<customSheetViews>`,
     /// so only then are they looked for.
     custom_views: bool,
@@ -815,7 +816,7 @@ impl KeptReader {
         // header and footer pictures are another VML drawing.
         let vml_objects =
             rels.iter().filter(|r| !r.external && is_kind(r, &["vmlDrawing"])).any(|r| self.vml_has_objects(cx, &r.target).unwrap_or(true));
-        if vml_objects || self.custom_views || rels.iter().any(|r| is_kind(r, SHEET_ELEMENT_KINDS)) {
+        if vml_objects || self.custom_views || rels.iter().any(|r| sheet_element(r).is_some()) {
             self.sheet_elements(cx, part, name, &rels, &mut p, &mut seen, controls);
         }
         if let Some(drawing) = &controls.drawing {
@@ -1064,7 +1065,7 @@ impl KeptReader {
             _ => None,
         };
         let Some(scan) = scan else {
-            cx.warn(format!("sheet \"{name}\": controls, embedded objects and custom views could not be read and were dropped"));
+            self.unreadable_sheet(cx, name, rels, controls);
             return;
         };
         for slot in &scan.oversized {
@@ -1146,22 +1147,61 @@ impl KeptReader {
         }
     }
 
-    /// Whether the VML drawing `target` draws more than notes (form controls, buttons,
-    /// pictures…). Answered once per part. A drawing that can't be read counts as drawing more, so
-    /// that reading it for real reports why it is lost.
-    fn vml_has_objects(&mut self, cx: &mut Ctx<'_>, target: &str) -> Result<bool, String> {
-        let key = normalize(target);
-        if let Some(known) = self.vml_objects.get(&key) {
-            return known.clone();
+    /// Warns that what the XML of the sheet `name` places is lost because that XML could not be
+    /// read, naming what the sheet's relationships `rels` held there: the
+    /// [`SHEET_ELEMENT_KINDS`] other than the form controls read into the model (GridCraft writes
+    /// those), and each VML drawing that draws more than notes and those controls (which drawing
+    /// is the header and footer's can't be told without the XML: any other counts). The sheet's
+    /// custom views go too when the workbook has any.
+    fn unreadable_sheet(&mut self, cx: &mut Ctx<'_>, name: &str, rels: &[PreservedRel], controls: &crate::controls::ReadControls) {
+        let mut lost: Vec<&str> = Vec::new();
+        for what in rels.iter().filter(|r| !controls.modelled_rels.contains(&r.id)).filter_map(sheet_element) {
+            if !lost.contains(&what) {
+                lost.push(what);
+            }
         }
-        let answer = match cx.pkg.read_limited(target, MAX_META) {
-            Ok(Some(d)) => Ok(has_object_shapes(&String::from_utf8_lossy(&xml::to_utf8(&d)))),
-            Ok(None) => Ok(false),
-            Err(IoError::TooLarge(_)) => Err("it is too large".to_string()),
-            Err(e) => Err(e.to_string()),
-        };
-        self.vml_objects.insert(key, answer.clone());
-        answer
+        lost.sort_by_key(|&what| SHEET_ELEMENT_KINDS.iter().position(|&(_, w)| w == what));
+        let mut shapes = false;
+        for r in rels.iter().filter(|r| !r.external && is_kind(r, &["vmlDrawing"])) {
+            let modelled = controls.vml.as_deref() == Some(r.id.as_str());
+            shapes |= match self.vml_object_shapes(cx, &r.target) {
+                Ok(objects) => objects.iter().any(|n| !(modelled && n.is_some_and(|n| controls.modelled.contains(&n)))),
+                Err(_) => true,
+            };
+        }
+        if shapes {
+            lost.push("shapes of the legacy drawing");
+        }
+        if self.custom_views {
+            lost.push("custom views");
+        }
+        if let Some((last, rest)) = lost.split_last() {
+            let what = if rest.is_empty() { (*last).to_string() } else { format!("{} and {last}", rest.join(", ")) };
+            cx.warn(format!("sheet \"{name}\": {what} could not be read and were dropped"));
+        }
+    }
+
+    /// Whether the VML drawing `target` draws more than notes (form controls, buttons,
+    /// pictures…). A drawing that can't be read counts as drawing more, so that reading it for
+    /// real reports why it is lost.
+    fn vml_has_objects(&mut self, cx: &mut Ctx<'_>, target: &str) -> Result<bool, String> {
+        self.vml_object_shapes(cx, target).as_ref().map(|shapes| !shapes.is_empty()).map_err(Clone::clone)
+    }
+
+    /// The shapes of the VML drawing `target` that aren't notes ([`object_shapes`]), or why it
+    /// can't be read. Answered once per part.
+    fn vml_object_shapes(&mut self, cx: &mut Ctx<'_>, target: &str) -> &Result<Vec<Option<u64>>, String> {
+        let key = normalize(target);
+        if !self.vml_objects.contains_key(&key) {
+            let answer = match cx.pkg.read_limited(target, MAX_META) {
+                Ok(Some(d)) => Ok(object_shapes(&String::from_utf8_lossy(&xml::to_utf8(&d)))),
+                Ok(None) => Ok(Vec::new()),
+                Err(IoError::TooLarge(_)) => Err("it is too large".to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            self.vml_objects.insert(key.clone(), answer);
+        }
+        &self.vml_objects[&key]
     }
 
     /// The sheet's VML drawing without its notes and the form controls read into the model
@@ -1642,6 +1682,17 @@ fn is_note_shape(shape: &str) -> bool {
 /// Whether VML text draws anything but notes: a form control, a button, a picture…
 fn has_object_shapes(vml: &str) -> bool {
     shape_spans(vml).into_iter().any(|(a, b)| !is_note_shape(vml.get(a..b).unwrap_or("")))
+}
+
+/// The shapes of VML text that aren't notes, by their numbers (each from its `id`, else its
+/// `o:spid`: [`crate::controls::number_of`]); `None` for a shape without one.
+fn object_shapes(vml: &str) -> Vec<Option<u64>> {
+    shape_spans(vml)
+        .into_iter()
+        .map(|(a, b)| vml.get(a..b).unwrap_or(""))
+        .filter(|shape| !is_note_shape(shape))
+        .map(|shape| xml::first_start(shape.as_bytes(), "shape").and_then(|s| crate::controls::number_of(&s)))
+        .collect()
 }
 
 /// VML without its note shapes and the shapes numbered in `drop` (each shape's number from its
