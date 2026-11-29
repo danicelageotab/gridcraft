@@ -174,6 +174,13 @@ fn save_spelling_takes_the_writers_prefixes_not_presented_ones() {
 }
 
 #[test]
+fn save_spelling_ignores_prefix_bytes_outside_compatibility_tokens() {
+    for text in [r#"A0001 & "_xlpm.foo""#, "A0001 + '_xlfn.Data'!B2", "A0001 + _xlBudget"] {
+        assert_saved_spelling(text, text);
+    }
+}
+
+#[test]
 fn save_spelling_writes_this_row_shorthand_in_file_form() {
     let written = save_presented(&[("Sales[@Units]*2", "Sales[@Units] * 2"), ("Sales[@[Unit Price]]*2", "Sales[ @[Unit Price]] * 2")]);
     assert_eq!(written, ["Sales[[#This Row],[Units]] * 2", "Sales[[#This Row],[Unit Price]] * 2"]);

@@ -47,9 +47,20 @@ fn presented_file_text<'a>(f: &Formula, display: &'a str, file: &mut Option<Stri
     .then_some(candidate)
 }
 
-/// Whether `text` may hold a compatibility prefix (`_xlfn.`, `_xlws.`, `_xlpm.`, `_xludf.`, …).
+/// Whether the presentation has a compatibility prefix on a name or call. Text literals and
+/// sheet names can contain the same bytes but must not force alignment with the canonical text.
 fn mentions_file_prefix(text: &str) -> bool {
+    use gridcraft_formula::lexer::{Tok, tokenize};
+
+    let max = gridcraft_formula::MAX_FORMULA_LEN;
     text.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"_xl"))
+        && (text.len() <= max || text.chars().count() <= max)
+        && tokenize(text).is_ok_and(|tokens| {
+            tokens.iter().any(|t| match &t.tok {
+                Tok::Word(name) | Tok::Func(name) => !split_file_prefix(name).0.is_empty() || unprefix(name, "_xleta.").is_some(),
+                _ => false,
+            })
+        })
 }
 
 /// Transfer the canonical writer's compatibility tokens onto the formula-bar spelling. Align
