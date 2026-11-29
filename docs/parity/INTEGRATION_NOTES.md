@@ -1051,7 +1051,7 @@ Measured on Excel for Mac 16.115.2 (en_CA), object model: a font with `<scheme v
 - [inference] Where the workbook has no theme part, or the theme states no `<a:latin>` for the slot, the font keeps its stored face and scheme. Script-specific theme fonts (`<a:font script="Hans"/"Jpan">`) are unmeasured and not used. Rich-text runs are flattened at import, so their run fonts do not participate in scheme resolution.
 - BIFF (`.xls`) font records name fixed faces, not theme slots. Import leaves those faces unlinked so conversion to XLSX does not introduce a theme dependency.
 - [inference] Changing the theme or pasting between workbooks keeps the face GridCraft shows. A scheme that no longer resolves to that face is omitted on save, and the shown face is written instead of the stored fallback. Naming a font explicitly with `home.fontName` detaches it even when choosing the face already shown; weight and size changes preserve the link.
-- [inference] An explicitly named conditional font overrides the cell face; when multiple rules apply, the highest-priority matching rule that states a face wins. A rule without a font name does not replace the cell face.
+- A conditional format's font name still doesn't change the face a cell shows. Whether Excel shows a differential font's `<name>` under conditional formatting is unmeasured, so that behaviour is left as it was.
 
 Differential colours, same measurement:
 

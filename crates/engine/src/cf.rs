@@ -1020,18 +1020,6 @@ fn rule_style(rule: &CfRule) -> Option<&Style> {
     }
 }
 
-pub(crate) fn sets_font_face(style: &Style) -> bool {
-    style.dxf_stated.name || style.font.name != gridcraft_model::DEFAULT_FONT
-}
-
-/// Faces declared by conditional formats, including faces not used in the cell style table.
-pub fn font_faces(wb: &Workbook) -> impl Iterator<Item = &str> {
-    wb.sheets.iter().flat_map(|sh| &sh.cond_formats).filter_map(|cf| {
-        let style = rule_style(&cf.rule)?;
-        sets_font_face(style).then_some(style.font.name.as_str())
-    })
-}
-
 /// Adds the parts `lower` sets that `style` leaves unset (differential styles: default parts
 /// are unset).
 fn layer_under(style: &mut Style, lower: &Style) {
@@ -1043,10 +1031,6 @@ fn layer_under(style: &mut Style, lower: &Style) {
     }
     if style.font.color == Color::Auto {
         style.font.color = lower.font.color;
-    }
-    if !sets_font_face(style) && sets_font_face(lower) {
-        style.font.name.clone_from(&lower.font.name);
-        style.dxf_stated.name = lower.dxf_stated.name;
     }
     style.font.bold |= lower.font.bold;
     style.font.italic |= lower.font.italic;

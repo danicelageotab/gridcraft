@@ -80,7 +80,12 @@ fn an_unedited_save_keeps_scheme_font_names_and_schemes() {
     assert!(!fonts.iter().any(|(n, _)| n == "Calibri" || n == "Cambria"), "{fonts:?}");
     let back = read(&saved);
     assert_eq!((cell_font(&back, 0).name.as_str(), cell_font(&back, 1).name.as_str()), ("Calibri", "Cambria"));
-    assert_eq!(write_xlsx(&back).map(|b| saved_fonts(&b)).unwrap(), fonts, "a second save writes the same fonts");
+    let again = write_xlsx(&back).unwrap();
+    assert_eq!(saved_fonts(&again), fonts, "a second save writes the same fonts");
+    for part in ["xl/styles.xml", "xl/theme/theme1.xml"] {
+        let bytes = |b: &[u8]| Package::open(b).unwrap().read(part).unwrap().unwrap();
+        assert_eq!(bytes(&again), bytes(&saved), "{part} is byte-identical on an unedited second save");
+    }
 }
 
 #[test]

@@ -40,9 +40,6 @@ fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crate::c
     let mut cell_budget = MAX_CF_RULES_PER_CELL;
     let cfl = cf.look_budgeted(wb, si, c, &mut cell_budget);
     if let Some(st) = cfl.as_ref().and_then(|l| l.style.as_ref()) {
-        if crate::cf::sets_font_face(st) {
-            style.font.name.clone_from(&st.font.name);
-        }
         if st.align.reading_order.is_some() {
             style.align.reading_order = st.align.reading_order;
         }
@@ -707,24 +704,4 @@ mod merge_tests {
         let mut covered = Covered::new(&merges, block);
         assert_eq!(block.iter().filter(|c| covered.covers(*c)).count(), 400);
     }
-}
-
-#[cfg(test)]
-#[test]
-fn conditional_font_face_reaches_print_layout() {
-    use gridcraft_model::{CfRule, CondFormat};
-    let mut wb = Workbook::new();
-    let sh = wb.sheet_mut(0).unwrap();
-    let c = CellRef::new(0, 0);
-    sh.set_value(c, Value::text("Printed"));
-    let mut style = Style::default();
-    style.font.name = "Courier New".into();
-    sh.cond_formats.push(CondFormat {
-        ranges: vec![RangeRef::cell(c)],
-        priority: 1,
-        stop_if_true: false,
-        rule: CfRule::Expression { formula: "TRUE".into(), style: Box::new(style) },
-    });
-    let look = cell_look(&wb, 0, wb.sheet(0).unwrap(), c, &mut crate::cf::CfCache::new());
-    assert_eq!(look.style.font.name, "Courier New");
 }

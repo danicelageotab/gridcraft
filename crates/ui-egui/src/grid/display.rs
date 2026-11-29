@@ -78,7 +78,6 @@ impl TextContext {
     pub fn new(wb: &Workbook) -> Self {
         let mut names: Vec<_> = wb.styles.iter().map(|(_, s)| s.font.name.clone()).collect();
         names.extend([wb.theme.major_font.clone(), wb.theme.minor_font.clone()]);
-        names.extend(gridcraft_engine::cf::font_faces(wb).map(str::to_owned));
         let ctx = Context::default();
         ctx.set_fonts(theme::font_definitions_with(crate::i18n::Language::En, &names));
         Self(ctx)
