@@ -63,6 +63,43 @@ fn undo_clear_formats_restores_an_imported_normal_blank() {
     assert_eq!(record(&session), Some(imported));
 }
 
+/// Commands that leave formats alone keep an empty Normal record that overrides its column
+/// format: Clear Contents, Paste Special Values or Formulas of an empty cell and Fill Without
+/// Formatting from one.
+#[test]
+fn format_keeping_commands_leave_an_explicit_normal_blank() {
+    use gridcraft_model::{Cell, LineInfo, NumFmt, StyleId};
+
+    let at = CellRef::new(1, 1);
+    let commands = [
+        ("edit.clearContents", json!({"range": "B2"})),
+        ("edit.pasteSpecial", json!({"what": "values", "at": "B2"})),
+        ("edit.pasteSpecial", json!({"what": "formulas", "at": "B2"})),
+        ("edit.pasteSpecial", json!({"what": "valuesAndNumberFormats", "at": "B2"})),
+        ("edit.autoFill", json!({"source": "B1", "target": "B1:B2", "mode": "values"})),
+    ];
+    let mut changed = Vec::new();
+    for (command, params) in commands {
+        let mut session = Session::new();
+        session.new_workbook();
+        let wb = std::sync::Arc::make_mut(&mut session.doc_mut().unwrap().wb);
+        let inherited = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new("0.00"));
+        let sheet = wb.sheet_mut(0).unwrap();
+        sheet.cols.insert(at.col, LineInfo { style: Some(inherited), ..Default::default() });
+        sheet.set_cell(at, Cell::default());
+        assert!(sheet.cells.get(at).is_some());
+        if command == "edit.pasteSpecial" {
+            session.execute("edit.copy", json!({"range": "D5"})).unwrap();
+        }
+        session.execute(command, params.clone()).unwrap();
+        let sheet = session.doc().unwrap().wb.sheet(0).unwrap();
+        if sheet.cells.get(at) != Some(&Cell::default()) || sheet.style_id(at) != StyleId::DEFAULT {
+            changed.push(format!("{command} {params}"));
+        }
+    }
+    assert!(changed.is_empty(), "these commands changed the cell's format: {changed:?}");
+}
+
 /// Sheet1 and Sheet2 with a workbook range name, a name scoped to each sheet, a constant, a
 /// formula and a hidden name.
 fn go_to_workbook() -> Session {

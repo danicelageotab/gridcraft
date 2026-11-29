@@ -608,6 +608,31 @@ fn changing_the_summary_direction_moves_collapsed_marks() {
     assert_eq!(row_state(&s, 0..=3), [(true, false), (true, false), (true, false), (false, false)]);
 }
 
+/// A sorted row takes its row format with it, and an empty Normal record that overrode that
+/// format still overrides it on the row it lands on.
+#[test]
+fn row_sort_keeps_an_explicit_normal_blank_over_its_row_format() {
+    use gridcraft_model::{Cell, LineInfo, NumFmt, StyleId};
+
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [[2], [1]]})).unwrap();
+    let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+    let row_style = wb.styles.derive(StyleId::DEFAULT, |st| st.num_fmt = NumFmt::new("0.00"));
+    let sheet = wb.sheet_mut(0).unwrap();
+    sheet.rows.insert(0, LineInfo { style: Some(row_style), ..Default::default() });
+    sheet.set_cell(CellRef::new(0, 1), Cell::default());
+    assert!(sheet.cells.get(CellRef::new(0, 1)).is_some());
+
+    s.execute("data.sort", json!({"range": "A1:B2", "header": false, "keys": [{"column": "A"}]})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert_eq!(sh.value(CellRef::new(1, 0)), Value::Number(2.0));
+    assert_eq!(sh.rows.get(&1).and_then(|i| i.style), Some(row_style));
+    assert_eq!(sh.cells.get(CellRef::new(1, 1)), Some(&Cell::default()));
+    assert_eq!(sh.style_id(CellRef::new(1, 1)), StyleId::DEFAULT);
+    assert!(sh.cells.get(CellRef::new(0, 1)).is_none());
+}
+
 /// Sorting rows leaves a hidden row where it is, with its cells, note, link, format and height
 /// ("Sort data in a range or table": hidden rows are not moved when you sort rows); the rows
 /// showing are sorted among the positions they hold, formulas following their rows.

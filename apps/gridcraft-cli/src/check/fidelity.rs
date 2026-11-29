@@ -365,6 +365,20 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
                 }
             }
         }
+        // Absent cells take their row or column format, so a lost line format is a lost cell
+        // format even where neither side stores a record. Visit only the recorded lines.
+        let line_fmts = [(&sa.inherited.rows, &sb.rows, true), (&sa.inherited.cols, &sb.cols, false)];
+        for (la, lb, rows) in line_fmts {
+            let style = |m: &BTreeMap<u32, gridcraft_engine::model::LineInfo>, i: u32| m.get(&i).and_then(|x| x.style).unwrap_or_default();
+            for &i in la.keys().chain(lb.keys().filter(|i| !la.contains_key(i))) {
+                let na = styles_a.get(style(la, i)).num_fmt.as_str();
+                let nb = styles_b.get(style(lb, i)).num_fmt.as_str();
+                if na != nb {
+                    let line = if rows { gridcraft_engine::core::RangeRef::rows(i, i) } else { gridcraft_engine::core::RangeRef::cols(i, i) };
+                    num_fmts.push(|| format!("{name}!{}: {na} → {nb}", line.a1()));
+                }
+            }
+        }
         diff_sets(&mut merges, &name, &sa.merges, &sheet_merge_set(&sb));
         diff_sets(&mut tables, &name, &sa.tables, &sheet_table_set(&sb));
         let cfb = cond_format_list(&sb);

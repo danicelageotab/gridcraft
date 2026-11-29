@@ -1149,7 +1149,8 @@ fn number_format_fidelity_uses_inherited_styles_for_absent_cells() {
     for (address, style, remove_row, reverse, expected) in [
         ("B1", row_style, false, false, 0),
         ("A2", col_style, false, false, 0),
-        ("B1", row_style, true, false, 1),
+        // The dropped record and the lost row format are both reported.
+        ("B1", row_style, true, false, 2),
         ("A2", col_style, false, true, 0),
         ("A2", row_style, false, true, 1),
         ("A1", row_style, false, false, 0),
@@ -1168,6 +1169,33 @@ fn number_format_fidelity_uses_inherited_styles_for_absent_cells() {
         let formats = cats.iter().find(|c| c.name == "numFmts").unwrap();
         assert_eq!(formats.diffs, expected, "{address}, style {style:?}, remove row {remove_row}, reverse {reverse}: {formats:?}");
     }
+}
+
+/// A lost row or column format is reported even where no cell record sits on the line: every
+/// absent cell there loses the format.
+#[test]
+fn number_format_fidelity_reports_lost_line_formats_without_cell_records() {
+    use gridcraft_engine::model::{LineInfo, NumFmt, Style};
+
+    let mut base = Workbook::new();
+    let text = base.styles.intern(Style { num_fmt: NumFmt::new("@"), ..Style::default() });
+    let sh = base.sheet_mut(0).unwrap();
+    sh.rows.insert(4, LineInfo { style: Some(text), ..LineInfo::default() });
+    sh.cols.insert(2, LineInfo { style: Some(text), ..LineInfo::default() });
+    let formats = |a: &Workbook, b: &Workbook| {
+        let cats = diff_workbooks(a, b, &Options::default());
+        cats.into_iter().find(|c| c.name == "numFmts").unwrap()
+    };
+    assert_eq!(formats(&base, &base.clone()).diffs, 0);
+    let mut lost = base.clone();
+    lost.sheet_mut(0).unwrap().rows.remove(&4);
+    lost.sheet_mut(0).unwrap().cols.get_mut(&2).unwrap().style = None;
+    let lost_cats = formats(&base, &lost);
+    assert_eq!(lost_cats.diffs, 2, "{lost_cats:?}");
+    assert!(lost_cats.examples.iter().any(|e| e == "Sheet1!5:5: @ → General"), "{lost_cats:?}");
+    assert!(lost_cats.examples.iter().any(|e| e == "Sheet1!C:C: @ → General"), "{lost_cats:?}");
+    // A line format that only the saved copy has is reported too.
+    assert_eq!(formats(&lost, &base).diffs, 2);
 }
 
 /// An `.xls` name on the legacy grid is saved with XLSX offsets (X60): reading back that saved

@@ -320,8 +320,8 @@ fn fill_impl(
             if let Some(picture) = sh.cell_pictures.get(&sc) {
                 pictures.push((*t, picture.clone()));
             }
-            let explicit_normal = mode != FillMode::ValuesOnly && scell.as_ref().is_some_and(Cell::is_blank);
-            writes.push((*t, if cell.is_blank() && !explicit_normal { None } else { Some(cell) }));
+            let stored = !cell.is_blank() || keeps_empty_record(mode, sh.cell(*t), scell.as_ref());
+            writes.push((*t, stored.then_some(cell)));
         }
     }
     let sh = cx.sheet_mut(sheet)?;
@@ -339,6 +339,12 @@ fn fill_impl(
         cx.touch(sheet, c);
     }
     Ok(())
+}
+
+/// Whether an empty Normal result is stored as an explicit record. Fill Without Formatting keeps
+/// an empty target record's own format; the other modes copy an empty source record's.
+fn keeps_empty_record(mode: FillMode, target: Option<&Cell>, source: Option<&Cell>) -> bool {
+    if mode == FillMode::ValuesOnly { target } else { source }.is_some_and(Cell::is_blank)
 }
 
 fn format_fill_style(
