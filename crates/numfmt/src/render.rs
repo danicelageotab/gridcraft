@@ -16,6 +16,7 @@ use crate::parse::{DatePart, Section, Tok};
 pub(crate) struct Out {
     pub text: String,
     pub fill: Option<(char, usize)>,
+    pub reserves: Vec<(char, usize)>,
     /// True when every digit shown is zero (a number section that rounded to zero).
     pub zero: bool,
 }
@@ -31,11 +32,17 @@ impl Out {
     }
     /// Appends what `t` shows when it has no special meaning (no temporary string).
     fn push_tok(&mut self, t: &Tok) {
+        if let Tok::Reserve(c) = t {
+            self.reserves.push((*c, self.text.len()));
+        }
         t.push_literal(&mut self.text);
     }
     pub(crate) fn prepend(&mut self, s: &str) {
         self.text.insert_str(0, s);
         if let Some((_, p)) = &mut self.fill {
+            *p += s.len();
+        }
+        for (_, p) in &mut self.reserves {
             *p += s.len();
         }
     }
@@ -541,6 +548,7 @@ pub(crate) fn render_number(sec: &Section, v: f64) -> Out {
             },
             Tok::Percent => out.push("%"),
             Tok::Fill(c) => out.fill(*c),
+            Tok::Reserve(_) if parts.slots.get(i).and_then(|sl| sl.lit_spaces) != Some(0) => out.push_tok(t),
             // Every other token shows its piece. `At` (`0@`) is reachable here, `Comma`, `General`
             // and `Date` are not (analysis turns commas into literals and routes sections with
             // dates or General elsewhere); none of them is ever given a piece, so they print "".
@@ -594,7 +602,7 @@ fn approximate(x: f64, max_den: u64) -> (u64, u64) {
 fn shown_width(t: &Tok) -> usize {
     match t {
         Tok::Lit(s) | Tok::FixedDenom(s) => s.chars().count(),
-        Tok::Digit(_) | Tok::Slash => 1,
+        Tok::Digit(_) | Tok::Slash | Tok::Reserve(_) => 1,
         _ => 0,
     }
 }
@@ -606,7 +614,7 @@ fn blank_range(toks: &[Tok], range: std::ops::Range<usize>, spaces: bool, parts:
         let Some(t) = toks.get(i) else { break };
         let width = if spaces { shown_width(t) } else { 0 };
         match t {
-            Tok::Lit(_) => parts.set_lit_spaces(i, width),
+            Tok::Lit(_) | Tok::Reserve(_) => parts.set_lit_spaces(i, width),
             Tok::Digit(_) | Tok::Slash | Tok::FixedDenom(_) => parts.set_spaces(i, width),
             _ => {}
         }
@@ -641,7 +649,7 @@ fn fraction_layout(toks: &[Tok]) -> Option<FractionLayout> {
         Some(Tok::FixedDenom(s)) => (Some(s.parse::<u64>().unwrap_or(u64::MAX).clamp(1, 1_000_000_000)), slash + 1),
         _ => {
             let mut i = slash + 1;
-            while matches!(toks.get(i), Some(Tok::Lit(_))) {
+            while matches!(toks.get(i), Some(Tok::Lit(_) | Tok::Reserve(_))) {
                 i += 1;
             }
             (None, i)

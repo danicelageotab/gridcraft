@@ -219,8 +219,9 @@ pub(crate) fn fixed(a: f64, decimals: usize) -> (String, String) {
 
 /// Fixed notation of `digits × 10^x` in at most `max_chars` characters, sign included, with as
 /// many decimals as fit. `None` when the integer part alone is too wide or the number rounds to
-/// zero. Each width only re-rounds the digits, into strings that are reused.
-fn general_fixed(sign: &str, digits: &[u8; 15], x: i32, max_chars: usize) -> Option<String> {
+/// zero. Each width only re-rounds the digits, into strings that are reused, and `fits` sees each
+/// distinct candidate once.
+fn general_fixed(sign: &str, digits: &[u8; 15], x: i32, max_chars: usize, fits: &mut impl FnMut(&str) -> bool) -> Option<String> {
     // The widest fixed rendering of a double is about 330 characters; a larger request only
     // pads zero decimals the trim below throws away.
     let max_chars = max_chars.min(1024);
@@ -245,21 +246,20 @@ fn general_fixed(sign: &str, digits: &[u8; 15], x: i32, max_chars: usize) -> Opt
             s.push('.');
             s.push_str(ft);
         }
-        if s.chars().count() <= max_chars {
+        if s.len() <= max_chars && fits(&s) {
             return Some(s);
         }
-        if decimals == 0 {
-            return None;
-        }
-        decimals -= 1;
+        // Rounding to any count of decimals down to the ones shown gives this same text again.
+        decimals = decimals.min(ft.len()).checked_sub(1)?;
     }
 }
 
 /// Scientific notation (`1.2345E+11`) of `digits × 10^x` in at most `max_chars` characters, sign
-/// included, with as many mantissa digits as fit.
-fn general_scientific(sign: &str, digits: &[u8; 15], x: i32, max_chars: usize) -> Option<String> {
+/// included, with as many mantissa digits as fit. `fits` sees each distinct candidate once.
+fn general_scientific(sign: &str, digits: &[u8; 15], x: i32, max_chars: usize, fits: &mut impl FnMut(&str) -> bool) -> Option<String> {
     let (mut i, mut f, mut s) = (String::new(), String::new(), String::new());
-    for md in (0..=max_chars.min(14)).rev() {
+    let mut md = max_chars.min(14);
+    loop {
         let mut e = x;
         fixed_into(digits, 0, md, &mut i, &mut f);
         if i.len() > 1 {
@@ -275,31 +275,41 @@ fn general_scientific(sign: &str, digits: &[u8; 15], x: i32, max_chars: usize) -
             s.push_str(ft);
         }
         let _ = write!(s, "E{}{:02}", if e < 0 { '-' } else { '+' }, e.unsigned_abs());
-        if s.chars().count() <= max_chars {
+        if s.len() <= max_chars && fits(&s) {
             return Some(s);
         }
+        md = md.min(ft.len()).checked_sub(1)?;
     }
-    None
 }
 
 /// General format squeezed into `max_chars` characters. Excel shows fewer decimals, then
 /// scientific notation, then "####" when a column is narrow; `None` means the caller paints "####".
 pub fn format_general_fit(n: f64, max_chars: usize) -> Option<String> {
+    general_fit(n, max_chars, |_| true)
+}
+
+/// General grid display: the unsigned notation has the normal 11-character cap;
+/// `fits` measures the entire candidate, including the minus sign if present.
+pub fn format_general_layout(n: f64, fits: impl FnMut(&str) -> bool) -> Option<String> {
+    general_fit(n, crate::GENERAL_WIDTH + usize::from(n < 0.0), fits)
+}
+
+fn general_fit(n: f64, max_chars: usize, mut fits: impl FnMut(&str) -> bool) -> Option<String> {
     if !n.is_finite() {
         return None;
     }
     if n == 0.0 {
-        return (max_chars >= 1).then(|| "0".to_string());
+        return (max_chars >= 1 && fits("0")).then(|| "0".to_string());
     }
     let sign = if n < 0.0 { "-" } else { "" };
     let (digits, x) = decimal_digits(n.abs());
     // Fixed notation for magnitudes from 1E-4 up to what fits.
     if x >= -4
-        && let Some(s) = general_fixed(sign, &digits, x, max_chars)
+        && let Some(s) = general_fixed(sign, &digits, x, max_chars, &mut fits)
     {
         return Some(s);
     }
-    general_scientific(sign, &digits, x, max_chars)
+    general_scientific(sign, &digits, x, max_chars, &mut fits)
 }
 
 /// How many significant digits a General rendering shows: the digits of its mantissa from the
@@ -325,7 +335,7 @@ pub(crate) fn format_general_text(n: f64, width: usize) -> Option<String> {
         return Some("0".to_string());
     }
     let (digits, x) = decimal_digits(n.abs());
-    let body = match (general_fixed("", &digits, x, width), general_scientific("", &digits, x, width)) {
+    let body = match (general_fixed("", &digits, x, width, &mut |_| true), general_scientific("", &digits, x, width, &mut |_| true)) {
         (Some(f), Some(s)) if significant_digits_shown(&f) >= significant_digits_shown(&s) => f,
         (Some(_), Some(s)) => s,
         (Some(s), None) | (None, Some(s)) => s,
@@ -378,6 +388,34 @@ mod tests {
         assert_eq!(format_general_fit(9.99999999999, 5).as_deref(), Some("10"));
         assert_eq!(format_general_fit(f64::NAN, 11), None);
         assert_eq!(format_general_fit(1.7976931348623157e308, 11).as_deref(), Some("1.7977E+308"));
+    }
+
+    /// The grid lays out every candidate it is offered, so an unchanged rounding is not offered again.
+    #[test]
+    fn general_layout_measures_each_candidate_once() {
+        let mut offered = vec![];
+        assert_eq!(
+            format_general_layout(7.0, |s| {
+                offered.push(s.to_owned());
+                false
+            }),
+            None
+        );
+        assert_eq!(offered, ["7", "7E+00"]);
+        offered.clear();
+        assert_eq!(
+            format_general_layout(-3.421666666666667, |s| {
+                offered.push(s.to_owned());
+                s.len() <= 6
+            })
+            .as_deref(),
+            Some("-3.422")
+        );
+        assert_eq!(offered, ["-3.421666667", "-3.42166667", "-3.4216667", "-3.421667", "-3.42167", "-3.4217", "-3.422"]);
+        // The same answers as offering every rounding: a carry still changes the text.
+        for (n, width, want) in [(9.96, 3, Some("10")), (9.99999999999, 5, Some("10")), (1234.5678, 4, Some("1235")), (123456.0, 5, Some("1E+05"))] {
+            assert_eq!(format_general_fit(n, width).as_deref(), want, "{n} in {width}");
+        }
     }
 
     /// Excel-authored poi GeneralFormatTests.xlsx (`TEXT(value,"General")`, every row of the

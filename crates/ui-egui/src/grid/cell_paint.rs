@@ -1,7 +1,7 @@
 use super::geo::Geo;
 use super::{
     BorderLine, BorderStyle, CellRef, CfCache, CfLook, Color, Color32, FontId, HAlign, MAX_COLS, Painter, Pos2, RangeRef, Rect, Sheet, Stroke, Style,
-    VAlign, Value, Workbook, pos2, theme, vec2,
+    VAlign, Workbook, pos2, theme, vec2,
 };
 
 /// Resolved look of a cell for painting.
@@ -31,20 +31,6 @@ pub(super) fn center_across_end(start: u32, limit: u32, continues: impl Fn(u32) 
 pub(super) fn look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut CfCache) -> (Look, Option<CfLook>) {
     let lk = gridcraft_engine::display::cell_look(wb, si, sh, c, cf);
     (Look { style: lk.style, fill: lk.fill.map(theme::color32), text_color: theme::color32(lk.text_color) }, lk.conditional)
-}
-
-/// Text for a value with General narrowing to the available width.
-pub(super) fn display_text(
-    wb: &Workbook,
-    sh: &Sheet,
-    c: CellRef,
-    v: &Value,
-    st: &Style,
-    width_px: f32,
-    char_w: f32,
-) -> (String, Option<Color32>, bool, Option<(char, usize)>) {
-    let f = gridcraft_engine::display::grid_text(wb, sh, c, v, st.num_fmt.as_str(), width_px, char_w);
-    (f.text, f.color.map(numfmt_color), f.numeric, f.fill)
 }
 
 pub(crate) fn wrapped_cell_text_y(valign: VAlign, rect: Rect, gh: f32, z: f32) -> f32 {
@@ -164,10 +150,9 @@ pub(super) fn paint_cell_galley(p: &Painter, pos: Pos2, galley: std::sync::Arc<e
     p.galley(pos, galley, color);
 }
 
-/// The smaller font that makes `text` fit in `room` points of width (Shrink to fit), or `None`
+/// The smaller font that makes text of width `natural` fit in `room` (Shrink to fit), or `None`
 /// when it already fits at its own size.
-pub(super) fn shrink_font(p: &Painter, text: &str, font: &FontId, room: f32) -> Option<FontId> {
-    let natural = p.layout_no_wrap(text.to_string(), font.clone(), Color32::PLACEHOLDER).size().x;
+pub(super) fn shrink_font(natural: f32, font: &FontId, room: f32) -> Option<FontId> {
     let room = room.max(1.0);
     if natural.is_nan() || natural <= room {
         return None;

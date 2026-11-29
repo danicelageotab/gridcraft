@@ -118,10 +118,10 @@ pub fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crat
     CellLook { style, fill, text_color, conditional }
 }
 
-/// Initial grid text, before glyph-measured clipping and expansion of repeat fills. Width and
-/// digit advance are in the same renderer units. The renderer handles formula localisation.
-pub fn grid_text(wb: &Workbook, sh: &Sheet, c: CellRef, v: &Value, code: &str, width: f32, digit_width: f32) -> Formatted {
-    let plain = |text, numeric| Formatted { text, color: None, numeric, fill: None };
+/// Initial grid text, before clipping and expansion of repeat fills. The grid selects the
+/// General candidate using its own layout and localises displayed formulas.
+pub fn grid_text(wb: &Workbook, sh: &Sheet, c: CellRef, v: &Value, code: &str, general: impl FnOnce(f64) -> String) -> Formatted {
+    let plain = |text, numeric| Formatted { text, numeric, ..Formatted::default() };
     if sh.show_formulas
         && let Some(f) = sh.cell(c).and_then(|x| x.formula.as_ref())
     {
@@ -133,8 +133,7 @@ pub fn grid_text(wb: &Workbook, sh: &Sheet, c: CellRef, v: &Value, code: &str, w
     if code == "General"
         && let Value::Number(n) = v
     {
-        let max_chars = ((width - 4.0) / digit_width).floor().max(1.0) as usize;
-        return plain(gridcraft_numfmt::format_general_fit(*n, max_chars.min(11)).unwrap_or_else(|| "#".repeat(max_chars.min(8192))), true);
+        return plain(general(*n), true);
     }
     format(v, code, wb)
 }

@@ -1,7 +1,7 @@
 use super::active_row::paint_active_row;
 use super::cell_paint::{
-    Look, MergedArea, cell_job, cell_text_y, center_across_end, col32, display_text, galley_baseline_bounds, look, merged_edges, paint_border,
-    paint_cell_galley, paint_cf_icon, painted_halign, rotated_text_pos, shrink_font, wrapped_cell_text_y,
+    Look, MergedArea, cell_job, cell_text_y, center_across_end, col32, galley_baseline_bounds, look, merged_edges, numfmt_color, paint_border,
+    paint_cell_galley, paint_cf_icon, painted_halign, rotated_text_pos, wrapped_cell_text_y,
 };
 use super::geo::Geo;
 use super::tables::{filter_button_rect, paint_filter_button};
@@ -334,6 +334,7 @@ pub(super) struct CellText {
     pub halign: HAlign,
     numeric: bool,
     fill: Option<(char, usize)>,
+    reserves: Vec<(char, usize)>,
     /// Italic in a font without an italic face: drawn oblique (see [`crate::fonts::is_slanted`]).
     slant: bool,
 }
@@ -342,16 +343,19 @@ impl CellTextInput<'_> {
     pub(super) fn prepare(self, p: &Painter) -> Option<CellText> {
         let Self { wb, si, sh, c, style: st, text_color, value, width, z } = self;
         let font = FontId::new(st.font.size * 96.0 / 72.0 * z, theme::cell_family(&st.font.name, st.font.bold, st.font.italic));
-        // Digits fit by the cell's own font and size, not the default 11pt.
-        let char_w = p.layout_no_wrap("0".to_string(), font.clone(), Color32::PLACEHOLDER).size().x.max(1.0);
-        let (mut text, ncolor, numeric, fill) = display_text(wb, sh, c, value, st, width / z.max(0.1) * z, char_w);
+        let room = width - 5.0 * z;
+        let formatted = gridcraft_engine::display::grid_text(wb, sh, c, value, st.num_fmt.as_str(), |n| {
+            let fits = |s: &str| p.layout_no_wrap(s.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x <= room;
+            gridcraft_engine::numfmt::format_general_layout(n, fits).unwrap_or_else(|| overflow_text(p, &font, room))
+        });
+        let gridcraft_engine::numfmt::Formatted { mut text, color: ncolor, numeric, fill, reserves } = formatted;
         if sh.show_formulas && sh.cell(c).is_some_and(|cell| cell.formula.is_some()) {
             text = crate::formula_locale::display(&text, crate::i18n::current(p.ctx()).formula_locale(), wb, si);
         }
         if text.is_empty() {
             return None;
         }
-        let color = ncolor.unwrap_or(text_color);
+        let color = ncolor.map(numfmt_color).unwrap_or(text_color);
         let direction = crate::text_direction::cell_direction(st.align.reading_order, &text);
         let halign = match st.align.h {
             HAlign::General => match value {
@@ -364,12 +368,60 @@ impl CellTextInput<'_> {
             h => painted_halign(h, sh.right_to_left),
         };
         let slant = st.font.italic && crate::fonts::is_slanted(&st.font.name, st.font.bold);
-        Some(CellText { text, font, color, direction, halign, numeric, fill, slant })
+        Some(CellText { text, font, color, direction, halign, numeric, fill, reserves, slant })
     }
 }
 
 pub(super) fn wraps_across_column(align: gridcraft_engine::model::Alignment) -> bool {
     matches!(align.rotation, 0 | 255) && (align.wrap || align.h == HAlign::Justify)
+}
+
+/// Room along the writing direction: the row height for upright (±90°) text, measured in Excel;
+/// the horizontal span for every other angle, which is unmeasured, and for stacked text.
+pub(super) fn text_extent(width: f32, height: f32, rotation: i16) -> f32 {
+    if matches!(rotation, -90 | 90) { height } else { width }
+}
+
+fn overflow_text(p: &Painter, font: &FontId, room: f32) -> String {
+    let hash_w = p.layout_no_wrap("#".into(), font.clone(), Color32::PLACEHOLDER).size().x.max(1.0);
+    "#".repeat(((room / hash_w).floor().max(1.0) as usize).min(MAX_FILL_REPEATS))
+}
+
+// Keep a normal space in job.text, but give it the advance of the reserved glyph.
+fn reserved_job(p: &Painter, mut job: egui::text::LayoutJob, reserves: &[(char, usize)]) -> egui::text::LayoutJob {
+    if reserves.is_empty() {
+        return job;
+    }
+    let format = job.sections[0].format.clone();
+    job.sections.clear();
+    job.keep_trailing_whitespace = true;
+    p.ctx().fonts_mut(|fonts| {
+        let space = fonts.glyph_width(&format.font_id, ' ');
+        let mut start = 0;
+        for &(ch, pos) in reserves {
+            if start < pos {
+                job.sections.push(egui::text::LayoutSection {
+                    leading_space: 0.0,
+                    byte_range: egui::text::ByteIndex(start)..egui::text::ByteIndex(pos),
+                    format: format.clone(),
+                });
+            }
+            job.sections.push(egui::text::LayoutSection {
+                leading_space: fonts.glyph_width(&format.font_id, ch) - space,
+                byte_range: egui::text::ByteIndex(pos)..egui::text::ByteIndex(pos + 1),
+                format: format.clone(),
+            });
+            start = pos + 1;
+        }
+        if start < job.text.len() {
+            job.sections.push(egui::text::LayoutSection {
+                leading_space: 0.0,
+                byte_range: egui::text::ByteIndex(start)..egui::text::ByteIndex(job.text.len()),
+                format,
+            });
+        }
+    });
+    job
 }
 
 impl CellText {
@@ -381,29 +433,36 @@ impl CellText {
         width: f32,
         z: f32,
     ) -> (std::sync::Arc<egui::Galley>, FontId) {
-        let Self { mut text, font, color, direction, numeric, fill, slant, .. } = self;
-        let room = width - 2.0 * (2.5 * z);
-        // Without Wrap Text the grid ignores line breaks. Adjust the fill's byte offset first.
-        let fill = fill.map(|(ch, pos)| (ch, pos.saturating_sub(text.get(..pos).map_or(0, |s| s.matches(['\n', '\r']).count()))));
-        text.retain(|ch| !matches!(ch, '\n' | '\r'));
-        let small = (align.shrink && matches!(align.rotation, 0 | 255) && align.h != HAlign::Fill && fill.is_none())
-            .then(|| shrink_font(p, &text, &font, room - align.indent as f32 * 9.0 * z))
-            .flatten();
-        let shrunk = small.is_some();
-        let font = small.unwrap_or(font);
-        let layout = |text: String| {
-            let mut job = cell_job(text, font.clone(), color, f32::INFINITY, slant);
+        let Self { mut text, mut font, color, direction, numeric, fill, mut reserves, slant, .. } = self;
+        let room = width - 5.0 * z;
+        // Without Wrap Text the grid ignores line breaks. Adjust the byte offsets first.
+        let offset = |pos| pos - text[..pos].matches(['\n', '\r']).count();
+        let fill = fill.map(|(ch, pos)| (ch, offset(pos)));
+        if text.contains(['\n', '\r']) {
+            for (_, pos) in &mut reserves {
+                *pos = offset(*pos);
+            }
+            text.retain(|ch| !matches!(ch, '\n' | '\r'));
+        }
+        let layout = |text, font: &FontId, reserves: &[(char, usize)]| {
+            let mut job = reserved_job(p, cell_job(text, font.clone(), color, f32::INFINITY, slant), reserves);
             job.direction = direction;
             job.halign_min_is_start = false;
             p.layout_job(job)
         };
-        let mut galley = layout(text);
+        let mut galley = layout(text, &font, &reserves);
+        let small = (align.shrink && matches!(align.rotation, 0 | 255) && align.h != HAlign::Fill && fill.is_none())
+            .then(|| super::cell_paint::shrink_font(galley.size().x, &font, room - align.indent as f32 * 9.0 * z))
+            .flatten();
+        let shrunk = small.is_some();
+        if let Some(small) = small {
+            font = small;
+            galley = layout(galley.job.text.clone(), &font, &reserves);
+        }
         let w = galley.size().x;
         // Numbers and dates never overflow. Measure # itself: it may be wider than 0.
         if !shrunk && (numeric || matches!(value, Value::Number(_))) && w > room && align.h != HAlign::Fill {
-            let hash_w = p.layout_no_wrap("#".to_string(), font.clone(), color).size().x.max(1.0);
-            let n = ((room / hash_w).floor().max(1.0) as usize).min(MAX_FILL_REPEATS);
-            galley = layout("#".repeat(n));
+            galley = layout(overflow_text(p, &font, room), &font, &[]);
         } else if let Some((ch, pos)) = fill
             && galley.job.text.is_char_boundary(pos)
         {
@@ -411,8 +470,14 @@ impl CellText {
             let n = (((room - w) / cw).floor().max(0.0) as usize).min(MAX_FILL_REPEATS);
             if n != 0 {
                 let mut filled = galley.job.text.clone();
-                filled.insert_str(pos, &ch.to_string().repeat(n));
-                galley = layout(filled);
+                let repeats = ch.to_string().repeat(n);
+                filled.insert_str(pos, &repeats);
+                for (_, offset) in &mut reserves {
+                    if *offset >= pos {
+                        *offset += repeats.len();
+                    }
+                }
+                galley = layout(filled, &font, &reserves);
             }
         }
         (galley, font)
@@ -463,17 +528,18 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
     let ppp = p.ctx().pixels_per_point();
     let bold_dx = |size: f32| if embolden { (size / 36.0).max(1.0 / ppp) } else { 0.0 };
     let avail_w = rect.right() - text_left;
-    let Some(text_cell) = (CellTextInput { wb, si, sh, c, style: st, text_color: lk.text_color, value: &v, width: avail_w, z }).prepare(p) else {
+    let avail_line = text_extent(avail_w, rect.height(), st.align.rotation);
+    let Some(text_cell) = (CellTextInput { wb, si, sh, c, style: st, text_color: lk.text_color, value: &v, width: avail_line, z }).prepare(p) else {
         return;
     };
-    let CellText { text, font, color, direction, halign, numeric, fill, slant } = text_cell;
+    let CellText { text, font, color, direction, halign, numeric, fill, reserves, slant } = text_cell;
     let indent = st.align.indent as f32 * 9.0 * z;
     let pad = 2.5 * z;
     let rotated = st.align.rotation != 0 && st.align.rotation != 255;
     // Rotated text wraps along its own direction (below), not across the column width.
     if wraps_across_column(st.align) {
         let wrap_w = (rect.width() - 2.0 * pad - indent).max(4.0);
-        let mut job = cell_job(text.clone(), font.clone(), color, wrap_w, slant);
+        let mut job = reserved_job(p, cell_job(text, font.clone(), color, wrap_w, slant), &reserves);
         job.direction = direction;
         job.halign_min_is_start = false;
         job.halign = match painted_halign(halign, geo.rtl) {
@@ -493,9 +559,10 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
         paint_cell_galley(&p.with_clip_rect(text_clip), pos2(x, y), galley, color, bold_dx(font.size));
         return;
     }
-    let line = CellText { text, font, color, direction, halign, numeric, fill, slant };
-    let rotated_wrap = (rotated && st.align.wrap && st.align.rotation.abs() == 90).then(|| line.text.clone());
-    let (galley, font) = line.single_line(p, st.align, &v, avail_w, z);
+    let rotated_wrap = (rotated && st.align.wrap && st.align.rotation.abs() == 90)
+        .then(|| reserved_job(p, cell_job(text.clone(), font.clone(), color, (rect.height() - 2.0 * pad).max(4.0), slant), &reserves));
+    let line = CellText { text, font, color, direction, halign, numeric, fill, reserves, slant };
+    let (galley, font) = line.single_line(p, st.align, &v, avail_line, z);
     let w = galley.size().x;
     // Center Across Selection: the text is centred over this cell and the empty cells to its right that also use it.
     let across_end = if halign == HAlign::CenterAcross && !rotated && in_merge(c).is_none() {
@@ -558,8 +625,7 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
     let deco_w = if rotated {
         let angle = -(st.align.rotation as f32).to_radians();
         // Upright (±90°) wrapped text wraps to the row height: lines then stack across the column.
-        let galley = if let Some(text) = rotated_wrap {
-            let mut job = cell_job(text, font.clone(), color, (rect.height() - 2.0 * pad).max(4.0), slant);
+        let galley = if let Some(mut job) = rotated_wrap {
             job.direction = direction;
             p.layout_job(job)
         } else {

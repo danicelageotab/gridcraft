@@ -53,9 +53,45 @@ fn currency_and_accounting_formats_are_written_with_their_code() {
 
 #[test]
 fn locale_independent_built_ins_keep_their_id() {
-    for builtin in [3, 4, 10, 14, 41, 43, 49] {
+    for builtin in [3, 4, 10, 14, 37, 38, 39, 40, 41, 43, 49] {
         let (id, _, back) = round_trip(builtin_format(builtin).unwrap());
         assert_eq!(id, builtin);
         assert_eq!(back, builtin_format(builtin).unwrap());
     }
+}
+
+#[test]
+fn measured_builtin_padding() {
+    // Excel for Mac 16.115.2, object-model measurement (37, 38 and 40).
+    for (id, expected) in [(37, "#,##0_);(#,##0)"), (38, "#,##0_);[Red](#,##0)"), (40, "#,##0.00_);[Red](#,##0.00)")] {
+        let (written, _, code) = round_trip(builtin_format(id).unwrap());
+        assert_eq!(written, id);
+        assert_eq!(code, expected);
+    }
+}
+
+#[test]
+fn unapplied_empty_general_is_effective_but_keeps_its_declaration() {
+    // Excel for Mac 16.115.2, object-model measurement.
+    let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <numFmts count="2"><numFmt numFmtId="0" formatCode=""/><numFmt numFmtId="164" formatCode="0;0;;@"/></numFmts>
+        <cellStyleXfs count="1"><xf numFmtId="0"/></cellStyleXfs>
+        <cellXfs count="3"><xf numFmtId="0" xfId="0"/><xf numFmtId="0" xfId="0" applyNumberFormat="0"/><xf numFmtId="164" xfId="0"/></cellXfs>
+        </styleSheet>"#;
+    let sheet = r#"<sheetData><row r="1">
+        <c r="A1" s="1"><v>2.5</v></c><c r="B1" s="2"><v>0</v></c><c r="C1"><v>3</v></c>
+        </row></sheetData>"#;
+    let rel = r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#;
+    let bytes = super::minimal(sheet, &[("xl/styles.xml", styles)], rel, "");
+    let check = |wb: &Workbook| {
+        let sh = wb.sheet(0).unwrap();
+        for (col, expected) in [(0, "General"), (1, "0;0;;@"), (2, "")] {
+            assert_eq!(wb.styles.get(sh.style_id(CellRef::new(0, col))).num_fmt.as_str(), expected);
+        }
+    };
+    let (wb, _) = read_xlsx(&bytes).unwrap();
+    check(&wb);
+    let saved = write_xlsx(&wb).unwrap();
+    assert!(styles_xml(&saved).contains("<numFmt numFmtId=\"0\" formatCode=\"\"/>"));
+    check(&read_xlsx(&saved).unwrap().0);
 }

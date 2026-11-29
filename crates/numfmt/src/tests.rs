@@ -31,6 +31,18 @@ fn t(code: &str, s: &str) -> String {
 }
 
 #[test]
+fn reserved_spaces_keep_their_glyph_and_byte_offset() {
+    let displayed = full("\"é\"_W0_)_i", Value::Number(-3.0));
+    assert_eq!(displayed.text, "-é 3  ");
+    assert_eq!(displayed.reserves, [('W', 3), (')', 5), ('i', 6)]);
+
+    let displayed = full("0;0;;_W@_i", Value::from("é"));
+    assert_eq!(displayed.text, " é ");
+    assert_eq!(displayed.reserves, [('W', 0), ('i', 3)]);
+    assert_eq!(f("0;0;;_W@_i", 0.0), "");
+}
+
+#[test]
 fn numbers() {
     assert_eq!(f("0.00", 1234.567), "1234.57");
     assert_eq!(f("#,##0", 1234567.0), "1,234,567");
