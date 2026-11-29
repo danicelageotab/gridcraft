@@ -40,11 +40,7 @@ pub(super) fn round_trip_owned(wb: Workbook, source: &[u8], name: &str, opts: &O
     let back = match gridcraft_engine::io::open_bytes(name, &bytes) {
         Ok((b, _)) => b,
         Err(e) => {
-            return RoundTrip {
-                error: Some(format!("reading the written file failed: {e}")),
-                categories: vec![package.done()],
-                non_gating: vec![],
-            };
+            return RoundTrip { error: Some(format!("reading the written file failed: {e}")), categories: vec![package.done()], non_gating: vec![] };
         }
     };
     drop(bytes);
@@ -411,9 +407,7 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
                     && let (Some(a_f), Some(b_f)) = (fa, fb)
                     && spelling_changed(a_f, b_f)
                 {
-                    spelling.push(|| {
-                        format!("{name}!{}: {} → {}", c.a1(), shown_formula(a_f, &a_f.bar_body()), shown_formula(b_f, &b_f.bar_body()))
-                    });
+                    spelling.push(|| format!("{name}!{}: {} → {}", c.a1(), shown_formula(a_f, &a_f.bar_body()), shown_formula(b_f, &b_f.bar_body())));
                 }
             }
             let na = styles_a.get(style_a).num_fmt.as_str();

@@ -147,10 +147,8 @@ fn untrusted_json(t: &Totals) -> Json {
 }
 
 fn categories_json(categories: &[Category]) -> Json {
-    let by_name: serde_json::Map<String, Json> = categories
-        .iter()
-        .map(|cat| (cat.name.to_string(), json!({"equal": cat.diffs == 0, "diffs": cat.diffs, "examples": cat.examples})))
-        .collect();
+    let by_name: serde_json::Map<String, Json> =
+        categories.iter().map(|cat| (cat.name.to_string(), json!({"equal": cat.diffs == 0, "diffs": cat.diffs, "examples": cat.examples}))).collect();
     Json::Object(by_name)
 }
 
