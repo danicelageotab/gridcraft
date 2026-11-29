@@ -103,7 +103,7 @@ pub fn open_bytes_with(name: &str, bytes: &[u8], password: Option<&str>, csv_as_
 /// height grow to fit their content. Rows the file made taller keep their height — our
 /// line-height estimate can differ from Excel's, and shrinking files that already look
 /// right would be a visible regression. Custom-height rows are left alone entirely.
-fn fit_imported_rows(wb: &mut Workbook) {
+pub(crate) fn fit_imported_rows(wb: &mut Workbook) {
     // Fast path: if no style in the workbook has a larger-than-default font or text wrapping,
     // every row is plain and `fit_imported_rows` is an exact no-op (custom and taller explicit
     // heights are preserved verbatim).
@@ -124,7 +124,7 @@ fn fit_imported_rows(wb: &mut Workbook) {
         let mut cf = crate::cf::CfCache::new();
         for row in rows {
             let before = wb.sheet(si).and_then(|sh| sh.rows.get(&row)).and_then(|i| i.size);
-            crate::cmd::fit_row_height_with_cf(wb, si, row, &mut sweep, &mut cf);
+            crate::cmd::fit_row_height(wb, si, row, &mut sweep, &mut cf);
             let Some(before) = before else { continue };
             let after = wb.sheet(si).and_then(|sh| sh.rows.get(&row)).and_then(|i| i.size);
             if after.is_none_or(|a| before > a + 0.5)

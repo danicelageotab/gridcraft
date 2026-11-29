@@ -192,9 +192,10 @@ const MAX_DYNAMIC_CELLS: u64 = 16_000_000;
 /// handful of ranges).
 const MAX_DYNAMIC_CHECKS: u64 = 16_000_000;
 /// Most conditional-format range entries one sheet keeps across all rules: every rule copies its
-/// element's deduplicated range list, so distinct `RangeRef` entries × rules stay bounded while
-/// legitimate full-column rules (e.g. `A:T` on a 50,000-row sheet) cost only one entry per rule.
-const MAX_COND_RANGES: usize = 100_000;
+/// element's deduplicated range list, so distinct `RangeRef` entries × rules stay bounded (~64 MB
+/// / ~61 MiB at 16 bytes per `RangeRef`) while legitimate full-column rules (e.g. `A:T` on a 50,000-row
+/// sheet) and fragmented Excel `sqref` lists are retained.
+const MAX_COND_RANGES: usize = 4_000_000;
 
 fn from_craft_el(e: &craft_xml::El) -> El {
     let name = e.name.split_once(':').map_or(e.name.as_str(), |(_, local)| local).to_string();

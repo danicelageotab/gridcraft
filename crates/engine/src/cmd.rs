@@ -524,6 +524,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     fit_rows.sort_unstable();
     fit_rows.dedup();
     let mut sweep: Option<(usize, MergeSweep)> = None;
+    let mut cf = crate::cf::CfCache::new();
     let mut left = MERGE_FIT_WORK;
     for (si, row) in fit_rows {
         if sweep.as_ref().is_none_or(|(at, _)| *at != si) {
@@ -533,7 +534,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
             sweep = Some((si, MergeSweep::new(left)));
         }
         if let Some((_, sw)) = sweep.as_mut() {
-            fit_row_height(&mut wb, si, row, sw);
+            fit_row_height(&mut wb, si, row, sw, &mut cf);
         }
     }
     if let Some(t0) = t0 {
@@ -809,7 +810,8 @@ fn wrapped_line_count(line: &str, width: f32, size: f32, bold: bool) -> f32 {
 /// a multi-line value shows on one line and AutoFit gives a one-line row.
 pub fn auto_row_height(wb: &mut Workbook, si: usize, row: u32) {
     let mut sweep = MergeSweep::new(MERGE_FIT_WORK);
-    fit_row_height(wb, si, row, &mut sweep);
+    let mut cf = crate::cf::CfCache::new();
+    fit_row_height(wb, si, row, &mut sweep, &mut cf);
 }
 
 /// Most merge comparisons one auto-fit pass (a commit, or opening a workbook) makes. Past it the
@@ -890,14 +892,8 @@ impl MergeSweep {
     }
 }
 
-/// [`auto_row_height`] with the sheet's merges taken from `sweep`.
-pub(crate) fn fit_row_height(wb: &mut Workbook, si: usize, row: u32, sweep: &mut MergeSweep) {
-    let mut cf = crate::cf::CfCache::new();
-    fit_row_height_with_cf(wb, si, row, sweep, &mut cf);
-}
-
-/// [`fit_row_height`] reusing a caller-owned [`crate::cf::CfCache`] across all rows of a sheet.
-pub(crate) fn fit_row_height_with_cf(wb: &mut Workbook, si: usize, row: u32, sweep: &mut MergeSweep, cf: &mut crate::cf::CfCache) {
+/// [`auto_row_height`] with the sheet's merges taken from `sweep` and conditional-format cache `cf`.
+pub(crate) fn fit_row_height(wb: &mut Workbook, si: usize, row: u32, sweep: &mut MergeSweep, cf: &mut crate::cf::CfCache) {
     // Out of budget: the row keeps the height it has.
     if sweep.left() == 0 {
         return;

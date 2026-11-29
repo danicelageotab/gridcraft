@@ -427,4 +427,48 @@ mod tests {
         assert_eq!(vals.len(), 39);
         assert_eq!(crate::cf::scanned_count(), 40, "filter_values must reuse one CfCache across all rows");
     }
+
+    #[test]
+    fn explicit_general_dxf_num_fmt_roundtrips_and_overrides_percent_base_format() {
+        use gridcraft_model::{CfOperator, CfRule, CondFormat, NumFmt, Style};
+
+        let mut wb = Workbook::new();
+        let pct = wb.styles.intern(Style { num_fmt: NumFmt::new("0.00%"), ..Style::default() });
+        let mut explicit_general = Style::default();
+        explicit_general.dxf_stated.num_fmt = true;
+        let mut bold_only = Style::default();
+        bold_only.font.bold = true;
+
+        {
+            let sh = wb.sheet_mut(0).unwrap();
+            for row in 0..2 {
+                let c = CellRef::new(row, 0);
+                sh.set_value(c, Value::Number(0.25));
+                sh.set_style(c, pct);
+            }
+            sh.cond_formats.push(CondFormat {
+                ranges: vec![RangeRef::cell(CellRef::new(0, 0))],
+                priority: 1,
+                stop_if_true: false,
+                rule: CfRule::CellIs { op: CfOperator::Greater, a: "0".into(), b: None, style: Box::new(explicit_general) },
+            });
+            sh.cond_formats.push(CondFormat {
+                ranges: vec![RangeRef::cell(CellRef::new(1, 0))],
+                priority: 2,
+                stop_if_true: false,
+                rule: CfRule::CellIs { op: CfOperator::Greater, a: "0".into(), b: None, style: Box::new(bold_only) },
+            });
+        }
+
+        let bytes = gridcraft_xlsx::write_xlsx(&wb).unwrap();
+        let (reopened, _) = gridcraft_xlsx::read_xlsx(&bytes).unwrap();
+        let sh = reopened.sheet(0).unwrap();
+        let st_gen = sh.cond_formats[0].rule.style().unwrap();
+        let st_bold = sh.cond_formats[1].rule.style().unwrap();
+        assert!(crate::cf::style_sets_num_fmt(st_gen), "explicit General dxf numFmt must satisfy style_sets_num_fmt");
+        assert!(!crate::cf::style_sets_num_fmt(st_bold), "bold-only dxf must not claim to set numFmt");
+        assert_eq!(cell_text(&reopened, sh, CellRef::new(0, 0)), "0.25");
+        assert_eq!(value_text(&reopened, sh, CellRef::new(0, 0)), "0.25");
+        assert_eq!(cell_text(&reopened, sh, CellRef::new(1, 0)), "25.00%");
+    }
 }

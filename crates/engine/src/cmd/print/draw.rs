@@ -55,8 +55,8 @@ fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crate::c
         if st.font.underline != Underline::None {
             style.font.underline = st.font.underline;
         }
-        // In a differential style General means "not set" (#1163).
-        if st.num_fmt.as_str() != "General" {
+        // In a differential style General means "not set" (#1163), unless explicitly stated.
+        if crate::cf::style_sets_num_fmt(st) {
             style.num_fmt = st.num_fmt.clone();
         }
         for (dst, src) in [
