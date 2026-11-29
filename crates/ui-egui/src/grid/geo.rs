@@ -305,7 +305,7 @@ impl Geo {
 mod tests {
     use super::*;
     use egui::vec2;
-    use gridcraft_model::{Geometry, LineInfo};
+    use gridcraft_engine::model::{Geometry, LineInfo};
 
     #[test]
     fn pathological_column_widths_keep_full_grid_coordinates_finite() {
