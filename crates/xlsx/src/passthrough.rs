@@ -185,8 +185,17 @@ const CT_VML: &str = "application/vnd.openxmlformats-officedocument.vmlDrawing";
 const WORKBOOK_ELEMENT_KINDS: &[&str] = &["externalLink", "featurePropertyBag", "powerPivotData"];
 /// Sheet relationship kinds that mean the sheet XML may hold elements worth keeping, and that
 /// those elements take care of (`<pageSetup r:id>`, `<oleObjects>`, `<controls>`, `<picture>`,
-/// `<customProperties>`): kept through them, not as plain roots.
-const SHEET_ELEMENT_KINDS: &[&str] = &["oleObject", "ctrlProp", "control", "image", "package", "printerSettings", "customProperty"];
+/// `<customProperties>`): kept through them, not as plain roots. Each with what it holds in a
+/// message, in the order messages list them.
+const SHEET_ELEMENT_KINDS: &[(&str, &str)] = &[
+    ("ctrlProp", "controls"),
+    ("control", "controls"),
+    ("oleObject", "embedded objects"),
+    ("package", "embedded objects"),
+    ("image", "pictures"),
+    ("printerSettings", "printer settings"),
+    ("customProperty", "custom properties"),
+];
 /// Sheet relationship kinds GridCraft writes itself although they never block a part's graph
 /// (external links are text).
 const SHEET_WRITTEN: &[&str] = &["hyperlink"];
@@ -411,6 +420,13 @@ fn is_kind(r: &PreservedRel, kinds: &[&str]) -> bool {
     kinds.iter().any(|x| x.eq_ignore_ascii_case(k))
 }
 
+/// What `r`, a sheet relationship, holds in a message when it is one of the
+/// [`SHEET_ELEMENT_KINDS`] that an element of the sheet XML takes care of.
+fn sheet_element(r: &PreservedRel) -> Option<&'static str> {
+    let k = kind(&r.rel_type);
+    SHEET_ELEMENT_KINDS.iter().find(|(x, _)| x.eq_ignore_ascii_case(k)).map(|&(_, what)| what)
+}
+
 fn rewritten(r: &PreservedRel) -> bool {
     !r.external && REWRITTEN.contains(&kind(&r.rel_type).to_ascii_lowercase().as_str())
 }
@@ -433,7 +449,7 @@ fn is_root(owner: Owner, r: &PreservedRel) -> bool {
         && match owner {
             Owner::Package => true,
             Owner::Workbook => !listed(WORKBOOK_ELEMENT_KINDS),
-            Owner::Sheet => !listed(SHEET_ELEMENT_KINDS) && !listed(SHEET_WRITTEN),
+            Owner::Sheet => sheet_element(r).is_none() && !listed(SHEET_WRITTEN),
         }
 }
 

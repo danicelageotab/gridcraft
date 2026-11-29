@@ -1004,6 +1004,25 @@ pub struct ReadControls {
     /// The VML shape numbers of the controls read into the model: GridCraft writes those, so they
     /// are left out of the kept content.
     pub modelled: HashSet<u64>,
+    /// The relationship ids (`<control r:id>`) of the controls read into the model: GridCraft
+    /// writes their properties parts itself.
+    pub modelled_rels: HashSet<String>,
+    /// Properties relationships of controls modelled from VML because the properties couldn't be read.
+    pub unreadable_modelled_rels: HashSet<String>,
+    /// The relationship id of the sheet's legacy drawing (`<legacyDrawing r:id>`), whose shapes
+    /// `modelled` numbers.
+    pub vml: Option<String>,
+    /// Whether that drawing, as parsed, has shapes other than notes and the modelled controls;
+    /// `None` when it wasn't parsed.
+    pub unmodelled_vml: Option<bool>,
+    /// Whether the sheet's metadata was recovered whole, so that `vml`, `header_footer_vml` and
+    /// `custom_sheet_views` say what the sheet attached.
+    pub recovered_sheet: bool,
+    /// The relationship id of the header and footer drawing (`<legacyDrawingHF r:id>`), when it
+    /// isn't the legacy drawing.
+    pub header_footer_vml: Option<String>,
+    /// Whether the sheet has `<customSheetViews>`.
+    pub custom_sheet_views: bool,
     /// Sheet controls, not necessarily modeled. The name confirms proxies without compatExt.
     pub known: HashMap<u64, Option<String>>,
     pub drawing: Option<crate::drawing::KeptProxies>,
@@ -1020,7 +1039,9 @@ pub(crate) fn is_note_data(data: &El) -> bool {
 /// The shapes come from the VML drawing with relationship id `vml_rid` (`<legacyDrawing r:id>`).
 /// Returns the shape numbers of the controls it read, so pass-through keeps only the others.
 pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels: &[Rel], sheet: &mut Sheet) -> ReadControls {
+    let mut unreadable_modelled_rels = HashSet::new();
     let mut read = HashSet::new();
+    let mut read_rels = HashSet::new();
     let vml = match vml_rid.and_then(|id| rels.iter().find(|r| r.id == id && r.kind == "vmlDrawing")) {
         Some(r) => cx.pkg.read_xml(&r.target).ok().flatten(),
         None => None,
@@ -1065,6 +1086,7 @@ pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels
                 .clone(),
             None => None,
         };
+        let read_properties = file_props.is_some();
         let pr = ctl.child("controlPr");
         let mut p = match (file_props, vml_props) {
             (Some(mut f), v) => {
@@ -1141,6 +1163,13 @@ pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels
         let name = ctl.attr("name").or_else(|| if kind == ControlKind::Check { shape.and_then(vml_name) } else { None });
         sheet.controls.push(build(p, kind, anchor, name, id));
         read.insert(n);
+        if let Some(rid) = ctl.attr("id") {
+            if read_properties {
+                read_rels.insert(rid.to_string());
+            } else if prop_part.is_some() {
+                unreadable_modelled_rels.insert(rid.to_string());
+            }
+        }
     }
     // Controls known only from the VML. The ones not read (an option button, or past the limit)
     // stay in the kept drawing. A shape's name is its `id` when that isn't the `_x0000_s` number
@@ -1166,7 +1195,16 @@ pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels
             Some(())
         });
     }
-    ReadControls { modelled: read, known, drawing: None }
+    let unmodelled_vml = vml.as_ref().map(|v| has_unmodelled_vml(v, &read));
+    ReadControls { modelled: read, modelled_rels: read_rels, unreadable_modelled_rels, unmodelled_vml, known, ..Default::default() }
+}
+
+/// The control reader models top-level shapes; pass-through can also keep shapes in groups.
+fn has_unmodelled_vml(e: &El, modelled: &HashSet<u64>) -> bool {
+    if e.name == "shape" && !e.child("ClientData").is_some_and(is_note_data) && !number_of(e).is_some_and(|n| modelled.contains(&n)) {
+        return true;
+    }
+    e.children.iter().any(|c| has_unmodelled_vml(c, modelled))
 }
 
 fn anchor_from_markers(a: &El, sheet: &Sheet) -> Option<Anchor> {

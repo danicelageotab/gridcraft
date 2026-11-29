@@ -815,7 +815,7 @@ impl KeptReader {
         // header and footer pictures are another VML drawing.
         let vml_objects =
             rels.iter().filter(|r| !r.external && is_kind(r, &["vmlDrawing"])).any(|r| self.vml_has_objects(cx, &r.target).unwrap_or(true));
-        if vml_objects || self.custom_views || rels.iter().any(|r| is_kind(r, SHEET_ELEMENT_KINDS)) {
+        if vml_objects || self.custom_views || rels.iter().any(|r| sheet_element(r).is_some()) {
             self.sheet_elements(cx, part, name, &rels, &mut p, &mut seen, controls);
         }
         if let Some(drawing) = &controls.drawing {
@@ -1064,7 +1064,7 @@ impl KeptReader {
             _ => None,
         };
         let Some(scan) = scan else {
-            cx.warn(format!("sheet \"{name}\": controls, embedded objects and custom views could not be read and were dropped"));
+            self.unreadable_sheet(cx, name, rels, controls);
             return;
         };
         for slot in &scan.oversized {
@@ -1146,22 +1146,89 @@ impl KeptReader {
         }
     }
 
+    /// Names sheet-owned relationships that will not be written back and unmodelled content
+    /// identified by the recovered sheet metadata. Without worksheet metadata, a VML relationship
+    /// or a workbook custom view only indicates a possible loss.
+    fn unreadable_sheet(&self, cx: &mut Ctx<'_>, name: &str, rels: &[PreservedRel], controls: &crate::controls::ReadControls) {
+        let mut lost: Vec<&str> = Vec::new();
+        let mut unreadable_properties = false;
+        for r in rels {
+            let Some(what) = sheet_element(r) else { continue };
+            if what == "controls" {
+                if controls.modelled_rels.contains(&r.id) {
+                    continue;
+                }
+                if controls.unreadable_modelled_rels.contains(&r.id) {
+                    unreadable_properties = true;
+                    continue;
+                }
+            }
+            if !lost.contains(&what) {
+                lost.push(what);
+            }
+        }
+        lost.sort_by_key(|&what| SHEET_ELEMENT_KINDS.iter().position(|&(_, w)| w == what));
+        let mut possible_vml = false;
+        for r in rels.iter().filter(|r| is_kind(r, &["vmlDrawing"])) {
+            if controls.header_footer_vml.as_deref() == Some(r.id.as_str()) {
+                if !lost.contains(&"header and footer pictures") {
+                    lost.push("header and footer pictures");
+                }
+            } else if !r.external {
+                let known = self.vml_objects.get(&normalize(&r.target)).and_then(|r| r.as_ref().ok()).copied();
+                if controls.vml.as_deref() == Some(r.id.as_str()) {
+                    match controls.unmodelled_vml {
+                        Some(true) if !lost.contains(&"shapes of the legacy drawing") => lost.push("shapes of the legacy drawing"),
+                        None if known != Some(false) => possible_vml = true,
+                        _ => {}
+                    }
+                } else if !controls.recovered_sheet && known != Some(false) {
+                    possible_vml = true;
+                }
+            }
+        }
+        if controls.custom_sheet_views {
+            lost.push("custom sheet views");
+        }
+        let mut possible = Vec::new();
+        if possible_vml {
+            possible.push("shapes of a legacy drawing (buttons, pictures, controls)");
+        }
+        if self.custom_views && !controls.recovered_sheet && !controls.custom_sheet_views {
+            possible.push("custom sheet views");
+        }
+        let join = |last: &str, rest: &[&str]| {
+            if rest.is_empty() { last.to_string() } else { format!("{} and {last}", rest.join(", ")) }
+        };
+        let properties = "a control's properties part could not be read and was dropped, but the control was kept";
+        if let Some((last, rest)) = lost.split_last() {
+            let mut message = format!("sheet \"{name}\": {} could not be read and were dropped", join(last, rest));
+            if unreadable_properties {
+                let _ = write!(message, "; {properties}");
+            }
+            cx.warn(message);
+        } else if unreadable_properties {
+            cx.warn(format!("sheet \"{name}\": {properties}"));
+        }
+        if let Some((last, rest)) = possible.split_last() {
+            let also = if lost.is_empty() && !unreadable_properties { "" } else { " also" };
+            cx.warn(format!("sheet \"{name}\": {} may{also} have been dropped", join(last, rest)));
+        }
+    }
+
     /// Whether the VML drawing `target` draws more than notes (form controls, buttons,
     /// pictures…). Answered once per part. A drawing that can't be read counts as drawing more, so
     /// that reading it for real reports why it is lost.
     fn vml_has_objects(&mut self, cx: &mut Ctx<'_>, target: &str) -> Result<bool, String> {
-        let key = normalize(target);
-        if let Some(known) = self.vml_objects.get(&key) {
-            return known.clone();
-        }
-        let answer = match cx.pkg.read_limited(target, MAX_META) {
-            Ok(Some(d)) => Ok(has_object_shapes(&String::from_utf8_lossy(&xml::to_utf8(&d)))),
-            Ok(None) => Ok(false),
-            Err(IoError::TooLarge(_)) => Err("it is too large".to_string()),
-            Err(e) => Err(e.to_string()),
-        };
-        self.vml_objects.insert(key, answer.clone());
-        answer
+        self.vml_objects
+            .entry(normalize(target))
+            .or_insert_with(|| match cx.pkg.read_limited(target, MAX_META) {
+                Ok(Some(d)) => Ok(has_object_shapes(&String::from_utf8_lossy(&xml::to_utf8(&d)))),
+                Ok(None) => Ok(false),
+                Err(IoError::TooLarge(_)) => Err("it is too large".to_string()),
+                Err(e) => Err(e.to_string()),
+            })
+            .clone()
     }
 
     /// The sheet's VML drawing without its notes and the form controls read into the model

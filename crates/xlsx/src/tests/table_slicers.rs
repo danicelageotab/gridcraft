@@ -208,6 +208,76 @@ fn table_slicers_sharing_a_frame_name_keep_distinct_ids() -> TestResult {
     Ok(())
 }
 
+/// A slicer part whose XML is damaged is skipped with its slicers, and warned about once. The
+/// slicer names are in the part, so on a sheet without a drawing frame the warning names the part;
+/// with the frame, the frame's warning names the slicer and is the only one.
+#[test]
+fn an_unreadable_slicer_part_warns_once_with_or_without_its_frame() -> TestResult {
+    let (bytes, _) = save(&workbook())?;
+    let mut parts = unzip(&bytes)?;
+    parts.insert("xl/slicers/slicer1.xml".into(), "<slicers><slicer name=\"Region 1\" cache=\"Slicer_Region\"".into());
+    let dash = parts.get("xl/worksheets/sheet2.xml").cloned().ok_or("slicer sheet")?;
+    let start = dash.find("<drawing ").ok_or("drawing element")?;
+    let end = start + dash[start..].find("/>").ok_or("drawing element end")? + "/>".len();
+    let frameless = format!("{}{}", &dash[..start], &dash[end..]);
+    for (framed, sheet) in [(true, dash), (false, frameless)] {
+        parts.insert("xl/worksheets/sheet2.xml".into(), sheet);
+        let entries: Vec<(&str, &[u8])> = parts.iter().map(|(k, v)| (k.as_str(), v.as_bytes())).collect();
+        let (back, report) = read_xlsx(&make_zip(&entries))?;
+        assert!(back.sheets[1].slicers.is_empty(), "framed: {framed}");
+        let about: Vec<&String> = report.warnings.iter().filter(|w| w.contains("slicer1.xml") || w.contains("Region 1")).collect();
+        assert_eq!(about.len(), 1, "framed: {framed}: {:?}", report.warnings);
+        if framed {
+            assert_eq!(about[0], "slicer \"Region 1\" has no slicer part and was skipped on sheet \"Dash\"");
+        } else {
+            assert!(about[0].starts_with("slicer part xl/slicers/slicer1.xml on sheet \"Dash\" could not be read ("), "{about:?}");
+            assert_eq!(about[0].matches("slicer1.xml").count(), 1, "{about:?}");
+            assert!(about[0].ends_with("; its slicers were skipped"), "{about:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Two relationships to the same missing part must not outvote its one drawing frame.
+#[test]
+fn aliases_to_one_missing_slicer_part_do_not_hide_its_frame() -> TestResult {
+    let (bytes, _) = save(&workbook())?;
+    let mut parts = unzip(&bytes)?;
+    parts.remove("xl/slicers/slicer1.xml").ok_or("slicer part")?;
+    let rels = parts.get_mut("xl/worksheets/_rels/sheet2.xml.rels").ok_or("slicer sheet relationships")?;
+    *rels = rels.replace(
+        "</Relationships>",
+        r#"<Relationship Id="alias" Type="http://schemas.microsoft.com/office/2007/relationships/slicer" Target="../slicers/slicer1.xml"/></Relationships>"#,
+    );
+    let entries: Vec<_> = parts.iter().map(|(p, x)| (p.as_str(), x.as_bytes())).collect();
+    let (back, report) = read_xlsx(&make_zip(&entries))?;
+    assert!(back.sheets[1].slicers.is_empty());
+    let about: Vec<_> = report.warnings.iter().filter(|w| w.contains("slicer1.xml") || w.contains("Region 1")).collect();
+    assert_eq!(about, ["slicer \"Region 1\" has no slicer part and was skipped on sheet \"Dash\""], "{:?}", report.warnings);
+    Ok(())
+}
+
+/// An unmatched frame doesn't identify a broken part on a sheet with several targets. Report
+/// the unreadable part and list the frame without assigning it to that part.
+#[test]
+fn ambiguous_unreadable_slicer_parts_name_each_part_and_unmatched_frame() -> TestResult {
+    let (bytes, _) = save(&workbook())?;
+    let mut parts = unzip(&bytes)?;
+    // A readable, empty slicer part plus one frame whose ownership is unknown.
+    parts.insert("xl/slicers/slicer1.xml".into(), "<slicers/>".into());
+    let rels = parts.get_mut("xl/worksheets/_rels/sheet2.xml.rels").ok_or("slicer sheet relationships")?;
+    *rels = rels.replace(
+        "</Relationships>",
+        r#"<Relationship Id="missing" Type="http://schemas.microsoft.com/office/2007/relationships/slicer" Target="../slicers/slicer2.xml"/></Relationships>"#,
+    );
+    let entries: Vec<_> = parts.iter().map(|(p, x)| (p.as_str(), x.as_bytes())).collect();
+    let (_, report) = read_xlsx(&make_zip(&entries))?;
+    let about: Vec<_> = report.warnings.iter().filter(|w| w.contains("slicer2.xml") || w.contains("Region 1")).collect();
+    assert_eq!(about.len(), 1, "{:?}", report.warnings);
+    assert!(about[0].contains("slicer2.xml") && about[0].contains("Region 1"), "{about:?}");
+    Ok(())
+}
+
 #[test]
 fn renamed_table_keeps_its_slicer() -> TestResult {
     let mut wb = workbook();
