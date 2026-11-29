@@ -200,15 +200,22 @@ fn a_damaged_sheet_does_not_name_the_controls_it_reads() {
     wb.sheets = vec![Arc::new(sh)];
     let written = Unpacked::new(&write_xlsx(&wb).unwrap());
     let rels_part = "xl/worksheets/_rels/sheet1.xml.rels";
-    let sheet_rels = written.text(rels_part).replace(
-        "</Relationships>",
-        &format!(r#"<Relationship Id="rIdP" Type="{NS_R}/printerSettings" Target="../printerSettings/printerSettings1.bin"/></Relationships>"#),
-    );
+    let with_rels = |extra: &str| {
+        written.text(rels_part).replace(
+            "</Relationships>",
+            &format!(
+                r#"<Relationship Id="rIdP" Type="{NS_R}/printerSettings" Target="../printerSettings/printerSettings1.bin"/>{extra}</Relationships>"#
+            ),
+        )
+    };
+    let sheet_rels = with_rels("");
+    // An ActiveX control's part beside it: nothing reads that control, so it is really dropped.
+    let activex_rels = with_rels(&format!(r#"<Relationship Id="rIdX" Type="{NS_R}/control" Target="../activeX/activeX1.xml"/>"#));
     assert!(sheet_rels.contains("/ctrlProp\"") && sheet_rels.contains("/vmlDrawing\""), "{sheet_rels}");
     let sheet = written.text("xl/worksheets/sheet1.xml").replace("</worksheet>", "<extra></mismatched></worksheet>");
     let mut kept: Vec<_> = written.parts.iter().filter(|(name, _)| !name.starts_with("xl/worksheets/")).collect();
     kept.sort();
-    for unreadable_properties in [false, true] {
+    for (unreadable_properties, activex) in [(false, false), (true, false), (true, true)] {
         let mut entries: Vec<_> =
             kept.iter()
                 .map(|&(name, data)| {
@@ -221,17 +228,21 @@ fn a_damaged_sheet_does_not_name_the_controls_it_reads() {
                 .collect();
         entries.extend([
             Entry::Intact("xl/worksheets/sheet1.xml", sheet.as_bytes()),
-            Entry::Intact(rels_part, sheet_rels.as_bytes()),
+            Entry::Intact(rels_part, if activex { activex_rels.as_bytes() } else { sheet_rels.as_bytes() }),
             Entry::Intact("xl/printerSettings/printerSettings1.bin", PRINTER),
         ]);
         let (back, rep) = read_xlsx(&damaged_zip(&entries)).unwrap();
         assert_eq!(back.sheet(0).unwrap().controls.len(), 1, "the control is read from the recovered sheet");
         let saved = read_xlsx(&write_xlsx(&back).unwrap()).unwrap().0;
         assert_eq!(saved.sheet(0).unwrap().controls.len(), 1, "the recovered control is saved");
-        let expected = if unreadable_properties {
-            "sheet \"Data\": printer settings could not be read and were dropped; a control's properties part could not be read and was dropped, but the control was kept"
-        } else {
-            "sheet \"Data\": printer settings could not be read and were dropped"
+        let expected = match (unreadable_properties, activex) {
+            (true, true) => {
+                "sheet \"Data\": controls and printer settings could not be read and were dropped; a control's properties part could not be read and was dropped, but the control was kept"
+            }
+            (true, false) => {
+                "sheet \"Data\": printer settings could not be read and were dropped; a control's properties part could not be read and was dropped, but the control was kept"
+            }
+            _ => "sheet \"Data\": printer settings could not be read and were dropped",
         };
         assert_eq!(about_data(&rep.warnings), [expected], "{:?}", rep.warnings);
     }
@@ -282,12 +293,21 @@ fn a_sheet_recovered_up_to_its_damage_reports_possible_losses() {
     );
     let root = rels(&[("rId1", "officeDocument", "xl/workbook.xml")]);
     let wb_rels = rels(&[("rId1", "worksheet", "worksheets/sheet1.xml")]);
-    // EOF in an attribute is a parser error; EOF after an open child is a normal event. In
-    // both cases the rest of the sheet is missing.
-    let prefix = format!(r#"<worksheet xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>"#);
+    // EOF in an attribute is a parser error; EOF after an open child, or inside the cells, is a
+    // normal event; a stray end tag closes the worksheet early and what follows is left out. In
+    // each case the rest of the sheet is missing.
+    let head = format!(r#"<worksheet xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheetData><row r="1"><c r="A1"><v>1</v></c></row>"#);
+    let prefix = format!("{head}</sheetData>");
     let sheet_rels = rels(&[("rId9", "vmlDrawing", "../drawings/vmlDrawing1.vml")]);
-    for suffix in [r#"<customSheetViews guid="{"#, "<headerFooter>"] {
-        let sheet = format!("{prefix}{suffix}");
+    for sheet in [
+        format!(r#"{prefix}<customSheetViews guid="{{"#),
+        format!("{prefix}<headerFooter>"),
+        format!(r#"{head}<row r="2">"#),
+        format!(
+            r#"{prefix}</stray><customSheetViews><customSheetView guid="{{B71C7875-0893-4D0D-802A-951C1F8094C6}}"/></customSheetViews></worksheet>"#
+        ),
+    ] {
+        let suffix = &sheet[head.len()..];
         let (_, report) = read_xlsx(&damaged_zip(&[
             Entry::Intact("[Content_Types].xml", CONTENT_TYPES.as_bytes()),
             Entry::Intact("_rels/.rels", root.as_bytes()),

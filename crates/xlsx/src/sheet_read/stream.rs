@@ -296,7 +296,8 @@ pub(super) struct StreamResult {
     pub dropped: u64,
     pub dropped_cells: u64,
     pub damaged: Option<String>,
-    /// The stream reached the end of the worksheet before recovery unwound any open elements.
+    /// The stream reached the end of the worksheet with no element left open for recovery to
+    /// unwind and none left out after the root closed: `root` holds all of the sheet's metadata.
     pub metadata_complete: bool,
 }
 
@@ -532,6 +533,9 @@ struct SheetStreamer {
     is_buf: String,
     cell_acc: CellAcc,
     damaged: Option<String>,
+    /// An element completed after the root element had closed (a stray end tag closed the root
+    /// early) and was left out of `root`.
+    after_root: bool,
 }
 
 impl SheetStreamer {
@@ -555,6 +559,7 @@ impl SheetStreamer {
             is_buf: String::new(),
             cell_acc: CellAcc::default(),
             damaged: None,
+            after_root: false,
         }
     }
 
@@ -757,6 +762,8 @@ impl SheetStreamer {
                     parent.children.push(el);
                 } else if self.root.is_none() {
                     self.root = Some(el);
+                } else {
+                    self.after_root = true;
                 }
             }
         }
@@ -778,7 +785,7 @@ impl SheetStreamer {
                 parent.children.push(el);
             }
             None if self.root.is_none() => self.root = Some(el),
-            None => {}
+            None => self.after_root = true,
         }
         true
     }
@@ -897,7 +904,7 @@ pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, 
         }
     }
 
-    let metadata_complete = s.damaged.is_none() && s.stack.is_empty();
+    let metadata_complete = s.damaged.is_none() && s.stack.is_empty() && !s.after_root;
     while let Some(el) = s.stack.pop() {
         match s.stack.last_mut() {
             Some(parent) => parent.children.push(el),
