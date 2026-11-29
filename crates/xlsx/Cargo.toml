@@ -37,4 +37,5 @@ log = { workspace = true }
 [dev-dependencies]
 # Every registered function name, for the formula file-spelling test.
 gridcraft-functions = { workspace = true }
+gridcraft-numfmt = { workspace = true }
 serde_json = { workspace = true }

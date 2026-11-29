@@ -1193,6 +1193,7 @@ mod tests {
             sheet_exts: vec![],
             sheet_exts_dropped: vec![],
             known_function: None,
+            format_value: None,
             python: Default::default(),
             chart_parts: vec![],
             cells: 0,
@@ -1208,6 +1209,9 @@ mod tests {
             pending_slicers: Default::default(),
             sheet_svg_blips: vec![],
             sheet_chart_user_shapes: vec![],
+            pivot_index_retained_bytes: 0,
+            pivot_index_iterations: 0,
+            pivot_index_workbook_work_bytes: 0,
         }
     }
 
