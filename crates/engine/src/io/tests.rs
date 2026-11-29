@@ -2095,9 +2095,9 @@ fn mac_wrap_of_unmeasured_fonts_keeps_the_estimate() {
 
 #[test]
 fn mac_one_row_merges_fit_their_anchor_and_covered_fonts() {
-    // Excel for Mac 16.115.2, object-model measurement: B1:D1 merged with Arial 14 text reads the
-    // Arial 14 height (18 pt); A2:H2 with a Calibri 16 anchor and Calibri 18 covered blanks reads
-    // Calibri 18's (24 pt). Wrap does not fold merged text. A merge over two rows stays out.
+    // Excel for Mac 16.115.2, object-model measurement: a one-row merge with Arial 14 text reads
+    // 18 pt; one with a Calibri 16 anchor and Calibri 18 covered blanks reads 24 pt. The synthetic
+    // fixture uses wrapping on the first merge and checks that a two-row merge stays out of the fit.
     use gridcraft_model::{Geometry, StyleId};
     let mut wb = Workbook::new();
     let arial = wb.styles.derive(StyleId::DEFAULT, |s| {
