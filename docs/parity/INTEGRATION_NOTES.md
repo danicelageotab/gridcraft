@@ -1151,3 +1151,23 @@ Since the re-sync, the round-trip `formulas` category compares canonical text, s
 - **The XLSX writer drops every imported spelling today.** `fmla::to_file` writes canonical text, so `<f>A2 * 2</f>` is saved as `<f>A2*2</f>`. Whitespace and other layout are lost. [inference] A compatibility spelling that the reader derives from the file's own tokens (`@`, `#`) should be rebuilt when the saved file is read back, provided no layout was lost with it. So on every affected file the new category counts a real loss. A writer that kept the spelling would report nothing; the tests check this by reading back the source's own `<f>` text in place of the written one.
 - **Tests.** `a_save_that_loses_imported_formula_spelling_is_listed_and_does_not_gate` uses a real save: 2 listed, and the file stays clean. `formula_spelling_compares_what_the_saved_file_kept` covers a kept, dropped, gained or changed spelling, and a changed formula that goes to `formulas` only. `a_shared_master_s_lost_spelling_is_listed_once` checks that only the shared master is listed and its followers aren't.
 - **Acceptance amendment (lead, 2026-11-29).** The lane asked for a spaced workbook that round-trips with no difference, and for a test-only writer change that drops the spelling. On this base the writer already drops every spelling. So the no-difference case is proven instead by reading back the source's own spaced `<f>` text, as a writer that kept the spelling would save it, and the real save serves as the dropping writer. The category stays non-gating until the writer keeps spelling. Whether a separate XLSX lane should make it do so is a lead decision.
+- **Fail-before.** On the base, all three tests fail. The base check calls the spaced workbook's round trip clean and reports no `nonGating` field. The other two tests find no `formulaSpelling` category.
+
+**Corpus.** The selection covers 5,217 public `.xlsx`/`.xlsm`/`.xltx`/`.xltm` files with formulas that opened in baseline `20261129T034457Z-26c39948-intb7`. Each one has at least one `<f>` text containing whitespace or a `SINGLE`, `ANCHORARRAY`, `_xlpm.` or `_xlws.` token, out of 16,434 such files. Together with the 3,000 guard files, that makes 7,833 files. Result: WORSE=0, BETTER=0, SAME=7,833, FIXED=0, NOT_RUN=0, GUARD_REGRESSIONS=0 (`lanes/X75-roundtrip-presentation-check/20261129T092005Z/compare.md`). The existing categories are unchanged.
+
+The harness keeps only the gating round-trip fields, so the `formulaSpelling` counts come from a separate `check --json` pass over the selection with the same build. That pass had no errors:
+
+| Source | Selected | Files with `formulaSpelling` | Formulas |
+|---|---:|---:|---:|
+| calamine | 2 | 0 | 0 |
+| closedxml | 17 | 11 | 45 |
+| enron | 2,891 | 586 | 136,729 |
+| fuse | 1,411 | 666 | 86,778 |
+| ironcalc | 114 | 77 | 998 |
+| libreoffice | 34 | 10 | 239 |
+| poi | 37 | 21 | 280 |
+| spreadsheetbench | 709 | 60 | 2,410 |
+| vibexcel | 2 | 0 | 0 |
+| **Total** | **5,217** | **1,431** | **227,479** |
+
+Most of the losses are whitespace (`G2 + 30` → `G2+30`). The listed examples also show layout that isn't whitespace: number literals (`0.0000000001` → `1E-10`), the quoting of an external sheet reference (`[2]SO2!E86` → `'[2]SO2'!E86`) and a sheet name before `#REF!` (`Conclusion!#REF!` → `#REF!`). Files whose only spelling difference is of those kinds and that have no whitespace in any formula are outside this selection, so the table is a lower bound.
