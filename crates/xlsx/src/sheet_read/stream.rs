@@ -888,7 +888,8 @@ pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, 
             if s.in_sheet_data
                 && let Some(root) = s.stack.first()
             {
-                apply_sheet_columns(cx, root, root.children.get(applied_children..).unwrap_or_default(), &mut remaining_cols, sheet, &mut has_trailing_col)?;
+                let children = root.children.get(applied_children..).unwrap_or_default();
+                apply_sheet_columns(cx, root, children, &mut remaining_cols, sheet, &mut has_trailing_col)?;
                 applied_children = root.children.len();
             }
         }
