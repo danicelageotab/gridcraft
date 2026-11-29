@@ -35,6 +35,9 @@ impl SavedSheetGeometry {
 }
 
 impl Geometry {
+    /// Largest stored XLSX column width used for layout, in characters.
+    pub const MAX_STORED_WIDTH: f64 = 65_535.0;
+
     pub(crate) fn is_legacy(&self) -> bool {
         matches!(self, Self::Legacy)
     }
@@ -81,6 +84,7 @@ impl Geometry {
         points.round() * (4.0 / 3.0)
     }
 
+    /// Layout pixels for a stored XLSX `<col width>`, independent of the width saved back to the file.
     pub fn stored_width_px(self, width: f64) -> f32 {
         if !width.is_finite() || width <= 0.0 {
             return 0.0;
@@ -89,10 +93,14 @@ impl Geometry {
             Self::Legacy => (7.0, 1.0),
             Self::Mac { digit_pt } => (f64::from(digit_pt.max(1)), 4.0 / 3.0),
         };
-        ((((256.0 * width.min(255.0) + (128.0 / digit).trunc()) / 256.0) * digit).trunc() * scale) as f32
+        // Keep a full sheet of even the widest columns safe for f32 grid coordinates at maximum zoom.
+        let width = width.min(Self::MAX_STORED_WIDTH);
+        ((((256.0 * width + (128.0 / digit).trunc()) / 256.0) * digit).trunc() * scale) as f32
     }
 
     pub fn inherited_width_px(self, has_format: bool, base: Option<u32>, width: Option<f64>) -> f32 {
+        // Do not extend the stored <col width> rule to sheetFormatPr's defaultColWidth.
+        let width = width.map(|w| if w.is_finite() { w.min(255.0) } else { w });
         match self {
             Self::Legacy => {
                 if let Some(w) = width {

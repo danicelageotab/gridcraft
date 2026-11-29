@@ -115,6 +115,7 @@ pub use names::rewrite_kept_names;
 pub use pivots::{kept_pivot, kept_pivot_out, write_pivot_cache, write_pivot_table};
 pub use read::{KeptReader, drawing_fragments, seal_cell_meta};
 pub use rebase::{SheetKept, TableBinding, rebase_links};
+pub use write::place_after_open_sizing;
 #[cfg(test)]
 pub(crate) use write::sheet_names_in;
 pub(crate) use write::{ChartSave, attach_chart_user_shapes, attach_svg_blips, chart_save_plans};

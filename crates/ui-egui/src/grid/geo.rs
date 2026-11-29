@@ -300,3 +300,32 @@ impl Geo {
             || (self.fr > 0 && c.row >= self.fr && r.bottom() <= self.cells.top() + self.frozen_h)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::vec2;
+    use gridcraft_engine::model::{Geometry, LineInfo};
+
+    #[test]
+    fn pathological_column_widths_keep_full_grid_coordinates_finite() {
+        let geometry = Geometry::Mac { digit_pt: 6 };
+        let mut sh = Sheet::new("Sheet1");
+        sh.geometry = geometry;
+        sh.zoom = 400;
+        let width = geometry.stored_width_px(4.25352933e37);
+        sh.cols.extend((0..MAX_COLS).map(|col| (col, LineInfo { size: Some(width), ..Default::default() })));
+        let last = MAX_COLS - 1;
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+        let geo = Geo::new(&sh, rect, vec2(0.0, 0.0));
+        let content = geo.scroll_left_of(&sh, last);
+        let visible = ((geo.cells.width() - geo.frozen_w) / geo.z).max(0.0);
+        let extent = (content - visible).max(geo.scroll.x).max(0.0);
+        assert!(geo.x(&sh, last).is_finite(), "last column x: {}", geo.x(&sh, last));
+        assert!(content.is_finite() && content > 0.0, "scroll position: {content}");
+        assert!(extent.is_finite() && extent > 0.0, "scrollbar extent: {extent}");
+        let scrolled = Geo::new(&sh, rect, vec2(content, 0.0));
+        assert_eq!(scrolled.x(&sh, last), scrolled.cells.left());
+        assert!(scrolled.x(&sh, MAX_COLS).is_finite());
+    }
+}

@@ -111,12 +111,16 @@ pub fn col_width_to_px(w: f64) -> f32 {
     (((256.0 * w + (128.0f64 / 7.0).trunc()) / 256.0) * 7.0).trunc() as f32
 }
 
-/// Model width (px) → stored column width.
+/// Model width (px) → stored column width that the legacy profile reads back as `px`, up to its
+/// layout bound (`Geometry::stored_width_px`).
 pub fn px_to_col_width(px: f32) -> f64 {
-    let px = (px.max(0.0) as f64).round().min(1790.0);
-    let back = |w: f64| col_width_to_px(w) as f64;
+    let legacy = gridcraft_model::Geometry::Legacy;
+    let px = (px.max(0.0) as f64).round().min(f64::from(legacy.stored_width_px(f64::MAX)));
+    // Keep the previous encoding through its 1790 px cutoff, including widths whose
+    // candidate the 255-character reader rejected and sent through the fallback.
+    let back = |w: f64| f64::from(if px <= 1790.0 { col_width_to_px(w) } else { legacy.stored_width_px(w) });
     let chars = if px > 12.0 { ((px - 5.0) / 7.0 * 100.0 + 0.5).trunc() / 100.0 } else { px / 12.0 };
-    let w = ((chars * 7.0 + 5.0) / 7.0 * 256.0).trunc() / 256.0;
+    let w = (((chars * 7.0 + 5.0) / 7.0 * 256.0).trunc() / 256.0).min(gridcraft_model::Geometry::MAX_STORED_WIDTH);
     if back(w) == px {
         return w;
     }
@@ -164,6 +168,32 @@ mod tests {
         }
         assert_eq!(pt_to_px(15.0), 20.0);
         assert_eq!(px_to_pt(20.0), 15.0);
+    }
+
+    #[test]
+    fn legacy_widths_at_the_old_save_cutoff_keep_their_encoding() {
+        for (px, width) in [
+            (1785.0, 255.00390625),
+            (1786.0, 255.07421875),
+            (1787.0, 255.21875),
+            (1788.0, 255.359375),
+            (1789.0, 255.50390625),
+            (1790.0, 255.64453125),
+        ] {
+            assert_eq!(px_to_col_width(px), width, "px {px}");
+        }
+    }
+
+    /// A legacy width wider than the editor's 255 characters (one read from a file, then copied to
+    /// another column) saves as itself, up to the layout bound the reader applies.
+    #[test]
+    fn legacy_widths_past_the_editor_limit_save_as_read() {
+        let legacy = gridcraft_model::Geometry::Legacy;
+        let bound = legacy.stored_width_px(f64::MAX);
+        for px in [legacy.stored_width_px(309.410625), bound] {
+            assert_eq!(legacy.stored_width_px(px_to_col_width(px)), px, "px {px}");
+        }
+        assert_eq!(px_to_col_width(bound + 100.0), px_to_col_width(bound));
     }
 
     #[test]

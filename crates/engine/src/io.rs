@@ -155,7 +155,7 @@ fn fit_imported_rows(wb: &mut Workbook) {
         }
         left = sweep.left();
         if let (Some(read), Some(sh)) = (read, wb.sheet_mut(si)) {
-            sh.place_after_open_sizing(&read);
+            gridcraft_xlsx::place_after_open_sizing(sh, &read);
         }
     }
 }

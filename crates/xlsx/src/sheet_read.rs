@@ -289,7 +289,6 @@ fn apply_sheet_root_xml(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], name: &str, s
         default_col_width: width,
         default_row_height: height,
         custom_height: custom,
-        original_width_px: sheet.default_col_width,
         ..Default::default()
     };
     if sheet.geometry == gridcraft_model::Geometry::Legacy {
@@ -302,9 +301,8 @@ fn apply_sheet_root_xml(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], name: &str, s
         // switches a custom sheet default to fitting its automatic rows.
         saved.fit_automatic_rows = sheet.rows.values().any(|info| info.saved_size.is_some());
     }
-    saved.original_height_px = sheet.default_row_height;
-    sheet.saved_geometry = Some(saved);
     let mut remaining_cols = MAX_COLUMN_ASSIGNMENTS;
+    let mut has_trailing_col = false;
     for cols in root.kids("cols") {
         for c in cols.kids("col") {
             let raw = RawCol {
@@ -318,9 +316,32 @@ fn apply_sheet_root_xml(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], name: &str, s
                 collapsed: c.flag("collapsed", false),
                 style: c.attr_u32("style"),
             };
-            apply_col_entry(cx, raw, &mut remaining_cols, sheet)?;
+            let max = raw.max;
+            if apply_col_entry(cx, raw, &mut remaining_cols, sheet)? && max >= MAX_COLS {
+                has_trailing_col = max == MAX_COLS;
+            }
         }
     }
+    // On Mac, the last column's stored width takes precedence over sheetFormatPr.
+    // Its font supplies the automatic height instead of cellXfs[0] (H4).
+    if sheet.geometry != gridcraft_model::Geometry::Legacy
+        && has_trailing_col
+        && let Some(info) = sheet.cols.get(&(MAX_COLS - 1))
+    {
+        if let Some(px) = info.size {
+            sheet.default_col_width = px;
+            sheet.xlsx_base_col_width = None;
+        }
+        if saved.effective_custom_row_height_pt().is_none()
+            && let Some(id) = info.style
+        {
+            let font = &cx.styles.get(id).font;
+            sheet.default_row_height = gridcraft_model::geometry::mac_line_height_pt(font) * (4.0 / 3.0);
+        }
+    }
+    saved.original_width_px = sheet.default_col_width;
+    saved.original_height_px = sheet.default_row_height;
+    sheet.saved_geometry = Some(saved);
     if let Some(mc) = root.child("mergeCells") {
         let count = mc.kids("mergeCell").count();
         if count > crate::xml::MAX_XML_NODES {
@@ -884,11 +905,11 @@ struct RawCol {
     style: Option<u32>,
 }
 
-fn apply_col_entry(cx: &Ctx<'_>, c: RawCol, remaining: &mut u64, sheet: &mut Sheet) -> Result<(), IoError> {
+fn apply_col_entry(cx: &Ctx<'_>, c: RawCol, remaining: &mut u64, sheet: &mut Sheet) -> Result<bool, IoError> {
     let min = c.min;
     let max = c.max.min(MAX_COLS);
     if min == 0 || min > MAX_COLS || max < min {
-        return Ok(());
+        return Ok(false);
     }
     let mut info = LineInfo { saved_size: c.width.filter(|w| w.is_finite()), ..Default::default() };
     if let Some(w) = c.width {
@@ -910,7 +931,7 @@ fn apply_col_entry(cx: &Ctx<'_>, c: RawCol, remaining: &mut u64, sheet: &mut She
         }
     }
     if info == LineInfo::default() && !c.custom_width && !c.best_fit {
-        return Ok(());
+        return Ok(false);
     }
     info.saved_col_flags = Some((c.custom_width, c.best_fit));
     *remaining = remaining
@@ -919,7 +940,7 @@ fn apply_col_entry(cx: &Ctx<'_>, c: RawCol, remaining: &mut u64, sheet: &mut She
     for col in (min - 1)..max {
         sheet.cols.insert(col, info);
     }
-    Ok(())
+    Ok(true)
 }
 
 struct RawHyperlink<'a> {

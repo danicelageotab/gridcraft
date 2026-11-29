@@ -961,6 +961,68 @@ fn mirrors_unmodified(sheet: &Sheet, m: &UserShapesMeta<'_>) -> bool {
         && m.mirrored_shapes.iter().all(|&(id, fp)| sheet.shapes.iter().find(|s| s.id == id).is_some_and(|s| fingerprint_shape(s) == fp))
 }
 
+/// Places imported drawings on the fitted grid and rebases the original fingerprints of any
+/// chart annotations that were still unmodified before placement. A later user edit still
+/// invalidates the original chart drawing, just as it would without an open-time fit.
+pub fn place_after_open_sizing(sheet: &mut Sheet, before: &Sheet) {
+    let mut annotations = Vec::new();
+    if let Some(p) = &sheet.preserved
+        && p.elements.iter().any(|e| e.slot == SLOT_CHART_USER_SHAPES)
+        && sheet.lines_differ(before)
+    {
+        for (index, element) in p.elements.iter().enumerate().filter(|(_, e)| e.slot == SLOT_CHART_USER_SHAPES) {
+            if let Some(meta) = parse_user_shapes_meta(&element.xml)
+                && mirrors_unmodified(sheet, &meta)
+            {
+                annotations.push((index, meta.chart_id, meta.mirrored_images, meta.mirrored_shapes));
+            }
+        }
+    }
+    sheet.place_after_open_sizing(before);
+    for (index, chart_id, mut images, mut shapes) in annotations {
+        let Some(images_changed) = refresh_mirror_fingerprints(&mut images, |id| sheet.images.iter().find(|i| i.id == id).map(fingerprint_image))
+        else {
+            continue;
+        };
+        let Some(shapes_changed) = refresh_mirror_fingerprints(&mut shapes, |id| sheet.shapes.iter().find(|s| s.id == id).map(fingerprint_shape))
+        else {
+            continue;
+        };
+        if (images_changed || shapes_changed)
+            && let Some(kept) = &mut sheet.preserved
+        {
+            let old = &kept.elements[index].xml;
+            let Some(target) = old.split('\t').nth(1) else { continue };
+            let xml = format_user_shapes_meta(chart_id, target, &images, &shapes);
+            Arc::make_mut(kept).elements[index].xml = xml;
+        }
+    }
+}
+
+fn refresh_mirror_fingerprints(entries: &mut [(u32, u128)], fingerprint: impl Fn(u32) -> Option<u128>) -> Option<bool> {
+    let mut changed = false;
+    for (id, old) in entries {
+        let new = fingerprint(*id)?;
+        changed |= new != *old;
+        *old = new;
+    }
+    Some(changed)
+}
+
+pub(super) fn format_user_shapes_meta(chart: u32, target: &str, images: &[(u32, u128)], shapes: &[(u32, u128)]) -> String {
+    let mut xml = format!("{chart}\t{target}");
+    for entries in [images, shapes] {
+        xml.push('\t');
+        for (i, (id, fp)) in entries.iter().enumerate() {
+            if i != 0 {
+                xml.push(',');
+            }
+            let _ = write!(xml, "{id}:{fp:032x}");
+        }
+    }
+    xml
+}
+
 fn annotation_graft<'a>(p: &'a Preserved, target: &str) -> Option<ChartSave<'a>> {
     let key = normalize(target);
     let root = p.parts.iter().find(|q| normalize(&q.name) == key)?;

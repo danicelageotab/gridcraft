@@ -955,6 +955,163 @@ fn mac_width_font_and_default_cell_font_survive_save_and_reopen() {
 }
 
 #[test]
+fn mac_trailing_column_sets_standard_width() {
+    // Synthetic worksheet based on Excel for Mac 16.115.2, object-model measurement.
+    let read = |bytes: &[u8]| crate::read::read_xlsx(bytes, crate::ReadOptions::default(), Geometry::mac).unwrap().0;
+    let body = r#"<sheetFormatPr defaultColWidth="9" defaultRowHeight="15"/>
+        <cols><col min="1" max="2" width="12"/><col min="3" max="16384" width="9.140625"/></cols><sheetData/>"#;
+    let wb = read(&super::minimal(body, &[], "", ""));
+    let sh = &wb.sheets[0];
+    assert_eq!(sh.default_col_width, 55.0 * (4.0 / 3.0));
+    assert_eq!(sh.col_width(1), 72.0 * (4.0 / 3.0), "explicit column width");
+    assert_eq!(sh.col_width(gridcraft_core::MAX_COLS - 1), sh.default_col_width);
+    let bytes = write_xlsx(&wb).unwrap();
+    let mut pkg = Package::open(&bytes).unwrap();
+    let xml = pkg.read_xml("xl/worksheets/sheet1.xml").unwrap().unwrap();
+    assert_eq!(xml.child("sheetFormatPr").unwrap().attr("defaultColWidth"), Some("9"));
+    let mut cols = xml.child("cols").unwrap().kids("col");
+    assert_eq!(cols.next().unwrap().attr("width"), Some("12"));
+    let last = cols.next().unwrap();
+    assert_eq!(last.attr("max"), Some("16384"));
+    assert_eq!(last.attr("width"), Some("9.140625"));
+    assert!(last.flag("customWidth", false) && last.flag("bestFit", false));
+    let reopened = read(&bytes);
+    assert_eq!(reopened.sheets[0].default_col_width, sh.default_col_width);
+    let saved_again = write_xlsx(&reopened).unwrap();
+    assert_eq!(bytes, saved_again);
+
+    for last in ["16383", "16385"] {
+        let body = body.replace("16384", last);
+        assert_eq!(read(&super::minimal(&body, &[], "", "")).sheets[0].default_col_width, 72.0);
+    }
+}
+
+#[test]
+fn mac_trailing_column_style_sets_automatic_standard_height() {
+    // Synthetic worksheets based on Excel for Mac 16.115.2, object-model measurement.
+    let styles_rel =
+        r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#;
+    let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <fonts count="3"><font><sz val="11"/><name val="Calibri"/></font><font><sz val="8"/><name val="Arial"/></font><font><sz val="10"/><name val="Arial"/></font></fonts>
+        <cellStyleXfs count="1"><xf fontId="0"/></cellStyleXfs>
+        <cellXfs count="3"><xf fontId="0" xfId="0"/><xf fontId="1" xfId="0" applyFont="1"/><xf fontId="2" xfId="0" applyFont="1"/></cellXfs>
+        <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#;
+    let read = |bytes: &[u8]| crate::read::read_xlsx(bytes, crate::ReadOptions::default(), Geometry::mac).unwrap().0;
+    for (style, height, custom, points) in [(1, 11.25, 0, 11.0), (2, 12.5, 0, 13.0), (1, 21.75, 1, 21.0)] {
+        let body = format!(
+            r#"<sheetFormatPr defaultRowHeight="{height}" customHeight="{custom}"/>
+              <cols><col min="6" max="16384" width="9.140625" style="{style}"/></cols>
+              <sheetData><row r="2" ht="25.5" customHeight="1"/></sheetData>"#,
+        );
+        let wb = read(&super::minimal(&body, &[("xl/styles.xml", styles)], styles_rel, ""));
+        let reopened = read(&write_xlsx(&wb).unwrap());
+        for book in [&wb, &reopened] {
+            let sh = &book.sheets[0];
+            assert_eq!(sh.default_row_height, points * (4.0 / 3.0));
+            assert_eq!(sh.row_height(1), (25.0_f64 * (4.0 / 3.0)) as f32);
+            assert_eq!(sh.saved_geometry.unwrap().default_row_height, Some(height));
+        }
+    }
+}
+
+#[test]
+fn mac_saves_standard_width_instead_of_conflicting_final_column_width() {
+    let styles_rel =
+        r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#;
+    let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><sz val="8"/><name val="Arial"/></font></fonts>
+        <cellXfs count="2"><xf fontId="0"/><xf fontId="1" applyFont="1"/></cellXfs></styleSheet>"#;
+    let body = r#"<sheetFormatPr defaultColWidth="9" defaultRowHeight="15"/>
+        <cols><col min="3" max="16384" width="9.140625" style="1" outlineLevel="1"/></cols><sheetData/>"#;
+    let read = |bytes: &[u8]| crate::read::read_xlsx(bytes, crate::ReadOptions::default(), Geometry::mac).unwrap().0;
+    let last = gridcraft_core::MAX_COLS - 1;
+    for edit_default in [true, false] {
+        let mut wb = read(&super::minimal(body, &[("xl/styles.xml", styles)], styles_rel, ""));
+        let sh = wb.sheet_mut(0).unwrap();
+        if edit_default {
+            sh.default_col_width = 96.0;
+        } else {
+            let col = sh.cols.get_mut(&last).unwrap();
+            col.size = Some(96.0);
+            col.saved_size = None;
+            col.saved_col_flags = None;
+        }
+        let reopened = read(&write_xlsx(&wb).unwrap());
+        let sh = &reopened.sheets[0];
+        assert_eq!(sh.default_col_width, if edit_default { 96.0 } else { 55.0 * (4.0 / 3.0) });
+        assert_eq!(sh.col_width(last), sh.default_col_width);
+        assert_eq!(sh.col_width(2), 55.0 * (4.0 / 3.0));
+        assert_eq!(sh.col_width(last - 1), sh.col_width(2));
+        assert_eq!(sh.cols[&last].size, None);
+        assert_eq!(sh.cols[&last].style, sh.cols[&2].style);
+        assert!(sh.cols[&last].style.is_some());
+        assert_eq!(sh.cols[&last].outline, 1);
+        assert_eq!(sh.default_row_height, 11.0 * (4.0 / 3.0));
+    }
+}
+
+#[test]
+fn mac_import_preserves_column_wider_than_editor_limit() {
+    // Synthetic worksheet based on Excel for Mac 16.115.2, object-model measurement.
+    let body = r#"<cols><col min="3" max="3" width="309.410625" customWidth="1"/></cols><sheetData/>"#;
+    let read = |bytes: &[u8]| crate::read::read_xlsx(bytes, crate::ReadOptions::default(), Geometry::mac).unwrap().0;
+    let wb = read(&super::minimal(body, &[], "", ""));
+    let reopened = read(&write_xlsx(&wb).unwrap());
+    for book in [&wb, &reopened] {
+        let sh = &book.sheets[0];
+        assert_eq!(sh.col_width(2), (1856.0_f64 * (4.0 / 3.0)) as f32);
+        assert_eq!(sh.cols[&2].saved_size, Some(309.410625));
+    }
+}
+
+#[test]
+fn pathological_column_widths_open_visible_at_layout_limit() {
+    let body = r#"<cols><col min="1" max="1" width="1e300"/><col min="2" max="2" width="4.25352933e37"/></cols><sheetData/>"#;
+    let bytes = super::minimal(body, &[], "", "");
+    for (name, profile) in [("Legacy", (|_: &Font| Geometry::Legacy) as fn(&Font) -> Geometry), ("Mac", Geometry::mac)] {
+        let wb = crate::read::read_xlsx(&bytes, crate::ReadOptions::default(), profile).unwrap().0;
+        let sh = &wb.sheets[0];
+        let limit_px = sh.geometry.stored_width_px(65_535.0);
+        for col in 0..2 {
+            assert!(!sh.is_col_hidden(col), "{name} column {col} is hidden");
+            assert_eq!(sh.col_width(col), limit_px, "{name} column {col}");
+        }
+    }
+}
+
+#[test]
+fn bounded_column_widths_round_trip_the_original_values() {
+    let body = r#"<cols><col min="1" max="1" width="1e300"/><col min="2" max="2" width="4.25352933e37"/></cols><sheetData/>"#;
+    let read = |bytes: &[u8]| crate::read::read_xlsx(bytes, crate::ReadOptions::default(), Geometry::mac).unwrap().0;
+    let wb = read(&super::minimal(body, &[], "", ""));
+    let reopened = read(&write_xlsx(&wb).unwrap());
+    let sh = &reopened.sheets[0];
+    for (col, original) in [(0, 1e300), (1, 4.25352933e37)] {
+        assert_eq!(sh.cols[&col].saved_size, Some(original), "saved width of column {col}");
+        assert_eq!(sh.col_width(col), sh.geometry.stored_width_px(65_535.0), "reopened layout width of column {col}");
+    }
+}
+
+#[test]
+fn regenerated_wide_mac_column_widths_reopen_as_saved() {
+    let profile = |_: &Font| Geometry::Mac { digit_pt: 255 };
+    let read = |bytes: &[u8]| crate::read::read_xlsx(bytes, crate::ReadOptions::default(), profile).unwrap().0;
+    let body =
+        r#"<cols><col min="1" max="1" width="256.02" customWidth="1"/><col min="2" max="2" width="1e300" customWidth="1"/></cols><sheetData/>"#;
+    let mut wb = read(&super::minimal(body, &[], "", ""));
+    let sh = wb.sheet_mut(0).unwrap();
+    let widths = [sh.col_width(0), sh.col_width(1)];
+    for col in sh.cols.values_mut() {
+        col.saved_size = None;
+        col.saved_col_flags = None;
+    }
+    let reopened = read(&write_xlsx(&wb).unwrap());
+    for (c, width) in (0..).zip(widths) {
+        assert_eq!(reopened.sheets[0].col_width(c), width, "column {c}");
+    }
+}
+
+#[test]
 fn mac_custom_sheet_height_switch_follows_any_saved_row_height() {
     // H5 (measured): any `<row ht>` switches, with or without valued cells or `customHeight`, at
     // any value; `customHeight="0"` or row flags alone do not.
