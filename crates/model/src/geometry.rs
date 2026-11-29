@@ -81,6 +81,7 @@ impl Geometry {
         points.round() * (4.0 / 3.0)
     }
 
+    /// Layout pixels for a stored XLSX `<col width>`, independent of the width saved back to the file.
     pub fn stored_width_px(self, width: f64) -> f32 {
         if !width.is_finite() || width <= 0.0 {
             return 0.0;
@@ -89,8 +90,9 @@ impl Geometry {
             Self::Legacy => (7.0, 1.0),
             Self::Mac { digit_pt } => (f64::from(digit_pt.max(1)), 4.0 / 3.0),
         };
-        let px = ((((256.0 * width + (128.0 / digit).trunc()) / 256.0) * digit).trunc() * scale) as f32;
-        if px.is_finite() { px } else { 0.0 }
+        // Keep a full sheet of even the widest columns safe for f32 grid coordinates at maximum zoom.
+        let width = width.min(65_535.0);
+        ((((256.0 * width + (128.0 / digit).trunc()) / 256.0) * digit).trunc() * scale) as f32
     }
 
     pub fn inherited_width_px(self, has_format: bool, base: Option<u32>, width: Option<f64>) -> f32 {

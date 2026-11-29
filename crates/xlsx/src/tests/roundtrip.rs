@@ -1061,6 +1061,34 @@ fn mac_import_preserves_column_wider_than_editor_limit() {
 }
 
 #[test]
+fn pathological_column_widths_open_visible_at_layout_limit() {
+    let body = r#"<cols><col min="1" max="1" width="1e300"/><col min="2" max="2" width="4.25352933e37"/></cols><sheetData/>"#;
+    let bytes = super::minimal(body, &[], "", "");
+    for (name, profile) in [("Legacy", (|_: &Font| Geometry::Legacy) as fn(&Font) -> Geometry), ("Mac", Geometry::mac)] {
+        let wb = crate::read::read_xlsx(&bytes, crate::ReadOptions::default(), profile).unwrap().0;
+        let sh = &wb.sheets[0];
+        let limit_px = sh.geometry.stored_width_px(65_535.0);
+        for col in 0..2 {
+            assert!(!sh.is_col_hidden(col), "{name} column {col} is hidden");
+            assert_eq!(sh.col_width(col), limit_px, "{name} column {col}");
+        }
+    }
+}
+
+#[test]
+fn bounded_column_widths_round_trip_the_original_values() {
+    let body = r#"<cols><col min="1" max="1" width="1e300"/><col min="2" max="2" width="4.25352933e37"/></cols><sheetData/>"#;
+    let read = |bytes: &[u8]| crate::read::read_xlsx(bytes, crate::ReadOptions::default(), Geometry::mac).unwrap().0;
+    let wb = read(&super::minimal(body, &[], "", ""));
+    let reopened = read(&write_xlsx(&wb).unwrap());
+    let sh = &reopened.sheets[0];
+    for (col, original) in [(0, 1e300), (1, 4.25352933e37)] {
+        assert_eq!(sh.cols[&col].saved_size, Some(original), "saved width of column {col}");
+        assert_eq!(sh.col_width(col), sh.geometry.stored_width_px(65_535.0), "reopened layout width of column {col}");
+    }
+}
+
+#[test]
 fn mac_custom_sheet_height_switch_follows_any_saved_row_height() {
     // H5 (measured): any `<row ht>` switches, with or without valued cells or `customHeight`, at
     // any value; `customHeight="0"` or row flags alone do not.
