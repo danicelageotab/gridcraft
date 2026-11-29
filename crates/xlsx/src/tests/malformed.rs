@@ -616,7 +616,7 @@ fn style_copies_are_bounded() {
     let styles = format!(
         r#"<styleSheet><numFmts><numFmt numFmtId="164" formatCode="{code}"/><numFmt numFmtId="165" formatCode="0.000&quot;x&quot;"/></numFmts><fonts><font><name val="{font}"/></font></fonts><cellXfs>{xfs}<xf numFmtId="165"/><xf numFmtId="165"/></cellXfs><dxfs><dxf><numFmt numFmtId="166" formatCode="{code}"/></dxf></dxfs></styleSheet>"#
     );
-    let st = crate::styles::read_styles(&crate::xml::parse(styles.as_bytes()).unwrap(), &[], "", &Default::default());
+    let st = crate::styles::read_styles(&crate::xml::parse(styles.as_bytes()).unwrap(), &[], &Default::default());
     assert_eq!(st.xfs.len(), 10_002);
     let first = &st.xfs[0].num_fmt.0;
     assert_eq!(first.len(), 50_000);

@@ -65,6 +65,7 @@ fn sample() -> Workbook {
         s.num_fmt = NumFmt::new("0.00%");
         s.font = Font {
             name: "Arial".into(),
+            minor: false,
             size: 9.5,
             italic: true,
             underline: Underline::SingleAccounting,

@@ -119,6 +119,12 @@ pub struct Theme {
     pub colors: [u32; 12],
     pub major_font: String,
     pub minor_font: String,
+    /// Imported without a heading Latin typeface; `major_font` is the model's fallback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub major_latin_unset: bool,
+    /// Imported without a body Latin typeface; `minor_font` is the model's fallback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub minor_latin_unset: bool,
     /// The heading font's East Asian typeface (`<a:ea>`); empty when the file did not set one.
     #[serde(default)]
     pub major_font_ea: String,
@@ -149,6 +155,8 @@ impl Default for Theme {
             colors: [0xFFFFFF, 0x000000, 0xE8E8E8, 0x0E2841, 0x156082, 0xE97132, 0x196B24, 0x0F9ED5, 0xA02B93, 0x4EA72E, 0x467886, 0x96607D],
             major_font: crate::DEFAULT_FONT.into(),
             minor_font: crate::DEFAULT_FONT.into(),
+            major_latin_unset: false,
+            minor_latin_unset: false,
             major_font_ea: String::new(),
             minor_font_ea: String::new(),
             major_font_cs: String::new(),
@@ -193,12 +201,11 @@ pub struct Font {
     /// Font family class (1 roman, 2 swiss, 3 modern…); `None` is swiss, the default.
     #[serde(default)]
     pub family: Option<u8>,
-    /// The font follows the theme's body font (`<scheme val="minor"/>`) while its face is the
-    /// theme's minor font. Fonts derived from it (bold, a colour, a size) keep the link.
+    /// The font follows the theme's body font (`<scheme val="minor"/>`). Edits to weight,
+    /// colour or size keep the link; the writer checks it against the workbook's theme.
     #[serde(default = "default_minor")]
     pub minor: bool,
-    /// The font follows the theme's heading font (`<scheme val="major"/>`) while its face is the
-    /// theme's major font.
+    /// The font follows the theme's heading font (`<scheme val="major"/>`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub major: bool,
     /// The `<name>` a theme-linked font had in the file, when it differs from the theme

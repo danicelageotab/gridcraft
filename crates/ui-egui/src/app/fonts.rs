@@ -17,15 +17,15 @@ impl SheetApp {
         self.fonts_seen = self.fonts_key();
     }
 
-    /// The font names the open workbooks use: every style's font plus the theme's heading/body
-    /// fonts. These are the families [`fonts`] binds an installed file for. Every workbook's, as
-    /// each may be showing in a window of its own.
+    /// Every open workbook's cell, theme, conditional-format and shape font names. These are
+    /// the families [`fonts`] binds installed files for.
     pub fn used_fonts(&self) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         for d in self.session.documents() {
             names.extend(d.wb.styles.iter().map(|(_, s)| s.font.name.clone()));
             names.push(d.wb.theme.major_font.clone());
             names.push(d.wb.theme.minor_font.clone());
+            names.extend(gridcraft_engine::cf::font_faces(&d.wb).map(str::to_owned));
             // Text boxes and shapes name their own typefaces.
             names.extend(d.wb.sheets.iter().flat_map(|sh| sh.shapes.iter().filter_map(|s| s.format.font.clone())));
         }

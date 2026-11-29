@@ -142,6 +142,16 @@ pub struct SchemeFaces {
     pub major: Option<String>,
 }
 
+/// For an unset slot, a font with no substituted source name already has the fallback as its face.
+fn scheme_matches(f: &Font, t: &gridcraft_model::Theme, scheme: &str) -> bool {
+    let (face, unset) = match scheme {
+        "major" => (&t.major_font, t.major_latin_unset),
+        "minor" => (&t.minor_font, t.minor_latin_unset),
+        _ => return true,
+    };
+    if unset { f.stored_name.is_none() } else { f.name == *face }
+}
+
 /// A font linked to the theme's body (`minor`) or heading (`major`) font shows the theme's
 /// `<a:latin>` typeface whatever its own `<name>` says (Excel for Mac 16.115.2, object-model
 /// measurement: `<name val="等线"/><scheme val="minor"/>` under a Calibri theme shows Calibri).
@@ -381,9 +391,8 @@ fn read_xf(xf: &El, fonts: &[Font], fills: &[Fill], borders: &[Borders], fmts: &
 
 /// `checkboxes`: for each `xfComplement` index, whether it is a checkbox (see
 /// [`crate::feature_bags::checkbox_complements`]); empty when the file has no feature property bags.
-/// `minor_font`: the theme's body font, which fonts with `<scheme val="minor"/>` follow.
 /// `faces`: the typefaces the theme part states, which scheme-linked fonts show.
-pub fn read_styles(root: &El, checkboxes: &[bool], minor_font: &str, faces: &SchemeFaces) -> StylesIn {
+pub fn read_styles(root: &El, checkboxes: &[bool], faces: &SchemeFaces) -> StylesIn {
     let mut palette: Vec<u32> = INDEXED.to_vec();
     if let Some(ix) = root.path(&["colors", "indexedColors"]) {
         let custom: Vec<u32> = ix
@@ -419,14 +428,18 @@ pub fn read_styles(root: &El, checkboxes: &[bool], minor_font: &str, faces: &Sch
         );
     }
     let shared_fmts: HashMap<u32, NumFmt> = fmts.iter().filter(|(id, _)| used.contains(id)).map(|(&id, code)| (id, NumFmt::new(code))).collect();
-    // The scheme link only means something on a font in the body face; elsewhere it stays as a new font has it.
-    let body_font = |e: &El| {
-        let mut f = read_font(e, &palette);
-        follow_scheme(&mut f, faces);
-        f.minor |= f.name != minor_font;
-        f
-    };
-    let fonts: Vec<Font> = root.child("fonts").map(|f| f.kids("font").map(body_font).collect()).unwrap_or_default();
+    let fonts: Vec<Font> = root
+        .child("fonts")
+        .map(|f| {
+            f.kids("font")
+                .map(|e| {
+                    let mut font = read_font(e, &palette);
+                    follow_scheme(&mut font, faces);
+                    font
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let fills: Vec<Fill> = root.child("fills").map(|f| f.kids("fill").map(|e| read_fill(e, &palette, false)).collect()).unwrap_or_default();
     let borders: Vec<Borders> = root.child("borders").map(|f| f.kids("border").map(|e| read_border(e, &palette)).collect()).unwrap_or_default();
     let xfs = root
@@ -461,7 +474,7 @@ fn read_dxf<'a>(x: &'a El, palette: &[u32], fmts: &HashMap<u32, NumFmt>, inline_
         let f = read_font(e, palette);
         // Differential fonts rarely name a face; unless stated, keep the default face and size.
         let has_size = e.child("sz").and_then(|n| n.attr_f64("val")).is_some();
-        let has_name = e.child("name").and_then(|n| n.attr("val")).is_some();
+        let has_name = e.child("name").or_else(|| e.child("rFont")).and_then(|n| n.attr("val")).is_some();
         let name = if has_name { f.name.clone() } else { s.font.name.clone() };
         let size = if has_size { f.size } else { s.font.size };
         let def = Font::default();
@@ -472,7 +485,6 @@ fn read_dxf<'a>(x: &'a El, palette: &[u32], fmts: &HashMap<u32, NumFmt>, inline_
         st.outline = shared_outline(e) == Some(false);
         st.underline = e.child("u").is_some() && f.underline == Underline::None;
         st.size = has_size && size == def.size;
-        st.name = has_name && name == def.name;
         st.scheme = e.child_val("scheme").map(str::to_string);
         // A stated colour, Text 1 included, overrides the cell's own (Excel for Mac 16.115.2,
         // object-model measurement: `<color theme="1"/>` over a white cell font shows black).
@@ -480,6 +492,7 @@ fn read_dxf<'a>(x: &'a El, palette: &[u32], fmts: &HashMap<u32, NumFmt>, inline_
         if has_name {
             follow_scheme(&mut font, faces);
         }
+        st.name = has_name && font.name == def.name;
         // A differential font's scheme is in `dxf_stated`.
         s.font = Font { minor: s.font.minor, major: false, ..font };
     }
@@ -583,9 +596,10 @@ fn font_xml(f: &Font, dxf: Option<&DxfStated>, scheme: Option<&str>) -> String {
         }
     } else {
         if stated.name || f.name != def.name || f.stored_name.is_some() {
-            let _ = write!(s, "<name val=\"{}\"/>", esc_attr(stored_name));
+            let name = if scheme.is_some() { stored_name } else { &f.name };
+            let _ = write!(s, "<name val=\"{}\"/>", esc_attr(name));
         }
-        if let Some(sc) = &stated.scheme {
+        if let Some(sc) = scheme {
             let _ = write!(s, "<scheme val=\"{}\"/>", esc_attr(sc));
         }
     }
@@ -828,7 +842,7 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
 
     let mut dx = String::new();
     for d in dxfs {
-        dx.push_str(&dxf_xml("dxf", d, &mut nf));
+        dx.push_str(&dxf_xml("dxf", d, &mut nf, &wb.theme));
     }
     for f in extra_fmts {
         nf.id(f);
@@ -845,14 +859,11 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
         s.push_str("</numFmts>");
     }
     let _ = write!(s, "<fonts count=\"{}\">", fonts.len());
-    for (i, f) in fonts.iter().enumerate() {
-        // A Normal font in the theme's body face follows the theme, as Excel writes it (#805); so
-        // does every other body-face font that kept the scheme link (#2517), and a heading-face
-        // font that kept its link to the heading font.
-        let scheme = if f.major && f.name == wb.theme.major_font {
-            Some("major")
-        } else if (i as u32 == normal_font_id || f.minor) && f.name == wb.theme.minor_font {
-            Some("minor")
+    for f in &fonts {
+        let scheme = if f.major {
+            scheme_matches(f, &wb.theme, "major").then_some("major")
+        } else if f.minor {
+            scheme_matches(f, &wb.theme, "minor").then_some("minor")
         } else {
             None
         };
@@ -875,7 +886,7 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
 }
 
 /// A differential format element named `tag` (`dxf`, or `x14:dxf` inline in a worksheet rule).
-pub fn dxf_xml(tag: &str, d: &Style, nf: &mut NumFmts) -> String {
+pub fn dxf_xml(tag: &str, d: &Style, nf: &mut NumFmts, theme: &gridcraft_model::Theme) -> String {
     let mut dx = format!("<{tag}>");
     let def = Style::default();
     if d.font.bold
@@ -896,7 +907,9 @@ pub fn dxf_xml(tag: &str, d: &Style, nf: &mut NumFmts) -> String {
         || d.dxf_stated.name
         || d.dxf_stated.scheme.is_some()
     {
-        dx.push_str(&font_xml(&d.font, Some(&d.dxf_stated), None));
+        let has_name = d.dxf_stated.name || d.font.name != def.font.name || d.font.stored_name.is_some();
+        let scheme = d.dxf_stated.scheme.as_deref().filter(|sc| !has_name || scheme_matches(&d.font, theme, sc));
+        dx.push_str(&font_xml(&d.font, Some(&d.dxf_stated), scheme));
     }
     if d.num_fmt != def.num_fmt || d.dxf_stated.num_fmt {
         let id = nf.id(d.num_fmt.as_str());
@@ -950,7 +963,7 @@ mod tests {
                 <cellStyles><cellStyle name="Directional" xfId="0"/></cellStyles>
                 <dxfs><dxf><alignment readingOrder="{order}"/></dxf></dxfs></styleSheet>"#
             );
-            let styles = read_styles(&crate::xml::parse(xml.as_bytes()).unwrap(), &[], "Calibri", &SchemeFaces::default());
+            let styles = read_styles(&crate::xml::parse(xml.as_bytes()).unwrap(), &[], &SchemeFaces::default());
             let mut wb = Workbook::new();
             wb.styles.intern(styles.xfs[1].clone());
             wb.cell_styles = styles.named.clone();
@@ -966,7 +979,7 @@ mod tests {
                     .collect();
                 assert_eq!(orders, [order], "{section}");
             }
-            let reopened = read_styles(&root, &[], "Calibri", &SchemeFaces::default());
+            let reopened = read_styles(&root, &[], &SchemeFaces::default());
             assert_eq!(reopened.xfs[1].align, styles.xfs[1].align);
             assert_eq!(reopened.named, styles.named);
             assert_eq!(reopened.dxfs, styles.dxfs);

@@ -58,7 +58,7 @@ pub fn scheme_faces(root: &El) -> crate::styles::SchemeFaces {
 }
 
 pub fn read_theme(root: &El) -> Theme {
-    let mut t = Theme::default();
+    let mut t = Theme { major_latin_unset: true, minor_latin_unset: true, ..Theme::default() };
     if let Some(n) = root.attr("name") {
         t.name = n.to_string();
     }
@@ -75,9 +75,11 @@ pub fn read_theme(root: &El) -> Theme {
     if let Some(fs) = el.child("fontScheme") {
         if let Some(f) = typeface(fs, "majorFont", "latin") {
             t.major_font = f.to_string();
+            t.major_latin_unset = false;
         }
         if let Some(f) = typeface(fs, "minorFont", "latin") {
             t.minor_font = f.to_string();
+            t.minor_latin_unset = false;
         }
         if let Some(f) = typeface(fs, "majorFont", "ea") {
             t.major_font_ea = f.to_string();
@@ -123,11 +125,11 @@ pub fn write_theme(t: &Theme) -> String {
         s,
         "<a:fontScheme name=\"{}\"><a:majorFont><a:latin typeface=\"{}\"/><a:ea typeface=\"{}\"/><a:cs typeface=\"{}\"/>{}</a:majorFont><a:minorFont><a:latin typeface=\"{}\"/><a:ea typeface=\"{}\"/><a:cs typeface=\"{}\"/>{}</a:minorFont></a:fontScheme>",
         esc_attr(name),
-        esc_attr(&t.major_font),
+        esc_attr(if t.major_latin_unset { "" } else { &t.major_font }),
         esc_attr(&t.major_font_ea),
         esc_attr(&t.major_font_cs),
         script_fonts_xml(&t.major_font_scripts),
-        esc_attr(&t.minor_font),
+        esc_attr(if t.minor_latin_unset { "" } else { &t.minor_font }),
         esc_attr(&t.minor_font_ea),
         esc_attr(&t.minor_font_cs),
         script_fonts_xml(&t.minor_font_scripts)
@@ -192,10 +194,7 @@ mod tests {
             x.contains(r#"<a:majorFont><a:latin typeface="Calibri"/><a:ea typeface="游ゴシック"/><a:cs typeface="Arial"/></a:majorFont>"#),
             "{x}"
         );
-        assert!(
-            x.contains(r#"<a:minorFont><a:latin typeface="Calibri"/><a:ea typeface="ＭＳ Ｐゴシック"/><a:cs typeface=""/></a:minorFont>"#),
-            "{x}"
-        );
+        assert!(x.contains(r#"<a:minorFont><a:latin typeface=""/><a:ea typeface="ＭＳ Ｐゴシック"/><a:cs typeface=""/></a:minorFont>"#), "{x}");
         assert_eq!(read_theme(&crate::xml::parse(x.as_bytes()).unwrap()), t);
     }
 

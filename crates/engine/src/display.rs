@@ -74,6 +74,9 @@ pub fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crat
     };
     let conditional = cf.look(wb, si, c);
     if let Some(st) = conditional.as_ref().and_then(|l| l.style.as_ref()) {
+        if crate::cf::sets_font_face(st) {
+            style.font.name.clone_from(&st.font.name);
+        }
         if st.fill.pattern != PatternType::None {
             style.fill = conditional_fill(st.fill);
         }
@@ -593,5 +596,35 @@ mod tests {
         let look = cell_look(&wb, 0, sh, c, &mut crate::cf::CfCache::new());
         assert_eq!(look.fill, Some([255, 255, 255]));
         assert_eq!(look.text_color, [0, 0, 0]);
+    }
+
+    #[test]
+    fn conditional_font_face_follows_rule_priority() {
+        use gridcraft_model::{CfRule, CondFormat, Style, StyleId};
+        let mut wb = Workbook::new();
+        let base = wb.styles.derive(StyleId::DEFAULT, |s| s.font.name = "Arial".into());
+        let sh = wb.sheet_mut(0).unwrap();
+        let c = CellRef::new(0, 0);
+        sh.set_value(c, Value::Number(1.0));
+        sh.set_style(c, base);
+        let mut lower = Style::default();
+        lower.dxf_stated.name = true; // state the default face, not an absent <name>
+        lower.dxf_stated.scheme = Some("minor".into());
+        let mut higher = Style::default();
+        higher.font.bold = true;
+        for (priority, style) in [(1, higher), (2, lower)] {
+            sh.cond_formats.push(CondFormat {
+                ranges: vec![RangeRef::cell(c)],
+                priority,
+                stop_if_true: false,
+                rule: CfRule::Expression { formula: "TRUE".into(), style: Box::new(style) },
+            });
+        }
+        let face = |wb: &Workbook| cell_look(wb, 0, wb.sheet(0).unwrap(), c, &mut crate::cf::CfCache::new()).style.font.name;
+        assert_eq!(face(&wb), gridcraft_model::DEFAULT_FONT);
+        let mut higher = Style::default();
+        higher.font.name = "Courier New".into();
+        wb.sheet_mut(0).unwrap().cond_formats[0].rule = CfRule::Expression { formula: "TRUE".into(), style: Box::new(higher) };
+        assert_eq!(face(&wb), "Courier New");
     }
 }

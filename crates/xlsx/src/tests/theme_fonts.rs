@@ -26,7 +26,12 @@ fn book(fonts: &[&str], dxfs: &str, before: &str, after: &str, theme_xml: &str) 
     );
     let rows: String = (0..fonts.len()).map(|i| format!(r#"<row r="{r}"><c r="A{r}" s="{i}"><v>1</v></c></row>"#, r = i + 1)).collect();
     let body = format!("{before}<sheetData>{rows}</sheetData>{after}");
-    super::minimal(&body, &[("xl/styles.xml", &styles), ("xl/theme/theme1.xml", theme_xml)], RELS, "")
+    if theme_xml.is_empty() {
+        let (styles_rel, _) = RELS.split_once(r#"<Relationship Id="rId3""#).unwrap();
+        super::minimal(&body, &[("xl/styles.xml", &styles)], styles_rel, "")
+    } else {
+        super::minimal(&body, &[("xl/styles.xml", &styles), ("xl/theme/theme1.xml", theme_xml)], RELS, "")
+    }
 }
 
 fn read(bytes: &[u8]) -> Workbook {
@@ -78,6 +83,25 @@ fn an_unedited_save_keeps_scheme_font_names_and_schemes() {
     assert_eq!(write_xlsx(&back).map(|b| saved_fonts(&b)).unwrap(), fonts, "a second save writes the same fonts");
 }
 
+#[test]
+fn missing_latin_slots_keep_the_stored_name_and_exact_scheme() {
+    let fonts = [
+        r#"<name val="Calibri"/><scheme val="major"/>"#,
+        r#"<name val="Arial"/><scheme val="major"/>"#,
+        r#"<name val="Courier New"/><scheme val="minor"/>"#,
+    ];
+    for theme in [String::new(), theme("", "")] {
+        let saved = write_xlsx(&read(&book(&fonts, "", "", "", &theme))).unwrap();
+        let expected = [("Calibri", "major"), ("Arial", "major"), ("Courier New", "minor")];
+        let back = read(&saved);
+        let entries = saved_fonts(&saved);
+        for (row, (name, scheme)) in expected.into_iter().enumerate() {
+            assert!(entries.iter().any(|(n, s)| n == name && s.as_deref() == Some(scheme)), "{entries:?}");
+            assert_eq!(cell_font(&back, row as u32).name, name);
+        }
+    }
+}
+
 /// The Normal font's theme typeface sets the column geometry: Calibri 16 with a default width
 /// of 9 characters is 72 pt, Calibri 12 with 11 characters 66 pt.
 #[test]
@@ -114,4 +138,55 @@ fn differential_fonts_keep_text_1_and_their_scheme_name() {
     assert!(dx.contains(r#"<name val="等线"/><scheme val="minor"/>"#), "{dx}");
     let back = read(&saved);
     assert_eq!(rule_font(&back, 0).color, Color::Theme(1, 0));
+}
+
+#[test]
+fn stale_differential_scheme_saves_the_displayed_default_face() {
+    let dxfs = r#"<dxf><font><name val="Old face"/><scheme val="minor"/></font></dxf>"#;
+    let cf = r#"<conditionalFormatting sqref="A1"><cfRule type="expression" dxfId="0" priority="1"><formula>TRUE</formula></cfRule></conditionalFormatting>"#;
+    for cross_sheet in [false, true] {
+        let mut wb = read(&book(&[r#"<name val="Arial"/>"#], dxfs, "", cf, &theme("Cambria", "Calibri")));
+        wb.theme.minor_font = "Arial".into();
+        if cross_sheet {
+            let gridcraft_model::CfRule::Expression { formula, .. } = &mut wb.sheet_mut(0).unwrap().cond_formats[0].rule else {
+                panic!("expected expression")
+            };
+            *formula = "Other!A1=1".into();
+        }
+        let saved = write_xlsx(&wb).unwrap();
+        let mut pkg = Package::open(&saved).unwrap();
+        let path = if cross_sheet { "xl/worksheets/sheet1.xml" } else { "xl/styles.xml" };
+        let xml = String::from_utf8(pkg.read(path).unwrap().unwrap()).unwrap();
+        let tag = if cross_sheet { "x14:dxf" } else { "dxf" };
+        let (_, dx) = xml.split_once(&format!("<{tag}>")).unwrap();
+        let (dx, _) = dx.split_once(&format!("</{tag}>")).unwrap();
+        assert!(dx.contains(r#"<name val="Calibri"/>"#), "{dx}");
+        assert!(!dx.contains("<scheme"), "{dx}");
+        let back = read(&saved);
+        let gridcraft_model::CfRule::Expression { style, .. } = &back.sheets[0].cond_formats[0].rule else { panic!("expected expression") };
+        assert_eq!(style.font.name, "Calibri");
+        assert!(style.dxf_stated.name);
+    }
+}
+
+#[test]
+fn automatic_font_filter_saves_an_explicit_text_1_criterion() {
+    let filter = r#"<autoFilter ref="A1:A2"><filterColumn colId="0"><colorFilter dxfId="0" cellColor="0"/></filterColumn></autoFilter>"#;
+    let bytes = book(
+        &[r#"<name val="Calibri"/><color theme="1"/>"#, r#"<name val="Arial"/><color theme="1"/>"#],
+        r#"<dxf><font><color theme="1"/></font></dxf>"#,
+        "",
+        filter,
+        &theme("Cambria", "Calibri"),
+    );
+    let saved = write_xlsx(&read(&bytes)).unwrap();
+    let mut pkg = Package::open(&saved).unwrap();
+    let sheet = pkg.read_xml("xl/worksheets/sheet1.xml").unwrap().unwrap();
+    let filter = sheet.path(&["autoFilter", "filterColumn", "colorFilter"]).unwrap();
+    let styles = pkg.read_xml("xl/styles.xml").unwrap().unwrap();
+    let dxf = styles.child("dxfs").unwrap().kids("dxf").nth(filter.attr_u32("dxfId").unwrap() as usize).unwrap();
+    assert_eq!(dxf.path(&["font", "color"]).and_then(|c| c.attr("theme")), Some("1"));
+    let back = read(&saved);
+    assert_eq!(back.sheets[0].autofilter.as_ref().unwrap().criteria, [(0, gridcraft_model::FilterCriterion::FontColor(Color::Auto))]);
+    assert_eq!(cell_font(&back, 1).color, Color::Auto);
 }

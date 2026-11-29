@@ -205,7 +205,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
 
     // Register preserved parts before building the sheet elements that reference them.
     let kept = crate::passthrough::SheetKept::write(sheet, &mut rels, out);
-    let (rules_frag, x14_cf) = build_sheet_rules(sheet, &mut part.features, &mut rels, out);
+    let (rules_frag, x14_cf) = build_sheet_rules(sheet, &wb.theme, &mut part.features, &mut rels, out);
     push_fragment_kids(&mut part.root, &rules_frag);
     push_fragment_kids(&mut part.root, &kept.custom_sheet_views());
     push_fragment_kids(&mut part.root, &kept.custom_properties());
@@ -715,7 +715,13 @@ fn build_sheet_printing(sheet: &Sheet, print: &mut CraftPrint, kept: &crate::pas
     print.col_breaks = to_breaks(&p.col_breaks, 1048575);
 }
 
-fn build_sheet_rules(sheet: &Sheet, features: &mut CraftFeatures, rels: &mut Rels, out: &mut Out) -> (String, String) {
+fn build_sheet_rules(
+    sheet: &Sheet,
+    theme: &gridcraft_model::Theme,
+    features: &mut CraftFeatures,
+    rels: &mut Rels,
+    out: &mut Out,
+) -> (String, String) {
     let mut frag = String::new();
     if let Some(p) = &sheet.protection {
         frag.push_str("<sheetProtection sheet=\"1\" objects=\"1\" scenarios=\"1\"");
@@ -765,7 +771,7 @@ fn build_sheet_rules(sheet: &Sheet, features: &mut CraftFeatures, rels: &mut Rel
             continue;
         }
         let priority = prio.get(i).copied().unwrap_or(1);
-        let x14 = match x14_cf_rule_xml(cf, &sheet.name, priority, out) {
+        let x14 = match x14_cf_rule_xml(cf, &sheet.name, priority, theme, out) {
             Some(rule) => Some(rule),
             None => {
                 let xml =
