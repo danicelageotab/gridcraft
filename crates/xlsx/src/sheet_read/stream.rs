@@ -296,6 +296,8 @@ pub(super) struct StreamResult {
     pub dropped: u64,
     pub dropped_cells: u64,
     pub damaged: Option<String>,
+    /// The stream reached the end of the worksheet before recovery unwound any open elements.
+    pub metadata_complete: bool,
 }
 
 fn parse_row_start(e: &BytesStart<'_>, next_row: &mut u32, cx: &Ctx<'_>, sheet: &mut Sheet) -> Option<u32> {
@@ -895,6 +897,7 @@ pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, 
         }
     }
 
+    let metadata_complete = s.damaged.is_none() && s.stack.is_empty();
     while let Some(el) = s.stack.pop() {
         match s.stack.last_mut() {
             Some(parent) => parent.children.push(el),
@@ -914,5 +917,6 @@ pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, 
         dropped: s.dropped,
         dropped_cells: s.dropped_cells,
         damaged: s.damaged,
+        metadata_complete,
     })
 }

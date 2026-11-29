@@ -230,9 +230,6 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
     let mut st = RowState::default();
     let streamed = stream::stream_worksheet(&bytes, cx, &mut sheet, &mut st)?;
     drop(bytes);
-    // A stream cut short by damage leaves out the metadata after the damage: what it doesn't
-    // name may still have been attached.
-    let complete = streamed.damaged.is_none();
     if let Some(msg) = streamed.damaged {
         cx.warn(format!("sheet \"{name}\" is damaged ({msg}); kept {} rows", streamed.rows_read));
     }
@@ -251,7 +248,7 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
     apply_sheet_root_xml(cx, &root, &rels, name, &mut sheet, streamed.has_trailing_col)?;
     // Read the controls first to separate their stand-ins from editable DrawingML shapes.
     let mut read_controls = read_form_controls(cx, &root, &rels, &mut sheet);
-    read_controls.recovered_sheet &= complete;
+    read_controls.recovered_sheet &= streamed.metadata_complete;
     if let Some(id) = root.child("drawing").and_then(|d| d.attr("id"))
         && let Some(rel) = rels.iter().find(|r| r.id == id)
     {

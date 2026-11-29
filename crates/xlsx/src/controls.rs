@@ -1007,6 +1007,8 @@ pub struct ReadControls {
     /// The relationship ids (`<control r:id>`) of the controls read into the model: GridCraft
     /// writes their properties parts itself.
     pub modelled_rels: HashSet<String>,
+    /// Properties relationships of controls modelled from VML because the properties couldn't be read.
+    pub unreadable_modelled_rels: HashSet<String>,
     /// The relationship id of the sheet's legacy drawing (`<legacyDrawing r:id>`), whose shapes
     /// `modelled` numbers.
     pub vml: Option<String>,
@@ -1037,6 +1039,7 @@ pub(crate) fn is_note_data(data: &El) -> bool {
 /// The shapes come from the VML drawing with relationship id `vml_rid` (`<legacyDrawing r:id>`).
 /// Returns the shape numbers of the controls it read, so pass-through keeps only the others.
 pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels: &[Rel], sheet: &mut Sheet) -> ReadControls {
+    let mut unreadable_modelled_rels = HashSet::new();
     let mut read = HashSet::new();
     let mut read_rels = HashSet::new();
     let vml = match vml_rid.and_then(|id| rels.iter().find(|r| r.id == id && r.kind == "vmlDrawing")) {
@@ -1160,8 +1163,12 @@ pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels
         let name = ctl.attr("name").or_else(|| if kind == ControlKind::Check { shape.and_then(vml_name) } else { None });
         sheet.controls.push(build(p, kind, anchor, name, id));
         read.insert(n);
-        if read_properties && let Some(rid) = ctl.attr("id") {
-            read_rels.insert(rid.to_string());
+        if let Some(rid) = ctl.attr("id") {
+            if read_properties {
+                read_rels.insert(rid.to_string());
+            } else if prop_part.is_some() {
+                unreadable_modelled_rels.insert(rid.to_string());
+            }
         }
     }
     // Controls known only from the VML. The ones not read (an option button, or past the limit)
@@ -1189,7 +1196,7 @@ pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels
         });
     }
     let unmodelled_vml = vml.as_ref().map(|v| has_unmodelled_vml(v, &read));
-    ReadControls { modelled: read, modelled_rels: read_rels, unmodelled_vml, known, ..Default::default() }
+    ReadControls { modelled: read, modelled_rels: read_rels, unreadable_modelled_rels, unmodelled_vml, known, ..Default::default() }
 }
 
 /// The control reader models top-level shapes; pass-through can also keep shapes in groups.

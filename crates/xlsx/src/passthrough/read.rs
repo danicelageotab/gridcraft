@@ -1151,10 +1151,18 @@ impl KeptReader {
     /// or a workbook custom view only indicates a possible loss.
     fn unreadable_sheet(&self, cx: &mut Ctx<'_>, name: &str, rels: &[PreservedRel], controls: &crate::controls::ReadControls) {
         let mut lost: Vec<&str> = Vec::new();
-        for what in rels.iter().filter_map(|r| {
-            let what = sheet_element(r)?;
-            (what != "controls" || !controls.modelled_rels.contains(&r.id)).then_some(what)
-        }) {
+        let mut unreadable_properties = false;
+        for r in rels {
+            let Some(what) = sheet_element(r) else { continue };
+            if what == "controls" {
+                if controls.modelled_rels.contains(&r.id) {
+                    continue;
+                }
+                if controls.unreadable_modelled_rels.contains(&r.id) {
+                    unreadable_properties = true;
+                    continue;
+                }
+            }
             if !lost.contains(&what) {
                 lost.push(what);
             }
@@ -1192,11 +1200,18 @@ impl KeptReader {
         let join = |last: &str, rest: &[&str]| {
             if rest.is_empty() { last.to_string() } else { format!("{} and {last}", rest.join(", ")) }
         };
+        let properties = "a control's properties part could not be read and was dropped, but the control was kept";
         if let Some((last, rest)) = lost.split_last() {
-            cx.warn(format!("sheet \"{name}\": {} could not be read and were dropped", join(last, rest)));
+            let mut message = format!("sheet \"{name}\": {} could not be read and were dropped", join(last, rest));
+            if unreadable_properties {
+                let _ = write!(message, "; {properties}");
+            }
+            cx.warn(message);
+        } else if unreadable_properties {
+            cx.warn(format!("sheet \"{name}\": {properties}"));
         }
         if let Some((last, rest)) = possible.split_last() {
-            let also = if lost.is_empty() { "" } else { " also" };
+            let also = if lost.is_empty() && !unreadable_properties { "" } else { " also" };
             cx.warn(format!("sheet \"{name}\": {} may{also} have been dropped", join(last, rest)));
         }
     }

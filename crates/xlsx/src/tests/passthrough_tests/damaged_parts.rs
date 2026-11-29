@@ -208,16 +208,33 @@ fn a_damaged_sheet_does_not_name_the_controls_it_reads() {
     let sheet = written.text("xl/worksheets/sheet1.xml").replace("</worksheet>", "<extra></mismatched></worksheet>");
     let mut kept: Vec<_> = written.parts.iter().filter(|(name, _)| !name.starts_with("xl/worksheets/")).collect();
     kept.sort();
-    let mut entries: Vec<Entry<'_>> = kept.into_iter().map(|(name, data)| Entry::Intact(name, data)).collect();
-    entries.extend([
-        Entry::Intact("xl/worksheets/sheet1.xml", sheet.as_bytes()),
-        Entry::Intact(rels_part, sheet_rels.as_bytes()),
-        Entry::Intact("xl/printerSettings/printerSettings1.bin", PRINTER),
-    ]);
-    let (back, rep) = read_xlsx(&damaged_zip(&entries)).unwrap();
-    assert_eq!(back.sheet(0).unwrap().controls.len(), 1, "the control is read from the recovered sheet");
-    let dropped: Vec<_> = about_data(&rep.warnings).into_iter().filter(|w| w.contains("were dropped")).collect();
-    assert_eq!(dropped, [&"sheet \"Data\": printer settings could not be read and were dropped".to_string()], "{:?}", rep.warnings);
+    for unreadable_properties in [false, true] {
+        let mut entries: Vec<_> =
+            kept.iter()
+                .map(|&(name, data)| {
+                    if unreadable_properties && name.starts_with("xl/ctrlProps/") {
+                        Entry::BadChecksum(name, data)
+                    } else {
+                        Entry::Intact(name, data)
+                    }
+                })
+                .collect();
+        entries.extend([
+            Entry::Intact("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+            Entry::Intact(rels_part, sheet_rels.as_bytes()),
+            Entry::Intact("xl/printerSettings/printerSettings1.bin", PRINTER),
+        ]);
+        let (back, rep) = read_xlsx(&damaged_zip(&entries)).unwrap();
+        assert_eq!(back.sheet(0).unwrap().controls.len(), 1, "the control is read from the recovered sheet");
+        let saved = read_xlsx(&write_xlsx(&back).unwrap()).unwrap().0;
+        assert_eq!(saved.sheet(0).unwrap().controls.len(), 1, "the recovered control is saved");
+        let expected = if unreadable_properties {
+            "sheet \"Data\": printer settings could not be read and were dropped; a control's properties part could not be read and was dropped, but the control was kept"
+        } else {
+            "sheet \"Data\": printer settings could not be read and were dropped"
+        };
+        assert_eq!(about_data(&rep.warnings), [expected], "{:?}", rep.warnings);
+    }
 }
 
 /// Recovered worksheet metadata distinguishes the header/footer drawing from an orphan VML part.
@@ -265,28 +282,28 @@ fn a_sheet_recovered_up_to_its_damage_reports_possible_losses() {
     );
     let root = rels(&[("rId1", "officeDocument", "xl/workbook.xml")]);
     let wb_rels = rels(&[("rId1", "worksheet", "worksheets/sheet1.xml")]);
-    // The tag after the cells never closes: the rest of the sheet (its custom views and legacy
-    // drawing) is lost to both readers.
-    let sheet = format!(
-        r#"<worksheet xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><customSheetViews guid="{{B71C7875"#
-    );
+    // EOF in an attribute is a parser error; EOF after an open child is a normal event. In
+    // both cases the rest of the sheet is missing.
+    let prefix = format!(r#"<worksheet xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>"#);
     let sheet_rels = rels(&[("rId9", "vmlDrawing", "../drawings/vmlDrawing1.vml")]);
-    let (_, report) = read_xlsx(&damaged_zip(&[
-        Entry::Intact("[Content_Types].xml", CONTENT_TYPES.as_bytes()),
-        Entry::Intact("_rels/.rels", root.as_bytes()),
-        Entry::Intact("xl/workbook.xml", workbook.as_bytes()),
-        Entry::Intact("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
-        Entry::Intact("xl/worksheets/sheet1.xml", sheet.as_bytes()),
-        Entry::Intact("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()),
-        Entry::Intact("xl/drawings/vmlDrawing1.vml", VML.as_bytes()),
-    ]))
-    .unwrap();
-    let about = about_data(&report.warnings);
-    assert!(about.iter().any(|w| w.starts_with("sheet \"Data\" is damaged (")), "{about:?}");
-    assert!(
-        about
-            .iter()
-            .any(|w| *w == "sheet \"Data\": shapes of a legacy drawing (buttons, pictures, controls) and custom sheet views may have been dropped"),
-        "{about:?}"
-    );
+    for suffix in [r#"<customSheetViews guid="{"#, "<headerFooter>"] {
+        let sheet = format!("{prefix}{suffix}");
+        let (_, report) = read_xlsx(&damaged_zip(&[
+            Entry::Intact("[Content_Types].xml", CONTENT_TYPES.as_bytes()),
+            Entry::Intact("_rels/.rels", root.as_bytes()),
+            Entry::Intact("xl/workbook.xml", workbook.as_bytes()),
+            Entry::Intact("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+            Entry::Intact("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+            Entry::Intact("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()),
+            Entry::Intact("xl/drawings/vmlDrawing1.vml", VML.as_bytes()),
+        ]))
+        .unwrap();
+        let about = about_data(&report.warnings);
+        assert!(
+            about.iter().any(
+                |w| *w == "sheet \"Data\": shapes of a legacy drawing (buttons, pictures, controls) and custom sheet views may have been dropped"
+            ),
+            "{suffix}: {about:?}"
+        );
+    }
 }
