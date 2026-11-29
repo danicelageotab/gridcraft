@@ -344,6 +344,10 @@ pub struct RoundTrip {
     /// Writing or reading back failed (the categories are then empty).
     pub error: Option<String>,
     pub categories: Vec<Category>,
+    /// Differences listed but not gating: neither in [`RoundTrip::differing`] nor against a clean
+    /// round trip. `formulaSpelling`: a formula read back the same whose imported formula-bar
+    /// spelling (`A2 * 2` for `A2*2`) the save lost or changed.
+    pub non_gating: Vec<Category>,
 }
 
 impl RoundTrip {

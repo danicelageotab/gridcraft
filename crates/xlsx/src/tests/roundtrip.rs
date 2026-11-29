@@ -1766,7 +1766,7 @@ fn single_in_a_legacy_formula_saves_as_read() {
         ("G83", "_xlfn.SINGLE(RelativeRow)"),
         ("H83", "_xlfn.SINGLE(H12)"),
         ("F85", "_xlfn.SINGLE(SUM(F25:F26))"),
-        ("F102", "(F25,_xlfn.SINGLE(F26))"),
+        ("F102", "(F25, _xlfn.SINGLE(F26))"),
         ("B1", "_xlfn.SINGLE(SQRT(A1))"),
         ("B2", "_xlfn.MUNIT(3)"),
     ];
@@ -1781,7 +1781,7 @@ fn single_in_a_legacy_formula_saves_as_read() {
 
 /// Formulas into linked workbooks, read from a file, save back as Excel wrote them: legacy cells
 /// stay legacy, a deleted reference keeps its link, `[1]!A1` gains no quotes, and `[0]` (this
-/// workbook) reads as the local reference.
+/// workbook) reads as the local reference while keeping its original file spelling on save.
 #[test]
 fn formulas_into_linked_workbooks_save_back_as_written() {
     let cell = |r: &str, f: &str| format!(r#"<c r="{r}"><f>{f}</f><v>0</v></c>"#);
@@ -1803,7 +1803,7 @@ fn formulas_into_linked_workbooks_save_back_as_written() {
         ("B1", "[1]Data!$B$2:$B$4*2"),
         ("C1", "[1]Data!#REF!+1"),
         ("D1", "[1]!A1"),
-        ("E1", "Data!B2"),
+        ("E1", "[0]Data!B2"),
         ("F1", "SUM('[1]My Data'!B2:B4)"),
     ] {
         assert!(xml.contains(&format!("<c r=\"{r}\"><f>{f}</f>")) || xml.contains(&format!("<c r=\"{r}\" t=\"e\"><f>{f}</f>")), "{r}: {xml}");
@@ -3096,7 +3096,8 @@ fn streaming_xlsx_deduplicates_column_formulas_and_emits_shared_runs() {
     let mut body = String::from("<sheetData>");
     for r in 1..=100u32 {
         body.push_str(&format!(
-            r#"<row r="{r}"><c r="A{r}"><v>{r}</v></c><c r="B{r}"><f>if(A{r}&gt;50,A{r}*2,A{r}+1)</f><v>{}</v></c></row>"#,
+            r#"<row r="{r}"><c r="A{r}"><v>{r}</v></c><c r="B{r}"><f>{}(A{r}&gt;50,A{r}*2,A{r}+1)</f><v>{}</v></c></row>"#,
+            if r == 1 { "if" } else { "IF" },
             if r > 50 { r * 2 } else { r + 1 }
         ));
     }
@@ -3115,6 +3116,7 @@ fn streaming_xlsx_deduplicates_column_formulas_and_emits_shared_runs() {
     let saved = write_xlsx(&wb).unwrap();
     let (xml, _) = sheet1_xml(&saved);
     assert!(xml.contains(r#"t="shared" ref="B1:B100" si="0""#), "{xml}");
+    assert!(xml.contains(">if(A1&gt;50,A1*2,A1+1)</f>"), "{xml}");
     assert!(xml.contains(r#"<f t="shared" si="0"/>"#), "{xml}");
     let (reopened, _) = read_xlsx(&saved).unwrap();
     for r in 1..=100u32 {

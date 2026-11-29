@@ -3,6 +3,7 @@ use super::rels::{lost_relationships, relationship_tree};
 use super::{
     BTreeMap, BTreeSet, Category, Cell, CellError, CellRef, Diffs, HashMap, Options, RoundTrip, Sheet, Value, Workbook, number_text, quote_sheet,
 };
+use gridcraft_engine::model::Formula;
 use std::sync::Arc;
 
 // ---------------------------------------------------------------- round trip
@@ -32,18 +33,24 @@ pub(super) fn output_name(path: &str) -> &'static str {
 pub(super) fn round_trip_owned(wb: Workbook, source: &[u8], name: &str, opts: &Options) -> RoundTrip {
     let bytes = match gridcraft_engine::io::save_bytes(&wb, name) {
         Ok(b) => b,
-        Err(e) => return RoundTrip { error: Some(format!("write failed: {e}")), categories: vec![] },
+        Err(e) => return RoundTrip { error: Some(format!("write failed: {e}")), ..RoundTrip::default() },
     };
+    compare_written(wb, source, bytes, name, opts)
+}
+
+pub(super) fn compare_written(wb: Workbook, source: &[u8], bytes: Vec<u8>, name: &str, opts: &Options) -> RoundTrip {
     let package = validate_round_trip_package(source, &bytes, opts);
     let snap = WorkbookSnap::from_workbook(wb);
     let back = match gridcraft_engine::io::open_bytes(name, &bytes) {
         Ok((b, _)) => b,
-        Err(e) => return RoundTrip { error: Some(format!("reading the written file failed: {e}")), categories: vec![package.done()] },
+        Err(e) => {
+            return RoundTrip { error: Some(format!("reading the written file failed: {e}")), categories: vec![package.done()], non_gating: vec![] };
+        }
     };
     drop(bytes);
-    let mut categories = diff_snap_with_workbook(snap, back, opts);
+    let (mut categories, non_gating) = diff_snap_with_workbook(snap, back, opts);
     categories.push(package.done());
-    RoundTrip { error: None, categories }
+    RoundTrip { error: None, categories, non_gating }
 }
 
 fn validate_round_trip_package(source: &[u8], bytes: &[u8], opts: &Options) -> Diffs {
@@ -94,9 +101,21 @@ pub(super) fn value_show(v: &Value) -> String {
     }
 }
 
+/// `=body`, or `{=body}` for a legacy array formula.
+fn shown_formula(f: &Formula, body: &str) -> String {
+    if f.array.is_some() { format!("{{={body}}}") } else { format!("={body}") }
+}
+
 fn opt_formula(c: Option<&Cell>) -> String {
-    c.and_then(|cell| cell.formula.as_deref())
-        .map_or_else(String::new, |f| if f.array.is_some() { format!("{{={}}}", f.text()) } else { format!("={}", f.text()) })
+    c.and_then(|cell| cell.formula.as_deref()).map_or_else(String::new, |f| shown_formula(f, &f.text()))
+}
+
+/// Whether the formula-bar spelling a formula was imported with (`A2 * 2` for the canonical
+/// `A2*2`) is lost or changed in `b`, the same canonical formula read back. Only formulas that
+/// carry a presentation spelling on either side are compared; for every other formula this is
+/// two field reads, with no printing or allocation.
+fn spelling_changed(a: &Formula, b: &Formula) -> bool {
+    (a.display_text().is_some() || b.display_text().is_some()) && a.bar_body() != b.bar_body()
 }
 
 /// Per-sheet comparison of two lists, reporting what one side has and the other lacks.
@@ -181,10 +200,12 @@ fn as_cached(v: Value) -> Value {
 }
 
 /// Feature-by-feature comparison of a workbook (`a`) with what reading it back gave (`b`). Sheets
-/// are paired by position.
+/// are paired by position. The categories that don't gate follow the ones that do.
 #[cfg(test)]
 pub fn diff_workbooks(a: &Workbook, b: &Workbook, opts: &Options) -> Vec<Category> {
-    diff_snap_with_workbook(WorkbookSnap::from_workbook(a.clone()), b.clone(), opts)
+    let (mut categories, non_gating) = diff_snap_with_workbook(WorkbookSnap::from_workbook(a.clone()), b.clone(), opts);
+    categories.extend(non_gating);
+    categories
 }
 
 struct SheetSnap {
@@ -314,7 +335,8 @@ fn diff_line_number_formats(
     }
 }
 
-fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> Vec<Category> {
+/// The gating categories, then the non-gating ones (`formulaSpelling`).
+fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> (Vec<Category>, Vec<Category>) {
     let m = opts.max_report;
     let mut sheets = Diffs::new("sheets", m);
     let (an, bn): (Vec<&str>, Vec<&str>) =
@@ -342,6 +364,8 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
     let mut comments = Diffs::new("comments", m);
     let mut hyperlinks = Diffs::new("hyperlinks", m);
     let mut pivots = Diffs::new("pivots", m);
+    // Not gating: the formula is the same, only its imported formula-bar spelling is not.
+    let mut spelling = Diffs::new("formulaSpelling", m);
 
     for (sa, partner) in a.sheets.into_iter().zip(pairs) {
         let Some(sb_arc) = partner.and_then(|j| sheets_b.get_mut(j)).and_then(Option::take) else { continue };
@@ -373,15 +397,21 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
                     }
                     _ => false,
                 };
-                if !same {
-                    let fa_str = fa
-                        .as_ref()
-                        .map(|f| if f.array.is_some() { format!("{{={}}}", f.text()) } else { format!("={}", f.text()) })
-                        .unwrap_or_default();
+                let same = same || {
+                    let fa_str = fa.as_ref().map(|f| shown_formula(f, &f.text())).unwrap_or_default();
                     let fb_str = opt_formula(cb);
                     if fa_str != fb_str {
                         formulas.push(|| format!("{name}!{}: {fa_str} → {fb_str}", c.a1()));
                     }
+                    fa_str == fb_str
+                };
+                // A canonical difference is the formulas category's; only the same formula is
+                // compared for its spelling.
+                if same
+                    && let (Some(a_f), Some(b_f)) = (fa, fb)
+                    && spelling_changed(a_f, b_f)
+                {
+                    spelling.push(|| format!("{name}!{}: {} → {}", c.a1(), shown_formula(a_f, &a_f.bar_body()), shown_formula(b_f, &b_f.bar_body())));
                 }
             }
             let na = styles_a.get(style_a).num_fmt.as_str();
@@ -429,7 +459,7 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
         diff_count(&mut hyperlinks, &name, sa.hyperlinks, sb.hyperlinks.len());
         diff_count(&mut pivots, &name, sa.pivots, pivot_count(&sb));
     }
-    vec![
+    let gating = vec![
         sheets.done(),
         values.done(),
         formulas.done(),
@@ -443,5 +473,6 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
         comments.done(),
         hyperlinks.done(),
         pivots.done(),
-    ]
+    ];
+    (gating, vec![spelling.done()])
 }

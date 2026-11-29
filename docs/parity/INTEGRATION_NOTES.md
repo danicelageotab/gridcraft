@@ -1155,3 +1155,67 @@ When a control is recovered from its legacy drawing but its original properties 
 **An unreadable slicer part.** The old warning named the missing or unparseable part, and separately named any unmatched frame. If a sheet refers to only one distinct slicer part and has unmatched frames, each frame warns once, naming the slicer and sheet. Without frames each unreadable part warns once and names its target once. [inference] With multiple distinct targets, part and frame counts cannot identify which frames belonged to a broken part. Each unreadable part warns once and the warning lists unmatched frames separately, without assigning them to a part. Multiple relationships to the same part on one sheet count as one target.
 
 **Acceptance.** The public `Exp8` case still reports the bad worksheet checksum, followed by `printer settings could not be read and were dropped`. Corpus comparison: 3,015 files, WORSE 0, BETTER 0, SAME 3,015, GUARD regressions 0. Open warning counts: 1,346 before and 1,346 after; the 15 targeted files account for 43 warnings before and 43 after. Only the wording of the `Exp8` warning changed.
+
+## Round trip: formula spelling
+
+Since the re-sync, the round-trip `formulas` category compares canonical text, so it no longer notices when a save loses the formula-bar spelling a formula was imported with (`A2 * 2`, canonical `A2*2`). That spelling is stored apart from the canonical text (`Formula::display_text`), and the check reads it through that existing accessor; the model is unchanged.
+
+- **New category, not gating.** `formulaSpelling` lists each formula that comes back with the same canonical text but with a different formula-bar spelling: lost, changed, or present only in the saved copy. A canonical difference is still reported under `formulas` and is not counted again here. The category sits in `roundTrip.nonGating`, not in `categories` or `differing`, so it doesn't make a file differ or change the exit code. `totals.nonGatingDiffering` counts the files that have it. Whether it should gate is a lead decision.
+- **Cost.** Only a formula that carries a spelling on either side costs anything. For any other formula the check reads two fields, with no parsing, printing or allocation. A formula with a spelling borrows both texts and prints the other side's canonical text only if that side has none. The snapshot already holds each formula's `Arc`, so memory doesn't grow. Example text is built only for the first `--max-report` differences.
+- **Writer behavior on this lane's base.** `fmla::to_file` writes canonical text rather than the stored spelling, so `<f>A2 * 2</f>` is saved as `<f>A2*2</f>`. Whether read-back reconstructs the same formula-bar spelling from compatibility tokens for `@` and `#` is untested here.
+- **Tests.** The same synthetic package is read back with spaced `<f>` text (no difference) and with canonical `<f>` text (two spellings lost, file still clean). This controls what the read-back sees independently of which spellings the writer preserves. The comparisons also cover a changed or gained spelling, a changed canonical formula (`formulas` only), a shared master whose followers carry no spelling, and a legacy array whose extent changed but whose canonical text did not.
+- **Acceptance amendment (lead, 2026-11-29).** The base writer already dropped whitespace, so the original gate used the real save to demonstrate loss and read back the source's own `<f>` for the preserved case. The regression tests now control both read-back packages so they keep testing the check even when the writer starts keeping spelling. The category stays non-gating.
+
+**Corpus.** The selection covers 5,217 public `.xlsx`/`.xlsm`/`.xltx`/`.xltm` files with formulas that opened on base `26c39948`. Each one has at least one `<f>` text containing whitespace or a `SINGLE`, `ANCHORARRAY`, `_xlpm.` or `_xlws.` token, out of 16,434 such files. The selection and the 3,000 guard files overlap, for a total of 7,833 distinct files. Results: WORSE=0, BETTER=0, SAME=7,833, GUARD_REGRESSIONS=0. The existing categories are unchanged.
+
+The grading comparison considers only gating round-trip fields. The `formulaSpelling` counts come from a separate `check --json` pass over the same 5,217 files with the same build. That pass had no errors:
+
+| Source | Selected | Files with `formulaSpelling` | Formulas |
+|---|---:|---:|---:|
+| calamine | 2 | 0 | 0 |
+| closedxml | 17 | 11 | 45 |
+| enron | 2,891 | 586 | 136,729 |
+| fuse | 1,411 | 666 | 86,778 |
+| ironcalc | 114 | 77 | 998 |
+| libreoffice | 34 | 10 | 239 |
+| poi | 37 | 21 | 280 |
+| spreadsheetbench | 709 | 60 | 2,410 |
+| vibexcel | 2 | 0 | 0 |
+| **Total** | **5,217** | **1,431** | **227,479** |
+
+Most of the losses are whitespace (`G2 + 30` → `G2+30`). The listed examples also show layout that isn't whitespace: number literals (`0.0000000001` → `1E-10`), the quoting of an external sheet reference (`[2]SO2!E86` → `'[2]SO2'!E86`) and a sheet name before `#REF!` (`Conclusion!#REF!` → `#REF!`). Files whose only spelling difference is of those kinds and that have no whitespace in any formula are outside this selection, so the table is a lower bound.
+
+## XLSX save: formula spelling (X77)
+
+Previously the worksheet writer always emitted the canonical file spelling. It now tries the formula's stored presentation text, puts back the same compatibility tokens as the canonical writer, and saves it only when parsing that file spelling yields the model's canonical formula. Token alignment leaves whitespace, number and string literals, and sheet quoting alone. Compatibility prefixes always come from the canonical writer: a presentation that itself mentions one (`_xlpm.foo`, `_xlfn.SUM`) is aligned too, because the reader strips those prefixes and the parse check alone cannot tell `_xlpm.foo` outside a LET from `foo`. The parse check likewise cannot tell `@x`, `x#` or `[@Col]` from their file forms, so only the alignment keeps those out of the file. When the text cannot be aligned or does not parse back to the same formula, the existing canonical export is used. The writer skips this work entirely when no presentation is stored, and still writes text only on the shared master and array anchor. This does not change defined names, rules, validation, or the model.
+
+**Which formulas carry spelling.** XLSX import stores a distinct formula-bar spelling on parsed cells with retained layout or compatibility spellings; a shared formula stores it only on the source master, and an array formula only on its anchor. Formulas already canonical, unparseable formulas, and formulas replaced by import rewrites have no presentation to save. The existing typed edit preserves the presentation only when the re-entered body is exactly the old presentation and resolves to the same canonical formula. A fresh typed formula, different whitespace on re-entry, or a changed formula is stored without presentation. Structural rewrites likewise keep it only when the expression is unchanged. A CLI `FORMULATEXT` probe with a synthetic workbook confirmed imported `A2 * 2` stays spaced after identical re-entry; typing `A2* 2`, changing it to `A2 * 3`, and typing `A2 * 4` into a new cell show `A2*2`, `A2*3`, and `A2*4` respectively.
+
+**Shared output.** Imported shared followers carry no presentation. A separately authored formula saved with its own spelling cannot become a textless follower of a run synthesized at save time; it starts a new run or is written as an individual cell. A cell remains eligible as a follower when it has no presentation or when the writer would save its canonical file text anyway: the presentation equals that text, or the writer rejects it (stale, unparseable, or a legacy export that drops an implicit `@`).
+
+**Tests.** Synthetic workbooks check ordinary whitespace, numeric literal spelling, external-sheet quoting, deleted-sheet `#REF!` spelling, function and parameter prefixes, compatibility wrappers, the `[@Col]` shorthand, shared masters and followers, and array anchors. The edited-formula fixture checks that stale or unparseable presentation falls back to the edited canonical formula, while correct presentation is kept. Two further fixtures check that a presentation's own compatibility prefixes are replaced by the writer's, and that a follower with a rejected or canonical presentation stays in its shared run. The XLSX suite passed 894 tests; the CLI suite passed 172.
+
+**Fail-before.** On the pre-writer-change base, all 11 new regressions and the three updated save assertions fail with the tests alone applied. The stale/unparseable fallback already worked on the base; that regression fails because the valid presentation in the same workbook is also discarded.
+
+The review fixes were checked the same way on the first writer change: the prefix and shared-run fixtures fail there, and the `[@Col]` fixture fails when the alignment step stops rewriting the shorthand (the parse check alone accepts it).
+
+**Corpus gate.** Across 7,833 public workbooks, including 3,000 guard files, every gating result was unchanged: 0 worse, 0 guard regressions, and 0 missing results. The review fixes were rerun on the same selection with the same result (7,833 same), and the `formulaSpelling` counts below did not change.
+
+| Source | Selected | Files before | Formulas before | Files after | Formulas after |
+|---|---:|---:|---:|---:|---:|
+| calamine | 2 | 0 | 0 | 0 | 0 |
+| closedxml | 17 | 11 | 45 | 0 | 0 |
+| enron | 2,891 | 586 | 136,729 | 0 | 0 |
+| fuse | 1,411 | 666 | 86,778 | 0 | 0 |
+| ironcalc | 114 | 77 | 998 | 1 | 1 |
+| libreoffice | 34 | 10 | 239 | 2 | 9 |
+| poi | 37 | 21 | 280 | 0 | 0 |
+| spreadsheetbench | 709 | 60 | 2,410 | 0 | 0 |
+| vibexcel | 2 | 0 | 0 | 0 | 0 |
+| **Total** | **5,217** | **1,431** | **227,479** | **3** | **10** |
+
+The ten remaining reports have one cause: the reader presents `_xlfn.ANCHORARRAY` as `#` even for operands the parser does not recognize as spill anchors. The parser recognizes a single cell, but not a parenthesized expression, range, union or function result in that position. Those formulas retain a canonical `ANCHORARRAY` call, and their offered `#` spelling cannot be converted by this save rule, so the writer uses the existing canonical file text. That text is the call without its `_xlfn.` prefix (`ANCHORARRAY(F5:F7)`), as the writer produced before this change. The two libreoffice workbooks (`b10c91749557`, `d1fd0530d65d`) have two and seven such cells; the ironcalc workbook (`3ffec91c87e2`) has one (`OFFSET(...)#`). `formulaSpelling` remains non-gating; changing that is a separate decision.
+
+**Saved size.** Across the 5,217 selected workbooks, saving with the matching package extension produced 798,817,307 bytes before and 799,033,173 after (+215,866 bytes, +0.027%); the source files totalled 1,029,518,037 bytes. The five biggest increases as a percentage of source size added 10.5–12.9 percentage points but still saved 27.8–31.3% smaller than source. Six newly exceeded source size, by at most 1.72%. Four of those six grew by 9.30–9.32% of source size versus the previous writer. Larger absolute excesses over source also existed before this change.
+
+The review fixes changed the saved total by −11 bytes against the first writer change, over the 5,216 workbooks that convert directly (the write-reserved workbook was not remeasured). Two measurements of the first writer change with the same build differ by 53 bytes in total, so the change is within run-to-run variation. No workbook newly exceeded its source size.
