@@ -1049,4 +1049,6 @@ Excel for Mac 16.115.2, object-model measurement: a valueless cell with a Normal
 
 Previously, GridCraft dropped all valueless Normal records, exposing the row or column format. Now an empty record is redundant only if its interned style equals the style the address would inherit: a custom row format first, then the column format, then Normal. XLSX import and save use that test; the sparse store moves and restores explicit records without guessing their inherited style. Round-trip number format checks compare the inherited style when a cell record is absent. [inference] The same rule applies when the differing explicit XF is not Normal. The source XF index is not preserved when multiple XFs resolve to the same style.
 
+An auxiliary value (such as an array cache entry) can cause XLSX save to emit a cell that has no stored record. That emitted cell uses the position's effective style so an omitted `s` cannot unintentionally replace an inherited format with XF zero.
+
 Clear Formats, Clear All and Delete keep their previous results. In particular, an empty Normal result of Clear Formats or Delete reverts to the line style; undo restores the imported record. [inference] Microsoft's description of Clear Contents as retaining formatting suggests Excel may instead keep explicit Normal in this case; these commands have not been measured on styled lines.

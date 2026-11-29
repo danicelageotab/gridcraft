@@ -1168,7 +1168,9 @@ fn stream_sheet_data(data: SheetCellData<'_>, sid: &dyn Fn(gridcraft_model::Styl
                     reading: if sheet.phonetic_cells.is_empty() { None } else { named_reading(workbook, sheet, cell_ref, cell) },
                 },
                 shared_emit,
-                sid,
+                // An auxiliary value can materialize a position with no stored cell. Its
+                // written record needs an explicit XF to retain the inherited format on read.
+                sid(cell.map_or_else(|| sheet.inherited_style_id(cell_ref), |cell| cell.style)),
                 out,
             );
         }
@@ -1186,11 +1188,10 @@ fn write_streamed_cell(
     index: usize,
     input: CellWriteInput<'_>,
     shared_emit: SharedEmit,
-    sid: &dyn Fn(gridcraft_model::StyleId) -> u32,
+    style: u32,
     out: &mut Out,
 ) {
     let CellWriteInput { reference: c, cell, picture, header_override: ov, spill_value: extra, dynamic_range, value_meta, reading } = input;
-    let style = cell.map(|x| sid(x.style)).unwrap_or(0);
 
     if let Some(picture) = picture {
         let vm = out.cell_pictures.index(picture);

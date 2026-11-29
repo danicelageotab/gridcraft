@@ -13,7 +13,7 @@ fn at(a: &str) -> CellRef {
 const BLANK_OVERRIDE_STYLES: &str = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <fonts><font><name val="Calibri"/><sz val="11"/></font><font><name val="Calibri"/><sz val="11"/><b/></font></fonts>
   <fills><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFAA00"/></patternFill></fill></fills>
-  <cellXfs><xf fontId="0" fillId="0"/><xf fillId="1"/><xf numFmtId="49"/><xf fontId="1"/><xf fontId="0" fillId="0" xfId="0"/></cellXfs>
+  <cellXfs><xf fontId="0" fillId="0"/><xf fillId="1"/><xf numFmtId="49"/><xf fontId="1"/><xf fontId="0" fillId="0" xfId="0"/><xf numFmtId="2"/></cellXfs>
 </styleSheet>"#;
 
 fn blank_override_workbook(body: &str) -> Vec<u8> {
@@ -90,6 +90,33 @@ fn redundant_blanks_do_not_expand_the_store_under_a_whole_width_style() {
     assert_eq!(sh.cells.len(), 1);
     assert_eq!(sh.style_id(at("A1025")), StyleId::DEFAULT);
     assert_ne!(sh.style_id(at("B1025")), StyleId::DEFAULT);
+}
+
+#[test]
+fn array_cache_follower_keeps_its_inherited_number_format_when_saved() {
+    let body = r#"<cols><col min="2" max="2" style="2"/></cols><sheetData>
+        <row r="1"><c r="A1"><f t="array" ref="A1:B1">{1,2}</f><v>1</v></c><c r="B1" s="2"><v>2</v></c></row>
+        <row r="2" s="5" customFormat="1"><c r="A2"><f t="array" ref="A2:B2">{1,2}</f><v>1</v></c><c r="B2" s="5"><v>2</v></c></row>
+    </sheetData>"#;
+    let (mut wb, _) = read_xlsx(&blank_override_workbook(body)).unwrap();
+    let assert_followers = |wb: &gridcraft_model::Workbook| {
+        let sheet = &wb.sheets[0];
+        for (address, format) in [("B1", "@"), ("B2", "0.00")] {
+            let follower = at(address);
+            assert!(sheet.cells.get(follower).is_none(), "{address}");
+            assert_eq!(wb.styles.get(sheet.style_id(follower)).num_fmt.as_str(), format, "{address}");
+        }
+    };
+    assert_followers(&wb);
+    // Populate the same calculated-cache maps that a workbook recalculation fills.
+    for row in 0..2 {
+        let anchor = CellRef::new(row, 0);
+        let follower = CellRef::new(row, 1);
+        wb.sheets[0].spill_ranges.insert(anchor, RangeRef::new(anchor, follower));
+        wb.sheets[0].spill.insert(follower, Value::Number(2.0));
+    }
+    let saved = crate::write_xlsx(&wb).unwrap();
+    assert_followers(&read_xlsx(&saved).unwrap().0);
 }
 
 #[test]
