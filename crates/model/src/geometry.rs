@@ -35,6 +35,9 @@ impl SavedSheetGeometry {
 }
 
 impl Geometry {
+    /// Largest stored XLSX column width used for layout, in characters.
+    pub const MAX_STORED_WIDTH: f64 = 65_535.0;
+
     pub(crate) fn is_legacy(&self) -> bool {
         matches!(self, Self::Legacy)
     }
@@ -91,7 +94,7 @@ impl Geometry {
             Self::Mac { digit_pt } => (f64::from(digit_pt.max(1)), 4.0 / 3.0),
         };
         // Keep a full sheet of even the widest columns safe for f32 grid coordinates at maximum zoom.
-        let width = width.min(65_535.0);
+        let width = width.min(Self::MAX_STORED_WIDTH);
         ((((256.0 * width + (128.0 / digit).trunc()) / 256.0) * digit).trunc() * scale) as f32
     }
 

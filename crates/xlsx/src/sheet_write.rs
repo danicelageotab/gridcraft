@@ -294,7 +294,19 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
 fn stored_width(geometry: gridcraft_model::Geometry, px: f32) -> f64 {
     match geometry {
         gridcraft_model::Geometry::Legacy => px_to_col_width(px),
-        gridcraft_model::Geometry::Mac { digit_pt } => (f64::from(px) * 0.75).round() / f64::from(digit_pt.max(1)),
+        gridcraft_model::Geometry::Mac { digit_pt } => {
+            let digit = f64::from(digit_pt.max(1));
+            let points = (f64::from(px) * 0.75).round();
+            let limit = gridcraft_model::Geometry::MAX_STORED_WIDTH;
+            let width = (points / digit).min(limit);
+            // Large digits can have zero read padding. If division rounded just below
+            // the point boundary, encode the midpoint of the same whole-point interval.
+            if width > 255.0 && width < limit && geometry.stored_width_px(width) < (points * (4.0 / 3.0)) as f32 {
+                ((points + 0.5) / digit).min(limit)
+            } else {
+                width
+            }
+        }
     }
 }
 

@@ -1089,6 +1089,25 @@ fn bounded_column_widths_round_trip_the_original_values() {
 }
 
 #[test]
+fn regenerated_wide_mac_column_widths_reopen_as_saved() {
+    let profile = |_: &Font| Geometry::Mac { digit_pt: 255 };
+    let read = |bytes: &[u8]| crate::read::read_xlsx(bytes, crate::ReadOptions::default(), profile).unwrap().0;
+    let body =
+        r#"<cols><col min="1" max="1" width="256.02" customWidth="1"/><col min="2" max="2" width="1e300" customWidth="1"/></cols><sheetData/>"#;
+    let mut wb = read(&super::minimal(body, &[], "", ""));
+    let sh = wb.sheet_mut(0).unwrap();
+    let widths = [sh.col_width(0), sh.col_width(1)];
+    for col in sh.cols.values_mut() {
+        col.saved_size = None;
+        col.saved_col_flags = None;
+    }
+    let reopened = read(&write_xlsx(&wb).unwrap());
+    for (c, width) in (0..).zip(widths) {
+        assert_eq!(reopened.sheets[0].col_width(c), width, "column {c}");
+    }
+}
+
+#[test]
 fn mac_custom_sheet_height_switch_follows_any_saved_row_height() {
     // H5 (measured): any `<row ht>` switches, with or without valued cells or `customHeight`, at
     // any value; `customHeight="0"` or row flags alone do not.

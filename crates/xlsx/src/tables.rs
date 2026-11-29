@@ -116,9 +116,11 @@ pub fn col_width_to_px(w: f64) -> f32 {
 pub fn px_to_col_width(px: f32) -> f64 {
     let legacy = gridcraft_model::Geometry::Legacy;
     let px = (px.max(0.0) as f64).round().min(f64::from(legacy.stored_width_px(f64::MAX)));
-    let back = |w: f64| f64::from(legacy.stored_width_px(w));
+    // Keep the previous encoding through its 1790 px cutoff, including widths whose
+    // candidate the 255-character reader rejected and sent through the fallback.
+    let back = |w: f64| f64::from(if px <= 1790.0 { col_width_to_px(w) } else { legacy.stored_width_px(w) });
     let chars = if px > 12.0 { ((px - 5.0) / 7.0 * 100.0 + 0.5).trunc() / 100.0 } else { px / 12.0 };
-    let w = ((chars * 7.0 + 5.0) / 7.0 * 256.0).trunc() / 256.0;
+    let w = (((chars * 7.0 + 5.0) / 7.0 * 256.0).trunc() / 256.0).min(gridcraft_model::Geometry::MAX_STORED_WIDTH);
     if back(w) == px {
         return w;
     }
@@ -166,6 +168,20 @@ mod tests {
         }
         assert_eq!(pt_to_px(15.0), 20.0);
         assert_eq!(px_to_pt(20.0), 15.0);
+    }
+
+    #[test]
+    fn legacy_widths_at_the_old_save_cutoff_keep_their_encoding() {
+        for (px, width) in [
+            (1785.0, 255.00390625),
+            (1786.0, 255.07421875),
+            (1787.0, 255.21875),
+            (1788.0, 255.359375),
+            (1789.0, 255.50390625),
+            (1790.0, 255.64453125),
+        ] {
+            assert_eq!(px_to_col_width(px), width, "px {px}");
+        }
     }
 
     /// A legacy width wider than the editor's 255 characters (one read from a file, then copied to
