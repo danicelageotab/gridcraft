@@ -55,8 +55,8 @@ const MAX_CHART_PRIMS: usize = 4_000_000;
 
 #[cfg(test)]
 use layout::bands;
-pub(crate) use layout::split_bands;
-use layout::{GRID_EDGE_INSET_PT, seg_size, segments};
+pub(crate) use layout::{GRID_EDGE_INSET_PT, split_bands};
+use layout::{seg_size, segments};
 pub use layout::{PrintOptions, SheetLayout, layout_sheet, layouts, paper_size, print_range};
 use objects::{PicCache, draw_objects};
 #[cfg(test)]

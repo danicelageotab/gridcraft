@@ -400,8 +400,8 @@ pub(super) fn draw_block(pg: &mut Page, b: &Block, gridlines: bool, cf: &mut cra
         }
     };
     // Fills (coalesce contiguous same-colour cells horizontally and vertically so solid banners
-    // emit a single rectangle with zero anti-aliasing seams, plus Excel's 0.06 pt bleed on each
-    // side so abutting differently-coloured fills never show subpixel white/gridline hairlines).
+    // emit a single rectangle with zero anti-aliasing seams, plus a 0.06 pt bleed on each side
+    // so abutting differently-coloured fills do not show subpixel white/gridline hairlines).
     const FILL_BLEED: f32 = 0.06;
     let mut fill_rects: Vec<(f32, f32, f32, f32, Rgb)> = Vec::new();
     for (c, l) in &looks {
@@ -498,7 +498,41 @@ pub(super) fn draw_block(pg: &mut Page, b: &Block, gridlines: bool, cf: &mut cra
             draw_text(pg, b, TextPlacement { cell: *c, look: l, rect: (x, y, w, h), merged, merges: &merges, limits: (bx, bx + bw) });
         }
     }
+    draw_cross_page_overflows(pg, b, (bx, bx + bw), cf);
     pg.restore();
+}
+
+/// Draws text overflowing into `b`'s column band from source cells on adjacent pages.
+fn draw_cross_page_overflows(pg: &mut Page, b: &Block, limits: (f32, f32), cf: &mut crate::cf::CfCache) {
+    let ovs = &b.lay.text_overflows;
+    let ov_start = ovs.partition_point(|o| o.row < b.rows.0);
+    let mut row_merges_cache: Option<Vec<RangeRef>> = None;
+    for ov in &ovs[ov_start..] {
+        if ov.row > b.rows.1 {
+            break;
+        }
+        if (ov.col >= b.cols.0 && ov.col <= b.cols.1) || ov.end_col < b.cols.0 || ov.start_col > b.cols.1 {
+            continue;
+        }
+        let c = CellRef::new(ov.row, ov.col);
+        if !b.lay.area.contains(c) {
+            continue;
+        }
+        if b.sh.cell_pictures.contains_key(&c) {
+            continue;
+        }
+        let l = cell_look(b.wb, b.si, b.sh, c, cf);
+        if checkbox_state(&l, &b.sh.value(c)).is_some() {
+            continue;
+        }
+        let (x, y, w, h) = b.rect(RangeRef::cell(c));
+        if w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        let ov_merges = row_merges_cache
+            .get_or_insert_with(|| b.sh.merges.iter().filter(|m| m.end.row >= b.rows.0 && m.start.row <= b.rows.1).copied().collect());
+        draw_text(pg, b, TextPlacement { cell: c, look: &l, rect: (x, y, w, h), merged: false, merges: ov_merges, limits });
+    }
 }
 
 /// A checkbox cell prints TRUE/FALSE (and empty) as a box, as on screen (#2972); other values
