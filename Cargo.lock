@@ -2898,6 +2898,7 @@ dependencies = [
  "gridcraft-calc",
  "gridcraft-chart",
  "gridcraft-core",
+ "gridcraft-fontmetrics",
  "gridcraft-formula",
  "gridcraft-functions",
  "gridcraft-math",
@@ -2914,6 +2915,10 @@ dependencies = [
  "web-time",
  "zip",
 ]
+
+[[package]]
+name = "gridcraft-fontmetrics"
+version = "0.19.1"
 
 [[package]]
 name = "gridcraft-formula"

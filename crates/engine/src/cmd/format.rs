@@ -923,6 +923,7 @@ mod sizes;
 use cell_styles::cell_style;
 pub use cell_styles::{CELL_STYLE_NAMES, builtin_cell_style};
 use sizes::{EXACT_TEXT_WIDTHS, autofit_cols, autofit_rows, col_width, default_width, hide, row_height};
+pub(crate) use sizes::{MAC_WRAP_INSET_PT, mac_wrap_face, mac_wrap_width};
 pub use sizes::{approx_text_width, chars_to_points};
 
 #[cfg(test)]

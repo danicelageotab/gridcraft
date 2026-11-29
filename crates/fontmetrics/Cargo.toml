@@ -1,0 +1,9 @@
+[package]
+name = "gridcraft-fontmetrics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GridCraft font metrics: advance widths of the Windows-1252 characters in a few text faces"
+
+[lints]
+workspace = true

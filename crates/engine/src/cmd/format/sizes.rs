@@ -133,23 +133,68 @@ pub fn chars_to_points(c: f64) -> f64 {
     }
 }
 
-/// Approximate text width in points for autofit (no font metrics in the engine: average glyph
-/// widths for the default font; a front end with fonts measures instead, see `Session::text_width`).
+/// Average-glyph width estimate in pixels for autofit; a front end with fonts can measure instead
+/// (see `Session::text_width`).
 pub fn approx_text_width(text: &str, size: f32, bold: bool) -> f32 {
-    let mut w = 0.0;
+    let mut em = 0.0;
     for c in text.chars() {
-        w += match c {
-            'i' | 'l' | 'j' | '\'' | '.' | ',' | ':' | ';' | '!' | '|' => 0.28,
-            'f' | 't' | 'r' | 'I' | ' ' | '(' | ')' | '-' => 0.38,
-            'm' | 'w' | 'M' | 'W' => 0.85,
-            c if c.is_ascii_uppercase() => 0.65,
-            c if c.is_ascii_digit() => 0.56,
-            c if c.is_ascii() => 0.52,
-            c if is_zero_width(c) => 0.0,
-            c => arabic_em(c).unwrap_or(1.0),
-        };
+        em += approx_em(c);
     }
-    w * size * if bold { 1.07 } else { 1.0 } * 96.0 / 72.0
+    em * size * if bold { 1.07 } else { 1.0 } * 96.0 / 72.0
+}
+
+#[cfg(test)]
+#[test]
+fn empty_autofit_width_stays_positive_zero() {
+    assert_eq!(approx_text_width("", 11.0, false).to_bits(), 0);
+}
+
+/// [`approx_text_width`]'s average advance of `c`, in em.
+fn approx_em(c: char) -> f32 {
+    match c {
+        'i' | 'l' | 'j' | '\'' | '.' | ',' | ':' | ';' | '!' | '|' => 0.28,
+        'f' | 't' | 'r' | 'I' | ' ' | '(' | ')' | '-' => 0.38,
+        'm' | 'w' | 'M' | 'W' => 0.85,
+        c if c.is_ascii_uppercase() => 0.65,
+        c if c.is_ascii_digit() => 0.56,
+        c if c.is_ascii() => 0.52,
+        c if is_zero_width(c) => 0.0,
+        c => arabic_em(c).unwrap_or(1.0),
+    }
+}
+
+/// [inference] Excel for Mac 16.115.2, object-model measurement: for wrapped regular Calibri
+/// 11 pt text, pay a 3 pt column inset and scale the sum of whole-point advances by 1.04.
+/// The same model outside that calibration set is an extrapolation.
+pub(crate) const MAC_WRAP_INSET_PT: f32 = 3.0;
+const MAC_WRAP_SCALE: f32 = 1.04;
+
+/// Substitute face used to estimate wrapping. Aptos uses Carlito and italic uses upright
+/// advances [inference]; neither substitution was calibrated.
+pub(crate) fn mac_wrap_face(font: &gridcraft_model::Font) -> Option<gridcraft_fontmetrics::Face> {
+    use gridcraft_fontmetrics::Face;
+    const FAMILIES: [(&str, Face, Face); 4] = [
+        ("Calibri", Face::Carlito, Face::CarlitoBold),
+        ("Aptos", Face::Carlito, Face::CarlitoBold),
+        ("Arial", Face::LiberationSans, Face::LiberationSansBold),
+        ("Times New Roman", Face::LiberationSerif, Face::LiberationSerifBold),
+    ];
+    let &(_, regular, bold) = FAMILIES.iter().find(|(name, ..)| font.name.eq_ignore_ascii_case(name))?;
+    Some(if font.bold { bold } else { regular })
+}
+
+/// Rounded and scaled wrap width in points. A missing glyph uses the average-glyph em estimate
+/// before rounding and scaling.
+pub(crate) fn mac_wrap_width(text: &str, face: gridcraft_fontmetrics::Face, size: f32) -> f32 {
+    let per_unit = f64::from(size) / f64::from(face.units_per_em());
+    let points: f64 = text
+        .chars()
+        .map(|c| match face.advance(c) {
+            Some(units) => (f64::from(units) * per_unit).round(),
+            None => (f64::from(approx_em(c)) * f64::from(size)).round(),
+        })
+        .sum();
+    points as f32 * MAC_WRAP_SCALE
 }
 
 /// Arabic vowel and Quranic marks, which sit on the previous letter, and invisible format
