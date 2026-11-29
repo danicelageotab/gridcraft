@@ -1184,3 +1184,18 @@ Previously the worksheet writer always emitted the canonical file spelling. It n
 **Fail-before.** On the pre-writer-change base, all 11 new regressions and the three updated save assertions fail with the tests alone applied. The stale/unparseable fallback already worked on the base; that regression fails because the valid presentation in the same workbook is also discarded.
 
 **Corpus gate.** Across 7,833 public workbooks, including 3,000 guard files, every gating result was unchanged: 0 worse, 0 guard regressions, and 0 missing results.
+
+| Source | Selected | Files before | Formulas before | Files after | Formulas after |
+|---|---:|---:|---:|---:|---:|
+| calamine | 2 | 0 | 0 | 0 | 0 |
+| closedxml | 17 | 11 | 45 | 0 | 0 |
+| enron | 2,891 | 586 | 136,729 | 0 | 0 |
+| fuse | 1,411 | 666 | 86,778 | 0 | 0 |
+| ironcalc | 114 | 77 | 998 | 1 | 1 |
+| libreoffice | 34 | 10 | 239 | 2 | 9 |
+| poi | 37 | 21 | 280 | 0 | 0 |
+| spreadsheetbench | 709 | 60 | 2,410 | 0 | 0 |
+| vibexcel | 2 | 0 | 0 | 0 | 0 |
+| **Total** | **5,217** | **1,431** | **227,479** | **3** | **10** |
+
+The ten remaining reports have one cause: the reader presents `_xlfn.ANCHORARRAY` as `#` even for operands the parser does not recognize as spill anchors. The parser recognizes a single cell, but not a parenthesized expression, range, union or function result in that position. Those formulas retain a canonical `ANCHORARRAY` call, and their offered `#` spelling cannot be converted by this save rule, so the writer uses the existing canonical file text. The two libreoffice workbooks (`b10c91749557`, `d1fd0530d65d`) have two and seven such cells; the ironcalc workbook (`3ffec91c87e2`) has one (`OFFSET(...)#`). `formulaSpelling` remains non-gating; changing that is a separate decision.
