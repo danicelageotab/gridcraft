@@ -1018,11 +1018,16 @@ pub(crate) fn fit_row_height_with_cf(wb: &mut Workbook, si: usize, row: u32, swe
         }
         return;
     }
-    // On noncustom Mac sheets the trailing column's style supplies the floor when present.
-    let mut need = if custom_sheet_height {
-        gridcraft_model::geometry::mac_line_height_pt(&wb.styles.get(gridcraft_model::StyleId::DEFAULT).font) * (4.0 / 3.0)
-    } else if mac && let Some(style) = sh.cols.get(&(gridcraft_core::MAX_COLS - 1)).and_then(|i| i.style) {
+    // Excel for Mac floors the fit at the font of the column-style default (the style of a
+    // `<col>` range reaching the last column) when one is set, on custom-height sheets too
+    // (measured once there: Segoe UI 8 column style under a Calibri 11 Normal font reads the
+    // 12 pt sheet height, not 15 pt; [inference] the row might instead be left unfitted). Without
+    // one, custom-height sheets floor at the Normal font and other sheets at their default height.
+    let floor_style = if mac { sh.cols.get(&(gridcraft_core::MAX_COLS - 1)).and_then(|i| i.style) } else { None };
+    let mut need = if let Some(style) = floor_style {
         gridcraft_model::geometry::mac_line_height_pt(&wb.styles.get(style).font) * (4.0 / 3.0)
+    } else if custom_sheet_height {
+        gridcraft_model::geometry::mac_line_height_pt(&wb.styles.get(gridcraft_model::StyleId::DEFAULT).font) * (4.0 / 3.0)
     } else {
         default
     };
@@ -1161,30 +1166,50 @@ mod merge_sweep_tests {
     }
 
     #[test]
-    fn mac_custom_sheet_keeps_its_existing_autofit_floor() {
+    fn mac_custom_sheet_floors_at_the_column_style_font_else_the_normal_font() {
         use gridcraft_core::Value;
         use gridcraft_model::{Geometry, LineInfo, SavedSheetGeometry, StyleId};
 
+        // Measured shape (Excel for Mac 16.115.2): a 12 pt custom-height sheet whose
+        // `<col min="1" max="16384">` and cells are Segoe UI 8 reads 12 pt, under a Calibri 11
+        // Normal font whose floor would be 15 pt.
         let mut wb = Workbook::new();
-        let small = wb.styles.derive(StyleId::DEFAULT, |s| s.font.size = 8.0);
+        let small = wb.styles.derive(StyleId::DEFAULT, |s| {
+            s.font.name = "Segoe UI".into();
+            s.font.size = 8.0;
+        });
+        let header = wb.styles.derive(small, |s| {
+            s.font.bold = true;
+            s.align.wrap = true;
+        });
         let sh = wb.sheet_mut(0).unwrap();
         sh.geometry = Geometry::Mac { digit_pt: 6 };
-        sh.default_row_height = 40.0;
+        sh.default_row_height = 16.0;
         sh.saved_geometry =
-            Some(SavedSheetGeometry { custom_height: Some(true), default_row_height: Some(30.0), fit_automatic_rows: true, ..Default::default() });
+            Some(SavedSheetGeometry { custom_height: Some(true), default_row_height: Some(12.0), fit_automatic_rows: true, ..Default::default() });
         sh.cols.insert(gridcraft_core::MAX_COLS - 1, LineInfo { style: Some(small), ..Default::default() });
         for row in [0, 1] {
-            sh.set_value(CellRef::new(row, 0), Value::text("ab"));
-            sh.set_style(CellRef::new(row, 0), small);
+            sh.set_value(CellRef::new(row, 0), Value::text("Header A"));
+            sh.set_style(CellRef::new(row, 0), header);
         }
+        sh.rows.insert(0, LineInfo { size: Some(14.0), saved_size: Some(10.5), ..Default::default() });
         sh.rows.insert(1, LineInfo { size: Some(32.0), custom: true, ..Default::default() });
         let mut sweep = MergeSweep::new(MERGE_FIT_WORK);
         fit_row_height(&mut wb, 0, 0, &mut sweep);
         fit_row_height(&mut wb, 0, 1, &mut sweep);
         let sh = wb.sheet(0).unwrap();
-        assert_eq!(sh.row_height(0), 20.0); // existing 15 pt Normal-font floor
+        assert_eq!(sh.row_height(0), 16.0); // column-style Segoe UI 8 floor: 12 pt
         assert_eq!(sh.row_height(1), 32.0); // manual row height
-        assert_eq!(sh.row_height(2), 40.0); // inherited sheet height
+        assert_eq!(sh.row_height(2), 16.0); // inherited sheet height
+
+        // Without a column style the custom-height sheet keeps its Normal-font floor.
+        wb.sheet_mut(0).unwrap().cols.clear();
+        fit_row_height(&mut wb, 0, 0, &mut sweep);
+        fit_row_height(&mut wb, 0, 1, &mut sweep);
+        let sh = wb.sheet(0).unwrap();
+        assert_eq!(sh.row_height(0), 20.0); // Calibri 11 Normal-font floor: 15 pt
+        assert_eq!(sh.row_height(1), 32.0);
+        assert_eq!(sh.row_height(2), 16.0);
     }
 
     #[test]
