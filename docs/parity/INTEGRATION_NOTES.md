@@ -967,7 +967,7 @@ Reopening a workbook with table slicers no longer reports the regenerated sheet 
 | `interaction::column_autocomplete_folds_case_beyond_ascii` | `epaint/src/text/fonts.rs:846`, missing U+1E9E | `epaint/src/text/fonts.rs:893`, missing U+1E9E | `epaint/src/text/fonts.rs:893`, missing U+1E9E |
 | `interaction::language_switch_renders_the_ribbon_and_persists` | `epaint/src/text/fonts.rs:846`, missing U+1EBB | `epaint/src/text/fonts.rs:893`, missing U+1EF1 | `epaint/src/text/fonts.rs:893`, missing U+1EF1 |
 
-With `craft-fonts` at `b076417b5880bd4154bd22f00695b1d28c6bea83`, both glyph tests pass on the re-sync and on both parents. The Arabic caret test still fails with the same caret position on all three. The tests were not weakened or excluded. The reruns used the documented checkout as `CRAFT_FONTS_DIR`:
+With `craft-fonts` at `b076417b5880bd4154bd22f00695b1d28c6bea83`, both glyph tests pass on the re-sync and on both parents. The Arabic caret test remains an inherited failure, unchanged and not excluded. The reruns used the documented checkout as `CRAFT_FONTS_DIR`:
 
 ```sh
 export CRAFT_FONTS_DIR="$(realpath "$craft_fonts_checkout")" CRAFT_FONTS_REQUIRED=1
@@ -975,6 +975,21 @@ cargo test -p gridcraft-ui-egui --test arabic_editing caret_after_typing_arabic_
 cargo test -p gridcraft-ui-egui --test it interaction::column_autocomplete_folds_case_beyond_ascii
 cargo test -p gridcraft-ui-egui --test it interaction::language_switch_renders_the_ribbon_and_persists
 ```
+
+**Arabic caret geometry bug (epaint `b9770908`).** When shaping emits fewer glyphs than characters, `emit_continuation_glyphs` fills in the missing character slots with invisible, zero-advance glyphs at the post-advance pen. Visual reordering moves those slots with the advancing glyph, preserving that offset. In a right-to-left cluster this puts the continuation at the cluster's right edge, although the logical end belongs at its left edge. `Row::x_offset` uses the glyph's `max_x()` for its right edge and `pos.x` for the left edge of a final right-to-left glyph. Those are the same coordinate for a zero-advance glyph. `Row::x_ranges` also skips zero-advance glyphs, so selecting only a continuation does not paint a highlight.
+
+The recorded x=10 in the `بسم الله` regression is consistent with this bug. A separate HarfBuzz probe of that string shaped the final `الله` as one glyph with the Arial, Tahoma and SF Arabic faces sampled. Its right edge was near x=10 when scaled to the recorded span. The probe did not establish which face the editor selected or what epaint's HarfRust shaper emitted in the failing run.
+
+Lam–alef illustrates why moving the final continuation alone is not sufficient: when a font shapes `لا` as one glyph, the two letters are still separate graphemes. There are three logical caret boundaries. Moving the continuation from the right edge to the left edge would fix the logical end, but would put the middle caret at the same x and still leave a selection of just the second grapheme without a highlight. The public `Glyph` has a character, a bidi level and glyph geometry, not a shaping-cluster range. Zero advance alone cannot distinguish a ligature continuation from a combining mark or a bidi control. An editor-side adjustment would have to guess that distinction; neither the in-cell editor nor the formula bar does that.
+
+**Standalone epaint repro outline (no GridCraft or egui widget):** At `b9770908`, use `Fonts::with_pixels_per_point` and `FontsView::layout_no_wrap` to lay out `لا` with an Arabic face that shapes it into a single advancing glyph. In a separate HarfBuzz probe, the Arial, Tahoma, SF Arabic and Geeza Pro faces sampled produced one glyph, while the pinned craft-fonts Noto Sans Arabic face produced two. These are font candidates, not HarfRust results. Check that epaint's first row has two logical slots, with positive advance for lam and zero advance and no ink for alef. A face that does not meet this precondition does not exercise the bug. Then:
+
+1. Read `x_offset(CharIndex(0))`, `x_offset(CharIndex(1))` and `x_offset(CharIndex(2))`. Assert they strictly decrease, and that the last equals the left edge of the advancing glyph. On the pinned geometry, the middle and end coincide exactly at the continuation's `pos.x`, near the advancing glyph's `max_x()` (the start offset, which can differ by pixel rounding).
+2. Assert `x_ranges(CharIndex(1)..CharIndex(2))` covers the part of the cluster between the middle and end caret stops, with nonzero width. The pinned implementation returns no range for that selection.
+
+Evaluate both assertions independently so the caret failure does not hide the missing highlight.
+
+Fix this upstream while the shaper's source ranges are available: retain the logical range of each shaped cluster and split its existing advance across the graphemes for caret and hit-test geometry, in the cluster's resolved direction. Use the same edges for selection, including a grapheme represented only by a zero-advance glyph slot. A combining mark inside a grapheme should not create a new stop, and bidi controls should not acquire visible width. Leave positions and advances used to draw the glyph mesh unchanged. Clear the inherited-failure disposition when the dependency pin includes an upstream fix and the unchanged editor regression passes.
 
 `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo xtask layers` (18 crates) and `cargo xtask wasm` (13 crates) passed.
 
