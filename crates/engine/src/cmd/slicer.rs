@@ -47,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
 /// Distinct, non-blank display values of a table column, in first-seen order. Used to populate a
 /// slicer's tiles and to detect "everything selected".
 pub fn column_values(wb: &Workbook, sheet: usize, table: &str, column: &str) -> Vec<String> {
-    let (si, sh, t) = match wb.sheet(sheet).and_then(|sh| sh.tables.iter().find(|t| t.name.eq_ignore_ascii_case(table)).map(|t| (sheet, sh, t))) {
+    let (_si, sh, t) = match wb.sheet(sheet).and_then(|sh| sh.tables.iter().find(|t| t.name.eq_ignore_ascii_case(table)).map(|t| (sheet, sh, t))) {
         Some(triple) => triple,
         None => match wb.table(table).and_then(|(si, ti)| {
             let sh = wb.sheet(si)?;
@@ -62,14 +62,12 @@ pub fn column_values(wb: &Workbook, sheet: usize, table: &str, column: &str) -> 
     let col = dr.start.col + ci as u32;
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
-    let mut cf = crate::cf::CfCache::new();
     for row in dr.start.row..=dr.end.row {
-        let text = crate::display::cell_text_with_cf(wb, si, sh, CellRef::new(row, col), &mut cf);
-        if text.is_empty() {
+        let Some(tile) = super::data::slicer_tile_text(wb, sh, CellRef::new(row, col)) else {
             continue;
-        }
-        if seen.insert(text.to_lowercase()) {
-            out.push(text);
+        };
+        if seen.insert(tile.to_lowercase()) {
+            out.push(tile);
         }
     }
     out
@@ -83,7 +81,7 @@ pub fn slicer_items(wb: &Workbook, sheet: usize, sl: &Slicer) -> Vec<SlicerTile>
             .map(|v| {
                 let on = match selected {
                     None => true,
-                    Some(set) => set.iter().any(|x| x.eq_ignore_ascii_case(&v)),
+                    Some(set) => set.iter().any(|x| x.trim().to_lowercase() == v.trim().to_lowercase()),
                 };
                 SlicerTile { key: v.clone(), label: v, selected: on, has_data: true }
             })
@@ -164,7 +162,8 @@ fn reapply_slicer(wb: &mut Workbook, sheet: usize, id: u32) {
         let off = abs_col.saturating_sub(af.range.start.col);
         af.criteria.retain(|(o, _)| *o != off);
         if let Some(values) = selected {
-            af.criteria.push((off, FilterCriterion::Values { values, blanks: false }));
+            let identities = values.iter().map(|v| super::data::slicer_identity_token(v)).collect();
+            af.criteria.push((off, FilterCriterion::Values { values, blanks: false, identities }));
         }
     }
     super::data::apply_filter(wb, target_sheet);
@@ -246,7 +245,8 @@ fn slicer_toggle(s: &mut Session, p: &Json) -> Result<Json> {
         let d = s.doc()?;
         let sl = d.wb.active().and_then(|sh| sh.slicers.get(idx)).ok_or_else(|| bad("slicer.toggle", "no slicer"))?;
         let tiles = slicer_items(&d.wb, sheet, sl);
-        let Some(tile) = tiles.iter().find(|t| t.label.eq_ignore_ascii_case(&value) || t.key.eq_ignore_ascii_case(&value)) else {
+        let val_key = value.trim().to_lowercase();
+        let Some(tile) = tiles.iter().find(|t| t.label.trim().to_lowercase() == val_key || t.key.trim().to_lowercase() == val_key) else {
             return Err(bad("slicer.toggle", "value is not one of the slicer's items"));
         };
         let all: Vec<String> = tiles.iter().map(|t| t.key.clone()).collect();
