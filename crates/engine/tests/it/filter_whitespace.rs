@@ -668,7 +668,7 @@ fn slicer_groups_whitespace_variants_into_single_tile_2943() {
 
     let wb = &s.doc().unwrap().wb;
     let sl = wb.active().unwrap().slicers.iter().find(|x| x.id == id).unwrap();
-    let tiles = gridcraft_engine::cmd::slicer::slicer_items(wb, 0, sl);
+    let tiles: Vec<(String, bool)> = gridcraft_engine::cmd::slicer::slicer_items(wb, 0, sl).into_iter().map(|t| (t.label, t.selected)).collect();
     assert_eq!(tiles, vec![("Card".to_string(), true), ("Other".to_string(), true)]);
 
     s.execute("slicer.toggle", json!({"slicer": id, "value": "Card"})).unwrap();
@@ -699,7 +699,7 @@ fn slicer_groups_unicode_case_variants_into_single_tile_2943() {
 
     let wb = &s.doc().unwrap().wb;
     let sl = wb.active().unwrap().slicers.iter().find(|x| x.id == id).unwrap();
-    let tiles = gridcraft_engine::cmd::slicer::slicer_items(wb, 0, sl);
+    let tiles: Vec<(String, bool)> = gridcraft_engine::cmd::slicer::slicer_items(wb, 0, sl).into_iter().map(|t| (t.label, t.selected)).collect();
     // Unicode case variants 'ÉCOLE' and 'école' must share one tile.
     assert_eq!(tiles.len(), 2, "must produce 2 tiles: ÉCOLE and autre, but was {tiles:?}");
     assert!(tiles.iter().any(|(t, on)| (t == "ÉCOLE" || t == "école") && *on));

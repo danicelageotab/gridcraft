@@ -1016,7 +1016,7 @@ mod tests {
         sh.set_value(CellRef::new(2, 1), Value::Number(20.0));
         sh.set_value(CellRef::new(3, 0), Value::from("k"));
         sh.set_value(CellRef::new(3, 1), Value::Number(42.0));
-        let mut host = Counting { wb, cells_read: 0 };
+        let mut host = Counting { wb, cells_read: 0, random_draws: 0 };
         let mut ev = Evaluator::new(&mut host, 0, CellRef::new(1, 3));
         let expr = gridcraft_formula::parser::parse("=AGGREGATE(15,6,B3:$B$100000/(A3:$A$100000=A2),1)").unwrap_or_else(|e| panic!("{e}"));
         let v = ev.value(&expr);

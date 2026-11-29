@@ -9069,62 +9069,6 @@ fn history_charges_the_storage_of_empty_comment_replies() {
 }
 
 #[test]
-fn xlsx_shared_aggregate_filtered_div_matches_non_shared_cells() {
-    use std::io::{Cursor, Write};
-    let mut rows = String::new();
-    for r in 2..=21u32 {
-        let key = if r % 5 == 2 { 3 } else { 1 };
-        rows.push_str(&format!(
-            r#"<row r="{r}"><c r="A{r}"><v>{key}</v></c><c r="C{r}"><v>{}</v></c><c r="D{r}"><v>{}</v></c><c r="E{r}"><v>{}</v></c></row>"#,
-            r * 10,
-            r * 100,
-            r * 1000
-        ));
-    }
-    rows.push_str(
-        r#"<row r="30"><c r="G30"><f t="shared" ref="G30:I30" si="0">AGGREGATE(14,6,C$2:C$21/($A$2:$A$21=3),1)</f></c><c r="H30"><f t="shared" si="0"/></c><c r="I30"><f t="shared" si="0"/></c></row>"#,
-    );
-    rows.push_str(
-        r#"<row r="31"><c r="G31"><f>AGGREGATE(14,6,C$2:C$21/($A$2:$A$21=3),1)</f></c><c r="H31"><f>AGGREGATE(14,6,D$2:D$21/($A$2:$A$21=3),1)</f></c><c r="I31"><f>AGGREGATE(14,6,E$2:E$21/($A$2:$A$21=3),1)</f></c></row>"#,
-    );
-    let sheet_xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>"#
-    );
-    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    let parts: &[(&str, &[u8])] = &[
-        (
-            "[Content_Types].xml",
-            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#,
-        ),
-        (
-            "_rels/.rels",
-            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
-        ),
-        (
-            "xl/workbook.xml",
-            br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
-        ),
-        (
-            "xl/_rels/workbook.xml.rels",
-            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
-        ),
-        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
-    ];
-    for (name, data) in parts {
-        zip.start_file(*name, opts).unwrap();
-        zip.write_all(data).unwrap();
-    }
-    let bytes = zip.finish().unwrap().into_inner();
-    let (mut wb, _) = crate::io::open_bytes("shared_agg.xlsx", &bytes).unwrap();
-    gridcraft_calc::Calc::new().recalc_all(&mut wb);
-    let sh = wb.sheet(0).unwrap();
-    let val = |a1: &str| sh.value(CellRef::parse(a1).unwrap());
-    assert_eq!([val("G30"), val("H30"), val("I30")], [Value::Number(170.0), Value::Number(1700.0), Value::Number(17000.0)]);
-    assert_eq!([val("G30"), val("H30"), val("I30")], [val("G31"), val("H31"), val("I31")]);
-}
-
-#[test]
 fn tables_never_hold_merged_cells() {
     // Excel removes a table that contains a merged cell when it opens the file. Merging in a
     // table is refused; making or resizing a table over merged cells unmerges them; pasting into

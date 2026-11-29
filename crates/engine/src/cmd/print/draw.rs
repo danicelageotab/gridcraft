@@ -24,11 +24,6 @@ pub(super) struct Look {
     fill: Option<Rgb>,
     pub(super) cf: Option<crate::cf::CfLook>,
 }
-/// Most conditional-format rules evaluated for any single drawn cell during PDF export: bounds
-/// hostile sheets stacking hundreds of overlapping rules on one cell while ensuring every cell
-/// on every page of a large multi-page PDF keeps all its normal conditional formats.
-const MAX_CF_RULES_PER_CELL: usize = 64;
-
 fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crate::cf::CfCache) -> Look {
     let mut style = match sh.table_at(c) {
         Some(t) => crate::tables::table_cell_shown_style(wb, si, t, cf.table_edges(sh, t), c),
@@ -37,8 +32,7 @@ fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crate::c
             None => wb.styles.get(sh.style_id(c)).clone(),
         },
     };
-    let mut cell_budget = MAX_CF_RULES_PER_CELL;
-    let cfl = cf.look_budgeted(wb, si, c, &mut cell_budget);
+    let cfl = cf.look(wb, si, c);
     if let Some(st) = cfl.as_ref().and_then(|l| l.style.as_ref()) {
         if st.align.reading_order.is_some() {
             style.align.reading_order = st.align.reading_order;

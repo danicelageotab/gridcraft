@@ -911,7 +911,7 @@ fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: b
         let shown = cell_shown_text(wb, Some(sheet), sh, c, &v, &mut cf);
         let formula_src = visible_formula_text(wb, sh, c);
         let has_visible_formula = sh.show_formulas && formula_src.is_some();
-        let t = if let Some(ft) = formula_src
+        let t = if let Some(ft) = &formula_src
             && sh.show_formulas
         {
             format!("={ft}")
@@ -1304,7 +1304,8 @@ mod cf_numfmt_filter_tests {
         {
             let wb = &s_sl.doc().unwrap().wb;
             let sl = wb.sheet(0).unwrap().slicers.iter().find(|x| x.id == slicer_id).unwrap();
-            assert_eq!(crate::cmd::slicer::slicer_items(wb, 0, sl), vec![("0.3".into(), true), ("25.00%".into(), true)]);
+            let tiles: Vec<(String, bool)> = crate::cmd::slicer::slicer_items(wb, 0, sl).into_iter().map(|t| (t.label, t.selected)).collect();
+            assert_eq!(tiles, vec![("0.3".into(), true), ("25.00%".into(), true)]);
         }
 
         s_sl.execute("slicer.toggle", json!({"slicer": slicer_id, "value": "0.3", "multi": true})).unwrap();
@@ -1312,7 +1313,12 @@ mod cf_numfmt_filter_tests {
         assert!(!is_hidden(&s_sl, 2), "A3 (display \"25.00%\") must remain visible");
         let wb = &s_sl.doc().unwrap().wb;
         let sl = wb.sheet(0).unwrap().slicers.iter().find(|x| x.id == slicer_id).unwrap();
-        assert_eq!(sl.selected, Some(vec!["25.00%".into()]));
-        assert_eq!(crate::cmd::slicer::slicer_items(wb, 0, sl), vec![("0.3".into(), false), ("25.00%".into(), true)]);
+        let selected = match &sl.source {
+            gridcraft_model::SlicerSource::Table { selected, .. } => selected.clone(),
+            gridcraft_model::SlicerSource::Pivot { .. } => None,
+        };
+        assert_eq!(selected, Some(vec!["25.00%".into()]));
+        let tiles: Vec<(String, bool)> = crate::cmd::slicer::slicer_items(wb, 0, sl).into_iter().map(|t| (t.label, t.selected)).collect();
+        assert_eq!(tiles, vec![("0.3".into(), false), ("25.00%".into(), true)]);
     }
 }

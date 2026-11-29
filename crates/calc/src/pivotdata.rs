@@ -286,8 +286,15 @@ impl Evaluator<'_> {
         }
         let wb = self.host.workbook();
         let sheet = wb.sheet(area.sheet).ok_or(CellError::Ref)?;
-        let (pivot_idx, pt) =
-            sheet.pivots.iter().enumerate().find(|(_, p)| p.last_range.is_some_and(|r| r.intersects(&area.range))).ok_or(CellError::Ref)?;
+        let Some((pivot_idx, pt)) =
+            sheet.pivots.iter().enumerate().find(|(_, p)| p.last_range.is_some_and(|r| r.intersects(&area.range)) || p.anchor == area.range.start)
+        else {
+            return match self.getpivotdata_fallback(args) {
+                Ev::V(Value::Error(e)) => Err(e),
+                Ev::V(v) => Ok(v),
+                _ => Err(CellError::Ref),
+            };
+        };
         // Resolve axis field captions to their canonical source field names and reject duplicate
         // references to the same axis field (e.g. canonical `"Region"` + custom caption `"Area"`).
         let mut axis_pairs = Vec::with_capacity(pairs.len());

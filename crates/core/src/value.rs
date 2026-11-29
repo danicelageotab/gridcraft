@@ -727,15 +727,25 @@ pub fn compare_numbers(a: f64, b: f64) -> Ordering {
 /// break a remaining tie, by every character (Unicode lowercase). Only text that is equal at the
 /// last level compares equal.
 pub fn compare_text(a: &str, b: &str) -> Ordering {
-    if !(a.is_ascii() && b.is_ascii()) {
-        let primary = primary_chars(a).cmp(primary_chars(b));
-        if primary != Ordering::Equal {
-            return primary;
+    if std::ptr::eq(a.as_ptr(), b.as_ptr()) && a.len() == b.len() {
+        return Ordering::Equal;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        for (&x, &y) in a.as_bytes().iter().zip(b.as_bytes()) {
+            let o = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+            if o != Ordering::Equal {
+                return o;
+            }
         }
-        let secondary = secondary_weights(a).cmp(secondary_weights(b));
-        if secondary != Ordering::Equal {
-            return secondary;
-        }
+        return a.len().cmp(&b.len());
+    }
+    let primary = primary_chars(a).cmp(primary_chars(b));
+    if primary != Ordering::Equal {
+        return primary;
+    }
+    let secondary = secondary_weights(a).cmp(secondary_weights(b));
+    if secondary != Ordering::Equal {
+        return secondary;
     }
     lowercase_chars(a).cmp(lowercase_chars(b))
 }
@@ -805,6 +815,15 @@ fn secondary_weights(s: &str) -> impl Iterator<Item = u16> + '_ {
         })
         .flatten()
         .chain(std::iter::once(0))
+}
+
+/// Case-insensitive text equality (Unicode lowercase).
+#[inline]
+pub fn text_eq(a: &str, b: &str) -> bool {
+    if (std::ptr::eq(a.as_ptr(), b.as_ptr()) && a.len() == b.len()) || a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    (!a.is_ascii() || !b.is_ascii()) && compare_text(a, b) == Ordering::Equal
 }
 
 /// Sorting order used by Sort (ascending): numbers, text, booleans, errors, then blanks last.

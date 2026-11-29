@@ -3170,7 +3170,7 @@ fn preserved_unresolved_local_pivot_reflects_rename_and_shifted_location_on_save
     let ext_cache_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId1" recordCount="1">
 <cacheSource type="worksheet"><worksheetSource name="missing_table"/></cacheSource>
-<cacheFields count="2"><cacheField name="Region"><sharedItems count="1"><s v="North"/></sharedItems></cacheField><cacheField name="Sales"><sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" minValue="10" maxValue="10"/></sharedItems></cacheField></cacheFields>
+<cacheFields count="2"><cacheField name="Region"><sharedItems count="1"><s v="North"/></sharedItems></cacheField><cacheField name="Sales"><sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" minValue="10" maxValue="10"/></cacheField></cacheFields>
 </pivotCacheDefinition>"#;
     // Include two pivotCacheRecords relationships (malformed input) to verify dedup prevents duplicate ZIP entries.
     let ext_cache_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
