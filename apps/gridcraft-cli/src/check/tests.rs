@@ -1137,23 +1137,29 @@ fn round_trip_of_a_simple_book_is_clean() {
 
 const SHEET1: &str = "xl/worksheets/sheet1.xml";
 
-/// A package whose B1 and C1 formulas are spelled with spaces, as Excel keeps what was typed:
-/// `A1 * 3` and `SUM( A1, 1 )` for the canonical `A1*3` and `SUM(A1,1)`. D1 has no spelling of
-/// its own.
-fn spaced_formulas() -> Vec<u8> {
+fn canonical_formulas() -> Vec<u8> {
     let wb = book(&[("A1", "2", n(2.0)), ("B1", "=A1*3", n(6.0)), ("C1", "=SUM(A1,1)", n(3.0)), ("D1", "=A1+1", n(3.0))]);
-    let bytes = gridcraft_engine::io::save_bytes(&wb, "t.xlsx").unwrap();
-    let bytes = patched(&bytes, SHEET1, "<f>A1*3</f>", "<f>A1 * 3</f>");
+    gridcraft_engine::io::save_bytes(&wb, "t.xlsx").unwrap()
+}
+
+/// Source package with two stored spellings (B1 and C1) and one plain formula (D1).
+fn spaced_formulas(bytes: &[u8]) -> Vec<u8> {
+    let bytes = patched(bytes, SHEET1, "<f>A1*3</f>", "<f>A1 * 3</f>");
     patched(&bytes, SHEET1, "<f>SUM(A1,1)</f>", "<f>SUM( A1, 1 )</f>")
 }
 
-/// GridCraft's writer saves the canonical text, so the spaced spellings don't come back. That is
-/// listed as `formulaSpelling`, apart from the categories that gate: the formulas are the same.
+/// Compare a read-back package with controlled spelling loss, independently of the XLSX writer's
+/// policy. The comparison and report must expose the loss without making the file differ.
 #[test]
 fn a_save_that_loses_imported_formula_spelling_is_listed_and_does_not_gate() {
-    let r = check_bytes("t.xlsx", &spaced_formulas(), &Options::default());
+    let written = canonical_formulas();
+    let source = spaced_formulas(&written);
+    let wb = gridcraft_engine::io::open_bytes("t.xlsx", &source).unwrap().0;
+    let opts = Options::default();
+    let round_trip = fidelity::compare_written(wb, &source, written, "t.xlsx", &opts);
+    let r = FileReport { round_trip, ..FileReport::default() };
     assert!(r.is_clean(), "{r:?}");
-    let v = report_json(std::slice::from_ref(&r), &Options::default());
+    let v = report_json(std::slice::from_ref(&r), &opts);
     let rt = &v["files"][0]["roundTrip"];
     assert_eq!(rt["differing"], json!([]));
     assert_eq!(
@@ -1161,6 +1167,7 @@ fn a_save_that_loses_imported_formula_spelling_is_listed_and_does_not_gate() {
         json!({"equal": false, "diffs": 2, "examples": ["Sheet1!B1: =A1 * 3 → =A1*3", "Sheet1!C1: =SUM( A1, 1 ) → =SUM(A1,1)"]})
     );
     assert_eq!(v["totals"]["nonGatingDiffering"], json!({"formulaSpelling": 1}));
+    assert_eq!(v["totals"]["categoriesDiffering"], json!({}));
     assert_eq!(v["totals"]["roundTripDiffering"], json!(0));
 }
 
@@ -1174,18 +1181,42 @@ fn formula_spelling_compares_what_the_saved_file_kept() {
         let diffs = |name: &str| cats.iter().find(|c| c.name == name).unwrap().diffs;
         (diffs("formulas"), diffs("formulaSpelling"))
     };
-    let source = read(&spaced_formulas());
+    let written = canonical_formulas();
+    let spaced = spaced_formulas(&written);
+    let source = read(&spaced);
     // A writer that keeps the spelling.
-    assert_eq!(counts(&source, &read(&spaced_formulas())), (0, 0));
-    // GridCraft's writer, which drops it.
-    let written = gridcraft_engine::io::save_bytes(&source, "t.xlsx").unwrap();
+    assert_eq!(counts(&source, &read(&spaced)), (0, 0));
+    // A writer that drops the spelling.
     assert_eq!(counts(&source, &read(&written)), (0, 2));
     // A spelling the source didn't have.
     assert_eq!(counts(&read(&written), &source), (0, 2));
     // Another spelling of B1; C1 still dropped.
     assert_eq!(counts(&source, &read(&patched(&written, SHEET1, "<f>A1*3</f>", "<f>A1  *  3</f>"))), (0, 2));
     // A changed formula: reported once, as a formula.
-    assert_eq!(counts(&source, &read(&patched(&spaced_formulas(), SHEET1, "<f>A1 * 3</f>", "<f>A1 * 4</f>"))), (1, 0));
+    assert_eq!(counts(&source, &read(&patched(&spaced, SHEET1, "<f>A1 * 3</f>", "<f>A1 * 4</f>"))), (1, 0));
+}
+
+/// The gating comparison historically ignores a changed legacy array extent when the printed
+/// formulas match. That fallback must also allow the non-gating spelling comparison.
+#[test]
+fn array_spelling_is_checked_when_only_the_extent_changes() {
+    use gridcraft_engine::core::RangeRef;
+
+    let with = |extent, spelling: Option<&str>| {
+        let mut wb = Workbook::new();
+        let mut f = Formula::new("A1*3").with_array(RangeRef::parse(extent));
+        assert!(f.array.is_some());
+        if let Some(spelling) = spelling {
+            f.set_display_text(spelling.into());
+        }
+        wb.sheet_mut(0).unwrap().set_cell(CellRef::new(0, 1), Cell::formula(f));
+        wb
+    };
+    let cats = diff_workbooks(&with("B1:B2", Some("A1 * 3")), &with("B1:B3", None), &Options::default());
+    let get = |name: &str| cats.iter().find(|c| c.name == name).unwrap();
+    assert_eq!(get("formulas").diffs, 0);
+    assert_eq!(get("formulaSpelling").diffs, 1);
+    assert_eq!(get("formulaSpelling").examples, ["Sheet1!B1: {=A1 * 3} → {=A1*3}"]);
 }
 
 /// A shared formula's master carries the spelling and its followers carry none: only the master

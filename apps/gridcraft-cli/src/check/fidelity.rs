@@ -35,6 +35,10 @@ pub(super) fn round_trip_owned(wb: Workbook, source: &[u8], name: &str, opts: &O
         Ok(b) => b,
         Err(e) => return RoundTrip { error: Some(format!("write failed: {e}")), ..RoundTrip::default() },
     };
+    compare_written(wb, source, bytes, name, opts)
+}
+
+pub(super) fn compare_written(wb: Workbook, source: &[u8], bytes: Vec<u8>, name: &str, opts: &Options) -> RoundTrip {
     let package = validate_round_trip_package(source, &bytes, opts);
     let snap = WorkbookSnap::from_workbook(wb);
     let back = match gridcraft_engine::io::open_bytes(name, &bytes) {
