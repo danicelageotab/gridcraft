@@ -7,6 +7,7 @@ const FUTURE_FUNCTIONS: &[&str] = &[
     "ACOT",
     "ACOTH",
     "AGGREGATE",
+    "ANCHORARRAY",
     "ARABIC",
     "ARRAYTOTEXT",
     "BASE",

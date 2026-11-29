@@ -115,7 +115,7 @@ fn significant_spaces(toks: Vec<Token>) -> Vec<Token> {
     let mut out: Vec<Token> = Vec::with_capacity(toks.len());
     for (i, t) in toks.iter().enumerate() {
         if t.tok == Tok::Space {
-            let prev_end = out.last().is_some_and(|p| matches!(p.tok, Tok::Word(_) | Tok::RParen | Tok::Struct(_) | Tok::Error(_)));
+            let prev_end = out.last().is_some_and(|p| matches!(p.tok, Tok::Word(_) | Tok::RParen | Tok::Struct(_) | Tok::Error(_) | Tok::Op("#")));
             let next_start =
                 toks.get(i + 1).is_some_and(|n| matches!(n.tok, Tok::Word(_) | Tok::Sheet(..) | Tok::LParen | Tok::Func(_) | Tok::Error(_)));
             if prev_end && next_start {
@@ -179,6 +179,33 @@ fn word_is_cell(w: &str) -> Option<Anchor> {
         return None;
     }
     Some(Anchor { row, col, row_abs, col_abs })
+}
+
+/// Whether `expr` can be the operand of `#`. Non-cell forms are limited to the
+/// references and reference-returning calls seen in saved Excel formula text.
+pub fn is_spill_anchor(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ref(Reference { kind: RefKind::Cell(_) | RefKind::Range(..), .. }) => true,
+        Expr::Paren(inner) => is_spill_anchor(inner) || is_cell_union(inner),
+        Expr::Call(name, _) => matches!(name.as_str(), "INDEX" | "OFFSET"),
+        _ => false,
+    }
+}
+
+fn is_cell_union(mut expr: &Expr) -> bool {
+    let mut union = false;
+    while let Expr::Binary(BinOp::Union, left, right) = expr {
+        if !is_single_cell(right) {
+            return false;
+        }
+        union = true;
+        expr = left;
+    }
+    union && is_single_cell(expr)
+}
+
+fn is_single_cell(expr: &Expr) -> bool {
+    matches!(expr, Expr::Ref(Reference { kind: RefKind::Cell(_), .. }))
 }
 
 /// `_xlfn.XLOOKUP` → `XLOOKUP`. `_xludf.` is kept (`_xludf.SUM`): it marks a user-defined
@@ -270,6 +297,10 @@ impl Parser<'_> {
             return Err(self.err("formula is nested too deeply"));
         }
         let mut lhs = self.prefix(allow_union)?;
+        if *self.peek() == Tok::Op("#") && is_spill_anchor(&lhs) {
+            self.next();
+            lhs = if is_single_cell(&lhs) { Expr::Unary(UnOp::Spill, Box::new(lhs)) } else { Expr::Call("ANCHORARRAY".into(), vec![lhs]) };
+        }
         // Postfix operators (`%`, invoking a result) wrap `lhs` without recursing: they count
         // towards the nesting limit, so `1%%%…` can't build a tree deeper than it.
         let mut postfix = 0;
@@ -407,7 +438,8 @@ impl Parser<'_> {
                 let mut args = self.args(Binder::of(key))?;
                 // Files write `A1#` as `_xlfn.ANCHORARRAY(A1)`.
                 if name == "ANCHORARRAY"
-                    && let [Expr::Ref(Reference { kind: RefKind::Cell(_), .. })] = args.as_slice()
+                    && let [anchor] = args.as_slice()
+                    && is_single_cell(anchor)
                     && let Some(r) = args.pop()
                 {
                     return Ok(Expr::Unary(UnOp::Spill, Box::new(r)));
@@ -508,12 +540,7 @@ impl Parser<'_> {
                 self.next();
                 return Ok(wrap(RefKind::Range(a, b), sheet));
             }
-            let cell = Expr::Ref(Reference { sheet, kind: RefKind::Cell(a) });
-            if *self.peek() == Tok::Op("#") {
-                self.next();
-                return Ok(Expr::Unary(UnOp::Spill, Box::new(cell)));
-            }
-            return Ok(cell);
+            return Ok(Expr::Ref(Reference { sheet, kind: RefKind::Cell(a) }));
         }
         let second = match self.peek_at(1) {
             Tok::Word(w2) => Some(w2.clone()),

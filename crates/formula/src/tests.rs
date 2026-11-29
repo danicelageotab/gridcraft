@@ -190,12 +190,28 @@ fn spill_operator() -> Result<(), Box<dyn std::error::Error>> {
     // Files spell it ANCHORARRAY.
     assert_eq!(rt("_xlfn.ANCHORARRAY(Sheet1!$D$1)"), "Sheet1!$D$1#");
     assert_eq!(rt("SUM(ANCHORARRAY(B2))"), "SUM(B2#)");
-    // Only a cell can spill.
-    assert!(parse("A1:B2#").is_err());
+    // An arbitrary name is not a spill anchor.
     assert!(parse("Name#").is_err());
     // Deleting the anchor's sheet leaves #REF!.
     assert_eq!(print(&crate::adjust::delete_sheet(parse("SUM(Data!A1#)")?, "Data", &[])), "SUM(#REF!)");
     Ok(())
+}
+
+#[test]
+fn evidenced_non_cell_spills_parse_as_anchorarray_calls() {
+    for (shown, file) in [
+        ("A1:B2#", "_xlfn.ANCHORARRAY(A1:B2)"),
+        ("((A1))#", "_xlfn.ANCHORARRAY(((A1)))"),
+        ("(A1,B2)#", "_xlfn.ANCHORARRAY((A1,B2))"),
+        ("(A1:B2)#", "_xlfn.ANCHORARRAY((A1:B2))"),
+        ("OFFSET(A1, 1, 1)#", "_xlfn.ANCHORARRAY(OFFSET(A1,1,1))"),
+        ("A1:INDEX(A1:A4, 2)#", "A1:_xlfn.ANCHORARRAY(INDEX(A1:A4,2))"),
+    ] {
+        assert_eq!(parse(shown).unwrap(), parse(file).unwrap(), "{shown}");
+    }
+    for unsupported in ["(A1+B2)#", "SUM(A1)#", "(Name)#", "A:B#", "(A1,B2:C3)#", "(A1#)#"] {
+        assert!(parse(unsupported).is_err(), "{unsupported}");
+    }
 }
 
 /// Files spell `@x` as `_xlfn.SINGLE(x)`; an operation inside keeps its parentheses.

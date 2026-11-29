@@ -19,6 +19,7 @@ fn assert_saved_spelling(file: &str, bar: &str) {
     let (book, _) = crate::read_xlsx(&super::minimal(&body, &[], "", "")).unwrap();
     let before = formula_at(&book, "A1");
     assert_eq!(before.display_text(), Some(bar));
+    assert_eq!(gridcraft_formula::print(&gridcraft_formula::parse(&before.bar_body()).unwrap()), before.text());
     let (bytes, sheet) = save_sheet(&book);
     assert_eq!(written_formula(&sheet, "A1").text, file);
     let (saved, _) = crate::read_xlsx(&bytes).unwrap();
@@ -55,6 +56,98 @@ fn save_spelling_keeps_let_parameter_prefixes() {
 #[test]
 fn save_spelling_keeps_single_and_spill_wrappers() {
     assert_saved_spelling("_xlfn.SINGLE(A2:A4 * 2) + SUM(_xlfn.ANCHORARRAY(Data!B2), B3)", "@(A2:A4 * 2) + SUM(Data!B2#, B3)");
+}
+
+#[test]
+fn save_spelling_keeps_non_cell_anchorarray_layout() {
+    for operand in ["B2 : B4", "(B2, B4)", "( B2 )", "OFFSET(B2, 0, 0)"] {
+        let file = format!("SUM(_xlfn.ANCHORARRAY({operand}))");
+        let bar = format!("SUM({operand}#)");
+        assert_saved_spelling(&file, &bar);
+    }
+    assert_saved_spelling("SUM(_xlfn.ANCHORARRAY( SUM(B2, B4) ))", "SUM(ANCHORARRAY( SUM(B2, B4) ))");
+}
+
+#[test]
+fn save_adds_anchorarray_prefix_to_unprefixed_cell_anchor() {
+    let body = r#"<sheetData><row r="1"><c r="A1" cm="1"><f>ANCHORARRAY(B2)</f><v>0</v></c></row></sheetData>"#;
+    let (book, _) = crate::read_xlsx(&super::minimal(body, &[], "", "")).unwrap();
+    let (_, sheet) = save_sheet(&book);
+    assert_eq!(written_formula(&sheet, "A1").text, "_xlfn.ANCHORARRAY(B2)");
+}
+
+#[test]
+fn save_prefixes_anchorarray_in_formula_contexts() {
+    for operand in ["B2:B4", "(B2,B4)", "(B2)", "OFFSET(B2,0,0)"] {
+        // SUM keeps the result scalar while exercising the nested reference call.
+        let formula = format!("SUM(ANCHORARRAY({operand}))");
+        let expected = format!("SUM(_xlfn.ANCHORARRAY({operand}))");
+        let mut body = format!(
+            r#"<sheetData><row r="1"><c r="A1"><f>{formula}</f><v>0</v></c>
+            <c r="C1"><f t="array" ref="C1:C2">{formula}</f><v>0</v></c>
+            <c r="D1"><f t="shared" si="0" ref="D1:D64">SUM(ANCHORARRAY(B2:B4))</f><v>0</v></c></row>"#
+        );
+        use std::fmt::Write as _;
+        for row in 2..=64 {
+            write!(body, r#"<row r="{row}"><c r="D{row}"><f t="shared" si="0"/><v>0</v></c></row>"#).unwrap();
+        }
+        write!(
+            body,
+            r#"</sheetData><conditionalFormatting sqref="A1"><cfRule type="expression" priority="1"><formula>{formula}</formula></cfRule></conditionalFormatting>
+            <dataValidations count="1"><dataValidation sqref="A1" type="custom"><formula1>{formula}</formula1></dataValidation></dataValidations>"#,
+        )
+        .unwrap();
+        let names = format!(r#"<definedNames><definedName name="AnchorResult">{formula}</definedName></definedNames>"#);
+        let (book, _) = crate::read_xlsx(&super::minimal(&body, &[], "", &names)).unwrap();
+        let (bytes, sheet) = save_sheet(&book);
+        for (cell, kind) in [("A1", None), ("C1", Some("array"))] {
+            let f = written_formula(&sheet, cell);
+            assert_eq!(f.attr("t"), kind, "{cell}");
+            assert_eq!(f.text, expected, "{cell}");
+        }
+        // The writer doesn't synthesize shared runs for unions, so use a range in the master.
+        let master = written_formula(&sheet, "D1");
+        assert_eq!(master.attr("t"), Some("shared"));
+        assert_eq!(master.text, "SUM(_xlfn.ANCHORARRAY(B2:B4))");
+        assert!(written_formula(&sheet, "D2").text.is_empty());
+        let workbook = crate::package::Package::open(&bytes).unwrap().read_xml("xl/workbook.xml").unwrap().unwrap();
+        assert_eq!(workbook.child("definedNames").unwrap().child("definedName").unwrap().text, expected);
+        assert_eq!(sheet.child("conditionalFormatting").unwrap().child("cfRule").unwrap().child("formula").unwrap().text, expected);
+        assert_eq!(sheet.child("dataValidations").unwrap().child("dataValidation").unwrap().child("formula1").unwrap().text, expected);
+    }
+}
+
+#[test]
+fn save_prefixes_anchorarray_in_table_and_chart_formulas() {
+    let formula = "ANCHORARRAY(B2:B4)";
+    let expected = "_xlfn.ANCHORARRAY(B2:B4)";
+    let table = format!(
+        r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="Sales" displayName="Sales" ref="A1:A3" totalsRowCount="1">
+        <tableColumns count="1"><tableColumn id="1" name="Result" totalsRowFunction="custom">
+        <calculatedColumnFormula>{formula}</calculatedColumnFormula><totalsRowFormula>{formula}</totalsRowFormula>
+        </tableColumn></tableColumns></table>"#,
+    );
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>"#;
+    let body = r#"<sheetData/><tableParts count="1"><tablePart r:id="rId1"/></tableParts>"#;
+    let (book, _) = crate::read_xlsx(&super::minimal(
+        body, &[("xl/tables/table1.xml", &table), ("xl/worksheets/_rels/sheet1.xml.rels", rels)], "", "",
+    ))
+    .unwrap();
+    let bytes = crate::write_xlsx(&book).unwrap();
+    let table = crate::package::Package::open(&bytes).unwrap().read_xml("xl/tables/table1.xml").unwrap().unwrap();
+    let column = table.child("tableColumns").unwrap().child("tableColumn").unwrap();
+    for tag in ["calculatedColumnFormula", "totalsRowFormula"] {
+        assert_eq!(column.child(tag).unwrap().text, expected);
+    }
+
+    let chart = format!(
+        r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:lineChart>
+        <c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:f>{formula}</c:f></c:numRef></c:val></c:ser>
+        </c:lineChart></c:plotArea></c:chart></c:chartSpace>"#,
+    );
+    let chart = crate::chart::read_chart(&crate::xml::parse(chart.as_bytes()).unwrap()).unwrap().0;
+    let chart = crate::chart::write_chart(&book, 0, &chart, "Book1");
+    assert!(chart.contains(&format!("<c:f>{expected}</c:f>")), "{chart}");
 }
 
 #[test]
@@ -236,7 +329,6 @@ fn imported_formulatext_keeps_layout_and_displays_compatibility_operators() {
         ("E1", Some("@(A2:A4 * 2)")),
         ("F1", None),
         ("G1", Some(r#""_xlfn.SINGLE(A2)" & '_xlfn.Simple'!A2"#)),
-        // As public Excel caches of FORMULATEXT show it.
         ("I1", Some("F5:INDEX(F5:F14, 3)#")),
         // A file-only spelling the formula bar shows otherwise keeps canonical text: a
         // structured reference's `[#This Row]`, an eta function, a user-defined function's

@@ -400,10 +400,14 @@ pub(crate) fn bind_name_calls(text: &str, names: &std::collections::HashSet<Stri
 /// `_xleta.SUM`, `_xludf.`, `_xlfn._TRO_ALL(…)`, or a `_xlfn.` call the model keeps qualified
 /// against a LET variable) keeps the canonical text instead.
 pub(crate) fn formula_bar_text(text: &str, canonical: &str) -> Option<String> {
+    formula_bar_text_with_spills(text, canonical, true)
+}
+
+fn formula_bar_text_with_spills(text: &str, canonical: &str, show_spills: bool) -> Option<String> {
     use gridcraft_formula::{
         StructItem,
         lexer::{Tok, tokenize},
-        parser::{file_trim_mode, parse_struct},
+        parser::{file_trim_mode, is_spill_anchor, parse_struct},
     };
 
     let body = text.strip_prefix('=').unwrap_or(text);
@@ -419,9 +423,15 @@ pub(crate) fn formula_bar_text(text: &str, canonical: &str) -> Option<String> {
     // Only keep rewrite slots for prefixed tokens and their closing parentheses. A stack also
     // tracks ordinary parentheses so that we never take a nested call's `)` for the wrapper's.
     let mut edits = Vec::new();
+    enum Wrapper {
+        Ordinary,
+        Single { edit: usize, group: bool },
+        Spill { edit: usize, prefix_end: usize },
+    }
     let mut stack = Vec::new();
     let mut in_array = 0_usize;
     let mut previous_end = 0;
+    let mut rewrote_spill = false;
     for t in &tokens {
         let prev = previous_end;
         if t.tok != Tok::Space {
@@ -430,44 +440,43 @@ pub(crate) fn formula_bar_text(text: &str, canonical: &str) -> Option<String> {
         match &t.tok {
             Tok::Func(spelling) => {
                 let name = ["_xlfn._xlws.", "_xlfn.", "_xlws."].iter().find_map(|p| unprefix(spelling, p));
-                let wrapper = name.and_then(|name| {
-                    if name.eq_ignore_ascii_case("SINGLE") {
-                        Some(false)
-                    } else if name.eq_ignore_ascii_case("ANCHORARRAY") {
-                        Some(true)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(spill) = wrapper {
-                    let open = edits.len();
-                    edits.push((t.start, t.end, if spill { "" } else { "@" }));
-                    stack.push(Some((open, spill, false)));
+                if name.is_some_and(|n| n.eq_ignore_ascii_case("SINGLE")) {
+                    stack.push(Wrapper::Single { edit: edits.len(), group: false });
+                    edits.push((t.start, t.end, "@"));
+                } else if let Some(name) = name.filter(|n| show_spills && n.eq_ignore_ascii_case("ANCHORARRAY")) {
+                    stack.push(Wrapper::Spill { edit: edits.len(), prefix_end: t.start + spelling.len() - name.len() });
+                    edits.push((t.start, t.end, ""));
                 } else {
                     if unprefix(spelling, "_xludf.").is_some() || file_trim_mode(spelling).is_some() {
                         return None;
                     }
                     if let Some(name) = name.or_else(|| unprefix(spelling, PARAM_PREFIX)) {
-                        edits.push((t.start, t.end - 1, name));
+                        edits.push((t.start, t.start + spelling.len() - name.len(), ""));
                     }
-                    stack.push(None);
+                    stack.push(Wrapper::Ordinary);
                 }
             }
-            Tok::LParen => stack.push(None),
-            Tok::RParen => {
-                if let Some((open, spill, group)) = stack.pop().flatten() {
+            Tok::LParen => stack.push(Wrapper::Ordinary),
+            Tok::RParen => match stack.pop()? {
+                Wrapper::Ordinary => {}
+                Wrapper::Spill { edit, prefix_end } => {
+                    let operand = &body[edits[edit].1..t.start];
+                    if gridcraft_formula::parse(operand).is_ok_and(|e| is_spill_anchor(&e)) {
+                        // `#` must touch the operand even with space before `)` in the file.
+                        rewrote_spill = true;
+                        edits.push((prev, prev, "#"));
+                        edits.push((t.start, t.end, ""));
+                    } else {
+                        edits[edit].1 = prefix_end;
+                    }
+                }
+                Wrapper::Single { edit, group } => {
                     if group {
-                        edits[open].2 = if spill { "(" } else { "@(" };
+                        edits[edit].2 = "@(";
                     }
-                    let close = match (spill, group) {
-                        (true, true) => ")#",
-                        (true, false) => "#",
-                        (false, true) => ")",
-                        (false, false) => "",
-                    };
-                    edits.push((t.start, t.end, close));
+                    edits.push((t.start, t.end, if group { ")" } else { "" }));
                 }
-            }
+            },
             Tok::LBrace => in_array += 1,
             Tok::RBrace => in_array = in_array.saturating_sub(1),
             Tok::Word(word) => match unprefix(word, PARAM_PREFIX) {
@@ -484,13 +493,13 @@ pub(crate) fn formula_bar_text(text: &str, canonical: &str) -> Option<String> {
                 return None;
             }
             Tok::Op(op) if in_array == 0 => {
-                if let Some(Some((open, spill, group))) = stack.last_mut() {
+                if let Some(Wrapper::Single { edit, group }) = stack.last_mut() {
                     // A leading sign follows `@` directly (Excel shows `@-A1:A3`); a binary
                     // operand needs grouping.
-                    *group |= *spill || !matches!(*op, "+" | "-") || prev != edits[*open].1;
+                    *group |= !matches!(*op, "+" | "-") || prev != edits[*edit].1;
                 }
             }
-            Tok::Comma if in_array == 0 && stack.last().is_some_and(Option::is_some) => return None,
+            Tok::Comma if in_array == 0 && matches!(stack.last(), Some(Wrapper::Single { .. })) => return None,
             _ => {}
         }
     }
@@ -505,6 +514,11 @@ pub(crate) fn formula_bar_text(text: &str, canonical: &str) -> Option<String> {
         pos = end;
     }
     display.push_str(&body[pos..]);
+    // A bare reference can still be ambiguous in context (e.g. at the end of a range).
+    // In that case preserve the calls and their layout instead of producing a different AST.
+    if rewrote_spill && !gridcraft_formula::parse(&display).is_ok_and(|e| gridcraft_formula::print(&e) == canonical) {
+        return formula_bar_text_with_spills(text, canonical, false);
+    }
     (display != canonical).then_some(display)
 }
 

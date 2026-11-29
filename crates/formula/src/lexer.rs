@@ -327,8 +327,8 @@ pub fn tokenize_locale(src: &str, locale: crate::FormulaLocale) -> Result<Vec<To
                 i = j;
             }
             '"' | '\'' => i = quoted(src, &chars, i, start, &mut out)?,
-            '#' if out.last().is_some_and(|t: &Token| t.end == start && matches!(t.tok, Tok::Word(_))) => {
-                // Spill range operator right after a reference: `A1#`.
+            '#' if out.last().is_some_and(|t: &Token| t.end == start && matches!(t.tok, Tok::Word(_) | Tok::RParen)) => {
+                // The parser checks whether the preceding expression can be a spill anchor.
                 push(&mut out, Tok::Op("#"), i + 1);
                 i += 1;
             }
