@@ -245,7 +245,7 @@ fn sheet_indexes(cx: &mut Ctx<'_>, q: &Preserved, root: &PreservedRel, name: &st
                     PreservedIndexed::String { text: text.unwrap_or_else(|| Arc::from("")), reading }
                 }
                 RawIndex::Style(i) => PreservedIndexed::Style(cx.style(i)),
-                RawIndex::Dxf(i) => PreservedIndexed::Dxf(i.and_then(|i| cx.dxfs.get(i as usize)).cloned().unwrap_or_default()),
+                RawIndex::Dxf(i) => PreservedIndexed::Dxf(Box::new(i.and_then(|i| cx.dxfs.get(i as usize)).cloned().unwrap_or_default())),
                 RawIndex::Metadata => PreservedIndexed::Metadata,
             };
             PreservedIndex { at, to }

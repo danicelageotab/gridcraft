@@ -50,8 +50,15 @@ fn typeface<'a>(fs: &'a El, font: &str, kind: &str) -> Option<&'a str> {
     fs.path(&[font, kind]).and_then(|e| e.attr("typeface")).filter(|f| !f.is_empty())
 }
 
+/// The `<a:latin>` typefaces the theme part itself states for the body and heading fonts.
+pub fn scheme_faces(root: &El) -> crate::styles::SchemeFaces {
+    let fs = root.path(&["themeElements", "fontScheme"]);
+    let latin = |font| fs.and_then(|fs| typeface(fs, font, "latin")).map(str::to_string);
+    crate::styles::SchemeFaces { minor: latin("minorFont"), major: latin("majorFont") }
+}
+
 pub fn read_theme(root: &El) -> Theme {
-    let mut t = Theme::default();
+    let mut t = Theme { major_latin_unset: true, minor_latin_unset: true, ..Theme::default() };
     if let Some(n) = root.attr("name") {
         t.name = n.to_string();
     }
@@ -68,9 +75,11 @@ pub fn read_theme(root: &El) -> Theme {
     if let Some(fs) = el.child("fontScheme") {
         if let Some(f) = typeface(fs, "majorFont", "latin") {
             t.major_font = f.to_string();
+            t.major_latin_unset = false;
         }
         if let Some(f) = typeface(fs, "minorFont", "latin") {
             t.minor_font = f.to_string();
+            t.minor_latin_unset = false;
         }
         if let Some(f) = typeface(fs, "majorFont", "ea") {
             t.major_font_ea = f.to_string();
@@ -116,11 +125,11 @@ pub fn write_theme(t: &Theme) -> String {
         s,
         "<a:fontScheme name=\"{}\"><a:majorFont><a:latin typeface=\"{}\"/><a:ea typeface=\"{}\"/><a:cs typeface=\"{}\"/>{}</a:majorFont><a:minorFont><a:latin typeface=\"{}\"/><a:ea typeface=\"{}\"/><a:cs typeface=\"{}\"/>{}</a:minorFont></a:fontScheme>",
         esc_attr(name),
-        esc_attr(&t.major_font),
+        esc_attr(if t.major_latin_unset { "" } else { &t.major_font }),
         esc_attr(&t.major_font_ea),
         esc_attr(&t.major_font_cs),
         script_fonts_xml(&t.major_font_scripts),
-        esc_attr(&t.minor_font),
+        esc_attr(if t.minor_latin_unset { "" } else { &t.minor_font }),
         esc_attr(&t.minor_font_ea),
         esc_attr(&t.minor_font_cs),
         script_fonts_xml(&t.minor_font_scripts)
@@ -185,10 +194,7 @@ mod tests {
             x.contains(r#"<a:majorFont><a:latin typeface="Calibri"/><a:ea typeface="游ゴシック"/><a:cs typeface="Arial"/></a:majorFont>"#),
             "{x}"
         );
-        assert!(
-            x.contains(r#"<a:minorFont><a:latin typeface="Calibri"/><a:ea typeface="ＭＳ Ｐゴシック"/><a:cs typeface=""/></a:minorFont>"#),
-            "{x}"
-        );
+        assert!(x.contains(r#"<a:minorFont><a:latin typeface=""/><a:ea typeface="ＭＳ Ｐゴシック"/><a:cs typeface=""/></a:minorFont>"#), "{x}");
         assert_eq!(read_theme(&crate::xml::parse(x.as_bytes()).unwrap()), t);
     }
 

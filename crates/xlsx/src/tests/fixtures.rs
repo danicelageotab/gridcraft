@@ -1672,7 +1672,7 @@ fn inline_dxf_number_formats_are_shared() {
     let styles =
         format!(r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dxfs count="3">{dxfs}</dxfs></styleSheet>"#);
     let root = crate::xml::parse(styles.as_bytes()).unwrap();
-    let read = crate::styles::read_styles(&root, &[], "Calibri");
+    let read = crate::styles::read_styles(&root, &[], &Default::default());
     assert_eq!(read.dxfs.len(), 3);
     assert_eq!(read.dxfs[0].num_fmt.as_str(), code);
     assert!(read.dxfs.iter().all(|d| std::sync::Arc::ptr_eq(&d.num_fmt.0, &read.dxfs[0].num_fmt.0)));

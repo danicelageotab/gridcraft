@@ -129,7 +129,7 @@ pub enum PreservedIndexed {
     /// A cell format (`s` of a cell or row, `style` of a column): the model style it was read as.
     Style(crate::StyleId),
     /// A differential format (`dxfId` of a conditional-formatting rule…).
-    Dxf(crate::Style),
+    Dxf(Box<crate::Style>),
     /// A cell's `vm` or `cm` attribute, whole: an index into the workbook's kept cell and value
     /// metadata ([`PreservedMetadata`]), written as it was while that is written and left out
     /// otherwise.

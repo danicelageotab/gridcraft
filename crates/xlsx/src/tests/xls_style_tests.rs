@@ -214,11 +214,13 @@ fn reads_primary_style(wb: &Workbook) {
     // The Normal style's font is the workbook default.
     let normal = wb.styles.get(StyleId::DEFAULT);
     assert_eq!((normal.font.name.as_str(), normal.font.size, normal.font.bold), ("Arial", 10.0, false));
+    assert!(!normal.font.minor && !normal.font.major);
     assert_eq!(normal.font.color, Color::Auto);
 
     let s = style_at(wb, "A1");
     let f = &s.font;
     assert_eq!((f.name.as_str(), f.size), ("Courier New", 14.0));
+    assert!(!f.minor && !f.major);
     assert!(f.bold && f.italic && f.strike);
     assert_eq!((f.underline, f.vert, f.color), (Underline::Double, VertAlign::Superscript, Color::Rgb(0xFF0000)));
     assert_eq!(s.num_fmt.as_str(), "0.0%");

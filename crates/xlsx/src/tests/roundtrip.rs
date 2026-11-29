@@ -41,6 +41,9 @@ fn sample() -> Workbook {
     };
     wb.theme.colors[4] = 0x112233;
     wb.theme.minor_font = "Aptos".into();
+    let mut normal = Style::default();
+    normal.font.minor = false;
+    wb.styles = gridcraft_model::StyleTable::with_default(normal);
 
     let bold = wb.styles.derive(StyleId::DEFAULT, |s| {
         s.font.bold = true;
@@ -65,6 +68,7 @@ fn sample() -> Workbook {
         s.num_fmt = NumFmt::new("0.00%");
         s.font = Font {
             name: "Arial".into(),
+            minor: false,
             size: 9.5,
             italic: true,
             underline: Underline::SingleAccounting,

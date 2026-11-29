@@ -343,6 +343,9 @@ fn font_name(s: &mut Session, p: &Json) -> Result<Json> {
     let Some(name) = str_param(p, "name").map(str::to_string) else { return Err(bad("home.fontName", "missing `name`")) };
     apply_style(s, p, |st| {
         st.font.name = name.clone();
+        st.font.stored_name = None;
+        st.font.major = false;
+        st.font.minor = false;
         st.font.charset = None;
         st.font.family = None;
     })
@@ -548,8 +551,13 @@ fn format_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let _: Style = serde_json::from_value(merged).map_err(|e| bad("home.formatCells", e.to_string()))?;
     apply_style(s, p, |st| {
         if let Ok(cur) = serde_json::to_value(&*st)
-            && let Ok(new) = serde_json::from_value::<Style>(merge_json(cur, &patch))
+            && let Ok(mut new) = serde_json::from_value::<Style>(merge_json(cur, &patch))
         {
+            if new.font.name != st.font.name {
+                new.font.stored_name = None;
+                new.font.major = false;
+                new.font.minor = false;
+            }
             *st = new;
         }
     })?;

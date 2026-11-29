@@ -76,7 +76,7 @@ pub(super) fn autofilter_xml(range: RangeRef, criteria: &[(u32, FilterCriterion)
             }
             FilterCriterion::FontColor(c) => {
                 let mut st = Style::default();
-                st.font.color = *c;
+                st.font.color = if *c == gridcraft_model::Color::Auto { gridcraft_model::Color::Theme(1, 0) } else { *c };
                 let _ = write!(s, "<colorFilter dxfId=\"{}\" cellColor=\"0\"/>", dxf_id(&mut out.dxfs, &st));
             }
             FilterCriterion::Icon { set, id } => {
