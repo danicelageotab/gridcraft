@@ -129,10 +129,8 @@ fn save_prefixes_anchorarray_in_table_and_chart_formulas() {
     );
     let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>"#;
     let body = r#"<sheetData/><tableParts count="1"><tablePart r:id="rId1"/></tableParts>"#;
-    let (book, _) = crate::read_xlsx(&super::minimal(
-        body, &[("xl/tables/table1.xml", &table), ("xl/worksheets/_rels/sheet1.xml.rels", rels)], "", "",
-    ))
-    .unwrap();
+    let (book, _) =
+        crate::read_xlsx(&super::minimal(body, &[("xl/tables/table1.xml", &table), ("xl/worksheets/_rels/sheet1.xml.rels", rels)], "", "")).unwrap();
     let bytes = crate::write_xlsx(&book).unwrap();
     let table = crate::package::Package::open(&bytes).unwrap().read_xml("xl/tables/table1.xml").unwrap().unwrap();
     let column = table.child("tableColumns").unwrap().child("tableColumn").unwrap();
