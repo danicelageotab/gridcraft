@@ -710,6 +710,8 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
     let mut font_map = HashMap::new();
     let mut fills: Vec<Fill> = vec![Fill::default(), Fill { pattern: PatternType::Gray125, fg: Color::Auto, bg: Color::Auto, gradient: false }];
     let mut fill_map: HashMap<Fill, u32> = fills.iter().enumerate().map(|(i, f)| (*f, i as u32)).collect();
+    // The writer approximates gradients as solid fills: provenance does not affect the XML.
+    let mut intern_fill = |fill: Fill| intern(&mut fills, &mut fill_map, &Fill { gradient: false, ..fill });
     let mut borders: Vec<Borders> = vec![Borders::default()];
     let mut border_map: HashMap<Borders, u32> = HashMap::from([(Borders::default(), 0)]);
     let default_font = &wb.styles.get(gridcraft_model::StyleId::DEFAULT).font;
@@ -720,7 +722,7 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
     let mut count = 0;
     for (_, st) in wb.styles.iter() {
         let font = intern(&mut fonts, &mut font_map, &st.font);
-        let fill = intern(&mut fills, &mut fill_map, &st.fill);
+        let fill = intern_fill(st.fill);
         let border = intern(&mut borders, &mut border_map, &st.borders);
         // A checkbox is General plus the feature-property-bag complement (see `feature_bags`).
         let checkbox = st.num_fmt.as_str() == "checkbox";
@@ -769,7 +771,7 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
             continue;
         }
         let font = intern(&mut fonts, &mut font_map, &st.font);
-        let fill = intern(&mut fills, &mut fill_map, &st.fill);
+        let fill = intern_fill(st.fill);
         let border = intern(&mut borders, &mut border_map, &st.borders);
         let fmt = nf.id(st.num_fmt.as_str());
         let _ = write!(style_xfs, "<xf numFmtId=\"{fmt}\" fontId=\"{font}\" fillId=\"{fill}\" borderId=\"{border}\"");
@@ -880,6 +882,18 @@ pub fn dxf_id(dxfs: &mut Vec<Style>, s: &Style) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solid_and_approximated_gradient_share_one_fill_record() {
+        let mut wb = Workbook::new();
+        let solid = Fill::solid(Color::rgb(24, 48, 96));
+        wb.styles.intern(Style { fill: solid, ..Style::default() });
+        wb.styles.intern(Style { fill: Fill { gradient: true, ..solid }, ..Style::default() });
+        wb.cell_styles.push(("Accent".into(), Style { fill: Fill { gradient: true, ..solid }, ..Style::default() }));
+        let (xml, _) = write_styles(&wb, &[], &[], NumFmts::default());
+        assert!(xml.contains("<fills count=\"3\">"), "{xml}");
+        assert_eq!(xml.matches("fillId=\"2\"").count(), 3, "{xml}");
+    }
 
     #[test]
     fn absent_or_invalid_reading_order_is_unspecified() {

@@ -476,14 +476,19 @@ fn drawings(out: &mut impl Write, sh: &Sheet, selection: Option<RangeRef>) -> io
     // Visible notes, as Excel lists them among the sheet's shapes; hidden notes aren't listed.
     for (&cell, cm) in sh.comments.iter().filter(|(_, cm)| cm.visible && !cm.threaded) {
         let [(from, dx, dy), (to, tx, ty)] = cm.note_box.as_ref().unwrap_or(&NoteBox::DEFAULT).corners(cell);
-        let ((x1, y1), (x2, y2)) = (box_of(from), box_of(to));
-        let (dx, dy) = (f64::from(dx), f64::from(dy));
+        // Excel for Mac measures imported legacy note offsets as points. Keep the model and
+        // the workbook writer in their original units; only this projection uses that profile.
+        let unit = if cm.note_box.is_some() && matches!(sh.geometry, gridcraft_engine::model::Geometry::Mac { .. }) { 1.0 / PT } else { 1.0 };
+        let (x1, y1) = (cols.start(from.col) + f64::from(dx) * unit, rows.start(from.row) + f64::from(dy) * unit);
+        let (x2, y2) = (cols.start(to.col) + f64::from(tx) * unit, rows.start(to.row) + f64::from(ty) * unit);
+        // Offsets can run past a line (or across hidden lines); report the actual corner cell.
+        let corner = CellRef::new(rows.at(y1), cols.at(x1));
         let anchor = Anchor {
-            cell: from,
-            dx: dx as f32,
-            dy: dy as f32,
-            width: (x2 + f64::from(tx) - x1 - dx).max(0.0) as f32,
-            height: (y2 + f64::from(ty) - y1 - dy).max(0.0) as f32,
+            cell: corner,
+            dx: (x1 - cols.start(corner.col)) as f32,
+            dy: (y1 - rows.start(corner.row)) as f32,
+            width: (x2 - x1).max(0.0) as f32,
+            height: (y2 - y1).max(0.0) as f32,
             // Notes are saved with `<x:MoveWithCells/>` and `<x:SizeWithCells/>`, which Excel
             // reads reversed (MS-OI29500): neither moved nor sized with cells.
             mode: AnchorMode::Absolute,
@@ -534,6 +539,11 @@ mod tests {
             ("I1", "General", 7.0),
         ] {
             let style = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new(code));
+            let style = if col == "F1" {
+                wb.styles.derive(style, |s| s.borders.bottom = BorderLine { style: BorderStyle::Double, color: Color::Auto })
+            } else {
+                style
+            };
             values.push((address(col), Cell::styled(Value::Number(value), style)));
         }
         let sh = Arc::make_mut(&mut wb.sheets[0]);
@@ -592,7 +602,7 @@ mod tests {
         assert_eq!(cells[5]["font"]["underline"], "Single");
         assert_eq!(cells[5]["font"]["color"], json!([15, 16, 17]));
         assert_eq!(cells[5]["borders"]["bottom"]["style"], "Thin");
-        assert_eq!(cells[5]["direct_borders"]["bottom"], Json::Null, "the bottom side comes from the conditional format");
+        assert_eq!(cells[5]["direct_borders"]["bottom"]["style"], "Double", "the conditional format did not change the direct border");
         assert_eq!(cells[6]["fill"], json!([255, 0, 0]));
         assert_eq!(cells[7]["conditional"]["bar"], json!({"fraction": 0.55, "color": [0, 0, 255], "gradient": true}));
         assert_eq!(cells[7]["text"], "");
@@ -764,7 +774,8 @@ mod tests {
     fn display_lists_visible_notes_as_drawings() {
         let mut wb = Workbook::new();
         let sh = Arc::make_mut(&mut wb.sheets[0]);
-        sh.default_col_width = 64.0;
+        sh.geometry = gridcraft_engine::model::Geometry::Mac { digit_pt: 6 };
+        sh.default_col_width = 72.0;
         sh.default_row_height = 20.0;
         let note = |visible, note_box| Comment {
             author: "A".into(),
@@ -776,47 +787,48 @@ mod tests {
             dates: vec![],
             note_box,
         };
-        // The measured `<x:Anchor>` 0, 20, 2, 8, 2, 20, 6, 12 of a note in A1.
-        let measured = NoteBox {
-            from: NoteCorner { col: 0, col_px: 20, row: 2, row_px: 8 },
-            to: NoteCorner { col: 2, col_px: 20, row: 6, row_px: 12 },
-            size_pt: Some((97.2, 60.6)),
+        // Synthetic VML corners; deliberately give the CSS size different dimensions.
+        let imported = NoteBox {
+            from: NoteCorner { col: 0, col_px: 18, row: 2, row_px: 7 },
+            to: NoteCorner { col: 2, col_px: 21, row: 6, row_px: 11 },
+            size_pt: Some((95.0, 61.0)),
         };
-        sh.comments.insert(address("A1"), note(true, Some(measured)));
-        sh.comments.insert(address("E1"), note(false, Some(measured)));
+        sh.comments.insert(address("A1"), note(true, Some(imported)));
+        sh.comments.insert(address("E1"), note(false, Some(imported)));
         sh.comments.insert(address("H10"), note(true, None));
         sh.comments.insert(address("K1"), Comment { threaded: true, ..note(true, None) });
+        // An imported top offset can extend beyond the marker row.
+        sh.comments.insert(address("K2"), note(true, Some(NoteBox { from: NoteCorner { row_px: 17, ..imported.from }, ..imported })));
         let result = render(&wb, None);
         assert_eq!(
             result["sheets"][0]["drawings"],
             json!([
                 {"kind": "note", "id": null, "title": null,
-                    "anchor": {"cell": "A3", "dx_pt": 15.0, "dy_pt": 6.0, "width_pt": 96.0, "height_pt": 63.0, "mode": "Absolute"}},
+                    "anchor": {"cell": "A3", "dx_pt": 18.0, "dy_pt": 7.0, "width_pt": 111.0, "height_pt": 64.0, "mode": "Absolute"}},
                 {"kind": "note", "id": null, "title": null,
-                    "anchor": {"cell": "I10", "dx_pt": 11.25, "dy_pt": 1.5, "width_pt": 96.0, "height_pt": 70.5, "mode": "Absolute"}}
+                    "anchor": {"cell": "K5", "dx_pt": 18.0, "dy_pt": 2.0, "width_pt": 111.0, "height_pt": 54.0, "mode": "Absolute"}},
+                {"kind": "note", "id": null, "title": null,
+                    "anchor": {"cell": "I10", "dx_pt": 11.25, "dy_pt": 1.5, "width_pt": 108.0, "height_pt": 70.5, "mode": "Absolute"}}
             ])
         );
         // A selection keeps the notes whose box it meets.
         assert_eq!(render(&wb, Some("A3"))["sheets"][0]["drawings"].as_array().unwrap().len(), 1);
+        assert_eq!(render(&wb, Some("K4"))["sheets"][0]["drawings"], json!([]));
+        assert_eq!(render(&wb, Some("K5"))["sheets"][0]["drawings"].as_array().unwrap().len(), 1);
         assert_eq!(render(&wb, Some("A1:A2"))["sheets"][0]["drawings"], json!([]));
     }
 
-    /// Excel for Mac 16.115.2, object-model measurement: a `customFormat` row's style borders the
-    /// cells of that row that have no `<c>` element (`<row s="14" customFormat="1">`).
+    // A formatted row lists cells without a stored cell record; a side does not propagate to its neighbour.
     #[test]
     fn display_emits_positions_styled_by_a_row_or_column_style() {
         let mut wb = Workbook::new();
-        let double = |s: &mut Style, top: bool| {
-            let line = BorderLine { style: BorderStyle::Double, color: Color::Auto };
-            if top { s.borders.top = line } else { s.borders.bottom = line }
-        };
-        let bottom = wb.styles.derive(StyleId::DEFAULT, |s| double(s, false));
-        let top = wb.styles.derive(StyleId::DEFAULT, |s| double(s, true));
+        let bottom = wb.styles.derive(StyleId::DEFAULT, |s| s.borders.bottom = BorderLine { style: BorderStyle::Double, color: Color::Auto });
+        let bold = wb.styles.derive(StyleId::DEFAULT, |s| s.font.bold = true);
         let sh = Arc::make_mut(&mut wb.sheets[0]);
         sh.set_cell(address("A39"), Cell::value(Value::Number(1.0)));
         sh.set_cell(address("H42"), Cell::value(Value::Number(2.0)));
         sh.rows.insert(39, LineInfo { style: Some(bottom), ..LineInfo::default() });
-        sh.rows.insert(40, LineInfo { style: Some(top), ..LineInfo::default() });
+        sh.rows.insert(40, LineInfo { style: Some(bold), ..LineInfo::default() });
         // A row whose style is the default one shows nothing, even over a styled column.
         sh.rows.insert(41, LineInfo { style: Some(StyleId::DEFAULT), ..LineInfo::default() });
         sh.cols.insert(2, LineInfo { style: Some(bottom), ..LineInfo::default() });
@@ -824,7 +836,8 @@ mod tests {
         let cells = result["sheets"][0]["cells"].as_array().unwrap();
         assert_eq!(cells.iter().map(|c| c["a1"].as_str().unwrap()).collect::<Vec<_>>(), ["F40", "F41"]);
         assert_eq!(cells[0]["borders"]["bottom"]["style"], "Double");
-        assert_eq!(cells[1]["borders"]["top"]["style"], "Double");
+        assert_eq!(cells[1]["borders"]["top"], Json::Null, "F40's bottom does not become F41's top");
+        assert_eq!(cells[1]["font"]["bold"], true);
         assert_eq!(cells[0]["raw"], json!({"t": "Empty"}));
         let rows = result["sheets"][0]["rows"].as_array().unwrap();
         assert_eq!(rows.iter().map(|r| r["row"].as_u64().unwrap()).collect::<Vec<_>>(), [40, 41, 42]);
