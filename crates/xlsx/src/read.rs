@@ -35,6 +35,10 @@ pub struct Ctx<'a> {
     /// Per shared string, the reading its cells take when it is not the first of its text
     /// (`Sheet::phonetic_cells`); empty when no string needs one.
     pub si_phonetics: Vec<Option<Option<u32>>>,
+    /// Per shared string, its runs in `rich_texts`; empty when no string has runs.
+    pub sst_rich: Vec<gridcraft_model::RichId>,
+    /// The rich texts of the strings read so far, for the workbook.
+    pub rich_texts: gridcraft_model::RichTexts,
     /// Cell format index → model style.
     pub xf_map: Vec<StyleId>,
     pub dxfs: Vec<Style>,
@@ -215,6 +219,7 @@ impl Ctx<'_> {
         if !needed {
             self.sst = Vec::new();
             self.si_phonetics = Vec::new();
+            self.sst_rich = Vec::new();
         }
     }
 
@@ -246,6 +251,8 @@ fn read_shared_strings(cx: &mut Ctx<'_>, wb_rels: &[Rel]) -> Result<(), IoError>
         match cx.pkg.read(&r.target)? {
             Some(b) => {
                 let mut sst = Vec::new();
+                let mut sst_rich = Vec::new();
+                let (palette, rich_texts) = (&cx.palette, &mut cx.rich_texts);
                 let mut phonetics = Vec::new();
                 let mut dropped = 0usize;
                 let res = xml::parse_streaming(&b, &["si"], &mut |si| {
@@ -258,6 +265,10 @@ fn read_shared_strings(cx: &mut Ctx<'_>, wb_rels: &[Rel]) -> Result<(), IoError>
                     dropped += raw.saturating_sub(runs.len());
                     if !runs.is_empty() || props.is_some() {
                         phonetics.push((sst.len(), PhoneticString { text: text.clone(), runs, props }));
+                    }
+                    if let Some(rich) = crate::rich_text::read_runs(&si, &text, palette) {
+                        sst_rich.resize(sst.len(), gridcraft_model::RichId::NONE);
+                        sst_rich.push(rich_texts.intern(rich));
                     }
                     sst.push(Arc::from(text));
                     Ok(())
@@ -272,6 +283,7 @@ fn read_shared_strings(cx: &mut Ctx<'_>, wb_rels: &[Rel]) -> Result<(), IoError>
                 }
                 cx.keep_phonetics(&sst, phonetics);
                 cx.sst = sst;
+                cx.sst_rich = sst_rich;
             }
             None => cx.warn(format!("missing part {}", r.target)),
         }
@@ -479,6 +491,8 @@ pub fn read_xlsx<'a>(
         sst: vec![],
         phonetics: vec![],
         si_phonetics: vec![],
+        sst_rich: vec![],
+        rich_texts: Default::default(),
         xf_map: vec![],
         dxfs: vec![],
         palette: crate::tables::INDEXED.to_vec(),
@@ -748,6 +762,7 @@ pub fn read_xlsx<'a>(
     crate::passthrough::seal_cell_meta(&mut wb);
     wb.styles = cx.styles;
     wb.phonetics = cx.phonetics;
+    wb.rich_texts = cx.rich_texts;
     Ok((wb, cx.report))
 }
 

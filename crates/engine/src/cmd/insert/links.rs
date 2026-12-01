@@ -35,7 +35,7 @@ pub(super) fn insert_link(s: &mut Session, p: &Json) -> Result<Json> {
         if let Some(t) = text.clone().or_else(|| {
             (sh.spill_anchor(at).is_none() && sh.value(at).is_empty() && sh.cell(at).is_none_or(|cell| !cell.has_content())).then(|| target.clone())
         }) {
-            sh.set_cell(at, Cell { value: gridcraft_core::Value::text(t.as_str()), formula: None, style: link_style, py: None });
+            sh.set_cell(at, Cell { value: gridcraft_core::Value::text(t.as_str()), formula: None, style: link_style, rich: Default::default(), py: None });
         } else {
             sh.set_style(at, link_style);
         }

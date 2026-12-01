@@ -3,6 +3,7 @@ use super::{
     BorderLine, BorderStyle, CellRef, CfCache, CfLook, Color, Color32, FontId, HAlign, MAX_COLS, Painter, Pos2, RangeRef, Rect, Sheet, Stroke, Style,
     VAlign, Workbook, pos2, theme, vec2,
 };
+use gridcraft_engine::model::{Font, RichText, Underline};
 
 /// Resolved look of a cell for painting.
 pub(super) struct Look {
@@ -137,6 +138,34 @@ pub(super) fn cell_job(text: String, font: FontId, color: Color32, wrap: f32, sl
     let mut job = egui::text::LayoutJob::simple(text, font, color, wrap);
     for section in &mut job.sections {
         section.format.italics = slant;
+    }
+    job
+}
+
+/// A rich text cell's runs as one layout job, wrapped at `wrap` (`f32::INFINITY`: one line, its
+/// line breaks dropped as for plain text). Each run shows the cell's font `base` with what the run
+/// states; a run that states no colour takes `color`, the cell's text colour. A run's underline
+/// and strikethrough are drawn with it.
+pub(super) fn rich_job(rich: &RichText, base: &Font, wb: &Workbook, color: Color32, z: f32, wrap: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob { wrap: egui::text::TextWrapping { max_width: wrap, ..Default::default() }, ..Default::default() };
+    for r in &rich.runs {
+        let f = r.font.as_ref().map_or_else(|| base.clone(), |rf| rf.over(base, &wb.theme));
+        let ink = if r.font.as_ref().is_some_and(|rf| rf.color.is_some()) { col32(f.color, wb, color) } else { color };
+        let size = f.size * 96.0 / 72.0 * z;
+        let line = Stroke::new((size / 14.0).max(1.0), ink);
+        let format = egui::TextFormat {
+            font_id: FontId::new(size, theme::cell_family(&f.name, f.bold, f.italic)),
+            color: ink,
+            italics: f.italic && crate::fonts::is_slanted(&f.name, f.bold),
+            underline: if f.underline == Underline::None { Stroke::NONE } else { line },
+            strikethrough: if f.strike { line } else { Stroke::NONE },
+            ..Default::default()
+        };
+        if wrap.is_finite() {
+            job.append(&r.text, 0.0, format);
+        } else {
+            job.append(&r.text.replace(['\n', '\r'], ""), 0.0, format);
+        }
     }
     job
 }

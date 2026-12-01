@@ -85,7 +85,7 @@ fn sample() -> Workbook {
     };
 
     let mut s = Sheet::new("Data & Stuff");
-    let set = |s: &mut Sheet, a: &str, v: Value, style: StyleId| s.cells.set(at(a), Cell { value: v, formula: None, style, py: None });
+    let set = |s: &mut Sheet, a: &str, v: Value, style: StyleId| s.cells.set(at(a), Cell { value: v, formula: None, style, rich: Default::default(), py: None });
     set(&mut s, "A1", Value::text("Region"), bold);
     set(&mut s, "B1", Value::text("Amount"), bold);
     set(&mut s, "C1", Value::text("  spaced\nline _x0041_ \u{1} "), StyleId::DEFAULT);
@@ -870,7 +870,7 @@ fn outlined_font_survives_xlsx_roundtrip() {
         s.font.strike = true;
     });
     let sheet = wb.sheet_mut(0).unwrap();
-    sheet.cells.set(at("A1"), Cell { value: Value::text("hollow"), formula: None, style: outlined, py: None });
+    sheet.cells.set(at("A1"), Cell { value: Value::text("hollow"), formula: None, style: outlined, rich: Default::default(), py: None });
     sheet.set_value(at("A2"), Value::text("solid"));
 
     let bytes = write_xlsx(&wb).unwrap();
@@ -1238,7 +1238,7 @@ fn writing_repairs_invalid_models() {
         connection_id: None,
         uid: Default::default(),
     });
-    s.cells.set(at("B2"), Cell { value: Value::Number(1.0), formula: None, style: StyleId(9999), py: None });
+    s.cells.set(at("B2"), Cell { value: Value::Number(1.0), formula: None, style: StyleId(9999), rich: Default::default(), py: None });
     let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
     let s = back.sheet(0).unwrap();
     assert_eq!(s.visibility, Visibility::Visible, "at least one sheet stays visible");
@@ -2875,8 +2875,8 @@ fn cell_padding_is_dropped_by_xlsx_and_nothing_else_is() {
     });
     let only_padding = wb.styles.derive(StyleId::DEFAULT, |s| s.align.padding = [Some(50); 4]);
     let mut s = Sheet::new("Padded");
-    s.cells.set(at("A1"), Cell { value: Value::text("full"), formula: None, style: full, py: None });
-    s.cells.set(at("B2"), Cell { value: Value::Number(7.0), formula: None, style: only_padding, py: None });
+    s.cells.set(at("A1"), Cell { value: Value::text("full"), formula: None, style: full, rich: Default::default(), py: None });
+    s.cells.set(at("B2"), Cell { value: Value::Number(7.0), formula: None, style: only_padding, rich: Default::default(), py: None });
     wb.sheets = vec![Arc::new(s)];
 
     let bytes = write_xlsx(&wb).unwrap();
@@ -2902,10 +2902,10 @@ fn cell_padding_is_dropped_by_xlsx_and_nothing_else_is() {
 fn issue_778_xlsx_xml_import_save_reopen_roundtrip() {
     let mut wb = Workbook::new();
     let mut s = Sheet::new("Delegated");
-    s.cells.set(at("A1"), Cell { value: Value::text("Item"), formula: None, style: StyleId::DEFAULT, py: None });
-    s.cells.set(at("B1"), Cell { value: Value::text("Amount"), formula: None, style: StyleId::DEFAULT, py: None });
-    s.cells.set(at("A2"), Cell { value: Value::text("Alpha"), formula: None, style: StyleId::DEFAULT, py: None });
-    s.cells.set(at("B2"), Cell { value: Value::Number(42.5), formula: None, style: StyleId::DEFAULT, py: None });
+    s.cells.set(at("A1"), Cell { value: Value::text("Item"), formula: None, style: StyleId::DEFAULT, rich: Default::default(), py: None });
+    s.cells.set(at("B1"), Cell { value: Value::text("Amount"), formula: None, style: StyleId::DEFAULT, rich: Default::default(), py: None });
+    s.cells.set(at("A2"), Cell { value: Value::text("Alpha"), formula: None, style: StyleId::DEFAULT, rich: Default::default(), py: None });
+    s.cells.set(at("B2"), Cell { value: Value::Number(42.5), formula: None, style: StyleId::DEFAULT, rich: Default::default(), py: None });
     let mut f = Cell::formula(Formula::new("=B2*2"));
     f.value = Value::Number(85.0);
     s.cells.set(at("B3"), f);

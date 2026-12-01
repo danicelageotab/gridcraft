@@ -567,10 +567,17 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
     let indent = st.align.indent as f32 * 9.0 * z;
     let pad = 2.5 * z;
     let rotated = st.align.rotation != 0 && st.align.rotation != 255;
+    // A rich text value shows each run in its own font, while the grid shows the value's text as
+    // it is (turned text keeps the cell's font).
+    let rich = if rotated { None } else { sh.cell(c).and_then(|cell| wb.cell_runs(cell)).filter(|r| r.text_matches(&text)) };
+    let bold_dx = |size: f32| if rich.is_none() { bold_dx(size) } else { 0.0 };
     // Rotated text wraps along its own direction (below), not across the column width.
     if wraps_across_column(st.align) {
         let wrap_w = (rect.width() - 2.0 * pad - indent).max(4.0);
-        let mut job = reserved_job(p, cell_job(text, font.clone(), color, wrap_w, slant), &reserves);
+        let mut job = match rich {
+            Some(rich) => super::cell_paint::rich_job(rich, &st.font, wb, color, z, wrap_w),
+            None => reserved_job(p, cell_job(text, font.clone(), color, wrap_w, slant), &reserves),
+        };
         job.direction = direction;
         job.halign_min_is_start = false;
         job.halign = match painted_halign(halign, geo.rtl) {
@@ -593,7 +600,15 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
     let rotated_wrap = (rotated && st.align.wrap && st.align.rotation.abs() == 90)
         .then(|| reserved_job(p, cell_job(text.clone(), font.clone(), color, (rect.height() - 2.0 * pad).max(4.0), slant), &reserves));
     let line = CellText { text, font, color, direction, halign, numeric, fill, reserves, general_fit_by_table, slant };
-    let (galley, font) = line.single_line(p, st.align, &v, avail_line, z);
+    let (galley, font) = match rich {
+        Some(rich) => {
+            let mut job = super::cell_paint::rich_job(rich, &st.font, wb, color, z, f32::INFINITY);
+            job.direction = direction;
+            job.halign_min_is_start = false;
+            (p.layout_job(job), line.font)
+        }
+        None => line.single_line(p, st.align, &v, avail_line, z),
+    };
     let w = galley.size().x;
     // Center Across Selection: the text is centred over this cell and the empty cells to its right that also use it.
     let across_end = if halign == HAlign::CenterAcross && !rotated && in_merge(c).is_none() {
@@ -672,7 +687,16 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
     };
     paint_text_decorations(
         &cp,
-        TextDecoration { x, y: y + text_top, width: deco_w, height: text_height, color, underline: st.font.underline, strike: st.font.strike },
+        TextDecoration {
+            x,
+            y: y + text_top,
+            width: deco_w,
+            height: text_height,
+            color,
+            // The runs draw their own lines.
+            underline: if rich.is_none() { st.font.underline } else { Underline::None },
+            strike: rich.is_none() && st.font.strike,
+        },
     );
 }
 

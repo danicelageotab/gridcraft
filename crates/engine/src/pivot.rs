@@ -367,7 +367,7 @@ pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Re
             }
             cells.push((
                 CellRef::new(origin.row + ri as u32, origin.col + ci as u32),
-                Cell { value: oc.value.clone(), formula: None, style: id, py: None },
+                Cell { value: oc.value.clone(), formula: None, style: id, rich: Default::default(), py: None },
             ));
         }
     }

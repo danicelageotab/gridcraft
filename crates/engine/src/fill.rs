@@ -312,7 +312,15 @@ fn fill_impl(
                             None => pattern.value(step, forward, src_cells.len()),
                         }
                     {
+                        // A series value is a new text: the source's runs spell another.
+                        if v != cell.value {
+                            cell.rich = gridcraft_model::RichId::NONE;
+                        }
                         cell.value = v;
+                    }
+                    // Filling without formatting leaves the runs' fonts behind too.
+                    if mode == FillMode::ValuesOnly {
+                        cell.rich = gridcraft_model::RichId::NONE;
                     }
                     cell.style = if whole_line && mode == FillMode::ValuesOnly && cell.has_content() { sh.style_id(*t) } else { style };
                 }
@@ -818,7 +826,7 @@ pub fn series(cx: &mut Ctx, sheet: usize, options: SeriesOptions<'_>) -> Result<
                 break;
             }
             let c = if rows { CellRef::new(lane, r.start.col + i) } else { CellRef::new(r.start.row + i, lane) };
-            writes.push((c, Cell { value: Value::number(round15(v)), formula: None, style, py: None }));
+            writes.push((c, Cell { value: Value::number(round15(v)), formula: None, style, rich: Default::default(), py: None }));
         }
     }
     let sh = cx.sheet_mut(sheet)?;
@@ -878,7 +886,7 @@ pub fn flash_fill(cx: &mut Ctx, sheet: usize, at: CellRef) -> Result<usize> {
     }
     let sh = cx.sheet_mut(sheet)?;
     for (c, out) in &writes {
-        sh.set_cell(*c, Cell { value: Value::text(out.as_str()), formula: None, style, py: None });
+        sh.set_cell(*c, Cell { value: Value::text(out.as_str()), formula: None, style, rich: Default::default(), py: None });
     }
     for (c, _) in writes {
         cx.touch(sheet, c);

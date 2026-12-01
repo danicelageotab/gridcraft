@@ -111,7 +111,7 @@ fn store(s: &mut Session, cmd: &str, sheet: usize, at: CellRef, mut py: PyCode, 
         let value = value.unwrap_or_else(|| sh.cell(at).map(|c| c.value.clone()).unwrap_or(Value::Empty));
         // A spill the cell had (a formula's, or the old result's) is left to the recalculation,
         // which removes it and recalculates what read it.
-        sh.set_cell(at, Cell { value, formula: None, style, py: Some(Arc::new(py)) });
+        sh.set_cell(at, Cell { value, formula: None, style, rich: Default::default(), py: Some(Arc::new(py)) });
         cx.touch(sheet, at);
         Ok(())
     })

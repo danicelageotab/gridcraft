@@ -47,12 +47,12 @@ enum BareTableRefs {
 fn input_to_cell_impl(input: &str, sheet: usize, at: CellRef, wb: &mut gridcraft_model::Workbook, bare: BareTableRefs) -> Result<Option<Cell>> {
     let style = wb.sheet(sheet).map(|sh| sh.style_id(at)).unwrap_or_default();
     if input.is_empty() {
-        let c = Cell { value: Value::Empty, formula: None, style, py: None };
+        let c = Cell { value: Value::Empty, formula: None, style, rich: Default::default(), py: None };
         return Ok(if c.is_blank() { None } else { Some(c) });
     }
     let fmt_is_text = wb.styles.get(style).num_fmt.as_str() == "@";
     if fmt_is_text {
-        return Ok(Some(Cell { value: gridcraft_core::cap_value(Value::text(input)), formula: None, style, py: None }));
+        return Ok(Some(Cell { value: gridcraft_core::cap_value(Value::text(input)), formula: None, style, rich: Default::default(), py: None }));
     }
     let is_formula = is_formula_input(input);
     if is_formula && gridcraft_model::python::is_py_formula(input) {
@@ -135,7 +135,7 @@ fn input_to_cell_impl(input: &str, sheet: usize, at: CellRef, wb: &mut gridcraft
     if input.contains('\n') && !wb.styles.get(style).align.wrap {
         style = wb.styles.derive(style, |s| s.align.wrap = true);
     }
-    Ok(Some(Cell { value: parsed.value, formula: None, style, py: None }))
+    Ok(Some(Cell { value: parsed.value, formula: None, style, rich: Default::default(), py: None }))
 }
 
 /// The workbook a sheet name (or the sheet part of a qualified name) is in: `Ok(None)` = this one,
@@ -526,18 +526,8 @@ pub(super) fn range_set_values(s: &mut Session, p: &Json) -> Result<Json> {
                 let Some(at) = start.offset(ri as i64, ci as i64) else { continue };
                 let input = json_to_input(v);
                 let cell = match v {
-                    Json::Number(n) => Some(Cell {
-                        value: Value::number(n.as_f64().unwrap_or(0.0)),
-                        formula: None,
-                        style: cx.wb.sheet(sheet).map(|sh| sh.style_id(at)).unwrap_or_default(),
-                        py: None,
-                    }),
-                    Json::Bool(b) => Some(Cell {
-                        value: Value::Bool(*b),
-                        formula: None,
-                        style: cx.wb.sheet(sheet).map(|sh| sh.style_id(at)).unwrap_or_default(),
-                        py: None,
-                    }),
+                    Json::Number(n) => Some(Cell { value: Value::number(n.as_f64().unwrap_or(0.0)), formula: None, style: cx.wb.sheet(sheet).map(|sh| sh.style_id(at)).unwrap_or_default(), rich: Default::default(), py: None }),
+                    Json::Bool(b) => Some(Cell { value: Value::Bool(*b), formula: None, style: cx.wb.sheet(sheet).map(|sh| sh.style_id(at)).unwrap_or_default(), rich: Default::default(), py: None }),
                     // Text as given: no date or number reading, and a leading `'` is part of the
                     // text rather than the marker that makes it text. A formula is still a
                     // formula, which is what the ticket asks for and what `=` means in a cell.
@@ -553,7 +543,7 @@ pub(super) fn range_set_values(s: &mut Session, p: &Json) -> Result<Json> {
                             if text.contains('\n') && !cx.wb.styles.get(style).align.wrap {
                                 style = cx.wb.styles.derive(style, |s| s.align.wrap = true);
                             }
-                            Some(Cell { value: gridcraft_core::cap_value(Value::Text(text.as_str().into())), formula: None, style, py: None })
+                            Some(Cell { value: gridcraft_core::cap_value(Value::Text(text.as_str().into())), formula: None, style, rich: Default::default(), py: None })
                         }
                     }
                     _ => typed_input_to_cell(&input, sheet, at, &mut cx.wb)?,

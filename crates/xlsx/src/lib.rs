@@ -37,6 +37,7 @@ mod python_part;
 mod read;
 mod rich_errors;
 mod richdata;
+mod rich_text;
 mod sheet_read;
 mod sheet_write;
 mod slicer;

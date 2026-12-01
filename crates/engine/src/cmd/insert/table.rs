@@ -230,7 +230,7 @@ fn write_totals(sh: &mut Sheet, ti: usize) {
             let f = format!("=SUBTOTAL({code},{}[{}])", t.name, col.name);
             sh.set_cell(
                 c,
-                Cell { formula: Some(std::sync::Arc::new(Formula::new(&f))), value: gridcraft_core::Value::Empty, style: sh.style_id(c), py: None },
+                Cell { formula: Some(std::sync::Arc::new(Formula::new(&f))), value: gridcraft_core::Value::Empty, style: sh.style_id(c), rich: Default::default(), py: None },
             );
         } else if let Some(l) = &col.totals_label {
             sh.set_value(c, gridcraft_core::Value::text(l.as_str()));
