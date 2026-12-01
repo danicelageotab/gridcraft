@@ -439,10 +439,11 @@ pub struct Style {
 }
 
 /// The parts a differential format states at a value its `Style` can't tell from unset: a dxf's
-/// default parts are unset, so a bold turned off, a face, a size or a protection that matches the
-/// defaults would otherwise read as nothing. The values are the style's own; this records that
-/// the format states them, and only where they match the defaults, so a format built in the app
-/// and the same format read back from a file stay equal.
+/// default parts are unset, so a bold turned off, an automatic colour, a face, a size or a
+/// protection that matches the defaults would otherwise read as nothing. The values are the
+/// style's own; this records that the format states them, and only where they match the
+/// defaults, so a format built in the app and the same format read back from a file stay equal.
+/// A stated part overrides the cell's own when a conditional format applies the style.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DxfStated {
     pub bold: bool,
@@ -452,6 +453,9 @@ pub struct DxfStated {
     #[serde(default)]
     pub outline: bool,
     pub underline: bool,
+    /// An automatic font colour (`<color auto="1"/>`), which `Color::Auto` can't tell from unset.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub color: bool,
     pub size: bool,
     pub name: bool,
     /// `<scheme val>`: the theme font the face follows (`major`, `minor` or `none`).

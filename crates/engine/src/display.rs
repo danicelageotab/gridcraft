@@ -60,10 +60,33 @@ pub(crate) fn conditional_fill(mut fill: gridcraft_model::Fill) -> gridcraft_mod
     fill
 }
 
+/// Lays a conditional format's differential font over a cell's font. What the format states
+/// wins, a stated automatic colour, `u val="none"` and a bold, italic or strike stated off
+/// included; what it leaves unset keeps the cell's own.
+pub(crate) fn conditional_font(font: &mut gridcraft_model::Font, st: &gridcraft_model::Style) {
+    use gridcraft_model::{Color, Underline};
+
+    let f = &st.font;
+    let stated = &st.dxf_stated;
+    if f.color != Color::Auto || stated.color {
+        font.color = f.color;
+    }
+    for (dst, on, off) in
+        [(&mut font.bold, f.bold, stated.bold), (&mut font.italic, f.italic, stated.italic), (&mut font.strike, f.strike, stated.strike)]
+    {
+        if on || off {
+            *dst = on;
+        }
+    }
+    if f.underline != Underline::None || stated.underline {
+        font.underline = f.underline;
+    }
+}
+
 /// Resolves the base, table or PivotTable, and conditional styles in the order used by the grid.
 /// Use a separate conditional-format cache for each sheet.
 pub fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crate::cf::CfCache) -> CellLook {
-    use gridcraft_model::{Color, PatternType, Underline};
+    use gridcraft_model::PatternType;
 
     let mut style = if let Some(t) = sh.table_at(c) {
         crate::tables::table_cell_shown_style(wb, si, t, cf.table_edges(sh, t), c)
@@ -77,15 +100,7 @@ pub fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crat
         if st.fill.pattern != PatternType::None {
             style.fill = conditional_fill(st.fill);
         }
-        if st.font.color != Color::Auto {
-            style.font.color = st.font.color;
-        }
-        style.font.bold |= st.font.bold;
-        style.font.italic |= st.font.italic;
-        if st.font.underline != Underline::None {
-            style.font.underline = st.font.underline;
-        }
-        style.font.strike |= st.font.strike;
+        conditional_font(&mut style.font, st);
         // In a differential style General means "not set" (#1163), unless explicitly stated.
         if st.num_fmt.as_str() != "General" || st.dxf_stated.num_fmt {
             style.num_fmt = st.num_fmt.clone();
@@ -592,5 +607,66 @@ mod tests {
         let look = cell_look(&wb, 0, sh, c, &mut crate::cf::CfCache::new());
         assert_eq!(look.fill, Some([255, 255, 255]));
         assert_eq!(look.text_color, [0, 0, 0]);
+    }
+
+    /// A cell coloured, underlined, bold, italic and struck through, value 5, under a rule
+    /// `cellIs > 1` with `dxf`: the cell's own font and the font it shows.
+    fn font_under_rule(dxf: gridcraft_model::Style) -> (gridcraft_model::Font, CellLook) {
+        use gridcraft_model::{CfOperator, CfRule, Color, CondFormat, Underline};
+        let mut wb = Workbook::new();
+        let own = wb.styles.derive(gridcraft_model::StyleId::DEFAULT, |s| {
+            s.font.color = Color::rgb(200, 30, 40);
+            s.font.underline = Underline::Single;
+            (s.font.bold, s.font.italic, s.font.strike) = (true, true, true);
+        });
+        let sh = wb.sheet_mut(0).unwrap();
+        let c = CellRef::new(0, 0);
+        sh.set_value(c, Value::Number(5.0));
+        sh.set_style(c, own);
+        let rule = CfRule::CellIs { op: CfOperator::Greater, a: "1".into(), b: None, style: Box::new(dxf) };
+        sh.cond_formats.push(CondFormat { ranges: vec![RangeRef::cell(c)], priority: 1, stop_if_true: false, rule });
+        let look = cell_look(&wb, 0, wb.sheet(0).unwrap(), c, &mut crate::cf::CfCache::new());
+        (wb.styles.get(own).font.clone(), look)
+    }
+
+    /// A differential font's stated automatic colour (`<color auto="1"/>`) paints the automatic
+    /// colour over the cell's own; an unstated colour keeps the cell's.
+    #[test]
+    fn conditional_automatic_colour_overrides_the_cell_colour() {
+        let mut dxf = gridcraft_model::Style::default();
+        let (own, unstated) = font_under_rule(dxf.clone());
+        assert_eq!(unstated.style.font.color, own.color);
+        dxf.dxf_stated.color = true;
+        let (_, look) = font_under_rule(dxf);
+        assert_ne!(look.style.font.color, own.color);
+        assert_eq!(look.style.font.color, gridcraft_model::Font::default().color);
+        assert_ne!(look.text_color, unstated.text_color);
+    }
+
+    /// A differential `<u val="none"/>` clears the cell's underline; no `<u>` keeps it.
+    #[test]
+    fn conditional_underline_none_clears_the_cell_underline() {
+        let mut dxf = gridcraft_model::Style::default();
+        let (own, unstated) = font_under_rule(dxf.clone());
+        assert_eq!(unstated.style.font.underline, own.underline);
+        dxf.dxf_stated.underline = true;
+        let (_, look) = font_under_rule(dxf);
+        assert_ne!(look.style.font.underline, own.underline);
+        assert_eq!(look.style.font.underline, gridcraft_model::Font::default().underline);
+    }
+
+    /// A differential bold, italic or strike stated off (`val="0"`) clears the cell's own, each
+    /// on its own; the ones the format leaves unset stay on.
+    #[test]
+    fn conditional_bold_italic_and_strike_stated_off_clear_the_cell_font() {
+        let flags = |f: &gridcraft_model::Font| [f.bold, f.italic, f.strike];
+        for i in 0..3 {
+            let mut dxf = gridcraft_model::Style::default();
+            *[&mut dxf.dxf_stated.bold, &mut dxf.dxf_stated.italic, &mut dxf.dxf_stated.strike][i] = true;
+            let (own, look) = font_under_rule(dxf);
+            let mut expected = flags(&own);
+            expected[i] = false;
+            assert_eq!(flags(&look.style.font), expected, "stated off: {i}");
+        }
     }
 }

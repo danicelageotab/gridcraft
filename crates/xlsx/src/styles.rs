@@ -489,6 +489,8 @@ fn read_dxf<'a>(x: &'a El, palette: &[u32], fmts: &HashMap<u32, NumFmt>, inline_
         st.strike = e.child("strike").is_some() && !f.strike;
         st.outline = shared_outline(e) == Some(false);
         st.underline = e.child("u").is_some() && f.underline == Underline::None;
+        // `auto="1"` states the automatic (window text) colour, which overrides the cell's.
+        st.color = e.child("color").is_some_and(|c| c.flag("auto", false));
         st.size = has_size && size == def.size;
         st.scheme = e.child_val("scheme").map(str::to_string);
         // A stated colour, Text 1 included, overrides the cell's own (Excel for Mac 16.115.2,
@@ -587,6 +589,8 @@ fn font_xml(f: &Font, dxf: Option<&DxfStated>, scheme: Option<&str>) -> String {
         let _ = write!(s, "<color {}/>", color_attrs(&f.color));
     } else if dxf.is_none() {
         s.push_str("<color theme=\"1\"/>");
+    } else if stated.color {
+        s.push_str("<color auto=\"1\"/>");
     }
     let stored_name = f.stored_name.as_deref().unwrap_or(&f.name);
     if dxf.is_none() {
@@ -922,6 +926,7 @@ pub fn dxf_xml(tag: &str, d: &Style, nf: &mut NumFmts, theme: &gridcraft_model::
         || d.dxf_stated.strike
         || d.dxf_stated.outline
         || d.dxf_stated.underline
+        || d.dxf_stated.color
         || d.dxf_stated.size
         || d.dxf_stated.name
         || d.dxf_stated.scheme.is_some()

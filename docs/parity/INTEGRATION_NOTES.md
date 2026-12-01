@@ -1101,7 +1101,7 @@ Measured on Excel for Mac 16.115.2 (en_CA), object model: a font with `<scheme v
 
 Differential colours, same measurement:
 
-- Old rule: a differential font's `<color theme="1"/>` read as automatic, which a conditional format treats as unset, so a white cell font stayed white. New rule: a differential font keeps a stated Text 1 (`Color::Theme(1, 0)`), which overrides the cell's colour and is written back. Cell fonts still read Text 1 as automatic; an AutoFilter font-colour criterion normalizes it to match those fonts and writes it as explicit Text 1. [inference] `auto="1"` in a differential font is unmeasured and still reads as unset.
+- Old rule: a differential font's `<color theme="1"/>` read as automatic, which a conditional format treats as unset, so a white cell font stayed white. New rule: a differential font keeps a stated Text 1 (`Color::Theme(1, 0)`), which overrides the cell's colour and is written back. Cell fonts still read Text 1 as automatic; an AutoFilter font-colour criterion normalizes it to match those fonts and writes it as explicit Text 1. A differential `auto="1"` is covered under X82 below.
 - Old rule: a conditional format's `patternType="solid"` fill without a colour painted nothing. New rule: it paints the window colour, white, on screen, in `display` and in print. [inference] The model does not distinguish absent colour from an unresolved or automatic colour on a differential solid fill. Non-white window colours are unmeasured.
 
 ## X69 — Number format alignment and fit
@@ -1246,3 +1246,17 @@ Old rule: the canonical writer added `_xlfn.` only to a single-cell anchor and s
 Microsoft's [MS-XLSX, Functions](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-xlsx/5d1b6d44-6fc1-4ecd-8fef-0b27406cc2bf) documents the `_xlfn.` convention, but does not enumerate `ANCHORARRAY`; the exact `_xlfn.ANCHORARRAY` spelling is observed in those workbooks' XML. Microsoft's [Spilled range operator](https://support.microsoft.com/en-us/excel/spilled-range-operator) illustrates cell anchors. Excel accepting its displayed non-cell shorthand as typed input or showing it in Excel for Mac is an [inference], not measured. Whether Excel rejects the unprefixed file spelling is also unmeasured.
 
 The regression workbooks are synthetic and created in the tests. They cover the four operand kinds, reparsing the formula-bar text, preserving spaces on save, and prefixing an imported unprefixed cell anchor (which the old writer already handled).
+
+## X82 — Conditional font resets
+
+A differential font can state a part at its default value: `<color auto="1"/>`, `<u val="none"/>`, `<b val="0"/>`, `<i val="0"/>`, `<strike val="0"/>`. In ECMA-376 Part 1, a differential format (`dxf`) applies the properties it states, and these elements state values rather than leave them out.
+
+- Automatic colour. Old rule: a differential `auto="1"` read as no colour stated, so the cell kept its own font colour. New rule: `DxfStated::color` records the stated automatic colour, and a conditional format that applies it paints the automatic (window text) colour over the cell's. This matches Excel for Mac 16.115.2 (object-model measurement), which paints the automatic colour. The window text colour is black; other system colours are unmeasured. Only `auto="1"` counts as a stated automatic colour. `indexed="64"` (system foreground) and colours that don't resolve still read as unset ([inference], unmeasured).
+- Underline none. Old rule: the reader already recorded `<u val="none"/>` (`DxfStated::underline`), but the conditional format ignored it, so the cell kept its underline. New rule: a stated `none` clears the cell's underline. This matches the same measurement.
+- Bold, italic and strike stated off. Old rule: the conditional format combined these with the cell's font by OR, so `val="0"` could not clear them. New rule: a stated off clears the cell's own value. [inference] Excel's rendering of these three is unmeasured; the rule follows ECMA-376's stated values and the measured colour and underline cases.
+- Priority between rules. When several matching rules state the same font part, the higher-priority rule wins, including when it states the default. A rule that states bold off keeps a lower rule's bold out, and the same applies to an automatic colour or `u val="none"`. [inference] Excel's precedence for these defaults is unmeasured; the rule follows the precedence for other stated parts.
+- Where it applies. The grid, `display --json` (`font.color`, `underline`, `bold`, `italic`, `strike`) and print share one overlay (`display::conditional_font`). Print draws a stated automatic colour like the grid, so it does not replace a number-format section colour. Overriding that section colour with an automatic colour is unmeasured.
+- Save. An unedited save writes each stated part back as it was read (`<color auto="1"/>`, `<u val="none"/>`, `val="0"`), in `dxfs` and in inline `x14:dxf`. A differential font that does not state a part does not gain one.
+- Out of scope: PivotTable style layers (`pivot::style::merge_dxf`) already honoured stated-off bold, italic, strike and underline, and still treat an automatic colour as unset.
+
+The regression workbooks are synthetic and created in the tests.
