@@ -951,6 +951,24 @@ fn parse_user_shapes_meta(xml: &str) -> Option<UserShapesMeta<'_>> {
     Some(UserShapesMeta { chart_id, target, mirrored_images, mirrored_shapes })
 }
 
+/// Imported chart annotations that are mirrored in the sheet's drawing lists.
+pub fn chart_drawing_parents(sheet: &Sheet) -> impl Iterator<Item = (gridcraft_model::DrawingRef, u32)> + '_ {
+    use gridcraft_model::DrawingRef;
+    sheet
+        .preserved
+        .iter()
+        .flat_map(|p| &p.elements)
+        .filter(|e| e.slot == SLOT_CHART_USER_SHAPES)
+        .filter_map(|e| parse_user_shapes_meta(&e.xml))
+        .flat_map(|m| {
+            let chart = m.chart_id;
+            m.mirrored_images
+                .into_iter()
+                .map(move |(id, _)| (DrawingRef::Image(id), chart))
+                .chain(m.mirrored_shapes.into_iter().map(move |(id, _)| (DrawingRef::Shape(id), chart)))
+        })
+}
+
 fn parse_svg_blip_meta(xml: &str) -> Option<(u32, &str)> {
     let (id, target) = xml.split_once('\t')?;
     Some((id.parse::<u32>().ok()?, target))

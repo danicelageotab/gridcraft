@@ -1,11 +1,12 @@
+use std::collections::HashMap;
 use std::io::{self, BufWriter, Write};
 
 use gridcraft_engine::cf::{CfCache, CfLook};
 use gridcraft_engine::core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, col_to_letters};
 use gridcraft_engine::display::{CellLook, cell_look};
 use gridcraft_engine::model::{
-    Alignment, Anchor, AnchorMode, BorderLine, BorderStyle, Color, Font, HAlign, LineIndex, LineInfo, NoteBox, Sheet, StyleId, Theme, Underline,
-    Workbook,
+    Alignment, Anchor, AnchorMode, BorderLine, BorderStyle, Color, DrawingRef, Font, HAlign, LineIndex, LineInfo, NoteBox, Sheet, StyleId, Theme,
+    Underline, Workbook,
 };
 use gridcraft_ui_egui::grid::display::{DisplayText, SheetText, TextContext};
 use serde::Serialize;
@@ -416,6 +417,14 @@ struct Drawing<'a> {
     id: Option<u32>,
     title: Option<&'a str>,
     anchor: AnchorRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<DrawingParent>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct DrawingParent {
+    kind: &'static str,
+    id: u32,
 }
 
 #[derive(Serialize)]
@@ -433,9 +442,20 @@ fn drawings(out: &mut impl Write, sh: &Sheet, selection: Option<RangeRef>) -> io
     let rows = LineIndex::new(&sh.rows, sh.default_row_height, MAX_ROWS);
     let box_of = |c: CellRef| (cols.start(c.col), rows.start(c.row));
     let bounds = selection.map(|r| (box_of(r.start), box_of(CellRef::new(r.end.row + 1, r.end.col + 1))));
+    let mut parents = HashMap::new();
+    for (member, id) in gridcraft_xlsx::chart_drawing_parents(sh) {
+        parents.insert(member, DrawingParent { kind: "chart", id });
+    }
+    // Keep the first group for a member, consistent with Sheet::parent_group. Explicit group
+    // membership wins over imported chart mirror metadata if both describe the same object.
+    for group in sh.groups.iter().rev() {
+        for &member in &group.members {
+            parents.insert(member, DrawingParent { kind: "group", id: group.id });
+        }
+    }
     write!(out, "[")?;
     let mut first = true;
-    let mut emit = |kind, id, title, a: Anchor| {
+    let mut emit = |kind, id, title, a: Anchor, member: Option<DrawingRef>| {
         let (x, y) = box_of(a.cell);
         let x = x + f64::from(a.dx);
         let y = y + f64::from(a.dy);
@@ -451,26 +471,27 @@ fn drawings(out: &mut impl Write, sh: &Sheet, selection: Option<RangeRef>) -> io
             mode: a.mode,
         };
         comma(out, &mut first)?;
-        serde_json::to_writer(&mut *out, &Drawing { kind, id, title, anchor }).map_err(io::Error::from)
+        let parent = member.and_then(|m| parents.get(&m).copied());
+        serde_json::to_writer(&mut *out, &Drawing { kind, id, title, anchor, parent }).map_err(io::Error::from)
     };
     for obj in &sh.charts {
-        emit("chart", Some(obj.id), obj.title.as_deref(), obj.anchor)?;
+        emit("chart", Some(obj.id), obj.title.as_deref(), obj.anchor, Some(DrawingRef::Chart(obj.id)))?;
     }
     for obj in &sh.images {
-        emit("image", Some(obj.id), Some(obj.alt.as_str()), obj.anchor)?;
+        emit("image", Some(obj.id), Some(obj.alt.as_str()), obj.anchor, Some(DrawingRef::Image(obj.id)))?;
     }
     for obj in &sh.shapes {
-        emit("shape", Some(obj.id), Some(obj.text.as_str()), obj.anchor)?;
+        emit("shape", Some(obj.id), Some(obj.text.as_str()), obj.anchor, Some(DrawingRef::Shape(obj.id)))?;
     }
     for obj in &sh.slicers {
-        emit("slicer", Some(obj.id), Some(obj.caption.as_str()), obj.anchor)?;
+        emit("slicer", Some(obj.id), Some(obj.caption.as_str()), obj.anchor, Some(DrawingRef::Slicer(obj.id)))?;
     }
     for obj in &sh.controls {
-        emit("control", Some(obj.id), None, obj.anchor)?;
+        emit("control", Some(obj.id), None, obj.anchor, None)?;
     }
     for obj in &sh.groups {
         if let Some(a) = sh.group_anchor(obj.id) {
-            emit("group", Some(obj.id), None, a)?;
+            emit("group", Some(obj.id), None, a, Some(DrawingRef::Group(obj.id)))?;
         }
     }
     // Visible notes, as Excel lists them among the sheet's shapes; hidden notes aren't listed.
@@ -494,7 +515,7 @@ fn drawings(out: &mut impl Write, sh: &Sheet, selection: Option<RangeRef>) -> io
             // reads reversed (MS-OI29500): neither moved nor sized with cells.
             mode: AnchorMode::Absolute,
         };
-        emit("note", None, None, anchor)?;
+        emit("note", None, None, anchor, None)?;
     }
     write!(out, "]")
 }
@@ -520,6 +541,120 @@ mod tests {
         let mut out = Vec::new();
         dump(&mut out, wb, None, selection.map(range)).unwrap();
         serde_json::from_slice(&out).unwrap()
+    }
+
+    // Original synthetic DrawingML: a nested group and a separate chart with its own text box.
+    fn drawing_package() -> Vec<u8> {
+        const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        const SHEET: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        const MAIN: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+        const CHART: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+        let rel = |kind: &str, target: &str| {
+            format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/{kind}" Target="{target}"/></Relationships>"#
+            )
+        };
+        let frame = |id, name: &str, x| {
+            format!(
+                r#"<xdr:graphicFrame><xdr:nvGraphicFramePr><xdr:cNvPr id="{id}" name="{name}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="{x}" y="0"/><a:ext cx="500000" cy="500000"/></xdr:xfrm><a:graphic><a:graphicData uri="{CHART}"><c:chart r:id="rId1"/></a:graphicData></a:graphic></xdr:graphicFrame>"#
+            )
+        };
+        let shape = |id, x| {
+            format!(
+                r#"<xdr:sp><xdr:nvSpPr><xdr:cNvPr id="{id}" name="Box {id}"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="{x}" y="600000"/><a:ext cx="250000" cy="200000"/></a:xfrm><a:prstGeom prst="rect"/></xdr:spPr><xdr:txBody><a:p><a:r><a:t>Box {id}</a:t></a:r></a:p></xdr:txBody></xdr:sp>"#
+            )
+        };
+        let group = |id, children: String| {
+            format!(
+                r#"<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="{id}" name="Group {id}"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1500000" cy="900000"/><a:chOff x="0" y="0"/><a:chExt cx="1500000" cy="900000"/></a:xfrm></xdr:grpSpPr>{children}</xdr:grpSp>"#
+            )
+        };
+        let anchor = |x, child: String| {
+            format!(r#"<xdr:absoluteAnchor><xdr:pos x="{x}" y="0"/><xdr:ext cx="1500000" cy="900000"/>{child}<xdr:clientData/></xdr:absoluteAnchor>"#)
+        };
+        let inner = group(2, frame(3, "Inner chart", 600_000) + &shape(4, 300_000) + &shape(5, 600_000));
+        let outer = group(1, frame(6, "Outer chart", 0) + &inner + &shape(7, 0) + &shape(8, 900_000));
+        let drawing = format!(
+            r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="{MAIN}" xmlns:c="{CHART}" xmlns:r="{REL}">{}{}</xdr:wsDr>"#,
+            anchor(0, outer),
+            anchor(3_000_000, frame(9, "Annotated chart", 0).replace("rId1", "rId2"))
+        );
+        let drawing_rels = rel("chart", "../charts/chart1.xml")
+            .replace("</Relationships>", &format!(r#"<Relationship Id="rId2" Type="{REL}/chart" Target="../charts/chart2.xml"/></Relationships>"#));
+        let chart = |title: &str, children: &str| {
+            format!(
+                r#"<c:chartSpace xmlns:c="{CHART}" xmlns:a="{MAIN}" xmlns:r="{REL}"><c:chart><c:title><c:tx><c:rich><a:p><a:r><a:t>{title}</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:lineChart><c:grouping val="standard"/><c:ser><c:idx val="0"/><c:val><c:numRef><c:f>Data!$A$1:$A$1</c:f></c:numRef></c:val></c:ser></c:lineChart></c:plotArea></c:chart>{children}</c:chartSpace>"#
+            )
+        };
+        let text_box = format!(
+            r#"<c:userShapes xmlns:c="{CHART}" xmlns:cdr="http://schemas.openxmlformats.org/drawingml/2006/chartDrawing" xmlns:a="{MAIN}"><cdr:relSizeAnchor><cdr:from><cdr:x>0.2</cdr:x><cdr:y>0.2</cdr:y></cdr:from><cdr:to><cdr:x>0.8</cdr:x><cdr:y>0.8</cdr:y></cdr:to><cdr:sp><cdr:nvSpPr><cdr:cNvPr id="1" name="Inside"/><cdr:cNvSpPr txBox="1"/></cdr:nvSpPr><cdr:spPr><a:prstGeom prst="rect"/></cdr:spPr><cdr:txBody><a:p><a:r><a:t>Inside chart</a:t></a:r></a:p></cdr:txBody></cdr:sp></cdr:relSizeAnchor></c:userShapes>"#
+        );
+        let content_types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/><Override PartName="/xl/charts/chart2.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/><Override PartName="/xl/drawings/annotations.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chartshapes+xml"/></Types>"#;
+        let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        for (path, xml) in [
+            ("[Content_Types].xml", content_types.to_owned()),
+            ("_rels/.rels", rel("officeDocument", "xl/workbook.xml")),
+            ("xl/_rels/workbook.xml.rels", rel("worksheet", "worksheets/sheet1.xml")),
+            (
+                "xl/workbook.xml",
+                format!(r#"<workbook xmlns="{SHEET}" xmlns:r="{REL}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
+            ),
+            ("xl/worksheets/sheet1.xml", format!(r#"<worksheet xmlns="{SHEET}" xmlns:r="{REL}"><sheetData/><drawing r:id="rId1"/></worksheet>"#)),
+            ("xl/worksheets/_rels/sheet1.xml.rels", rel("drawing", "../drawings/drawing1.xml")),
+            ("xl/drawings/drawing1.xml", drawing),
+            ("xl/drawings/_rels/drawing1.xml.rels", drawing_rels),
+            ("xl/charts/chart1.xml", chart("Grouped", "")),
+            ("xl/charts/chart2.xml", chart("Annotated", r#"<c:userShapes r:id="rId1"/>"#)),
+            ("xl/charts/_rels/chart2.xml.rels", rel("chartUserShapes", "../drawings/annotations.xml")),
+            ("xl/drawings/annotations.xml", text_box),
+        ] {
+            zip.start_file(path, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn drawing_workbook() -> Workbook {
+        gridcraft_xlsx::read_xlsx(&drawing_package()).unwrap().0
+    }
+
+    #[test]
+    fn display_names_immediate_drawing_parents() {
+        let wb = drawing_workbook();
+        let sh = wb.sheet(0).unwrap();
+        let result = render(&wb, None);
+        let drawings = result["sheets"][0]["drawings"].as_array().unwrap();
+        let by = |kind, id| drawings.iter().find(|d| d["kind"] == kind && d["id"] == id).unwrap();
+        assert_eq!((sh.charts.len(), sh.shapes.len(), sh.groups.len()), (3, 5, 2));
+        assert_eq!(drawings.len(), 10);
+        let outer = sh.groups.iter().find(|g| g.name == "Group 1").unwrap();
+        let inner = sh.groups.iter().find(|g| g.name == "Group 2").unwrap();
+        assert!(by("group", outer.id).get("parent").is_none());
+        assert_eq!(by("group", inner.id)["parent"], json!({"kind": "group", "id": outer.id}));
+        for group in [outer, inner] {
+            for member in &group.members {
+                let (kind, id) = match *member {
+                    gridcraft_engine::model::DrawingRef::Chart(id) => ("chart", id),
+                    gridcraft_engine::model::DrawingRef::Shape(id) => ("shape", id),
+                    gridcraft_engine::model::DrawingRef::Group(_) => continue,
+                    _ => unreachable!(),
+                };
+                assert_eq!(by(kind, id)["parent"], json!({"kind": "group", "id": group.id}));
+            }
+        }
+    }
+
+    #[test]
+    fn display_names_immediate_drawing_parents_for_chart_shapes() {
+        let wb = drawing_workbook();
+        let sh = wb.sheet(0).unwrap();
+        let result = render(&wb, None);
+        let drawings = result["sheets"][0]["drawings"].as_array().unwrap();
+        let by = |kind, id| drawings.iter().find(|d| d["kind"] == kind && d["id"] == id).unwrap();
+        let chart = sh.charts.iter().find(|c| c.title.as_deref() == Some("Annotated")).unwrap();
+        let text_box = sh.shapes.iter().find(|s| s.text == "Inside chart").unwrap();
+        assert!(by("chart", chart.id).get("parent").is_none());
+        assert_eq!(by("shape", text_box.id)["parent"], json!({"kind": "chart", "id": chart.id}));
     }
 
     #[test]
