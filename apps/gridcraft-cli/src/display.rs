@@ -633,12 +633,13 @@ mod tests {
         assert_eq!(by("group", inner.id)["parent"], json!({"kind": "group", "id": outer.id}));
         for group in [outer, inner] {
             for member in &group.members {
-                let (kind, id) = match *member {
-                    gridcraft_engine::model::DrawingRef::Chart(id) => ("chart", id),
-                    gridcraft_engine::model::DrawingRef::Shape(id) => ("shape", id),
-                    gridcraft_engine::model::DrawingRef::Group(_) => continue,
-                    _ => unreachable!(),
+                let drawing = match *member {
+                    DrawingRef::Chart(id) => Some(("chart", id)),
+                    DrawingRef::Shape(id) => Some(("shape", id)),
+                    DrawingRef::Group(id) => Some(("group", id)),
+                    _ => None,
                 };
+                let (kind, id) = drawing.unwrap();
                 assert_eq!(by(kind, id)["parent"], json!({"kind": "group", "id": group.id}));
             }
         }
