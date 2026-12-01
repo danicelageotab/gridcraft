@@ -211,6 +211,7 @@ fn calculated_table_column_keeps_formula_and_cell_value() {
     sh.tables.push(Table {
         id: 1,
         name: "Data".into(),
+        xlsx_name: None,
         range: range("A1:B2"),
         header_row: true,
         totals_row: false,
@@ -260,6 +261,7 @@ fn this_row_references_are_written_in_long_form() {
     sh.tables.push(Table {
         id: 1,
         name: "Data".into(),
+        xlsx_name: None,
         range: range("A1:B2"),
         header_row: true,
         totals_row: false,
@@ -448,6 +450,7 @@ fn implicit_intersection_metadata_distinguishes_table_rows_and_columns() {
     sh.tables.push(Table {
         id: 1,
         name: "Data".into(),
+        xlsx_name: None,
         range: range("A1:B3"),
         header_row: true,
         totals_row: false,

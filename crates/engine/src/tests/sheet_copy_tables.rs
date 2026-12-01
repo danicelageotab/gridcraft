@@ -142,6 +142,27 @@ fn single_table(name: &str) -> Session {
     s.execute("cell.set", json!({"cell": "H1", "input": format!("=SUM({name}[Qty])")})).unwrap();
     s
 }
+#[test]
+fn copying_a_split_name_table_keeps_only_the_sources_imported_name() {
+    let mut s = single_table("Sales");
+    let name = "Sales-Data";
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap().tables[0].xlsx_name = Some(name.into());
+    copy_data(&mut s);
+    assert!(save_and_reopen(&mut s).is_empty());
+    let wb = wb(&s);
+    let source = wb.sheet_index("Data").unwrap();
+    let copy = wb.sheet_index("Data (2)").unwrap();
+    assert_eq!(wb.sheets[source].tables[0].xlsx_name.as_deref(), Some(name));
+    assert_eq!(wb.sheets[copy].tables[0].xlsx_name, None);
+
+    let at = CellRef::parse("H1").unwrap();
+    let qty = CellRef::parse("A2").unwrap();
+    for sheet in [source, copy] {
+        let sh = &wb.sheets[sheet];
+        let formula = sh.cell(at).unwrap().formula.as_ref().unwrap().text();
+        assert_eq!(gridcraft_calc::evaluate(wb, sheet, at, &formula), sh.value(qty));
+    }
+}
 
 #[test]
 fn copy_skips_workbook_name_with_one_source_table() {

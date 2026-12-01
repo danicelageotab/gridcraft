@@ -105,6 +105,7 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
         sh.tables.push(Table {
             id,
             name: name.clone(),
+            xlsx_name: None,
             range: r,
             header_row: true,
             totals_row: false,

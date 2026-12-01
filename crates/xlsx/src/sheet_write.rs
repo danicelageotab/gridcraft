@@ -70,12 +70,13 @@ fn push_fragment_kids(root: &mut craft_xml::El, xml: &str) {
     }
 }
 
+pub(crate) fn writes_table(t: &Table) -> bool {
+    t.range.height() > u32::from(t.totals_row)
+}
+
 /// Projects the repaired names of tables that are emitted.
 pub(crate) fn table_names(wb: &Workbook) -> Vec<Vec<Option<String>>> {
-    wb.sheets
-        .iter()
-        .map(|sheet| sheet.tables.iter().map(|t| (t.range.height() > u32::from(t.totals_row)).then(|| t.name.clone())).collect())
-        .collect()
+    wb.sheets.iter().map(|sheet| sheet.tables.iter().map(|t| writes_table(t).then(|| t.name.clone())).collect()).collect()
 }
 
 pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Option<String>], out: &mut Out) -> (String, Rels) {

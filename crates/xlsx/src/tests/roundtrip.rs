@@ -330,6 +330,7 @@ fn sample() -> Workbook {
     s.tables.push(Table {
         id: 1,
         name: "Sales Table".into(),
+        xlsx_name: None,
         range: rr("P1:R5"),
         header_row: true,
         totals_row: true,
@@ -1220,6 +1221,7 @@ fn writing_repairs_invalid_models() {
     s.tables.push(Table {
         id: 1,
         name: "1bad name".into(),
+        xlsx_name: None,
         range: rr("A1:C3"),
         header_row: true,
         totals_row: false,
@@ -2028,6 +2030,7 @@ fn table_newline_column_and_backslash_name_survive() {
     s.tables.push(Table {
         id: 1,
         name: "\\_Prime.1".into(),
+        xlsx_name: None,
         range: rr("A1:B2"),
         header_row: true,
         totals_row: false,
@@ -2071,6 +2074,7 @@ fn table_save_repairs_the_workbook_namespace() {
     let table = |name: &str, r: &str| Table {
         id: 1,
         name: name.into(),
+        xlsx_name: None,
         range: rr(r),
         header_row: true,
         totals_row: false,
@@ -2136,6 +2140,7 @@ fn hidden_total_row_keeps_its_calculations() {
     s.tables.push(Table {
         id: 1,
         name: "Table1".into(),
+        xlsx_name: None,
         range: rr("A1:C3"),
         header_row: true,
         totals_row: false,
@@ -2199,6 +2204,7 @@ fn header_and_totals_table_without_data_row_survives() {
     s.tables.push(Table {
         id: 1,
         name: "Table1".into(),
+        xlsx_name: None,
         range: rr("A1:B2"),
         header_row: true,
         totals_row: true,
@@ -2505,6 +2511,7 @@ fn a_table_filter_criteria_survive_a_round_trip() {
     s.tables.push(Table {
         id: 1,
         name: "Sales".into(),
+        xlsx_name: None,
         range: rr("A1:A4"),
         header_row: true,
         totals_row: false,
@@ -2551,6 +2558,7 @@ fn a_partial_sheet_filter_is_not_folded_into_a_table() {
     s.tables.push(Table {
         id: 1,
         name: "Sales".into(),
+        xlsx_name: None,
         range: rr("A1:B3"),
         header_row: true,
         totals_row: false,

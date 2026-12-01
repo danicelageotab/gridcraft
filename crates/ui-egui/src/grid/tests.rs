@@ -158,6 +158,7 @@ fn filter_menu_uses_the_table_whose_header_was_clicked() {
     let table = |id: u32, r0: u32, r1: u32| Table {
         id,
         name: format!("T{id}"),
+        xlsx_name: None,
         range: RangeRef::new(CellRef::new(r0, 0), CellRef::new(r1, 0)),
         header_row: true,
         totals_row: false,

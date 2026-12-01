@@ -101,6 +101,32 @@ pub(crate) fn repair(wb: &mut Cow<'_, Workbook>, extra_names: impl IntoIterator<
     Rewrite { original: &original, renamed, first, repaired_names }.apply(target);
 }
 
+/// Preserve imported object names unless they would collide in the written workbook.
+/// Every display name is reserved first; the first table in workbook order keeps a
+/// shared object name, so subsequent saves do not have to repair the same collision.
+pub(crate) fn reconcile_xlsx_names(wb: &mut Cow<'_, Workbook>) {
+    let tables = || {
+        wb.sheets.iter().enumerate().flat_map(|(si, sheet)| {
+            sheet.tables.iter().enumerate().filter(|(_, t)| crate::sheet_write::writes_table(t)).map(move |(ti, t)| ((si, ti), t))
+        })
+    };
+    if !tables().any(|(_, t)| t.xlsx_name.is_some()) {
+        return;
+    }
+    let mut used: HashSet<_> = tables().map(|(_, t)| fold_name(&t.name)).collect();
+    let collisions: Vec<_> = tables()
+        .filter_map(|(at, t)| {
+            let name = t.xlsx_name.as_deref()?;
+            (!gridcraft_formula::same_name(name, &t.name) && !used.insert(fold_name(name))).then_some(at)
+        })
+        .collect();
+    for (si, ti) in collisions {
+        if let Some(t) = wb.to_mut().sheet_mut(si).and_then(|sh| sh.tables.get_mut(ti)) {
+            t.xlsx_name = None;
+        }
+    }
+}
+
 struct Rewrite<'a> {
     original: &'a Workbook,
     renamed: HashMap<Position, String>,

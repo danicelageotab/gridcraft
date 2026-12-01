@@ -34,6 +34,9 @@ impl<'a> TableRename<'a> {
         // charts, sparklines, hyperlinks and form controls. X17's repair is unaffected.
         const REWRITE_FORMULA_OBJECTS_PENDING_EXCEL_MEASUREMENT: bool = false;
         apply(self, wb, REWRITE_FORMULA_OBJECTS_PENDING_EXCEL_MEASUREMENT);
+        if let Some(table) = wb.sheet_mut(self.at.0).and_then(|sh| sh.tables.get_mut(self.at.1)) {
+            table.xlsx_name = None;
+        }
     }
 }
 
@@ -441,6 +444,7 @@ mod tests {
         sh.tables.push(Table {
             id: 1,
             name: "Sales".into(),
+            xlsx_name: None,
             range: RangeRef::parse("A1:C3").unwrap(),
             header_row: true,
             totals_row: false,

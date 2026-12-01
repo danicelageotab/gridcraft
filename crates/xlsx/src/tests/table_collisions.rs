@@ -84,6 +84,26 @@ fn malformed_tables_keep_their_reference_identity_through_three_saves() -> Resul
     Ok(())
 }
 
+#[test]
+fn split_object_names_do_not_collide_with_saved_table_names() -> Result<(), Box<dyn std::error::Error>> {
+    let mut wb = Workbook::new();
+    let sh = wb.sheet_mut(0).unwrap();
+    let mut repaired = table("Sales?", 0);
+    repaired.xlsx_name = Some("Sales-Data".into());
+    let mut duplicate = table("Costs", 2);
+    duplicate.xlsx_name = Some("sales-data".into());
+    let mut shadow = table("Orders", 4);
+    shadow.xlsx_name = Some("sales_".into());
+    sh.tables.extend([repaired, duplicate, shadow]);
+
+    let (back, _) = read_xlsx(&write_xlsx(&wb)?)?;
+    let tables = &back.sheets[0].tables;
+    assert_ne!(tables[0].name, wb.sheets[0].tables[0].name);
+    assert_eq!(tables[0].xlsx_name, wb.sheets[0].tables[0].xlsx_name);
+    assert!(tables[1..].iter().all(|t| t.xlsx_name.is_none()));
+    Ok(())
+}
+
 fn xml(bytes: &[u8], path: &str) -> Result<String, Box<dyn std::error::Error>> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
     let mut text = String::new();
@@ -142,6 +162,7 @@ fn table(name: &str, col: u32) -> Table {
     Table {
         id: col + 1,
         name: name.into(),
+        xlsx_name: None,
         range: RangeRef::new(CellRef::new(0, col), CellRef::new(2, col + 1)),
         header_row: true,
         totals_row: false,

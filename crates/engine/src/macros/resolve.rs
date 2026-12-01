@@ -900,6 +900,7 @@ mod tests {
         sh.tables.push(gridcraft_model::Table {
             id: 1,
             name: "Empty".into(),
+            xlsx_name: None,
             range: RangeRef::parse("H1:J1").unwrap(),
             header_row: true,
             totals_row: false,

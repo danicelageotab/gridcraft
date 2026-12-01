@@ -50,9 +50,11 @@ pub(super) fn from_craft_table(cx: &mut Ctx<'_>, t: &craft_xlsx::Table) -> (Tabl
         .and_then(|af| read_autofilter(cx, &super::from_craft_el(af)))
         .map(|af| (Some(af.range), af.criteria))
         .unwrap_or_default();
+    let name = t.display_name.as_deref().or(t.name.as_deref()).unwrap_or("Table");
     let table = Table {
         id: t.id.unwrap_or(0),
-        name: t.display_name.as_deref().or(t.name.as_deref()).unwrap_or("Table").to_string(),
+        name: name.to_string(),
+        xlsx_name: t.name.as_deref().filter(|&n| n != name).map(str::to_string),
         range: super::to_range_ref(t.range),
         header_row: t.header_row_count.unwrap_or(1) > 0,
         totals_row: t.totals_row_count.unwrap_or(0) > 0,

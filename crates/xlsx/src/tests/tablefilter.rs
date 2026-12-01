@@ -14,6 +14,7 @@ fn table(range: &str, cols: &[&str]) -> Table {
     Table {
         id: 1,
         name: "T".into(),
+        xlsx_name: None,
         uid: Default::default(),
         range: rr(range),
         header_row: true,

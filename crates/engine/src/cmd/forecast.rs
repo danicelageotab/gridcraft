@@ -408,6 +408,7 @@ fn forecast_sheet(s: &mut Session, p: &Json) -> Result<Json> {
         sheet.tables.push(Table {
             id: table_id,
             name: table_name.clone(),
+            xlsx_name: None,
             range,
             header_row: true,
             totals_row: false,

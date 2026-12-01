@@ -1965,6 +1965,7 @@ fn with_table(cells: &[(&str, &str, Value)], columns: &[&str]) -> Workbook {
     wb.sheet_mut(0).unwrap().tables.push(Table {
         id: 1,
         name: "Table1".into(),
+        xlsx_name: None,
         range: gridcraft_engine::core::RangeRef::new(CellRef::new(0, 0), end),
         header_row: true,
         totals_row: false,

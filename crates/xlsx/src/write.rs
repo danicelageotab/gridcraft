@@ -348,6 +348,7 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
     let mut repaired = std::borrow::Cow::Borrowed(wb);
     let mut renames = Vec::new();
     crate::table_names::repair(&mut repaired, crate::chartex::generated_names(wb), &mut renames);
+    crate::table_names::reconcile_xlsx_names(&mut repaired);
     // Names read from an `.xls` workbook, converted once for the file: both attempts below write
     // this one projection.
     let legacy = crate::export_names::prepare(repaired.as_ref(), functions);
