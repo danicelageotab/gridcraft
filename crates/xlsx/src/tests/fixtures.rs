@@ -1818,6 +1818,24 @@ fn inline_dxf_number_formats_are_shared() {
 }
 
 #[test]
+fn differential_number_formats_keep_regional_identity_without_overriding_literals() {
+    let styles = br#"<styleSheet><dxfs>
+        <dxf><numFmt numFmtId="14"/></dxf>
+        <dxf><numFmt numFmtId="22" formatCode="m/d/yyyy h:mm"/></dxf>
+        <dxf><numFmt numFmtId="14" formatCode="0.00%"/></dxf>
+    </dxfs></styleSheet>"#;
+    let input = crate::styles::read_styles(&crate::xml::parse(styles).unwrap(), &[], &Default::default());
+    let mut wb = gridcraft_model::Workbook::new();
+    wb.region = gridcraft_core::region::lookup("en-CA");
+    let (saved, _) = crate::styles::write_styles(&wb, &input.dxfs, &[], Default::default());
+    assert!(saved.contains("numFmtId=\"14\" formatCode=\"m/d/yyyy\""));
+    assert!(saved.contains("numFmtId=\"22\" formatCode=\"m/d/yyyy h:mm\""));
+    let output = crate::styles::read_styles(&crate::xml::parse(saved.as_bytes()).unwrap(), &[], &Default::default());
+    let formats: Vec<_> = output.dxfs.iter().map(|d| (d.num_fmt.builtin_id(), d.num_fmt.display_code(wb.region))).collect();
+    assert_eq!(formats, [(Some(14), "yyyy-mm-dd"), (Some(22), "yyyy-mm-dd h:mm"), (None, "0.00%")]);
+}
+
+#[test]
 fn two_column_groups_on_different_axes_preserve_secondary_and_kind() {
     let drawing = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
       <xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>6</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>15</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="Chart 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId1"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>
