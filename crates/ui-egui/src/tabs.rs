@@ -544,9 +544,9 @@ pub(crate) fn selection_statistics(app: &SheetApp) -> Vec<String> {
     let on = app.session.prefs.status_bar;
     let st = gridcraft_engine::display::stats(sh, &d.selection.ranges);
     let fmt = |v: f64| {
-        let code = d.wb.styles.get(sh.style_id(d.selection.active)).num_fmt.as_str().to_string();
-        let code = if code == "General" { "#,##0.##########".to_string() } else { code };
-        gridcraft_engine::display::format(&gridcraft_engine::core::Value::Number(v), &code, &d.wb).text.trim_end_matches('.').to_string()
+        let code = d.wb.styles.get(sh.style_id(d.selection.active)).num_fmt.display_code(d.wb.region);
+        let code = if code == "General" { "#,##0.##########" } else { code };
+        gridcraft_engine::display::format(&gridcraft_engine::core::Value::Number(v), code, &d.wb).text.trim_end_matches('.').to_string()
     };
     // The label the right-click menu shows, then the value: clicking a statistic copies the part
     // after `": "`.

@@ -516,7 +516,7 @@ fn collect_text_overflows(wb: &Workbook, si: usize, sh: &Sheet, initial_max_col:
         let text = if sh.show_formulas {
             crate::display::cell_text_with_cf(wb, si, sh, pos, cf)
         } else {
-            crate::display::value_text_as(wb, &cell.value, st.num_fmt.as_str())
+            crate::display::value_text_as(wb, &cell.value, st.num_fmt.display_code(wb.region))
         };
         let text = text.replace(['\n', '\r'], " ");
         let size = st.font.size.clamp(1.0, 409.0);
