@@ -757,7 +757,10 @@ fn a_dropped_python_result_keeps_its_spill_as_values() {
     for (at, code, value) in [("A1", "y".repeat(9_000), col.clone()), ("B1", "b".into(), bad), ("C1", "c".into(), col)] {
         let at = CellRef::parse(at).unwrap();
         let py = PyCode { output: out(value), ..PyCode::new(&code) };
-        sh.set_cell(at, Cell { value: Value::Number(7.0), formula: None, style: Default::default(), rich: Default::default(), py: Some(Arc::new(py)) });
+        sh.set_cell(
+            at,
+            Cell { value: Value::Number(7.0), formula: None, style: Default::default(), rich: Default::default(), py: Some(Arc::new(py)) },
+        );
         let r = RangeRef::new(at, CellRef::new(2, at.col));
         sh.spill_ranges.insert(at, r);
         for c in r.iter().skip(1) {

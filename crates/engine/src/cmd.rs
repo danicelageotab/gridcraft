@@ -977,7 +977,12 @@ fn mac_fits_automatic_row(sh: &gridcraft_model::Sheet, row: u32) -> bool {
 /// the tallest line (by its Mac line height on `mac` sheets, its size otherwise). Each run shows
 /// its own font, a run without properties the cell's; [inference] Excel fits a row to the runs
 /// shown, not to the cell font under them.
-fn fit_font<'a>(wb: &Workbook, cell: &gridcraft_model::Cell, font: &'a gridcraft_model::Font, mac: bool) -> std::borrow::Cow<'a, gridcraft_model::Font> {
+fn fit_font<'a>(
+    wb: &Workbook,
+    cell: &gridcraft_model::Cell,
+    font: &'a gridcraft_model::Font,
+    mac: bool,
+) -> std::borrow::Cow<'a, gridcraft_model::Font> {
     let Some(rich) = wb.cell_runs(cell) else { return std::borrow::Cow::Borrowed(font) };
     let height = |f: &gridcraft_model::Font| if mac { gridcraft_model::geometry::mac_line_height_pt(f) } else { f.size };
     let mut best: Option<(f32, std::borrow::Cow<'a, gridcraft_model::Font>)> = None;

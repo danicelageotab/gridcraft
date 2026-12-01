@@ -526,8 +526,20 @@ pub(super) fn range_set_values(s: &mut Session, p: &Json) -> Result<Json> {
                 let Some(at) = start.offset(ri as i64, ci as i64) else { continue };
                 let input = json_to_input(v);
                 let cell = match v {
-                    Json::Number(n) => Some(Cell { value: Value::number(n.as_f64().unwrap_or(0.0)), formula: None, style: cx.wb.sheet(sheet).map(|sh| sh.style_id(at)).unwrap_or_default(), rich: Default::default(), py: None }),
-                    Json::Bool(b) => Some(Cell { value: Value::Bool(*b), formula: None, style: cx.wb.sheet(sheet).map(|sh| sh.style_id(at)).unwrap_or_default(), rich: Default::default(), py: None }),
+                    Json::Number(n) => Some(Cell {
+                        value: Value::number(n.as_f64().unwrap_or(0.0)),
+                        formula: None,
+                        style: cx.wb.sheet(sheet).map(|sh| sh.style_id(at)).unwrap_or_default(),
+                        rich: Default::default(),
+                        py: None,
+                    }),
+                    Json::Bool(b) => Some(Cell {
+                        value: Value::Bool(*b),
+                        formula: None,
+                        style: cx.wb.sheet(sheet).map(|sh| sh.style_id(at)).unwrap_or_default(),
+                        rich: Default::default(),
+                        py: None,
+                    }),
                     // Text as given: no date or number reading, and a leading `'` is part of the
                     // text rather than the marker that makes it text. A formula is still a
                     // formula, which is what the ticket asks for and what `=` means in a cell.
@@ -543,7 +555,13 @@ pub(super) fn range_set_values(s: &mut Session, p: &Json) -> Result<Json> {
                             if text.contains('\n') && !cx.wb.styles.get(style).align.wrap {
                                 style = cx.wb.styles.derive(style, |s| s.align.wrap = true);
                             }
-                            Some(Cell { value: gridcraft_core::cap_value(Value::Text(text.as_str().into())), formula: None, style, rich: Default::default(), py: None })
+                            Some(Cell {
+                                value: gridcraft_core::cap_value(Value::Text(text.as_str().into())),
+                                formula: None,
+                                style,
+                                rich: Default::default(),
+                                py: None,
+                            })
                         }
                     }
                     _ => typed_input_to_cell(&input, sheet, at, &mut cx.wb)?,

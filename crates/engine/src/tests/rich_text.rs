@@ -19,7 +19,10 @@ fn seed_rich(s: &mut Session, a1: &str, runs: &[(&str, Option<f64>)]) -> RichTex
     let rich = RichText {
         runs: runs
             .iter()
-            .map(|(text, size)| TextRun { text: (*text).into(), font: size.map(|sz| RunFont { size: Some(sz), bold: Some(true), ..Default::default() }) })
+            .map(|(text, size)| TextRun {
+                text: (*text).into(),
+                font: size.map(|sz| RunFont { size: Some(sz), bold: Some(true), ..Default::default() }),
+            })
             .collect(),
     };
     let wb = Arc::make_mut(&mut s.doc_mut().unwrap().wb);

@@ -268,7 +268,10 @@ pub(super) fn show_details(s: &mut Session, p: &Json) -> Result<Json> {
                 if v.is_empty() && style == StyleId::default() {
                     continue;
                 }
-                sh.set_cell(CellRef::new(r as u32 + 1, c as u32), Cell { value: v.clone(), formula: None, style, rich: Default::default(), py: None });
+                sh.set_cell(
+                    CellRef::new(r as u32 + 1, c as u32),
+                    Cell { value: v.clone(), formula: None, style, rich: Default::default(), py: None },
+                );
             }
         }
         let name = sh.name.clone();

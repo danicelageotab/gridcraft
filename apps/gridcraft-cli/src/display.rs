@@ -759,7 +759,13 @@ mod tests {
                 TextRun { text: "x".into(), font: None },
                 TextRun {
                     text: "2".into(),
-                    font: Some(RunFont { size: Some(14.0), bold: Some(true), color: Some(Color::Rgb(0xFF0000)), vert: Some(VertAlign::Superscript), ..Default::default() }),
+                    font: Some(RunFont {
+                        size: Some(14.0),
+                        bold: Some(true),
+                        color: Some(Color::Rgb(0xFF0000)),
+                        vert: Some(VertAlign::Superscript),
+                        ..Default::default()
+                    }),
                 },
             ],
         };

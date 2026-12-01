@@ -267,7 +267,10 @@ mod tests {
 
     fn rich(parts: &[(&str, Option<bool>)]) -> RichText {
         RichText {
-            runs: parts.iter().map(|(t, bold)| TextRun { text: (*t).into(), font: bold.map(|b| RunFont { bold: Some(b), ..RunFont::default() }) }).collect(),
+            runs: parts
+                .iter()
+                .map(|(t, bold)| TextRun { text: (*t).into(), font: bold.map(|b| RunFont { bold: Some(b), ..RunFont::default() }) })
+                .collect(),
         }
     }
 

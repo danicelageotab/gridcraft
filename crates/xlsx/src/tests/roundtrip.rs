@@ -85,7 +85,9 @@ fn sample() -> Workbook {
     };
 
     let mut s = Sheet::new("Data & Stuff");
-    let set = |s: &mut Sheet, a: &str, v: Value, style: StyleId| s.cells.set(at(a), Cell { value: v, formula: None, style, rich: Default::default(), py: None });
+    let set = |s: &mut Sheet, a: &str, v: Value, style: StyleId| {
+        s.cells.set(at(a), Cell { value: v, formula: None, style, rich: Default::default(), py: None })
+    };
     set(&mut s, "A1", Value::text("Region"), bold);
     set(&mut s, "B1", Value::text("Amount"), bold);
     set(&mut s, "C1", Value::text("  spaced\nline _x0041_ \u{1} "), StyleId::DEFAULT);

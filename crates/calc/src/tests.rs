@@ -4958,7 +4958,13 @@ fn plant_python(t: &mut T, at: &str, cached: Value, result: Value) -> (usize, Ce
     use gridcraft_model::python::{PyCode, PyOutput};
     let output = PyOutput { value: result, type_name: "list".into(), preview: String::new(), convertible: true };
     let py = PyCode { output: Some(output), ..PyCode::new("[5, 6]") };
-    let cell = Cell { value: cached, formula: None, style: gridcraft_model::StyleId::default(), rich: Default::default(), py: Some(std::sync::Arc::new(py)) };
+    let cell = Cell {
+        value: cached,
+        formula: None,
+        style: gridcraft_model::StyleId::default(),
+        rich: Default::default(),
+        py: Some(std::sync::Arc::new(py)),
+    };
     t.wb.sheet_mut(0).unwrap().cells.set(c(at), cell);
     (0, c(at))
 }
@@ -5339,7 +5345,13 @@ fn full_column_match_and_sumifs_scale() {
     let mut data = Sheet::new("Data");
     let mut summary = Sheet::new("Summary");
     let mut report = Sheet::new("Report");
-    let fcell = |f: String| Cell { value: Value::Empty, formula: Some(Formula::new(&f).into()), style: Default::default(), rich: Default::default(), py: None };
+    let fcell = |f: String| Cell {
+        value: Value::Empty,
+        formula: Some(Formula::new(&f).into()),
+        style: Default::default(),
+        rich: Default::default(),
+        py: None,
+    };
     let vcell = |v: Value| Cell { value: v, formula: None, style: Default::default(), rich: Default::default(), py: None };
     for r in 12u32..2_500 {
         let row1 = r + 1;
@@ -5386,7 +5398,13 @@ fn wide_table_vlookup_text_and_numeric_keys_and_unused_columns() {
     wb.sheets.clear();
     let mut data = Sheet::new("Data");
     let mut report = Sheet::new("Report");
-    let fcell = |f: String| Cell { value: Value::Empty, formula: Some(Formula::new(&f).into()), style: Default::default(), rich: Default::default(), py: None };
+    let fcell = |f: String| Cell {
+        value: Value::Empty,
+        formula: Some(Formula::new(&f).into()),
+        style: Default::default(),
+        rich: Default::default(),
+        py: None,
+    };
     let vcell = |v: Value| Cell { value: v, formula: None, style: Default::default(), rich: Default::default(), py: None };
     for r in 0u32..4_000 {
         let row1 = r + 1;

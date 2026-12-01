@@ -56,7 +56,10 @@ fn build(rows: u32) -> Workbook {
     summary.cells.set(CellRef::new(0, 0), Cell { value: Value::text("Total"), formula: None, style: bold, rich: Default::default(), py: None });
     for (k, region) in regions.iter().enumerate() {
         let row = k as u32 + 2;
-        summary.cells.set(CellRef::new(row, 0), Cell { value: Value::text(*region), formula: None, style: StyleId::DEFAULT, rich: Default::default(), py: None });
+        summary.cells.set(
+            CellRef::new(row, 0),
+            Cell { value: Value::text(*region), formula: None, style: StyleId::DEFAULT, rich: Default::default(), py: None },
+        );
         let mut f = Cell::formula(Formula::new(&format!("=SUMIFS(Sales!G:G,Sales!C:C,A{})", row + 1)));
         f.value = Value::Number(2.0e6);
         f.style = money;

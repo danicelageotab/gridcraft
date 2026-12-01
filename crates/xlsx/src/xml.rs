@@ -660,7 +660,10 @@ mod tests {
             runs: vec![PhoneticRun { start: 0, end: 1, text: "カ".into() }],
             props: Some(PhoneticProps { font_id: 1, kind: Some("Hiragana".into()), alignment: None }),
         };
-        assert_eq!(si_body(text, None, Some(&known)), "<t>課きく</t><rPh sb=\"0\" eb=\"1\"><t>カ</t></rPh><phoneticPr fontId=\"1\" type=\"Hiragana\"/>");
+        assert_eq!(
+            si_body(text, None, Some(&known)),
+            "<t>課きく</t><rPh sb=\"0\" eb=\"1\"><t>カ</t></rPh><phoneticPr fontId=\"1\" type=\"Hiragana\"/>"
+        );
     }
 
     #[test]

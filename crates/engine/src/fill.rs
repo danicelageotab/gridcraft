@@ -312,16 +312,10 @@ fn fill_impl(
                             None => pattern.value(step, forward, src_cells.len()),
                         }
                     {
-                        // A series value is a new text: the source's runs spell another.
-                        if v != cell.value {
-                            cell.rich = gridcraft_model::RichId::NONE;
-                        }
-                        cell.value = v;
+                        put_filled_value(&mut cell, v);
                     }
                     // Filling without formatting leaves the runs' fonts behind too.
-                    if mode == FillMode::ValuesOnly {
-                        cell.rich = gridcraft_model::RichId::NONE;
-                    }
+                    keep_runs_if(&mut cell, mode != FillMode::ValuesOnly);
                     cell.style = if whole_line && mode == FillMode::ValuesOnly && cell.has_content() { sh.style_id(*t) } else { style };
                 }
             }
@@ -347,6 +341,20 @@ fn fill_impl(
         cx.touch(sheet, c);
     }
     Ok(())
+}
+
+/// A filled value: a new text drops the source's runs, which spell another.
+fn put_filled_value(cell: &mut Cell, v: Value) {
+    if v != cell.value {
+        cell.rich = gridcraft_model::RichId::NONE;
+    }
+    cell.value = v;
+}
+
+fn keep_runs_if(cell: &mut Cell, keep: bool) {
+    if !keep {
+        cell.rich = gridcraft_model::RichId::NONE;
+    }
 }
 
 /// Whether an empty Normal result is stored as an explicit record. Fill Without Formatting keeps
