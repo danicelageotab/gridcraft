@@ -114,7 +114,7 @@ pub(super) struct Line {
     pub(super) path: Vec<u32>,
     pub(super) values: bool,
     /// (column, value, indent, number format)
-    pub(super) labels: Vec<(usize, Value, u8, Option<String>)>,
+    pub(super) labels: Vec<Label>,
     /// The value field of the line when Σ Values sits in Rows (`None`: one per data column).
     pub(super) vi: Option<usize>,
 }
@@ -155,7 +155,7 @@ pub(super) struct Ctx<'a> {
 }
 
 /// A label cell of a report line: (column, value, indent, number format).
-type Label = (usize, Value, u8, Option<String>);
+type Label = (usize, Value, u8, Option<NumFmt>);
 
 /// Whether an axis field shows subtotals (its own setting, else the table's).
 pub(super) fn shows_subtotals(pt: &PivotTable, f: Option<&&PivotField>) -> bool {
@@ -164,7 +164,7 @@ pub(super) fn shows_subtotals(pt: &PivotTable, f: Option<&&PivotField>) -> bool 
 
 impl Ctx<'_> {
     /// (shown value, number format, item label, shown label) of a row item.
-    fn label_cell(&self, depth: usize, item: u32) -> (Value, Option<String>, String, String) {
+    fn label_cell(&self, depth: usize, item: u32) -> (Value, Option<NumFmt>, String, String) {
         let Some(it) = self.row_items.get(depth).and_then(|fi| fi.get(item)) else {
             return (Value::Empty, None, String::new(), String::new());
         };

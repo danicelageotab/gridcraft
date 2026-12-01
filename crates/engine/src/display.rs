@@ -573,7 +573,7 @@ mod tests {
         for row in 0..40 {
             let c = CellRef::new(row, 0);
             let t = cell_text_with_cf(&wb, 0, sh_ref, c, &mut cf);
-            let v = value_text_with_cf(&wb, 0, sh_ref, c, &mut cf);
+            let v = value_text_with_cf(&wb, 0, sh_ref, c, &mut cf, wb.region);
             if row >= 35 {
                 assert_eq!(t, format!("{}.00", row + 1));
                 assert_eq!(v, format!("{}.00", row + 1));

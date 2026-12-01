@@ -364,7 +364,9 @@ fn header_col(env: &Env, place: Place, row: u32, h: &str) -> Option<i64> {
         // The header's value, however the sheet shows it: with Show Formulas on, the cell's
         // display text is its formula.
         .position(|c| {
-            crate::display::value_text_with_cf(env.wb, place.sheet, sh, CellRef::new(row, c), &mut cf).trim().eq_ignore_ascii_case(h.trim())
+            crate::display::value_text_with_cf(env.wb, place.sheet, sh, CellRef::new(row, c), &mut cf, env.wb.region)
+                .trim()
+                .eq_ignore_ascii_case(h.trim())
         })
         .map(|i| i as i64 + 1)
 }
