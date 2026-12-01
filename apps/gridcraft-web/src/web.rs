@@ -8,6 +8,11 @@ use wasm_bindgen::JsValue;
 const CANVAS_ID: &str = "gridcraft_canvas";
 const LOADING_ID: &str = "gridcraft_loading";
 
+fn browser_region_tag() -> Option<String> {
+    let format = js_sys::Intl::DateTimeFormat::new(&js_sys::Array::new(), &js_sys::Object::new());
+    js_sys::Reflect::get(format.resolved_options().as_ref(), &JsValue::from_str("locale")).ok()?.as_string()
+}
+
 /// Starts the eframe web runner for the GridCraft canvas. It adjusts the WebGPU device limits to the adapter's, optionally selects the WebGL backend from the query string, and builds the shell with the requested sample or host bridge, browser language rules, stored preferences and the loading/error page state.
 pub fn start() {
     eframe::WebLogger::init(log::LevelFilter::Info).ok();
@@ -52,7 +57,9 @@ pub fn start() {
                 Box::new(move |cc| {
                     gridcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
                     let inbox: Inbox = Inbox::default();
-                    let mut session = Session::new();
+                    let host = parsed_query.region.is_none().then(browser_region_tag).flatten();
+                    let region = parsed_query.region.as_deref().or(host.as_deref()).unwrap_or_default();
+                    let mut session = Session::with_display_region(gridcraft_engine::core::region::lookup(region));
                     // In host mode the host sends the workbook to edit; no sample meanwhile.
                     if app_bridge.is_none()
                         && let Some(name) = &parsed_query.sample

@@ -8,11 +8,19 @@ use super::{
     PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions, PivotTable, PivotValue, RangeRef, VALUES_FIELD,
     abs_range, func_caption, func_from, number_to_text, quote_sheet, same, serial_from_iso_ymd,
 };
-use gridcraft_model::WorksheetSourceAttrs;
+use gridcraft_model::{NumFmt, WorksheetSourceAttrs};
 
 /// Cap on custom `<tableStyle>` definitions and elements read from `styles.xml`.
 const MAX_TABLE_STYLES: usize = 512;
 const MAX_TABLE_STYLE_ELEMENTS: usize = 64;
+
+fn pivot_number_format(e: &El, cx: &Ctx<'_>) -> Option<NumFmt> {
+    let id = e.attr_u32("numFmtId").filter(|id| *id != 0)?;
+    if let Some(fmt) = NumFmt::from_builtin_id(id) {
+        return Some(cx.num_fmts.get(&id).map_or(fmt, |code| NumFmt::new(code)));
+    }
+    crate::tables::builtin_format(id).or_else(|| cx.num_fmts.get(&id).map(String::as_str)).map(NumFmt::new)
+}
 
 #[derive(Clone, Debug, Default)]
 struct FieldGroupIn {
@@ -689,10 +697,7 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
                 f.subtotal = (own != table_subtotals).then_some(own);
                 f.repeat_labels = x14_ext(e, EXT_X14_FIELD).is_some_and(|x| x.flag("fillDownLabels", false));
                 if group == PivotDateGroup::None {
-                    f.number_format = e
-                        .attr_u32("numFmtId")
-                        .filter(|id| *id != 0)
-                        .and_then(|id| crate::tables::builtin_format(id).map(str::to_string).or_else(|| cx.num_fmts.get(&id).cloned()));
+                    f.number_format = pivot_number_format(e, cx);
                 }
                 let items = items_of(e);
                 let lab = |it: &El| it.attr_u32("x").and_then(|k| labels.get(k as usize)).cloned();
@@ -804,10 +809,7 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
                     PivotShowAs::Normal
                 }
             };
-            let number_format = d
-                .attr_u32("numFmtId")
-                .filter(|id| *id != 0)
-                .and_then(|id| crate::tables::builtin_format(id).map(str::to_string).or_else(|| cx.num_fmts.get(&id).cloned()));
+            let number_format = pivot_number_format(d, cx);
             let name = d.attr("name").map(str::to_string).unwrap_or_else(|| format!("{} of {}", func_caption(func), f.name));
             if let Some(last) = data_value.last_mut() {
                 *last = Some(pt.values.len());

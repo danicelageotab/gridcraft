@@ -549,13 +549,17 @@ pub fn save_bytes(wb: &Workbook, path: &str) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn save_bytes_for_path_reported(wb: &Workbook, path: &str) -> Result<(Vec<u8>, Vec<String>)> {
+    save_bytes_for_path_in(wb, path, wb.region)
+}
+
+pub(crate) fn save_bytes_for_path_in(wb: &Workbook, path: &str, region: &'static gridcraft_core::Region) -> Result<(Vec<u8>, Vec<String>)> {
     // An unknown or missing extension is refused rather than written as an XLSX under that name:
     // a typo like `.cvs` would otherwise produce a file no other app recognises.
     let Some(kind) = FileKind::from_path(path) else {
         let name = std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or(path);
         return Err(EngineError::Other(format!("{name}: unknown file format. Save as .xlsx, .csv, .tsv, .json or .html.")));
     };
-    save_bytes_reported(wb, path, kind)
+    save_bytes_reported_in(wb, path, kind, region)
 }
 
 /// Encodes a workbook as `kind`, whatever `path`'s extension says.
@@ -565,6 +569,15 @@ pub fn save_bytes_as(wb: &Workbook, path: &str, kind: FileKind) -> Result<Vec<u8
 
 /// [`save_bytes_as`], with warnings about differences in the saved package (see `gridcraft_xlsx::WriteReport`).
 pub fn save_bytes_reported(wb: &Workbook, path: &str, kind: FileKind) -> Result<(Vec<u8>, Vec<String>)> {
+    save_bytes_reported_in(wb, path, kind, wb.region)
+}
+
+pub(crate) fn save_bytes_reported_in(
+    wb: &Workbook,
+    path: &str,
+    kind: FileKind,
+    region: &'static gridcraft_core::Region,
+) -> Result<(Vec<u8>, Vec<String>)> {
     let sheet = wb.active_sheet();
     let bytes = match kind {
         // The extension picks the package kind; only the macro-enabled kinds (.xlsm, .xltm) carry
@@ -596,10 +609,16 @@ pub fn save_bytes_reported(wb: &Workbook, path: &str, kind: FileKind) -> Result<
         }
         // A workbook read from CSV keeps the separator it was read with (a `;` file stays `;`).
         FileKind::Csv => {
-            wb.sheet(sheet).map(|sh| csv(wb, sheet, sh, Some(wb.csv_delimiter.unwrap_or(b',')))).transpose().map(Option::unwrap_or_default)
+            wb.sheet(sheet).map(|sh| csv(wb, sheet, sh, Some(wb.csv_delimiter.unwrap_or(b',')), region)).transpose().map(Option::unwrap_or_default)
         }
-        FileKind::Tsv => wb.sheet(sheet).map(|sh| csv(wb, sheet, sh, None)).transpose().map(Option::unwrap_or_default),
+        FileKind::Tsv => wb.sheet(sheet).map(|sh| csv(wb, sheet, sh, None, region)).transpose().map(Option::unwrap_or_default),
         FileKind::Json => crate::macros::json_bytes(wb),
+        FileKind::Html if region != wb.region => {
+            // HTML also renders embedded charts, which resolve formats from their source workbook.
+            let mut view = wb.clone();
+            view.region = region;
+            to_html(&view, sheet).map(String::into_bytes)
+        }
         FileKind::Html => to_html(wb, sheet).map(String::into_bytes),
     }?;
     Ok((bytes, vec![]))
@@ -635,9 +654,9 @@ pub fn source_path(path: &str) -> Option<std::path::PathBuf> {
 /// the same value (every integer below 1e16 exactly, so long identifiers survive); small numbers
 /// that `&` writes in scientific notation as their 15 digits in full.
 /// `delimiter` `None` writes a tab-separated file (`.tsv`, `.txt`).
-fn csv(wb: &Workbook, sheet: usize, sh: &Sheet, delimiter: Option<u8>) -> Result<Vec<u8>> {
+fn csv(wb: &Workbook, sheet: usize, sh: &Sheet, delimiter: Option<u8>, region: &gridcraft_core::Region) -> Result<Vec<u8>> {
     let mut cf = crate::cf::CfCache::new();
-    let text = |c| crate::display::value_text_with_cf(wb, sheet, sh, c, &mut cf);
+    let text = |c| crate::display::value_text_with_cf(wb, sheet, sh, c, &mut cf, region);
     match delimiter {
         Some(d) => gridcraft_xlsx::write_csv(sh, d, text),
         None => gridcraft_xlsx::write_tsv(sh, text),

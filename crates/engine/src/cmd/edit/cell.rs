@@ -97,16 +97,16 @@ fn input_to_cell_impl(input: &str, sheet: usize, at: CellRef, wb: &mut gridcraft
                 || f.starts_with("EOMONTH(")
                 || f.starts_with("WORKDAY(")
             {
-                Some("m/d/yyyy")
+                gridcraft_model::NumFmt::from_builtin_id(14)
             } else if f.starts_with("NOW(") {
-                Some("m/d/yyyy h:mm")
+                gridcraft_model::NumFmt::from_builtin_id(22)
             } else if f.starts_with("TIME(") {
-                Some("h:mm AM/PM")
+                Some(gridcraft_model::NumFmt::new("h:mm AM/PM"))
             } else {
                 None
             };
-            if let Some(code) = auto {
-                cell.style = wb.styles.derive(style, |s| s.num_fmt = gridcraft_model::NumFmt::new(code));
+            if let Some(fmt) = auto {
+                cell.style = wb.styles.derive(style, |s| s.num_fmt = fmt);
             }
         }
         return Ok(Some(cell));
@@ -125,11 +125,16 @@ fn input_to_cell_impl(input: &str, sheet: usize, at: CellRef, wb: &mut gridcraft
         parsed.value = Value::Number(n / 100.0);
     }
     let mut style = style;
-    if let Some(code) = parsed.format {
-        let cur = wb.styles.get(style).num_fmt.as_str().to_string();
-        if cur == "General" {
-            style = wb.styles.derive(style, |s| s.num_fmt = gridcraft_model::NumFmt::new(code));
+    if let Some(code) = parsed.format
+        && wb.styles.get(style).num_fmt.as_str() == "General"
+    {
+        let fmt = match code {
+            "m/d/yyyy" => gridcraft_model::NumFmt::from_builtin_id(14),
+            "m/d/yyyy h:mm" => gridcraft_model::NumFmt::from_builtin_id(22),
+            _ => None,
         }
+        .unwrap_or_else(|| gridcraft_model::NumFmt::new(code));
+        style = wb.styles.derive(style, |s| s.num_fmt = fmt);
     }
     // Wrap text automatically when the input has line breaks (Alt+Enter).
     if input.contains('\n') && !wb.styles.get(style).align.wrap {

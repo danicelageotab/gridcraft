@@ -23,6 +23,54 @@ fn tmpdir(name: &str) -> PathBuf {
 }
 
 #[test]
+fn displayed_builtin_dates_use_only_the_requested_region() {
+    use gridcraft_engine::core::{CellRef, Value};
+    use gridcraft_engine::model::{NumFmt, StyleId, Workbook};
+
+    let dir = tmpdir("regional-dates");
+    let input = dir.join("dates.xlsx");
+    let mut wb = Workbook::new();
+    let date = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::from_builtin_id(14).unwrap());
+    let datetime = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::from_builtin_id(22).unwrap());
+    let literal = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new("m/d/yyyy"));
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.default_col_width = 180.0;
+    for (col, serial, style) in [(0, 36932.0, date), (1, 37292.62013888889, datetime), (2, 36932.0, literal)] {
+        let at = CellRef::new(0, col);
+        sh.set_value(at, Value::Number(serial));
+        sh.set_style(at, style);
+    }
+    std::fs::write(&input, gridcraft_xlsx::write_xlsx(&wb).unwrap()).unwrap();
+    let path = input.to_str().unwrap();
+    let display = |host: &str, region: Option<&str>| {
+        let mut cmd = bin();
+        cmd.env_remove("LC_ALL").env("LC_TIME", host).args(["display", path, "--json"]);
+        if let Some(region) = region {
+            cmd.args(["--region", region]);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    let us = display("en_CA.UTF-8", None);
+    let ca = display("en_US.UTF-8", Some("en-CA"));
+    assert_eq!(us, display("en_US.UTF-8", None));
+    assert_eq!(us, display("en_CA.UTF-8", Some("en-US")));
+    assert_eq!(ca, display("en_CA.UTF-8", Some("en-CA")));
+    let text = |dump: &[u8]| {
+        let v: serde_json::Value = serde_json::from_slice(dump).unwrap();
+        v["sheets"][0]["cells"].as_array().unwrap().iter().map(|c| c["text"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(text(&us), ["2/10/2001", "2/5/2002 14:53", "2/10/2001"]);
+    assert_eq!(text(&ca), ["2001-02-10", "2002-02-05 14:53", "2/10/2001"]);
+
+    let csv = dir.join("dates.csv");
+    ok(&["convert", path, csv.to_str().unwrap(), "--region=en-CA"]);
+    assert_eq!(std::fs::read_to_string(csv).unwrap().trim_end(), "2001-02-10,2002-02-05 14:53,2/10/2001");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn version_and_usage() {
     assert_eq!(ok(&["--version"]).trim(), format!("gridcraft-cli {}", env!("CARGO_PKG_VERSION")));
     assert_eq!(ok(&["version"]).trim(), format!("gridcraft-cli {}", env!("CARGO_PKG_VERSION")));

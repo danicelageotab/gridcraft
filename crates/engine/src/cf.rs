@@ -968,7 +968,18 @@ impl CfCache {
     /// Effective number format code of `c`, honouring matching conditional formatting `<dxf><numFmt>`
     /// overrides. Zero overhead when no conditional formatting rule covering `c` specifies a `numFmt`.
     pub fn effective_num_fmt<'a>(&mut self, wb: &'a Workbook, sheet: usize, sh: &'a Sheet, c: CellRef) -> std::borrow::Cow<'a, str> {
-        let base = wb.styles.get(sh.style_id(c)).num_fmt.as_str();
+        self.effective_num_fmt_in(wb, sheet, sh, c, wb.region)
+    }
+
+    pub(crate) fn effective_num_fmt_in<'a>(
+        &mut self,
+        wb: &'a Workbook,
+        sheet: usize,
+        sh: &'a Sheet,
+        c: CellRef,
+        region: &gridcraft_core::Region,
+    ) -> std::borrow::Cow<'a, str> {
+        let base = wb.styles.get(sh.style_id(c)).num_fmt.display_code(region);
         if sh.cond_formats.is_empty() {
             return std::borrow::Cow::Borrowed(base);
         }
@@ -980,7 +991,10 @@ impl CfCache {
             && let Some(st) = l.style
             && style_sets_num_fmt(&st)
         {
-            return std::borrow::Cow::Owned(st.num_fmt.as_str().to_string());
+            return match st.num_fmt {
+                gridcraft_model::NumFmt::Builtin { builtin } => std::borrow::Cow::Borrowed(builtin.pattern(region)),
+                gridcraft_model::NumFmt::Code(code) => std::borrow::Cow::Owned(code.to_string()),
+            };
         }
         std::borrow::Cow::Borrowed(base)
     }
@@ -1405,7 +1419,7 @@ mod tests {
         let mut wb = Workbook::new();
         let mk_fill = |rgb: u32| Style { fill: gridcraft_model::Fill::solid(Color::Rgb(rgb)), ..Default::default() };
         let mut num_style = mk_fill(0x112233);
-        num_style.num_fmt = gridcraft_model::NumFmt("0.00%".into());
+        num_style.num_fmt = gridcraft_model::NumFmt::new("0.00%");
         let sh = wb.sheet_mut(0).unwrap();
         for r in 0..40u32 {
             sh.set_value(CellRef::new(r, 0), Value::Number(r as f64));

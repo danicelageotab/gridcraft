@@ -35,7 +35,7 @@ pub struct OutCell {
     pub value: Value,
     pub kind: CellKind,
     pub indent: u8,
-    pub num_fmt: Option<String>,
+    pub num_fmt: Option<NumFmt>,
 }
 
 impl OutCell {
@@ -93,7 +93,7 @@ impl Grid {
         self.kinds.push(kind);
         Ok(self.rows.len() - 1)
     }
-    pub(super) fn set(&mut self, r: usize, c: usize, value: Value, kind: CellKind, indent: u8, fmt: Option<String>) {
+    pub(super) fn set(&mut self, r: usize, c: usize, value: Value, kind: CellKind, indent: u8, fmt: Option<NumFmt>) {
         if let Some(cell) = self.rows.get_mut(r).and_then(|row| row.get_mut(c)) {
             *cell = OutCell { value, kind, indent, num_fmt: fmt };
         }
@@ -147,7 +147,7 @@ pub(super) struct Ctx<'a> {
     pub(super) pt: &'a PivotTable,
     pub(super) rows: Vec<&'a PivotField>,
     pub(super) row_items: Vec<FieldItems>,
-    pub(super) row_fmts: Vec<String>,
+    pub(super) row_fmts: Vec<NumFmt>,
     /// Depth of Σ Values among the row fields when it sits in Rows (two or more value fields).
     pub(super) vpos: Option<usize>,
     /// Value field captions.
@@ -433,7 +433,7 @@ pub(super) fn cell_style(rk: RowKind, cell: &OutCell) -> Style {
     }
     s.align.indent = cell.indent.min(15);
     if let Some(f) = &cell.num_fmt {
-        s.num_fmt = NumFmt::new(f);
+        s.num_fmt = f.clone();
     }
     s
 }

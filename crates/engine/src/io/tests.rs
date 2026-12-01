@@ -1891,7 +1891,7 @@ fn sylk_files_open_with_values_formulas_formats_and_widths() {
     assert_eq!(formula("G4").as_deref(), Some("SUM($D:$D)"), "C4 alone is the whole column");
     assert_eq!(formula("C5").as_deref(), Some("\"R2C3\""), "text in quotes isn't a reference");
     // `F;P1;X3` formats the cell on the current row only.
-    let fmt = |a: &str| wb.styles.get(sh.style_id(at(a))).num_fmt.0.to_string();
+    let fmt = |a: &str| wb.styles.get(sh.style_id(at(a))).num_fmt.as_str().to_owned();
     assert_eq!(fmt("C2"), "0.00");
     assert_eq!(fmt("C3"), "General");
     assert_eq!(fmt("B5"), "yyyy\\-mm\\-dd");

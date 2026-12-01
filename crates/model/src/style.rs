@@ -462,21 +462,53 @@ pub struct DxfStated {
     pub num_fmt: bool,
 }
 
+/// A literal format code, or a short date whose pattern is chosen at display time.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct NumFmt(pub Arc<str>);
+#[serde(untagged)]
+pub enum NumFmt {
+    Code(Arc<str>),
+    Builtin { builtin: gridcraft_core::region::RegionalDateFormat },
+}
 
 impl Default for NumFmt {
     fn default() -> Self {
-        NumFmt(Arc::from("General"))
+        Self::new("General")
     }
 }
 
 impl NumFmt {
     pub fn new(s: &str) -> NumFmt {
-        NumFmt(Arc::from(s))
+        Self::Code(Arc::from(s))
     }
+
+    pub fn from_builtin_id(id: u32) -> Option<Self> {
+        gridcraft_core::region::RegionalDateFormat::from_id(id).map(|builtin| Self::Builtin { builtin })
+    }
+
+    pub fn builtin_id(&self) -> Option<u32> {
+        match self {
+            Self::Builtin { builtin } => Some(*builtin as u32),
+            Self::Code(_) => None,
+        }
+    }
+
+    /// The stable, en-US spelling, independent of where a workbook is opened.
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.display_code(gridcraft_core::region::default_region())
+    }
+
+    /// The format as rendered; literal codes are never localized here.
+    pub fn display_code(&self, region: &gridcraft_core::Region) -> &str {
+        match self {
+            Self::Builtin { builtin } => builtin.pattern(region),
+            Self::Code(code) => code,
+        }
+    }
+}
+
+impl From<&str> for NumFmt {
+    fn from(code: &str) -> Self {
+        Self::new(code)
     }
 }
 
@@ -659,6 +691,17 @@ mod tests {
         let json = serde_json::to_string(&t)?;
         assert!(json.contains("major_font_ea") && json.contains("游ゴシック"), "{json}");
         assert_eq!(serde_json::from_str::<Theme>(&json)?, t);
+        Ok(())
+    }
+
+    #[test]
+    fn regional_formats_are_distinct_from_legacy_json_codes() -> serde_json::Result<()> {
+        let literal: super::NumFmt = serde_json::from_str(r#""m/d/yyyy""#)?;
+        let builtin = super::NumFmt::from_builtin_id(14).unwrap();
+        let ca = gridcraft_core::region::lookup("en-CA");
+        assert_eq!(literal.as_str(), builtin.as_str());
+        assert_ne!(literal.display_code(ca), builtin.display_code(ca));
+        assert_eq!(serde_json::from_str::<super::NumFmt>(&serde_json::to_string(&builtin)?)?, builtin);
         Ok(())
     }
 }

@@ -18,7 +18,7 @@ const BUILTIN_FORMATS: [(u32, &str); 36] = [
     (11, "0.00E+00"),
     (12, "# ?/?"),
     (13, "# ??/??"),
-    (14, "m/d/yyyy"),
+    (14, gridcraft_core::region::EN_US.short_date),
     (15, "d-mmm-yy"),
     (16, "d-mmm"),
     (17, "mmm-yy"),
@@ -26,7 +26,7 @@ const BUILTIN_FORMATS: [(u32, &str); 36] = [
     (19, "h:mm:ss AM/PM"),
     (20, "h:mm"),
     (21, "h:mm:ss"),
-    (22, "m/d/yyyy h:mm"),
+    (22, gridcraft_core::region::EN_US.datetime),
     (37, "#,##0_);(#,##0)"),
     (38, "#,##0_);[Red](#,##0)"),
     (39, "#,##0.00;(#,##0.00)"),
@@ -46,11 +46,10 @@ pub fn builtin_format(id: u32) -> Option<&'static str> {
     BUILTIN_FORMATS.iter().find(|(i, _)| *i == id).map(|(_, c)| *c)
 }
 
-/// Id to write for a format code when it is a locale-independent built-in. The currency formats
-/// 5–8 and the accounting formats with a currency, 42 and 44, are written as custom formats because
-/// their meaning depends on the reader's locale.
+/// Id to write for a locale-independent code. Regional dates are written by explicit identity
+/// only; a literal code that happens to match their en-US spelling stays literal.
 pub fn builtin_id(code: &str) -> Option<u32> {
-    BUILTIN_FORMATS.iter().find(|(i, c)| *c == code && !matches!(i, 5..=8 | 42 | 44)).map(|(i, _)| *i)
+    BUILTIN_FORMATS.iter().find(|(i, c)| *c == code && !matches!(i, 5..=8 | 14 | 22 | 42 | 44)).map(|(i, _)| *i)
 }
 
 pub use gridcraft_core::color::INDEXED;
@@ -206,7 +205,7 @@ mod tests {
         // 23-36 are locale formats, above 49 is custom.
         assert_eq!((23..=36).find_map(builtin_format), None);
         assert_eq!(builtin_format(50), None);
-        // Writing: an exact (case-sensitive) code gives its id, except the locale-dependent currency and accounting formats 5-8, 42 and 44.
+        // Only locale-independent formats are inferred from their spellings.
         assert_eq!(builtin_id("General"), Some(0));
         assert_eq!(builtin_id("GENERAL"), None);
         assert_eq!(builtin_id("[H]:MM:SS"), None);
@@ -214,7 +213,7 @@ mod tests {
         assert_eq!(builtin_id("#,##0.00_);(#,##0.00)"), None);
         for id in 0..=60 {
             let Some(code) = builtin_format(id) else { continue };
-            let expected = if matches!(id, 5..=8 | 42 | 44) { None } else { Some(id) };
+            let expected = if matches!(id, 5..=8 | 14 | 22 | 42 | 44) { None } else { Some(id) };
             assert_eq!(builtin_id(code), expected, "id {id}");
         }
     }

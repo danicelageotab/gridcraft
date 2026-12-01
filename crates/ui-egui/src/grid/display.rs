@@ -130,6 +130,24 @@ mod tests {
     }
 
     #[test]
+    fn date_overflow_measures_the_localized_glyphs() {
+        let mut wb = Workbook::new();
+        let mut context = TextContext::new(&wb);
+        let frame = context.frame();
+        let style = Style { num_fmt: NumFmt::from_builtin_id(14).unwrap(), ..Style::default() };
+        let us = text(&frame, &wb, style.clone(), 44256.0, 180.0, 20.0);
+        wb.region = gridcraft_engine::core::region::lookup("en-CA");
+        let ca = text(&frame, &wb, style.clone(), 44256.0, 180.0, 20.0);
+        let (us_width, ca_width) = (width(&frame, &style, &us), width(&frame, &style, &ca));
+        assert!(ca_width > us_width);
+        let narrow = (us_width + ca_width) / 2.0;
+        let hashes = text(&frame, &wb, style.clone(), 44256.0, narrow, 20.0);
+        assert!(!hashes.is_empty() && hashes.chars().all(|c| c == '#'));
+        wb.region = gridcraft_engine::core::region::default_region();
+        assert_eq!(text(&frame, &wb, style, 44256.0, narrow, 20.0), us);
+    }
+
+    #[test]
     fn number_format_reserve_fits_by_the_unpainted_glyph() {
         let wb = Workbook::new();
         let mut context = TextContext::new(&wb);

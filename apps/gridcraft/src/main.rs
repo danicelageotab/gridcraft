@@ -340,7 +340,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
 }
 
 /// The app's own command line, once the launch profile's tokens are gone: `--control`,
-/// `--control-token`, `--sample` and the files to open. `--` ends the options, and everything after
+/// `--control-token`, `--sample`, `--region` and the files to open. `--` ends the options, and everything after
 /// it is a file, even a name that reads like one — that is how the Launcher hands a nightly its
 /// documents (`launch_profile::parse` puts the separator first), so the separator itself is never
 /// opened as a file.
@@ -349,6 +349,7 @@ struct DesktopArgs {
     control_port: Option<u16>,
     control_token: Option<String>,
     sample: Option<String>,
+    region: Option<String>,
     files: Vec<String>,
 }
 
@@ -373,12 +374,35 @@ fn desktop_args(args: &[String], control_port: Option<u16>, control_token: Optio
                 i += 1;
                 parsed.sample = Some(args.get(i).cloned().unwrap_or_else(|| "sales".into()));
             }
+            "--region" => {
+                i += 1;
+                parsed.region = args.get(i).cloned();
+            }
+            a if a.starts_with("--region=") => parsed.region = Some(a[9..].to_owned()),
             a if a.starts_with("-psn_") => {}
             a => parsed.files.push(a.to_string()),
         }
         i += 1;
     }
     parsed
+}
+
+/// The formatting region is independent of the system's preferred interface language.
+fn host_region_tag() -> Option<String> {
+    if let Some(locale) = ["LC_ALL", "LC_TIME"].into_iter().find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty())) {
+        return Some(locale);
+    }
+    #[cfg(target_os = "macos")]
+    return Some(objc2_foundation::NSLocale::currentLocale().localeIdentifier().to_string());
+    #[cfg(target_os = "windows")]
+    {
+        match winsafe::HKEY::CURRENT_USER.RegGetValue(Some("Control Panel\\International"), Some("LocaleName"), winsafe::co::RRF::RT_REG_SZ).ok()? {
+            winsafe::RegistryValue::Sz(tag) => Some(tag),
+            _ => None,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    return std::env::var("LANG").ok();
 }
 
 /// A nightly owns no control channel, and only options count: everything after `--` is a file, so a
@@ -458,6 +482,7 @@ fn main() -> eframe::Result<()> {
     let control_token: Option<String> = (!nightly).then(|| std::env::var("GRIDCRAFT_CONTROL_TOKEN").ok()).flatten();
     let parsed = desktop_args(&args, control_port, control_token);
     let (control_port, control_token, sample, files) = (parsed.control_port, parsed.control_token, parsed.sample, parsed.files);
+    let region_tag = parsed.region.or_else(host_region_tag).unwrap_or_default();
     // The log file lives in the settings folder, next to the preferences; opened after the
     // arguments, so `--version` leaves no file behind. Records logged until now are written to it
     // first. Runs without preferences (agents' test runs) log to standard error only, so they
@@ -474,7 +499,7 @@ fn main() -> eframe::Result<()> {
             None => logger.no_file(),
         }
     }
-    let mut session = Session::new();
+    let mut session = Session::with_display_region(gridcraft_engine::core::region::lookup(&region_tag));
     if let Some(s) = &sample
         && let Err(e) = session.execute("file.new", json!({"sample": s}))
     {

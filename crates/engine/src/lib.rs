@@ -557,6 +557,10 @@ pub type TextWidth = Arc<dyn Fn(&str, &model::Font, bool) -> f32 + Send + Sync>;
 #[derive(Default)]
 pub struct Session {
     docs: Vec<DocState>,
+    /// Startup region selected by the front end, never discovered by the engine.
+    region: Option<&'static gridcraft_core::Region>,
+    /// Explicit headless export region; interactive sessions default data exports to en-US.
+    export_region: Option<&'static gridcraft_core::Region>,
     /// Index in `docs` of the active window's workbook.
     active: usize,
     /// Windows on the open workbooks ([`windows`]); every workbook has at least one.
@@ -634,6 +638,27 @@ impl Session {
     pub fn new() -> Session {
         Session::default()
     }
+
+    /// Starts a host-independent session with one explicit display and data export region.
+    pub fn with_region(region: &'static gridcraft_core::Region) -> Self {
+        Self { region: Some(region), export_region: Some(region), ..Self::default() }
+    }
+
+    /// Starts an interactive session where only screen and print use the host's region.
+    pub fn with_display_region(region: &'static gridcraft_core::Region) -> Self {
+        Self { region: Some(region), ..Self::default() }
+    }
+
+    fn export_region(&self) -> &'static gridcraft_core::Region {
+        self.export_region.unwrap_or_else(gridcraft_core::region::default_region)
+    }
+
+    fn apply_region(&self, wb: &mut Workbook) {
+        if let Some(region) = self.region {
+            wb.region = region;
+        }
+    }
+
     pub fn documents(&self) -> &[DocState] {
         &self.docs
     }
@@ -679,7 +704,11 @@ impl Session {
         cmd::locked_cell_error(sh, at, &d.unlocked_ranges)
     }
     /// Opens a workbook in a new window, which becomes the active one.
-    pub fn add_document(&mut self, d: DocState) -> usize {
+    pub fn add_document(&mut self, mut d: DocState) -> usize {
+        if let Some(region) = self.region.filter(|&region| region != d.wb.region) {
+            Arc::make_mut(&mut d.wb).region = region;
+            d.saved = d.wb.clone();
+        }
         let uid = d.uid;
         self.docs.push(d);
         let w = self.push_window(uid);
@@ -707,6 +736,7 @@ impl Session {
     pub fn new_workbook(&mut self) -> usize {
         let n = (1..).find(|n| !self.docs.iter().any(|d| d.title == format!("Book{n}") && d.path.is_none())).unwrap_or(1);
         let mut wb = Workbook::new();
+        self.apply_region(&mut wb);
         wb.props.author = self.prefs.user_name.clone();
         for _ in 1..self.prefs.sheets_in_new_workbook.clamp(1, 255) {
             let name = wb.next_sheet_name();

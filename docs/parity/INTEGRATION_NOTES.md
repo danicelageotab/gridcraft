@@ -1246,3 +1246,36 @@ Old rule: the canonical writer added `_xlfn.` only to a single-cell anchor and s
 Microsoft's [MS-XLSX, Functions](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-xlsx/5d1b6d44-6fc1-4ecd-8fef-0b27406cc2bf) documents the `_xlfn.` convention, but does not enumerate `ANCHORARRAY`; the exact `_xlfn.ANCHORARRAY` spelling is observed in those workbooks' XML. Microsoft's [Spilled range operator](https://support.microsoft.com/en-us/excel/spilled-range-operator) illustrates cell anchors. Excel accepting its displayed non-cell shorthand as typed input or showing it in Excel for Mac is an [inference], not measured. Whether Excel rejects the unprefixed file spelling is also unmeasured.
 
 The regression workbooks are synthetic and created in the tests. They cover the four operand kinds, reparsing the formula-bar text, preserving spaces on save, and prefixing an imported unprefixed cell anchor (which the old writer already handled).
+
+## XLSX: regional built-in dates
+
+Old rule: XLSX `numFmtId` 14 and 22 became the fixed codes `m/d/yyyy` and `m/d/yyyy h:mm`,
+indistinguishable from explicitly authored codes. New rule: the workbook keeps the built-in
+identity, saves the original built-in ID, and resolves the short date or short date + `h:mm`
+before layout and overflow. The old spellings remain the `en-US` display and the stable code
+reported by `display`'s `number_format` field; width, raw numbers and literal formats are not
+rewritten. The distinction follows ECMA-376 Part 1 §18.8.30 and Microsoft's
+[built-in number format table](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.spreadsheet.numberingformat).
+
+For a differential format with an inline code, a conflicting code remains literal rather
+than being treated as a short date just because a producer supplied ID 14 or 22. When a
+differential format is a regional built-in, its required `formatCode` attribute uses the
+canonical spelling, not the host's display pattern.
+
+Excel for Mac 16.115.2, object-model measurement: on `en-CA`, IDs 14 and 22 display as
+`yyyy-mm-dd` and `yyyy-mm-dd h:mm`, with a 24-hour clock. Canadian English uses Unicode CLDR
+48 `cldr-dates-full/main/en-CA/ca-gregorian.json` and `cldr-numbers-full/main/en-CA/numbers.json`.
+[Inference] The long date, separate time patterns, date and time separators and ordering, day
+periods, month and weekday names, decimal/grouping and currency conventions come from CLDR
+rather than an independent Excel measurement. For other regions, the existing regional short
+date followed by `h:mm` for ID 22 is an inference, not an Excel measurement. Custom date codes,
+IDs 15–21 and the overflow threshold are unchanged.
+
+The native app and browser choose the display region without tying it to the interface
+language. Print and the app's worksheet PDF use it too. Data export and headless commands
+default to `en-US`, not the host; the CLI can request a different explicit region.
+
+Legacy formats keep their previous behaviour: the XLS reader exposes a flattened format
+string, not the built-in ID, and the XLSB importer does not read formatting. Neither format is
+a save target. The regression workbooks are generated from synthetic worksheet styles and
+serials in the tests.

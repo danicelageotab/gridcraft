@@ -120,7 +120,8 @@ pub fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crat
 
 /// Initial grid text, before clipping and expansion of repeat fills. The grid selects the
 /// General candidate using its own layout and localises displayed formulas.
-pub fn grid_text(wb: &Workbook, sh: &Sheet, c: CellRef, v: &Value, code: &str, general: impl FnOnce(f64) -> String) -> Formatted {
+pub fn grid_text(wb: &Workbook, sh: &Sheet, c: CellRef, v: &Value, fmt: &gridcraft_model::NumFmt, general: impl FnOnce(f64) -> String) -> Formatted {
+    let code = fmt.display_code(wb.region);
     let plain = |text, numeric| Formatted { text, numeric, ..Formatted::default() };
     if sh.show_formulas
         && let Some(f) = sh.cell(c).and_then(|x| x.formula.as_ref())
@@ -220,7 +221,7 @@ pub fn edit_text(wb: &Workbook, sheet: &Sheet, c: CellRef) -> String {
         return format!("'{raw}");
     }
     let Value::Number(n) = &cell.value else { return raw };
-    let code = wb.styles.get(cell.style).num_fmt.as_str();
+    let code = wb.styles.get(cell.style).num_fmt.display_code(wb.region);
     if cell.formula.is_some() || !parsed(code).is_date() {
         return raw;
     }
@@ -286,7 +287,7 @@ pub fn cell_text_with_cf(wb: &Workbook, sheet: usize, sh: &Sheet, c: CellRef, cf
 /// Effective number format code of `c` on `sheet`, resolving any matching conditional formatting
 /// `<dxf><numFmt>` override when `sheet` belongs to `wb`.
 fn effective_code<'a>(wb: &'a Workbook, sheet: &'a Sheet, c: CellRef) -> std::borrow::Cow<'a, str> {
-    let base = wb.styles.get(sheet.style_id(c)).num_fmt.as_str();
+    let base = wb.styles.get(sheet.style_id(c)).num_fmt.display_code(wb.region);
     if crate::cf::has_num_fmt_rule(sheet, c)
         && let Some(si) = wb.sheets.iter().position(|s| std::ptr::eq(s.as_ref(), sheet))
     {
@@ -309,8 +310,15 @@ pub fn value_text(wb: &Workbook, sheet: &Sheet, c: CellRef) -> String {
 
 /// Like [`value_text`], reusing a caller-owned [`crate::cf::CfCache`] across a range so conditional
 /// formatting `<dxf><numFmt>` overrides are evaluated efficiently.
-pub fn value_text_with_cf(wb: &Workbook, sheet: usize, sh: &Sheet, c: CellRef, cf: &mut crate::cf::CfCache) -> String {
-    let code = cf.effective_num_fmt(wb, sheet, sh, c);
+pub(crate) fn value_text_with_cf(
+    wb: &Workbook,
+    sheet: usize,
+    sh: &Sheet,
+    c: CellRef,
+    cf: &mut crate::cf::CfCache,
+    region: &gridcraft_core::Region,
+) -> String {
+    let code = cf.effective_num_fmt_in(wb, sheet, sh, c, region);
     with_fill_space(format_value_full(&sh.value(c), &parsed(&code), wb.date_system))
 }
 
@@ -434,6 +442,21 @@ pub fn stats(sheet: &Sheet, ranges: &[RangeRef]) -> Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interactive_workbook_does_not_export_its_display_region_to_csv() {
+        let mut session = crate::Session::with_display_region(gridcraft_core::region::lookup("en-CA"));
+        session.new_workbook();
+        session.execute("cell.set", serde_json::json!({"cell": "A1", "input": "=DATE(2001,2,10)"})).unwrap();
+        let wb = &session.doc().unwrap().wb;
+        assert_eq!(cell_text(wb, wb.active().unwrap(), CellRef::new(0, 0)), "2001-02-10");
+        let export = |s: &mut crate::Session, params| {
+            let res = s.execute("file.saveBytes", params).unwrap();
+            String::from_utf8(crate::io::base64_decode(res["base64"].as_str().unwrap()).unwrap()).unwrap()
+        };
+        assert_eq!(export(&mut session, serde_json::json!({"format": "csv"})).trim_end(), "2/10/2001");
+        assert_eq!(export(&mut session, serde_json::json!({"format": "csv", "region": "en-CA"})).trim_end(), "2001-02-10");
+    }
 
     /// A format code far past Excel's 255 characters shows its values as General, for every cell
     /// that shares it, without being hashed into the cache each time.

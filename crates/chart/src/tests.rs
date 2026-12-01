@@ -566,7 +566,7 @@ fn typed_axis_and_label_formats_override_the_source() {
 #[test]
 fn resolve_from_workbook() {
     let mut wb = Workbook::new();
-    let cur = wb.styles.intern(Style { num_fmt: gridcraft_model::NumFmt(Arc::from("$#,##0")), ..Style::default() });
+    let cur = wb.styles.intern(Style { num_fmt: gridcraft_model::NumFmt::new("$#,##0"), ..Style::default() });
     {
         let s = wb.sheet_mut(0).unwrap();
         s.name = "Sales".into();
@@ -2241,7 +2241,7 @@ fn chart_user_shapes_resolve_formula_links_and_render_on_top() {
     use gridcraft_model::{ChartUserShape, ShapeTextAlign, ShapeTextAnchor};
 
     let mut wb = Workbook::new();
-    let fmt_id = wb.styles.intern(Style { num_fmt: gridcraft_model::NumFmt("0.0".into()), ..Style::default() });
+    let fmt_id = wb.styles.intern(Style { num_fmt: gridcraft_model::NumFmt::new("0.0"), ..Style::default() });
     let sh = wb.sheet_mut(0).unwrap();
     sh.set_value(CellRef::new(0, 0), Value::text("A"));
     sh.set_value(CellRef::new(0, 1), Value::Number(8.0));

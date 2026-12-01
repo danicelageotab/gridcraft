@@ -578,7 +578,7 @@ pub(super) fn value_settings(s: &mut Session, p: &Json) -> Result<Json> {
             v.show_as = sa;
         }
         match &fmt {
-            Some(Json::String(f)) if !f.is_empty() && f.len() <= 255 => v.number_format = Some(f.clone()),
+            Some(Json::String(f)) if !f.is_empty() && f.len() <= 255 => v.number_format = Some(gridcraft_model::NumFmt::new(f)),
             Some(Json::Null) => v.number_format = None,
             Some(Json::String(f)) if f.is_empty() => v.number_format = None,
             Some(_) => return Err(bad(C, "`numberFormat` is a format code or null")),
