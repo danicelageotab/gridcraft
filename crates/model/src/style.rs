@@ -485,6 +485,19 @@ impl NumFmt {
         gridcraft_core::region::RegionalDateFormat::from_id(id).map(|builtin| Self::Builtin { builtin })
     }
 
+    /// A format from a source that carries a code but never a built-in ID: a date recognised in
+    /// typed or CSV input, and XLS and SYLK cell formats as their readers flatten them. There the
+    /// en-US spellings of IDs 14 and 22 stand for those built-ins, as saving always read them;
+    /// any other code is literal. XLSX states which one it means and doesn't come through here.
+    pub fn from_flattened(code: &str) -> Self {
+        use gridcraft_core::region::RegionalDateFormat;
+        let us = gridcraft_core::region::default_region();
+        [RegionalDateFormat::ShortDate, RegionalDateFormat::ShortDateTime]
+            .into_iter()
+            .find(|f| f.pattern(us) == code)
+            .map_or_else(|| Self::new(code), |builtin| Self::Builtin { builtin })
+    }
+
     pub fn builtin_id(&self) -> Option<u32> {
         match self {
             Self::Builtin { builtin } => Some(*builtin as u32),

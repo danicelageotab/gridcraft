@@ -128,12 +128,7 @@ fn input_to_cell_impl(input: &str, sheet: usize, at: CellRef, wb: &mut gridcraft
     if let Some(code) = parsed.format
         && wb.styles.get(style).num_fmt.as_str() == "General"
     {
-        let fmt = match code {
-            "m/d/yyyy" => gridcraft_model::NumFmt::from_builtin_id(14),
-            "m/d/yyyy h:mm" => gridcraft_model::NumFmt::from_builtin_id(22),
-            _ => None,
-        }
-        .unwrap_or_else(|| gridcraft_model::NumFmt::new(code));
+        let fmt = gridcraft_model::NumFmt::from_flattened(code);
         style = wb.styles.derive(style, |s| s.num_fmt = fmt);
     }
     // Wrap text automatically when the input has line breaks (Alt+Enter).

@@ -1867,6 +1867,20 @@ C;Y3;X1;K\"Nuts \"\"hex\"\"\"\r\nC;X2;K40\r\nC;X3;K0.12\r\nC;X4;K4.8;ERC[-2]*RC[
 C;Y4;X1;K\"Sum\"\r\nC;X4;K9;ESUM(R[-2]C:R[-1]C)\r\nC;X5;K#DIV/0!;E1/0\r\nC;X7;K18;ESUM(C4)\r\n\
 F;P2;FG0G;Y5;X2\r\nC;Y5;X2;K45000\r\nC;X3;K\"R2C3\";E\"R2C3\"\r\nE\r\n";
 
+/// SYLK names a cell's format by its code only; the en-US short date is the built-in short date,
+/// which follows the region on screen. Another date code stays literal.
+#[test]
+fn a_sylk_short_date_is_the_built_in_short_date() {
+    let slk = "ID;PTEST;N;E\r\nP;PGeneral\r\nP;Pm/d/yyyy\r\nP;Pyyyy\\-mm\\-dd\r\n\
+F;P1;FG0G;Y1;X1\r\nC;Y1;X1;K36932\r\nF;P2;FG0G;Y1;X2\r\nC;Y1;X2;K36932\r\nE\r\n";
+    let (wb, _) = open_bytes("dates.slk", slk.as_bytes()).unwrap();
+    let sh = wb.sheet(0).unwrap();
+    let fmt = |c: u32| wb.styles.get(sh.style_id(CellRef::new(0, c))).num_fmt.clone();
+    assert_eq!(fmt(0).builtin_id(), Some(14));
+    assert_eq!(fmt(1).builtin_id(), None);
+    assert_eq!(fmt(1).as_str(), "yyyy\\-mm\\-dd");
+}
+
 #[test]
 fn sylk_files_open_with_values_formulas_formats_and_widths() {
     let (wb, warnings) = open_bytes("Parts list.slk", SYLK.as_bytes()).unwrap();

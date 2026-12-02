@@ -40,7 +40,8 @@ pub fn read(name: &str, bytes: &[u8]) -> Result<(Workbook, Vec<String>)> {
             }
         }
         if let Some(code) = &c.format {
-            cell.style = *styles.entry(code.as_str()).or_insert_with(|| wb.styles.intern(Style { num_fmt: NumFmt::new(code), ..Style::default() }));
+            cell.style =
+                *styles.entry(code.as_str()).or_insert_with(|| wb.styles.intern(Style { num_fmt: NumFmt::from_flattened(code), ..Style::default() }));
         }
         sheet.set_cell(CellRef::new(row, col), cell);
     }

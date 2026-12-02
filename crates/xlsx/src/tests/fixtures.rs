@@ -36,6 +36,20 @@ fn regional_date_builtins_roundtrip_as_ids_not_codes() {
     assert_ids(&read_xlsx(&bytes).unwrap().0);
 }
 
+/// craft-xls reports an XLS cell format as its code only; its spelling of built-in 14 is the
+/// built-in short date, which XLSX saves by ID (as before formats kept their IDs), not as a
+/// custom code.
+#[test]
+fn an_xls_short_date_stays_built_in_through_xlsx() {
+    let xls = craft_xls::testing::workbook(&[("Sheet1", vec![vec!["date:36932".to_owned()]])]).unwrap();
+    let (wb, _) = crate::read_xls(&xls).unwrap();
+    assert_eq!(wb.styles.get(wb.sheet(0).unwrap().style_id(at("A1"))).num_fmt.builtin_id(), Some(14));
+    let bytes = crate::write_xlsx(&wb).unwrap();
+    let mut pkg = crate::package::Package::open(&bytes).unwrap();
+    let styles = String::from_utf8(pkg.read("xl/styles.xml").unwrap().unwrap()).unwrap();
+    assert!(styles.contains("<xf numFmtId=\"14\""), "{styles}");
+}
+
 // Synthetic style definitions shaped like the Excel for Mac 16.115.2 object-model measurements.
 const BLANK_OVERRIDE_STYLES: &str = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <fonts><font><name val="Calibri"/><sz val="11"/></font><font><name val="Calibri"/><sz val="11"/><b/></font></fonts>
