@@ -1,0 +1,176 @@
+# GridCraft parity fork
+
+GeoSheet builds from this fork of storytold/GridCraft. The hand-off combines upstream
+[`v0.20.0`](https://github.com/storytold/gridcraft/tree/v0.20.0) (`fc9fd456`) with the
+parity work through Batch 11. Upstream was merged, not rebased; the hand-off keeps
+both histories. See the [integration notes](docs/parity/INTEGRATION_NOTES.md#upstream-sync-gridcraft-v0200)
+for the merge and its behavioral resolutions.
+
+Identify the hand-off source by the `parity-0.20.0-r1` tag, to be placed on the reviewed
+hand-off head, and identify the web artifact by its SHA-256. Record the ZIP's SHA-256
+alongside that tag when distributing it; compare the checksum before replacing an
+existing artifact. The workspace crates and web app are still version `0.20.0`, and
+`gridcraft-web-0.20.0.zip` is also the upstream artifact name. Neither the version
+string nor the filename distinguishes the fork.
+
+## What differs from upstream
+
+| Area | Behavior at this hand-off | Details |
+| --- | --- | --- |
+| Calculation and functions | Text-to-number coercion uses the calculation locale; formula literals remain invariant. XLSX worksheet transition evaluation changes arithmetic and comparison coercion; unary plus preserves the underlying value type. Whole-column criteria can count blanks beyond stored cells. Local `VLOOKUP`/`HLOOKUP` distinguish an error in the index expression from an error read from the index cell. Newer built-in spellings and explicit prefixes distinguish built-ins from same-named workbook or sheet `LAMBDA`s. | [Calculation locale](docs/parity/INTEGRATION_NOTES.md#x06--calculation-locale), [coercion and transition evaluation](docs/parity/coercion-triage.md), [lookup and criteria rules](docs/parity/INTEGRATION_NOTES.md#x14bx38-integration-wipintegration-x38), [call resolution](docs/parity/INTEGRATION_NOTES.md#x42--newer-function-calls-that-share-a-workbook-lambdas-name) |
+| XLSX family (`.xlsx`, `.xlsm`, `.xltx`, `.xltm`) | Broader pass-through of package metadata, including phonetics, rich errors, custom views and properties, and external links. The writer preserves imported formula-bar spelling when it still parses back to the same formula, including supported spill-anchor spellings. It keeps a distinct, nonconflicting table `name`, while formulas and UI use `displayName`. Bounded worksheet reads can recover surviving content from more than one damaged worksheet and warn about losses; oversize parts remain errors. | [XLSX pass-through](docs/parity/INTEGRATION_NOTES.md#x01--xlsx-pass-through-and-rich-metadata), [bounded recovery](docs/parity/INTEGRATION_NOTES.md#bounded-worksheet-zip-recovery), [formula spelling](docs/parity/INTEGRATION_NOTES.md#xlsx-save-formula-spelling-x77), [spill anchors](docs/parity/INTEGRATION_NOTES.md#xlsx-spill-anchor-spelling-x78), [table names](docs/parity/INTEGRATION_NOTES.md#xlsx-table-names-and-display-names), [remaining losses](docs/gaps.md) |
+| BIFF8 `.xls` | Relative parts of imported defined names wrap on the 65,536-row by 256-column legacy grid, not the rest of the worksheet. Saving to XLSX projects those offsets onto the modern grid and warns about changed or unverifiable uses. The importer reads cell formats and supported validation; charts, pictures and comments are not imported. Its flattened number-format strings cannot distinguish the literal `m/d/yyyy` or `m/d/yyyy h:mm` from their built-in equivalents. No `.xls` writer. | [Legacy names](docs/parity/INTEGRATION_NOTES.md#x60--xls-names-on-the-compatibility-mode-grid), [regional dates and the XLS limit](docs/parity/INTEGRATION_NOTES.md#xlsx-regional-built-in-dates), [remaining BIFF gaps](docs/gaps.md) |
+| `.xlsb` | The upstream worksheet import remains: values and saved results, supported formulas and names, without source formatting. There is no `.xlsb` writer; use XLSX to save. | [XLSB import](docs/xlsb-import.md), [integration notes](docs/parity/INTEGRATION_NOTES.md#x02--odsfods-imports) |
+| `.ods` and `.fods` | The fork replaces upstream's data-only ODS import with a richer reader for zipped and flat OpenDocument spreadsheets, with translated OpenFormula, named ranges, supported cell styles and sheet layout. Formulas that cannot be translated safely keep their saved results, with warnings. This is import only: charts, images, comments, conditional formatting and validation are not preserved, and there is no ODS or FODS writer. | [ODS/FODS integration](docs/parity/INTEGRATION_NOTES.md#x02--odsfods-imports), [translation and limits](docs/ods-import.md) |
+| Display and formatting | Built-in date formats follow the display region. The Mac worksheet profile uses last-column defaults when applicable and revised wrapped-text and single-row merge AutoFit. Grid General fit accounts for glyph advances; an explicit blank can override a row or column style. XLSX major/minor fonts follow the theme, and conditional font rules can explicitly reset font properties. | [Regional dates](docs/parity/INTEGRATION_NOTES.md#xlsx-regional-built-in-dates), [Mac AutoFit](docs/parity/INTEGRATION_NOTES.md#x68--mac-row-autofit-wrapped-text-merged-cells-and-the-floor), [sheet defaults](docs/parity/INTEGRATION_NOTES.md#x67--sheet-defaults-from-the-last-column), [number fit](docs/parity/INTEGRATION_NOTES.md#x69--number-format-alignment-and-fit), [explicit blanks](docs/parity/INTEGRATION_NOTES.md#explicit-blank-cell-formatting), [theme fonts](docs/parity/INTEGRATION_NOTES.md#theme-fonts-and-differential-colours), [conditional resets](docs/parity/INTEGRATION_NOTES.md#x82--conditional-font-resets) |
+| Filters and slicers | The filter popup lists, sorts, applies and clears the filter that owns the clicked header. Table totals are outside the table's filter, and table slicers are written back to XLSX. The fork retains upstream's trimmed, Unicode case-folded checklist matching and uses effective formatting, including conditional number formats, for its identities. See the storage rules below before consuming or modifying saved selections. | [Table slicers](docs/parity/INTEGRATION_NOTES.md#x19--xlsx-table-slicers), [totals](docs/parity/INTEGRATION_NOTES.md#x26--keep-table-totals-visible-during-filtering), [popup ownership](docs/parity/INTEGRATION_NOTES.md#x50--filter-menu-apply-and-clear-change-only-the-owning-filter), [merge rules for identities](docs/parity/INTEGRATION_NOTES.md#semantic-resolutions) |
+| Charts | The fork combines its chart-area fill and stroke, per-point bar styling and number-format handling with upstream's styles 1 and 9 defaults. Chart annotations import as editable worksheet objects. When the chart and the annotation objects are unchanged, the annotations can be saved with the chart without duplicating the worksheet objects; edits or chart deletion can leave them as worksheet objects instead. Regenerating an edited chart does not preserve every source option. | [Chart merge](docs/parity/INTEGRATION_NOTES.md#conflicts), [annotation save rules](docs/parity/INTEGRATION_NOTES.md#xlsx-chart-annotations-drawing-links-and-external-pivots), [chart formats and gaps](docs/chart-parity.md) |
+| UI and editing | Whole-line paste can carry line formatting and outline levels. Sheet copy keeps tables, gives copied tabs a numbered suffix, and retargets structured cell references to the copied tables. Typed structured references without a table name bind inside their table and are refused outside a table. Sort leaves hidden and zero-size lines in place; it does not sort outline groups as units. The copy/cut marquee remains on its source sheet. | [Paste](docs/parity/INTEGRATION_NOTES.md#x25--whole-row-and-whole-column-paste), [outlines](docs/parity/INTEGRATION_NOTES.md#x44--whole-line-paste-carries-outline-levels), [table copy](docs/parity/INTEGRATION_NOTES.md#x23--sheet-copy-keeps-tables), [tab names](docs/parity/INTEGRATION_NOTES.md#x43--increment-numbered-copy-tabs-preserve-inherited-local-table-bindings), [structured references](docs/parity/INTEGRATION_NOTES.md#x46--typed-bare-structured-references-outside-every-table), [sort](docs/parity/INTEGRATION_NOTES.md#x48--sort-leaves-hidden-rows-and-columns-in-place), [marquee](docs/parity/INTEGRATION_NOTES.md#x52--copy-and-cut-marquee-stays-on-its-source-sheet) |
+| CLI | The fork extends `check` with producer-aware cached-result comparisons, locale and legacy retries, per-cell diagnostics and an owner-aware XLSX relationship audit. `formulaSpelling` is a non-gating round-trip category. The fork adds `display --json`, a read-only version 1 dump of raw values, rendered text, effective formatting, rich-text runs, dimensions and drawings. `text` is the layout string, not a screenshot; widths and overflow may depend on available fonts. | [`check`](docs/cli.md#check), [`display`](docs/cli.md#display), [audit integration](docs/parity/INTEGRATION_NOTES.md#x08--producer-specific-workbook-audit) |
+| Warnings | A successful open can still be lossy. The app surfaces open warnings, including in web embedding; CLI import warnings go to stderr, separate from structured stdout. XLSX recovery warnings name confirmed losses and distinguish possible ones when the worksheet cannot be read in full. Save can warn separately, for example when it repairs table names or skips slicers with an invalid source. | [Open warnings](docs/parity/INTEGRATION_NOTES.md#x73--open-warnings-name-what-is-dropped), [table repairs](docs/parity/INTEGRATION_NOTES.md#x17--xlsx-table-name-collisions), [save warnings](docs/parity/INTEGRATION_NOTES.md#xlsx-chart-annotations-drawing-links-and-external-pivots), [CLI](docs/cli.md) |
+
+### Host integration details
+
+- **Display region is separate from UI language.** Desktop uses the system formatting
+  region (with `--region TAG` as an override); the browser uses its formatting locale,
+  which can differ from the OS Region. Set `?region=TAG` on the web editor URL to override
+  it. XLSX built-ins 14 and 22 use the regional short date and short date plus time,
+  respectively; for `en-CA` those are `yyyy-mm-dd` and `yyyy-mm-dd h:mm` (24-hour).
+  Raw numbers, saved built-in IDs and literal XLSX format codes do not change.
+  Print and app PDF use the display region. Data exports and headless commands default
+  to `en-US`; use the documented export `region` parameter or CLI `--region TAG` when
+  needed. In `display --json`, `number_format` reports the stable code, not a regional
+  rewrite. See [regional dates](docs/parity/INTEGRATION_NOTES.md#xlsx-regional-built-in-dates)
+  and [CLI region options](docs/cli.md#gridcraft-cli).
+- **Filter labels are not stable identifiers.** Checklist labels and their plain XLSX
+  `<filter val>` values use regional display, but their typed identities use the effective
+  `en-US` formatted result. Table slicers show regional labels but store stable tile keys
+  for their selections and plain `<filter val>` values; use the key with `slicer.toggle`.
+  It tries a key before a label and rejects ambiguous matches. Preserve the typed
+  identities in the AutoFilter extension when preserving GridCraft selections; Excel
+  ignores the extension and reads the ordinary values. Identities need not match
+  upstream v0.20.0 if a conditional format changes the display, because upstream
+  uses the base format for that identity. A legacy plain value without an identity
+  first matches regional display or raw values. Only if that individual value matches
+  **no** row in its own criterion's range does it try the default-region formatted
+  result. A regional match wins over an `en-US` interpretation pointing to another row.
+  See the [filter and slicer merge resolutions](docs/parity/INTEGRATION_NOTES.md#semantic-resolutions).
+- **Rich text is formatting on a plain text value.** XLSX shared and inline runs stay
+  attached to the cell and save as rich shared strings. The grid paints the runs, and
+  `display --json` includes an optional `runs` field with their effective fonts.
+  Formulas, sort, Find and CSV see the plain text. Ordinary copy and paste carry the runs;
+  replacing the text, even with the same text, or pasting values drops them. Print and
+  PDF use the cell font without the runs; superscript/subscript are stored but are not
+  painted above/below the baseline. See [rich-text runs](docs/parity/INTEGRATION_NOTES.md#rich-text-runs-x80)
+  and [`display`](docs/cli.md#display).
+
+### Known limits
+
+A clean GridCraft round trip is not proof that Excel will open every saved file without
+repair or render it the same way. OLAP slicers, timelines, some unmodelled XLSX extensions
+and chart options still do not survive all edits and saves. Recalculation is single-threaded;
+large or damaged workbooks can still hit limits. XLSX encrypted input can be opened with
+its password where supported but cannot be saved encrypted. Font coverage and shaping
+vary by platform. See [known gaps](docs/gaps.md), the format limits above and the
+[inherited UI test exceptions](#validation-gates) below.
+
+## Syncing with upstream
+
+1. Fetch the chosen upstream release ref. Start a sync branch from the current parity
+   integration head and verify the release SHA before merging it with
+   `git merge --no-ff <verified-upstream-sha>`. Keep both parents; don't rebase, squash
+   or rewrite the published history.
+2. Keep both sides' intent. Review files edited by both sides even when Git merges
+   them without a textual conflict. Use tests and corpus evidence for behavior that
+   both sides changed. Record every semantic resolution with the file, line and reason in
+   [`docs/parity/INTEGRATION_NOTES.md`](docs/parity/INTEGRATION_NOTES.md). If the
+   behaviors are incompatible and the evidence doesn't settle the choice, raise
+   `NEEDS DECISION` rather than silently dropping either behavior.
+3. Run the gates on the merged head. For an upstream test that fails after the merge,
+   run it on both parents to classify it. Fix a merge error; if a test needs to change
+   for a deliberate parity difference, change it in a separate commit and explain why
+   in the notes. Attribute every corpus regression to a merge error (and fix it) or
+   a specific, intended upstream commit. Don't accept an upstream regression silently.
+4. Push the sync branch only to the parity fork's designated writable remote, never
+   to the upstream repository or the public mirror. Get independent cross-family
+   review of the exact head before advancing the integration branch.
+
+### Validation gates
+
+Run the upstream CI gate as well as the explicit sync checks:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --no-fail-fast
+cargo xtask layers
+cargo xtask wasm
+cargo xtask ci
+cargo build --release -p gridcraft-cli
+packaging/web/package.sh
+```
+
+Record workspace results per crate. Run all tests, including these three inherited
+`gridcraft-ui-egui` failures allowed at this hand-off:
+
+- `caret_after_typing_arabic_is_drawn_at_its_left_end`
+- `interaction::column_autocomplete_folds_case_beyond_ascii`
+- `interaction::language_switch_renders_the_ribbon_and_persists`
+
+The latter two have passed with the optional `craft-fonts` checkout; the Arabic caret
+failure remains with it. See the [inherited failure notes](docs/parity/INTEGRATION_NOTES.md#engine-and-ui-conflict-resolutions).
+Classify any other failure against both parents. Check the ZIP against the layout and
+URL rules below.
+
+The parity fork also runs a public-workbook regression check using the release CLI in a
+separate harness that is not part of this repository. Require zero guard regressions
+and explain every file that worsens. At the code base of this hand-off (`0dd78a7a`),
+the public run covered **40,722 files**, with **40,067 clean**, **479 failed to open**,
+**2,742 gating calculation mismatches across 135 files**, and **41 round-trip differences**.
+Each figure was unchanged from the previous parity baseline; this is a regression result,
+not a claim of complete parity.
+
+## Building from this source
+
+The workspace declares Rust **1.95** as its minimum in [`Cargo.toml`](Cargo.toml).
+There is no `rust-toolchain` or `rust-toolchain.toml` pin; [`.cargo/config.toml`](.cargo/config.toml)
+defines the `xtask` alias, not a toolchain or default target. For native release binaries:
+
+```sh
+cargo build --release -p gridcraft-cli -p gridcraft
+```
+
+The outputs are `target/release/gridcraft-cli` and `target/release/gridcraft` by default
+(with `.exe` on Windows). See the [CLI guide](docs/cli.md) and [upstream README](README.md)
+for usage. `CRAFT_FONTS_DIR` is an optional build input for bundled fonts; see
+[release inputs](docs/releasing.md) and the [package environment](packaging/env.sh).
+
+For the web app, install the `wasm32-unknown-unknown` Rust target and put Trunk and `zip`
+on `PATH`. The repo does not pin Trunk; this hand-off package uses Trunk **0.22.2**.
+Run from the repository root:
+
+```sh
+rustup target add wasm32-unknown-unknown
+packaging/web/package.sh
+shasum -a 256 dist/release/gridcraft-web-0.20.0.zip
+```
+
+The script builds the static site in `dist/web/` and writes
+`dist/release/gridcraft-web-0.20.0.zip` by default. Keep the default version when building
+this hand-off. For GeoSuite's fetch script, check the actual ZIP, not just the staging tree:
+
+- Exactly one top-level directory, `gridcraft-web-<version>/`, with `index.html`,
+  `HOSTING.md`, `LICENSE-MIT`, `LICENSE-APACHE` and `NOTICE` immediately inside it.
+- All entries are regular files or directories, not symlinks or other special entries.
+- No root-absolute URLs in `index.html`; asset URLs resolve under the editor's hosting
+  path, not the domain root.
+
+See [`packaging/web/package.sh`](packaging/web/package.sh), the
+[Trunk configuration](apps/gridcraft-web/Trunk.toml) and the
+[hosting and embed guide](packaging/web/README.md), shipped in the ZIP as `HOSTING.md`.
+
+## Licence and attribution
+
+Upstream's dual [MIT](LICENSE-MIT) / [Apache-2.0](LICENSE-APACHE) licensing applies
+unchanged. The repository's [NOTICE](NOTICE) and [ATTRIBUTION.md](ATTRIBUTION.md) apply
+as shipped; keep them with redistributions.
