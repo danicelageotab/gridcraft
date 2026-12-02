@@ -986,7 +986,7 @@ fn fit_font<'a>(
     let Some(rich) = wb.cell_runs(cell) else { return std::borrow::Cow::Borrowed(font) };
     let height = |f: &gridcraft_model::Font| if mac { gridcraft_model::geometry::mac_line_height_pt(f) } else { f.size };
     let mut best: Option<(f32, std::borrow::Cow<'a, gridcraft_model::Font>)> = None;
-    for r in &rich.runs {
+    for r in rich.runs.iter().filter(|r| !r.text.is_empty()) {
         let f = match &r.font {
             Some(rf) => std::borrow::Cow::Owned(rf.over(font, &wb.theme)),
             None => std::borrow::Cow::Borrowed(font),

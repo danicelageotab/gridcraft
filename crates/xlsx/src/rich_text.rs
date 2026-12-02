@@ -5,13 +5,13 @@
 use std::sync::Arc;
 
 use craft_xlsx::{ColorSource, Script};
-use gridcraft_model::{Color, FontScheme, RichText, RunFont, TextRun, Underline, VertAlign};
+use gridcraft_model::{FontScheme, RichText, RunColor, RunColorSource, RunFont, TextRun, Underline, VertAlign};
 
 use crate::xml::{self, El};
 
-/// The runs of a string item (`<si>` or `<is>`) whose text is `text`; `None` for a plain string,
-/// or runs that don't spell `text` (the item is then read as plain text, as before).
-pub fn read_runs(item: &El, text: &str, palette: &[u32]) -> Option<RichText> {
+/// The runs of a string item (`<si>`); `None` for a plain string. `_xHHHH_` escapes belong to a
+/// `<t>` element: joining raw XML text before decoding could turn literal run text into an escape.
+pub fn read_runs(item: &El) -> Option<RichText> {
     item.child("r")?;
     let mut runs = Vec::new();
     for c in &item.children {
@@ -19,19 +19,17 @@ pub fn read_runs(item: &El, text: &str, palette: &[u32]) -> Option<RichText> {
             // Text before the runs is a run of the cell's own font.
             "t" if !c.text.is_empty() => runs.push(TextRun { text: xml::decode_xstring(&c.text), font: None }),
             "r" => {
-                let raw: String = c.kids("t").map(|t| t.text.as_str()).collect();
-                runs.push(TextRun { text: xml::decode_xstring(&raw), font: c.child("rPr").map(|p| run_font(p, palette)) });
+                let text = c.kids("t").map(|t| xml::decode_xstring(&t.text)).collect();
+                runs.push(TextRun { text, font: c.child("rPr").map(run_font) });
             }
             _ => {}
         }
     }
-    let rich = RichText { runs };
-    rich.text_matches(text).then_some(rich)
+    Some(RichText { runs })
 }
 
-/// A run's `<rPr>` as the model keeps it. Indexed colours resolve through `palette`, as cell
-/// fonts' do.
-pub fn run_font(rpr: &El, palette: &[u32]) -> RunFont {
+/// A run's `<rPr>` as the model keeps it.
+pub fn run_font(rpr: &El) -> RunFont {
     let f = craft_xlsx::Font::read(&crate::chart::to_craft_el(rpr));
     RunFont {
         name: f.name.map(Arc::from),
@@ -55,9 +53,15 @@ pub fn run_font(rpr: &El, palette: &[u32]) -> RunFont {
             Script::Superscript => VertAlign::Superscript,
             Script::Subscript => VertAlign::Subscript,
         }),
-        // Read as cell fonts' colours are: indexed colours through the palette, unknown theme
-        // slots as automatic.
-        color: rpr.child("color").map(|c| crate::styles::read_color(c, palette)),
+        color: f.color.map(|c| RunColor {
+            source: match c.source {
+                ColorSource::Auto => RunColorSource::Auto,
+                ColorSource::Rgb(v) => RunColorSource::Rgb(v),
+                ColorSource::Theme(i) => RunColorSource::Theme(i),
+                ColorSource::Indexed(i) => RunColorSource::Indexed(i),
+            },
+            tint: if c.tint.is_finite() { c.tint } else { 0.0 },
+        }),
         family: f.family,
         charset: f.charset,
         scheme: f.scheme.map(|s| match s {
@@ -91,10 +95,14 @@ fn craft_font(f: &RunFont) -> craft_xlsx::Font {
             VertAlign::Superscript => Script::Superscript,
             VertAlign::Subscript => Script::Subscript,
         }),
-        color: f.color.map(|c| match c {
-            Color::Auto => craft_xlsx::Color { source: ColorSource::Auto, tint: 0.0 },
-            Color::Rgb(v) => craft_xlsx::Color { source: ColorSource::Rgb(0xFF00_0000 | (v & 0xFF_FFFF)), tint: 0.0 },
-            Color::Theme(i, tint) => craft_xlsx::Color { source: ColorSource::Theme(u32::from(i)), tint: f64::from(tint) / 1000.0 },
+        color: f.color.map(|c| craft_xlsx::Color {
+            source: match c.source {
+                RunColorSource::Auto => ColorSource::Auto,
+                RunColorSource::Rgb(v) => ColorSource::Rgb(v),
+                RunColorSource::Theme(i) => ColorSource::Theme(i),
+                RunColorSource::Indexed(i) => ColorSource::Indexed(i),
+            },
+            tint: c.tint,
         }),
         family: f.family,
         charset: f.charset,
@@ -127,10 +135,10 @@ mod tests {
         let si = xml::parse(
             br#"<si><r><rPr><b/><i val="0"/><u val="double"/><vertAlign val="superscript"/><sz val="18"/><color theme="4" tint="-0.25"/><rFont val="Arial"/><family val="2"/><charset val="1"/><scheme val="none"/></rPr><t xml:space="preserve">Big </t></r><r><t>plain</t></r></si>"#,
         )?;
-        let rich = read_runs(&si, "Big plain", &[]).ok_or("no runs")?;
+        let rich = read_runs(&si).ok_or("no runs")?;
         let mut body = String::new();
         push_runs(&mut body, &rich);
-        let again = read_runs(&xml::parse(format!("<si>{body}</si>").as_bytes())?, "Big plain", &[]).ok_or("no runs")?;
+        let again = read_runs(&xml::parse(format!("<si>{body}</si>").as_bytes())?).ok_or("no runs")?;
         assert_eq!(again, rich);
         assert!(rich.runs.first().and_then(|r| r.font.as_ref()).is_some_and(|f| f.bold == Some(true) && f.italic == Some(false)));
         assert!(rich.runs.get(1).is_some_and(|r| r.font.is_none()), "a run without rPr stays without one");
@@ -138,11 +146,10 @@ mod tests {
     }
 
     #[test]
-    fn runs_that_do_not_spell_the_text_are_not_kept() -> Result<(), Box<dyn std::error::Error>> {
-        let si = xml::parse(br#"<si><r><t>a</t></r><r><t>b</t></r></si>"#)?;
-        assert!(read_runs(&si, "ab", &[]).is_some());
-        assert!(read_runs(&si, "abc", &[]).is_none());
-        assert!(read_runs(&xml::parse(b"<si><t>ab</t></si>")?, "ab", &[]).is_none(), "plain text has no runs");
+    fn xstring_escapes_do_not_cross_run_boundaries() -> Result<(), Box<dyn std::error::Error>> {
+        let si = xml::parse(br#"<si><r><t>_x00</t></r><r><t>41_</t></r></si>"#)?;
+        assert_eq!(read_runs(&si).ok_or("no runs")?.text(), "_x0041_");
+        assert!(read_runs(&xml::parse(b"<si><t>ab</t></si>")?).is_none(), "plain text has no runs");
         Ok(())
     }
 }

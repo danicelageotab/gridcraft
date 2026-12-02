@@ -169,7 +169,7 @@ fn dump_sheet(out: &mut impl Write, wb: &Workbook, si: usize, sh: &Sheet, select
             comma(out, &mut first)?;
             let mut record = CellRecord::new(c, raw, &look, direct, text, &wb.theme);
             if let Some(rich) = sh.cell(c).and_then(|cell| wb.cell_runs(cell)) {
-                record.runs = Some(RunRecord::list(rich, &look.style.font, &record.font, &wb.theme));
+                record.runs = Some(RunRecord::list(rich, &look.style.font, &record.font, wb));
             }
             serde_json::to_writer(&mut *out, &record)?;
         }
@@ -289,19 +289,19 @@ struct CellRecord<'a> {
     painted_horizontal: Option<HAlign>,
     /// The formatted runs of a rich text value, each with the font it shows; absent for plain text.
     #[serde(skip_serializing_if = "Option::is_none")]
-    runs: Option<Vec<RunRecord>>,
+    runs: Option<Vec<RunRecord<'a>>>,
 }
 
 #[derive(Serialize)]
-struct RunRecord {
-    text: String,
-    font: RunFontRecord,
+struct RunRecord<'a> {
+    text: &'a str,
+    font: RunFontRecord<'a>,
 }
 
 /// A run's font: [`FontRecord`]'s fields, with the vertical alignment runs often state.
 #[derive(Serialize)]
-struct RunFontRecord {
-    name: String,
+struct RunFontRecord<'a> {
+    name: std::borrow::Cow<'a, str>,
     size_pt: f32,
     bold: bool,
     italic: bool,
@@ -311,17 +311,18 @@ struct RunFontRecord {
     vert_align: VertAlign,
 }
 
-impl RunRecord {
+impl<'a> RunRecord<'a> {
     /// The runs over the cell's effective font `base`. A run that states no colour shows the
     /// cell's displayed colour (`shown`, which a number format can set).
-    fn list(rich: &RichText, base: &Font, shown: &FontRecord<'_>, theme: &Theme) -> Vec<Self> {
+    fn list(rich: &'a RichText, base: &'a Font, shown: &FontRecord<'_>, wb: &Workbook) -> Vec<Self> {
         rich.runs
             .iter()
             .map(|r| {
-                let f = r.font.as_ref().map_or_else(|| base.clone(), |rf| rf.over(base, theme));
-                let color = if r.font.as_ref().is_some_and(|rf| rf.color.is_some()) { rgb(f.color, theme) } else { shown.color };
+                let f = r.font.as_ref().map_or(std::borrow::Cow::Borrowed(base), |rf| std::borrow::Cow::Owned(rf.over(base, &wb.theme)));
+                let color =
+                    r.font.as_ref().and_then(|rf| rf.color).map_or(shown.color, |ink| ink.resolve(&wb.theme, wb.run_palette()).unwrap_or([0, 0, 0]));
                 RunRecord {
-                    text: r.text.clone(),
+                    text: &r.text,
                     font: RunFontRecord {
                         size_pt: f.size,
                         bold: f.bold,
@@ -330,7 +331,10 @@ impl RunRecord {
                         strike: f.strike,
                         color,
                         vert_align: f.vert,
-                        name: f.name,
+                        name: match f {
+                            std::borrow::Cow::Borrowed(f) => std::borrow::Cow::Borrowed(&f.name),
+                            std::borrow::Cow::Owned(f) => std::borrow::Cow::Owned(f.name),
+                        },
                     },
                 }
             })
@@ -748,7 +752,7 @@ mod tests {
 
     #[test]
     fn display_lists_the_runs_of_a_rich_text_value() {
-        use gridcraft_engine::model::{RichText, RunFont, TextRun};
+        use gridcraft_engine::model::{RichText, RunColor, RunColorSource, RunFont, TextRun};
         let mut wb = Workbook::new();
         let style = wb.styles.derive(StyleId::DEFAULT, |s| {
             s.font.name = "Example Font".into();
@@ -762,7 +766,7 @@ mod tests {
                     font: Some(RunFont {
                         size: Some(14.0),
                         bold: Some(true),
-                        color: Some(Color::Rgb(0xFF0000)),
+                        color: Some(RunColor { source: RunColorSource::Rgb(0xFFFF0000), tint: 0.0 }),
                         vert: Some(VertAlign::Superscript),
                         ..Default::default()
                     }),

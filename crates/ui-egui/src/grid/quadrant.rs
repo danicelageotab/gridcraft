@@ -567,9 +567,7 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
     let indent = st.align.indent as f32 * 9.0 * z;
     let pad = 2.5 * z;
     let rotated = st.align.rotation != 0 && st.align.rotation != 255;
-    // A rich text value shows each run in its own font, while the grid shows the value's text as
-    // it is (turned text keeps the cell's font).
-    let rich = if rotated { None } else { sh.cell(c).and_then(|cell| wb.cell_runs(cell)).filter(|r| r.text_matches(&text)) };
+    let rich = sh.cell(c).and_then(|cell| wb.cell_runs(cell)).filter(|r| r.text_matches(&text));
     let bold_dx = |size: f32| if rich.is_none() { bold_dx(size) } else { 0.0 };
     // Rotated text wraps along its own direction (below), not across the column width.
     if wraps_across_column(st.align) {
@@ -597,15 +595,29 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
         paint_cell_galley(&p.with_clip_rect(text_clip), pos2(x, y), galley, color, bold_dx(font.size));
         return;
     }
-    let rotated_wrap = (rotated && st.align.wrap && st.align.rotation.abs() == 90)
-        .then(|| reserved_job(p, cell_job(text.clone(), font.clone(), color, (rect.height() - 2.0 * pad).max(4.0), slant), &reserves));
+    let rotated_wrap = rotated && st.align.wrap && st.align.rotation.abs() == 90;
+    let wrap = if rotated_wrap { (rect.height() - 2.0 * pad).max(4.0) } else { f32::INFINITY };
+    let rotated_plain =
+        (rotated_wrap && rich.is_none()).then(|| reserved_job(p, cell_job(text.clone(), font.clone(), color, wrap, slant), &reserves));
     let line = CellText { text, font, color, direction, halign, numeric, fill, reserves, general_fit_by_table, slant };
     let (galley, font) = match rich {
         Some(rich) => {
-            let mut job = super::cell_paint::rich_job(rich, &st.font, wb, color, z, f32::INFINITY);
-            job.direction = direction;
-            job.halign_min_is_start = false;
-            (p.layout_job(job), line.font)
+            let layout = |scale| {
+                let mut job = super::cell_paint::rich_job(rich, &st.font, wb, color, z * scale, wrap);
+                job.direction = direction;
+                job.halign_min_is_start = false;
+                p.layout_job(job)
+            };
+            let mut galley = layout(1.0);
+            if st.align.shrink
+                && !rotated
+                && halign != HAlign::Fill
+                && line.fill.is_none()
+                && let Some(small) = super::cell_paint::shrink_font(galley.size().x, &line.font, avail_line - 2.0 * pad - indent)
+            {
+                galley = layout(small.size / line.font.size);
+            }
+            (galley, line.font)
         }
         None => line.single_line(p, st.align, &v, avail_line, z),
     };
@@ -671,7 +683,7 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
     let deco_w = if rotated {
         let angle = -(st.align.rotation as f32).to_radians();
         // Upright (±90°) wrapped text wraps to the row height: lines then stack across the column.
-        let galley = if let Some(mut job) = rotated_wrap {
+        let galley = if let Some(mut job) = rotated_plain {
             job.direction = direction;
             p.layout_job(job)
         } else {
@@ -852,5 +864,59 @@ fn paint_filter_buttons(q: &QuadrantPaint<'_>, range: RangeRef) {
             continue;
         }
         paint_filter_button(p, filter_button_rect(geo, sh, c), active);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gridcraft_engine::model::{Cell, RichText, RunColor, RunColorSource, RunFont, StyleId, TextRun};
+
+    #[test]
+    fn rotating_a_cell_keeps_its_mixed_font_and_colour() {
+        let mut wb = Workbook::new();
+        let style = wb.styles.derive(StyleId::DEFAULT, |s| s.align.rotation = 45);
+        let ink = RunColor { source: RunColorSource::Rgb(0xFFAABBDD), tint: 0.0 };
+        let rich = wb.rich_texts.intern(RichText {
+            runs: vec![
+                TextRun { text: "a".into(), font: None },
+                TextRun { text: "b".into(), font: Some(RunFont { size: Some(18.0), color: Some(ink), ..RunFont::default() }) },
+            ],
+        });
+        let at = CellRef::new(0, 0);
+        wb.sheet_mut(0).unwrap().set_cell(at, Cell { rich, ..Cell::styled(Value::text("ab"), style) });
+        let sh = wb.sheet(0).unwrap();
+        let ctx = egui::Context::default();
+        ctx.set_fonts(theme::pinned_font_definitions());
+        let output = ctx.run_ui(Default::default(), |ui| {
+            let rect = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 200.0));
+            let geo = Geo::new(sh, rect, egui::Vec2::ZERO);
+            let (cell, cf) = look(&wb, 0, sh, at, &mut CfCache::new());
+            let q = QuadrantPaint {
+                painter: ui.painter(),
+                geo: &geo,
+                workbook: &wb,
+                sheet_index: 0,
+                sheet: sh,
+                rows: (0, 0),
+                cols: (0, 0),
+                cf: &mut CfCache::new(),
+                tokens: &Tokens::get(ui.ctx()),
+                active_row: None,
+            };
+            paint_cell(&q, &(at, rect, cell, cf), &[], false);
+        });
+        let rotated = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.angle != 0.0 => Some(t),
+                _ => None,
+            })
+            .expect("rotated text");
+        let [a, b] = rotated.galley.job.sections.as_slice() else { panic!("two formatted sections") };
+        assert!(b.format.font_id.size > a.format.font_id.size);
+        assert_eq!(b.format.color, theme::color32(ink.resolve(&wb.theme, wb.run_palette()).unwrap()));
+        assert_ne!(a.format.color, b.format.color);
     }
 }

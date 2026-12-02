@@ -252,21 +252,22 @@ fn read_shared_strings(cx: &mut Ctx<'_>, wb_rels: &[Rel]) -> Result<(), IoError>
             Some(b) => {
                 let mut sst = Vec::new();
                 let mut sst_rich = Vec::new();
-                let (palette, rich_texts) = (&cx.palette, &mut cx.rich_texts);
+                let rich_texts = &mut cx.rich_texts;
                 let mut phonetics = Vec::new();
                 let mut dropped = 0usize;
                 let res = xml::parse_streaming(&b, &["si"], &mut |si| {
                     if sst.len() >= MAX_STRINGS {
                         return Err(IoError::TooLarge(format!("the workbook has more than {MAX_STRINGS} shared strings")));
                     }
-                    let text = xml::rich_text(&si);
+                    let rich = crate::rich_text::read_runs(&si);
+                    let text = rich.as_ref().map_or_else(|| xml::rich_text(&si), gridcraft_model::RichText::text);
                     let raw = si.kids("rPh").count();
                     let (runs, props) = xml::phonetic_data(&si, &text);
                     dropped += raw.saturating_sub(runs.len());
                     if !runs.is_empty() || props.is_some() {
                         phonetics.push((sst.len(), PhoneticString { text: text.clone(), runs, props }));
                     }
-                    if let Some(rich) = crate::rich_text::read_runs(&si, &text, palette) {
+                    if let Some(rich) = rich {
                         sst_rich.resize(sst.len(), gridcraft_model::RichId::NONE);
                         sst_rich.push(rich_texts.intern(rich));
                     }
@@ -762,6 +763,9 @@ pub fn read_xlsx<'a>(
     crate::passthrough::seal_cell_meta(&mut wb);
     wb.styles = cx.styles;
     wb.phonetics = cx.phonetics;
+    if cx.palette != crate::tables::INDEXED {
+        wb.rich_text_palette = Some(cx.palette.into());
+    }
     wb.rich_texts = cx.rich_texts;
     Ok((wb, cx.report))
 }

@@ -168,6 +168,10 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
             }
             *style_map.entry(id).or_insert_with(|| wb.styles.intern(src_wb.styles.get(id).clone()))
         };
+        let mut rich_map = std::collections::HashMap::new();
+        let dest_palette = cx.wb.rich_text_palette.clone();
+        let dest_palette = dest_palette.as_deref().unwrap_or(&gridcraft_core::color::INDEXED);
+        let source_palette = src_wb.run_palette();
         let protected_dest = line_axis.and_then(|_| cx.wb.sheets.get(dest_sheet).filter(|sh| sh.is_protected()).cloned());
         let mut protected_source = None;
         if let Some(axis) = line_axis {
@@ -356,7 +360,13 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
                                 // Keep cached values for formulas that may read an unavailable link.
                                 new.value = if new.formula.is_some() && !cut_move { Value::Empty } else { sc_cell.value.clone() };
                                 // A constant text brings its runs, which belong to its value.
-                                new.rich = cx.wb.rich_texts.adopt(&src_wb.rich_texts, sc_cell.rich);
+                                new.rich = if sc_cell.rich.is_none() {
+                                    sc_cell.rich
+                                } else {
+                                    *rich_map
+                                        .entry(sc_cell.rich)
+                                        .or_insert_with(|| cx.wb.rich_texts.adopt(&src_wb.rich_texts, sc_cell.rich, source_palette, dest_palette))
+                                };
                                 new.py = moved_py(&sc_cell)?;
                                 let st = map_style(sc_cell.style, &mut cx.wb);
                                 new.style = if what == What::AllExceptBorders {

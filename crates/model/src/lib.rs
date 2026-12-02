@@ -42,7 +42,7 @@ pub use preserved::{
     PreservedSheetKind, PreservedTable, PreservedTableColumn, PreservedTheme, PreservedXml,
 };
 pub use python::{PyCode, PyOutput};
-pub use rich::{FontScheme, RichId, RichText, RichTexts, RunFont, TextRun};
+pub use rich::{FontScheme, RichId, RichText, RichTexts, RunColor, RunColorSource, RunFont, TextRun};
 pub use sheet::{DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, LineIndex, Sheet, SheetUid, SheetViewMode, Visibility, points_to_chars};
 pub use sidecars::{CellSidecars, FormulaRewrites};
 pub use store::CellStore;

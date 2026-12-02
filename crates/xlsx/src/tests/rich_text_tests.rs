@@ -4,7 +4,7 @@
 //! §18.4.8 `si`; an inline string (`<is>`) holds the same content as a shared string item.
 
 use gridcraft_core::{CellRef, Value};
-use gridcraft_model::{Color, RichText, RunFont, TextRun, Underline, VertAlign};
+use gridcraft_model::{RichText, RunColor, RunColorSource, RunFont, TextRun, Underline, VertAlign};
 
 use super::minimal;
 use crate::package::Package;
@@ -53,7 +53,7 @@ fn shared_runs() -> RichText {
                     name: Some("Arial".into()),
                     size: Some(16.0),
                     bold: Some(true),
-                    color: Some(Color::Rgb(0xFF0000)),
+                    color: Some(RunColor { source: RunColorSource::Rgb(0xFFFF0000), tint: 0.0 }),
                     family: Some(2),
                     ..Default::default()
                 }),
@@ -108,6 +108,30 @@ fn shared_and_inline_string_runs_survive_open_and_save() {
     assert_eq!(again.sheet(0).unwrap().value(at("A2")), Value::text("Area m2"));
     // A second save writes the same strings part.
     assert_eq!(part(&write_xlsx(&again).unwrap(), "xl/sharedStrings.xml"), sst);
+}
+
+#[test]
+fn indexed_run_ink_and_empty_inline_runs_survive_package_save() {
+    let body = concat!(
+        r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is>"#,
+        r#"<r><rPr><color indexed="1" tint="0.12345"/><outline/><shadow val="0"/><condense/><extend val="0"/></rPr><t xml:space="preserve"> a </t></r>"#,
+        r#"<r><rPr><i/></rPr><t/></r><r><rPr><color auto="1"/></rPr><t>b</t></r>"#,
+        r#"</is></c></row></sheetData>"#,
+    );
+    let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><colors><indexedColors><rgbColor rgb="FF000000"/><rgbColor rgb="FF223344"/></indexedColors></colors></styleSheet>"#;
+    let rel = r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#;
+    let (wb, _) = read_xlsx(&minimal(body, &[("xl/styles.xml", styles)], rel, "")).unwrap();
+    let rich = runs_of(&wb, "A1").unwrap();
+    assert_eq!(rich.runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), [" a ", "", "b"]);
+    let font = rich.runs[0].font.as_ref().unwrap();
+    let color = font.color.unwrap();
+    assert_eq!(color.source, RunColorSource::Indexed(1));
+    assert_eq!(color.tint, 0.12345);
+    assert_eq!((font.outline, font.shadow, font.condense, font.extend), (Some(true), Some(false), Some(true), Some(false)));
+    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    assert_eq!(runs_of(&back, "A1"), Some(rich));
+    assert_eq!(wb.run_palette()[1], 0x223344);
+    assert_eq!(back.run_palette(), wb.run_palette());
 }
 
 #[test]

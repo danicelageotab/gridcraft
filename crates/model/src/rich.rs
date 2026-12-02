@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::style::{Color, Font, Theme, Underline, VertAlign};
+use crate::style::{Font, Theme, Underline, VertAlign};
 
 /// A cell's runs in [`RichTexts`]; [`RichId::NONE`] for plain text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -35,9 +35,59 @@ pub enum FontScheme {
     Major,
 }
 
+/// The source of a rich-text colour as stored in SpreadsheetML.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RunColorSource {
+    Auto,
+    /// 0xAARRGGBB; worksheet text uses the RGB channels.
+    Rgb(u32),
+    Theme(u32),
+    Indexed(u32),
+}
+
+/// A run colour keeps its source and tint even when the grid cannot resolve the source.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct RunColor {
+    pub source: RunColorSource,
+    pub tint: f64,
+}
+
+fn float_key(n: f64) -> u64 {
+    if n == 0.0 { 0 } else { n.to_bits() }
+}
+
+impl PartialEq for RunColor {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source && float_key(self.tint) == float_key(other.tint)
+    }
+}
+
+impl Eq for RunColor {}
+
+impl Hash for RunColor {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.source.hash(h);
+        float_key(self.tint).hash(h);
+    }
+}
+
+impl RunColor {
+    /// Resolves worksheet ink, leaving automatic/system colours to the caller.
+    pub fn resolve(self, theme: &Theme, palette: &[u32]) -> Option<[u8; 3]> {
+        let rgb = match self.source {
+            RunColorSource::Auto => return None,
+            RunColorSource::Rgb(rgb) => rgb,
+            RunColorSource::Theme(i) => *theme.colors.get(i as usize)?,
+            RunColorSource::Indexed(i) => *palette.get(i as usize)?,
+        };
+        let tint = if self.tint.is_finite() { self.tint.clamp(-1.0, 1.0) } else { 0.0 };
+        Some(crate::style::apply_tint([(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8], tint))
+    }
+}
+
 /// The font properties a run states (`<rPr>`), as stored. `None` leaves the property to the
 /// cell's font.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RunFont {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<Arc<str>>,
@@ -63,7 +113,7 @@ pub struct RunFont {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vert: Option<VertAlign>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color: Option<Color>,
+    pub color: Option<RunColor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,22 +122,31 @@ pub struct RunFont {
     pub scheme: Option<FontScheme>,
 }
 
+impl PartialEq for RunFont {
+    fn eq(&self, other: &Self) -> bool {
+        self.size.map(float_key) == other.size.map(float_key)
+            && self.name == other.name
+            && (self.bold, self.italic, self.strike, self.outline, self.shadow, self.condense, self.extend)
+                == (other.bold, other.italic, other.strike, other.outline, other.shadow, other.condense, other.extend)
+            && (self.underline, self.vert, self.color, self.family, self.charset, self.scheme)
+                == (other.underline, other.vert, other.color, other.family, other.charset, other.scheme)
+    }
+}
+
 impl Eq for RunFont {}
 
 impl Hash for RunFont {
     fn hash<H: Hasher>(&self, h: &mut H) {
         self.name.hash(h);
-        // `+ 0.0` makes -0 hash as 0, which it equals.
-        self.size.map(|s| (s + 0.0).to_bits()).hash(h);
+        self.size.map(float_key).hash(h);
         (self.bold, self.italic, self.strike, self.outline, self.shadow, self.condense, self.extend).hash(h);
         (self.underline, self.vert, self.color, self.family, self.charset, self.scheme).hash(h);
     }
 }
 
 impl RunFont {
-    /// The font the run shows: the cell's font `base` with what the run states. A run that
-    /// follows a theme font shows the theme's typeface, as a cell font does; a run that names a
-    /// face without a scheme leaves the theme.
+    /// The run's face and metrics over `base`. A run linked to the theme uses its face; a run
+    /// naming a face without a scheme leaves the theme. Drawers resolve run colour separately.
     pub fn over(&self, base: &Font, theme: &Theme) -> Font {
         let mut f = base.clone();
         if let Some(name) = &self.name {
@@ -130,10 +189,6 @@ impl RunFont {
         }
         if let Some(v) = self.vert {
             f.vert = v;
-        }
-        if let Some(c) = self.color {
-            // Text 1 is what automatic text colour means, as for cell fonts.
-            f.color = if c == Color::Theme(1, 0) { Color::Auto } else { c };
         }
         if let Some(family) = self.family {
             f.family = u8::try_from(family).ok();
@@ -213,20 +268,34 @@ impl RichTexts {
         id
     }
 
-    /// `id` of the table `from` as an id of this one, adding its runs here when they are new:
-    /// for cells that move from one workbook into another.
-    pub fn adopt(&mut self, from: &RichTexts, id: RichId) -> RichId {
-        if Arc::ptr_eq(&self.0, &from.0) {
+    /// Adopts runs from another workbook. Indexed ink keeps its appearance when the two palettes
+    /// differ; it becomes explicit RGB with the original tint only in that case.
+    pub fn adopt(&mut self, from: &RichTexts, id: RichId, source_palette: &[u32], dest_palette: &[u32]) -> RichId {
+        if Arc::ptr_eq(&self.0, &from.0) && source_palette == dest_palette {
             return id;
         }
-        match from.get(id) {
-            Some(rich) => self.intern(rich.clone()),
-            None => RichId::NONE,
+        let Some(rich) = from.get(id) else { return RichId::NONE };
+        let mut rich = rich.clone();
+        if source_palette != dest_palette {
+            for color in rich.runs.iter_mut().filter_map(|run| run.font.as_mut()?.color.as_mut()) {
+                if let RunColorSource::Indexed(i) = color.source {
+                    let source = source_palette.get(i as usize);
+                    if source != dest_palette.get(i as usize) {
+                        color.source = source.map_or(RunColorSource::Auto, |&rgb| RunColorSource::Rgb(0xFF00_0000 | rgb));
+                    }
+                }
+            }
         }
+        self.intern(rich)
     }
 
     pub fn len(&self) -> usize {
         self.0.items.len()
+    }
+
+    /// Typeface names stated by the interned runs, including fallbacks for missing theme faces.
+    pub fn font_names(&self) -> impl Iterator<Item = &str> {
+        self.0.items.iter().flat_map(|rich| &rich.runs).filter_map(|run| run.font.as_ref()?.name.as_deref())
     }
 
     pub fn is_empty(&self) -> bool {

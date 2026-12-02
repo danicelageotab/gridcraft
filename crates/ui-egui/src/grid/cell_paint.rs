@@ -149,8 +149,15 @@ pub(super) fn cell_job(text: String, font: FontId, color: Color32, wrap: f32, sl
 pub(super) fn rich_job(rich: &RichText, base: &Font, wb: &Workbook, color: Color32, z: f32, wrap: f32) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob { wrap: egui::text::TextWrapping { max_width: wrap, ..Default::default() }, ..Default::default() };
     for r in &rich.runs {
-        let f = r.font.as_ref().map_or_else(|| base.clone(), |rf| rf.over(base, &wb.theme));
-        let ink = if r.font.as_ref().is_some_and(|rf| rf.color.is_some()) { col32(f.color, wb, color) } else { color };
+        if r.text.is_empty() {
+            continue;
+        }
+        let f = r.font.as_ref().map_or(std::borrow::Cow::Borrowed(base), |rf| std::borrow::Cow::Owned(rf.over(base, &wb.theme)));
+        let ink = r
+            .font
+            .as_ref()
+            .and_then(|rf| rf.color)
+            .map_or(color, |ink| ink.resolve(&wb.theme, wb.run_palette()).map(theme::color32).unwrap_or(Color32::BLACK));
         let size = f.size * 96.0 / 72.0 * z;
         let line = Stroke::new((size / 14.0).max(1.0), ink);
         let format = egui::TextFormat {
@@ -161,10 +168,10 @@ pub(super) fn rich_job(rich: &RichText, base: &Font, wb: &Workbook, color: Color
             strikethrough: if f.strike { line } else { Stroke::NONE },
             ..Default::default()
         };
-        if wrap.is_finite() {
-            job.append(&r.text, 0.0, format);
-        } else {
+        if !wrap.is_finite() && r.text.contains(['\n', '\r']) {
             job.append(&r.text.replace(['\n', '\r'], ""), 0.0, format);
+        } else {
+            job.append(&r.text, 0.0, format);
         }
     }
     job

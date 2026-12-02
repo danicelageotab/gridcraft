@@ -611,6 +611,9 @@ pub struct Workbook {
     /// [`crate::Cell::rich`]. Empty for workbooks without rich text; not present in older JSON.
     #[serde(default, skip_serializing_if = "crate::rich::RichTexts::is_empty")]
     pub rich_texts: crate::rich::RichTexts,
+    /// Custom indexed colours used by rich-text runs. Older workbooks use the default palette.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rich_text_palette: Option<Arc<[u32]>>,
     /// VBA project (`xl/vbaProject.bin`) carried through unchanged. GridCraft does not run
     /// macros; the blob is preserved so that saving a macro-enabled workbook never destroys the
     /// macros it arrived with. base64 in JSON. `None` = the workbook has no macros. Shared, so a
@@ -960,6 +963,7 @@ impl Workbook {
             xlsx_empty_general_declaration: false,
             phonetics: vec![],
             rich_texts: crate::rich::RichTexts::default(),
+            rich_text_palette: None,
             vba_project: None,
             csv_delimiter: None,
             macros: crate::macros::Macros::default(),
@@ -971,6 +975,11 @@ impl Workbook {
             region: gridcraft_core::region::default_region(),
             source_path: None,
         }
+    }
+
+    /// The palette against which a run's stored indexed ink is resolved.
+    pub fn run_palette(&self) -> &[u32] {
+        self.rich_text_palette.as_deref().unwrap_or(&gridcraft_core::color::INDEXED)
     }
     pub fn sheet(&self, i: usize) -> Option<&Sheet> {
         self.sheets.get(i).map(|s| s.as_ref())

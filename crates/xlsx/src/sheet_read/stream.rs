@@ -445,22 +445,20 @@ impl InlineParts {
         self.has_runs = false;
     }
 
-    /// The runs of the string, interned; none when it has no `<r>` or they don't spell `text`.
-    fn runs(&self, cx: &mut Ctx<'_>, raw: &str, text: &str) -> gridcraft_model::RichId {
+    /// The runs of the string, or none when the string has no `<r>`.
+    fn runs(&self, raw: &str) -> Option<gridcraft_model::RichText> {
         if !self.has_runs {
-            return gridcraft_model::RichId::NONE;
+            return None;
         }
         let runs = self
             .spans
             .iter()
-            .filter(|(span, _)| !span.is_empty())
             .map(|(span, rpr)| gridcraft_model::TextRun {
                 text: xml::decode_xstring(raw.get(span.clone()).unwrap_or_default()),
-                font: rpr.as_ref().map(|p| crate::rich_text::run_font(p, &cx.palette)),
+                font: rpr.as_ref().map(crate::rich_text::run_font),
             })
             .collect();
-        let rich = gridcraft_model::RichText { runs };
-        if rich.text_matches(text) { cx.rich_texts.intern(rich) } else { gridcraft_model::RichId::NONE }
+        Some(gridcraft_model::RichText { runs })
     }
 }
 
@@ -529,8 +527,13 @@ fn decode_cell_value(
         }
         CellType::InlineStr => {
             if acc.has_is {
-                let text = xml::decode_xstring(is_buf);
-                *rich = parts.runs(cx, is_buf, &text);
+                let text = if let Some(runs) = parts.runs(is_buf) {
+                    let text = runs.text();
+                    *rich = cx.rich_texts.intern(runs);
+                    text
+                } else {
+                    xml::decode_xstring(is_buf)
+                };
                 Value::Text(Arc::from(text))
             } else if acc.has_v {
                 Value::Text(Arc::from(xml::decode_xstring(val_buf)))
@@ -821,7 +824,9 @@ impl SheetStreamer {
                         let p = &mut self.is_parts;
                         let rpr = if popped == SdTag::R { p.rpr.take() } else { None };
                         p.has_runs |= popped == SdTag::R;
-                        p.spans.push((p.start..self.is_buf.len(), rpr));
+                        if popped == SdTag::R || p.start != self.is_buf.len() {
+                            p.spans.push((p.start..self.is_buf.len(), rpr));
+                        }
                     }
                 }
             }
