@@ -651,6 +651,8 @@ struct FilterMatcher<'a> {
     stats: HashMap<usize, (Option<f64>, f64)>,
     /// Per `Values` criterion: its case-folded values, and whether it takes the (Blanks) group.
     values: HashMap<usize, (HashSet<String>, bool)>,
+    /// Plain values with no regional or raw match anywhere in their criterion's range.
+    default_values: HashMap<usize, HashSet<String>>,
     /// Evaluate `Values` criteria by the rule files saved before whitespace-only text joined the
     /// (Blanks) group, to find the rows that rule hid ([`migrate_loaded_autofilters`]).
     pre_migration: bool,
@@ -671,7 +673,46 @@ impl<'a> FilterMatcher<'a> {
             })
             .collect();
         let stats = filter_stats(sh, &scope);
-        Self { wb, sheet, sh, scope, stats, values, pre_migration: false, cf: std::cell::RefCell::new(crate::cf::CfCache::new()) }
+        let mut matcher = Self {
+            wb,
+            sheet,
+            sh,
+            scope,
+            stats,
+            values,
+            default_values: HashMap::new(),
+            pre_migration: false,
+            cf: std::cell::RefCell::new(crate::cf::CfCache::new()),
+        };
+        if wb.region != gridcraft_core::region::default_region() {
+            matcher.prepare_default_values();
+        }
+        matcher
+    }
+
+    fn prepare_default_values(&mut self) {
+        for (i, (off, crit)) in self.scope.criteria.iter().enumerate() {
+            let FilterCriterion::Values { identities, .. } = crit else { continue };
+            if identities.iter().any(|id| !id.starts_with("fmtws:")) {
+                continue;
+            }
+            let Some(col) = self.scope.col.checked_add(*off) else { continue };
+            let mut missing = self.values[&i].0.clone();
+            missing.remove("");
+            for row in self.scope.rows() {
+                if missing.is_empty() {
+                    break;
+                }
+                let c = CellRef::new(row, col);
+                if let Some(v) = self.sh.value_ref(c).filter(|v| !filter_dropdown_blank(v)) {
+                    missing.remove(&filter_case_key(self.cell_text(c).trim()));
+                    missing.remove(&filter_case_key(v.display().trim()));
+                }
+            }
+            if !missing.is_empty() {
+                self.default_values.insert(i, missing);
+            }
+        }
     }
 
     fn pre_migration(self) -> Self {
@@ -712,6 +753,7 @@ impl<'a> FilterMatcher<'a> {
             return row_matches_primary_identities(self, c, v, identities);
         }
         self.values.get(&i).is_some_and(|(set, _)| set.contains(&filter_case_key(text.trim())) || set.contains(&filter_case_key(v.display().trim())))
+            || (!self.pre_migration && self.default_values.get(&i).is_some_and(|set| set.contains(&filter_case_key(self.identity_text(c, v).trim()))))
     }
 
     fn criterion_matches(&self, row: u32, i: usize, off: u32, crit: &FilterCriterion) -> bool {

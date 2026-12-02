@@ -35,7 +35,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             insert_slicer
         ),
-        cmd!("slicer.toggle", "Toggle Slicer Value", [], None, "{slicer?: id, value: \"East\", multi?: false}", has_doc, slicer_toggle),
+        cmd!(
+            "slicer.toggle",
+            "Toggle Slicer Value",
+            [],
+            None,
+            "{slicer?: id, value: \"East\", multi?: false}; for a table slicer, value matches a tile key first, then an unambiguous display label",
+            has_doc,
+            slicer_toggle
+        ),
         cmd!("slicer.selectAll", "Clear Slicer Filter", [], None, "{slicer?: id}", has_doc, slicer_select_all),
         cmd!("slicer.clear", "Clear Slicer Filter", [], None, "{slicer?: id}", has_doc, slicer_select_all),
         cmd!("slicer.delete", "Delete Slicer", [], None, "{slicer?: id}", has_doc, slicer_delete),
@@ -283,7 +291,7 @@ fn find_slicer(s: &Session, p: &Json) -> Result<(usize, u32)> {
 
 fn slicer_toggle(s: &mut Session, p: &Json) -> Result<Json> {
     let (idx, id) = find_slicer(s, p)?;
-    let value = str_param(p, "value").ok_or_else(|| bad("slicer.toggle", "missing `value`"))?.to_string();
+    let value = str_param(p, "value").ok_or_else(|| bad("slicer.toggle", "missing `value`"))?;
     let multi = bool_param(p, "multi").unwrap_or(false);
     let sheet = s.doc()?.wb.active_sheet();
     let (new_selected, pivot) = {
@@ -294,7 +302,24 @@ fn slicer_toggle(s: &mut Session, p: &Json) -> Result<Json> {
             SlicerSource::Table { .. } => same_tile,
             SlicerSource::Pivot { .. } => str::eq_ignore_ascii_case,
         };
-        let Some(tile) = tiles.iter().find(|t| same(&t.label, &value) || same(&t.key, &value)) else {
+        let Some(tile) = (if matches!(sl.source, SlicerSource::Table { .. }) {
+            let mut matches = tiles.iter().filter(|t| same(&t.key, value));
+            if let Some(tile) = matches.next() {
+                if matches.next().is_some() {
+                    return Err(bad("slicer.toggle", "ambiguous table slicer key"));
+                }
+                Some(tile)
+            } else {
+                let mut matches = tiles.iter().filter(|t| same(&t.label, value));
+                let tile = matches.next();
+                if matches.next().is_some() {
+                    return Err(bad("slicer.toggle", "ambiguous table slicer label; pass a tile key"));
+                }
+                tile
+            }
+        } else {
+            tiles.iter().find(|t| same(&t.label, value) || same(&t.key, value))
+        }) else {
             return Err(bad("slicer.toggle", "value is not one of the slicer's items"));
         };
         let all: Vec<String> = tiles.iter().map(|t| t.key.clone()).collect();
@@ -389,6 +414,15 @@ pub(crate) fn drop_pivot(wb: &mut Workbook, sheet: &str, name: &str) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn table_slicer_rejects_ambiguous_keys_and_labels() {
+        let tile = |key: &str, label: &str| SlicerTile { key: key.into(), label: label.into(), selected: true, has_data: true };
+        let mut tiles = [tile("first", "shared"), tile("second", "shared")];
+        assert!(table_tile(&tiles, "shared").unwrap_err().to_string().contains("ambiguous table slicer label"));
+        tiles[1].key = "FIRST".into();
+        assert!(table_tile(&tiles, "first").unwrap_err().to_string().contains("ambiguous table slicer key"));
+    }
 
     fn assert_slicer_rows(totals: bool, sheet_filter: bool) {
         let mut s = Session::new();

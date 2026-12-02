@@ -32,7 +32,7 @@ fn hidden(s: &Session, sheet: usize, rows: std::ops::RangeInclusive<u32>) -> Vec
 
 #[test]
 fn whitespace_identity_follows_a_conditional_whitespace_format_through_xlsx() {
-    let mut s = Session::new();
+    let mut s = Session::with_display_region(gridcraft_core::region::lookup("en-CA"));
     s.new_workbook();
     s.execute("range.setValues", json!({"range": "A1", "values": [["Number"], [42], [42], [7]]})).unwrap();
     s.execute("data.filter", json!({"range": "A1:A4"})).unwrap();
@@ -176,11 +176,80 @@ fn slicer_date_tile_selects_the_same_row_in_another_display_region() {
     s.execute("slicer.toggle", json!({"slicer": id, "value": "2001-02-10"})).unwrap();
     assert_eq!(tiles(&s), [("2001-02-10".into(), true), ("2001-02-11".into(), false)]);
     assert_eq!(hidden(&s, 0, 1..=2), [2]);
+    let mut switched = s.doc().unwrap().wb.as_ref().clone();
+    switched.region = lookup("en-US");
+    let sh = switched.active().unwrap();
+    let switched_tiles = gridcraft_engine::cmd::slicer::slicer_items(&switched, 0, &sh.slicers[0]);
+    assert_eq!((&*switched_tiles[0].label, switched_tiles[0].selected), ("2/10/2001", true));
     let bytes = gridcraft_xlsx::write_xlsx(&s.doc().unwrap().wb).unwrap();
     let mut us = Session::with_display_region(lookup("en-US"));
     let (wb, _) = gridcraft_engine::io::open_bytes("book.xlsx", &bytes).unwrap();
+    assert_eq!(
+        wb.active().unwrap().tables[0].filter,
+        [(0, FilterCriterion::Values { values: vec!["2/10/2001".into()], blanks: false, identities: vec!["s:2%2F10%2F2001".into()] })]
+    );
     us.add_document(DocState::from_saved(wb, None, "Book".into(), Trust::FromFile));
     us.execute("data.reapply", json!({})).unwrap();
     assert_eq!(tiles(&us), [("2/10/2001".into(), true), ("2/11/2001".into(), false)]);
     assert_eq!(hidden(&us, 0, 1..=2), [2], "the 10 Feb 2001 tile still selects its row");
+}
+
+#[test]
+fn regional_slicer_key_beats_an_earlier_label() {
+    let mut s = Session::with_display_region(gridcraft_core::region::lookup("en-CA"));
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["When"], ["=DATE(2001,2,10)"], ["=DATE(2001,2,10)"], ["Other"]]})).unwrap();
+    s.execute("home.numberFormat", json!({"range": "A3", "format": "yyyy-mm-dd"})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:A4", "header": true, "name": "Days"})).unwrap();
+    s.execute("insert.slicer", json!({"table": "Days", "column": "When"})).unwrap();
+    s.execute("slicer.toggle", json!({"value": "2001-02-10"})).unwrap();
+    assert_eq!(hidden(&s, 0, 1..=3), [1, 3], "the second tile owns this key, even when the first shares its label");
+}
+
+#[test]
+fn legacy_plain_dates_use_default_region_only_when_regional_value_is_absent() {
+    use gridcraft_core::region::lookup;
+    for table in [false, true] {
+        for collision in [false, true] {
+            let mut old = Session::new();
+            old.new_workbook();
+            old.execute("range.setValues", json!({"range": "A1", "values": [["When"], ["=DATE(2001,2,10)"], ["=DATE(2001,2,11)"]]})).unwrap();
+            if collision {
+                old.execute("home.numberFormat", json!({"range": "A3", "format": "\"2/10/2001\""})).unwrap();
+            }
+            if table {
+                old.execute("insert.table", json!({"range": "A1:A3", "header": true, "name": "Days"})).unwrap();
+                old.execute("insert.slicer", json!({"table": "Days", "column": "When"})).unwrap();
+            } else {
+                old.execute("data.filter", json!({"range": "A1:A3"})).unwrap();
+            }
+            let mut params = json!({"column": "A", "values": ["2/10/2001"]});
+            if table {
+                params["table"] = json!("Days");
+            }
+            old.execute("data.filterBy", params).unwrap();
+            let bytes = gridcraft_xlsx::write_xlsx(&old.doc().unwrap().wb).unwrap();
+            for region in ["en-US", "en-CA"] {
+                let mut s = Session::with_display_region(lookup(region));
+                let (wb, _) = gridcraft_engine::io::open_bytes("legacy.xlsx", &bytes).unwrap();
+                s.add_document(DocState::from_saved(wb, None, "Legacy".into(), Trust::FromFile));
+                let d = s.doc().unwrap();
+                if table {
+                    let sh = d.wb.active().unwrap();
+                    assert_eq!(sh.slicers.len(), 1, "the legacy fixture must include a saved table slicer");
+                    assert!(!gridcraft_engine::cmd::slicer::slicer_items(&d.wb, 0, &sh.slicers[0]).is_empty());
+                } else {
+                    assert!(!filter_choices(&d.wb, 0, 0).is_empty());
+                }
+                assert!(!d.is_dirty() && d.undo.is_empty());
+                s.execute("data.reapply", json!({})).unwrap();
+                let expected: &[u32] = match (region, collision) {
+                    ("en-CA", true) => &[1],
+                    (_, true) => &[],
+                    (_, false) => &[2],
+                };
+                assert_eq!(hidden(&s, 0, 1..=2), expected, "{region}, table={table}, collision={collision}");
+            }
+        }
+    }
 }
