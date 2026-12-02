@@ -547,12 +547,16 @@ fn split_table_names_round_trip_without_changing_the_formula_name() {
     assert_eq!(name, display_name);
     assert_eq!(display_name, wb.sheets[0].tables[0].name);
 
-    let empty_name = table.replace("name=\"Sales-Data\"", "name=\"\"");
-    let source = minimal(body, &[("xl/worksheets/_rels/sheet1.xml.rels", rels), ("xl/tables/table1.xml", &empty_name)], "", "");
-    let wb = check_formula(&source);
-    let (name, display_name) = names(&crate::write_xlsx(&wb).unwrap());
-    assert_eq!(name, display_name);
-    assert_eq!(display_name, names(&source).1);
+    // An empty or whitespace-only object name names nothing: it reads as missing.
+    for blank in ["", " ", "&#9; "] {
+        let blank_name = table.replace("name=\"Sales-Data\"", &format!("name=\"{blank}\""));
+        let source = minimal(body, &[("xl/worksheets/_rels/sheet1.xml.rels", rels), ("xl/tables/table1.xml", &blank_name)], "", "");
+        let wb = check_formula(&source);
+        assert_eq!(wb.sheets[0].tables[0].xlsx_name, None, "{blank:?}");
+        let (name, display_name) = names(&crate::write_xlsx(&wb).unwrap());
+        assert_eq!(name, display_name);
+        assert_eq!(display_name, names(&source).1);
+    }
 }
 
 /// The sheet's hyperlinks as written: cell, relationship target (external only), location.

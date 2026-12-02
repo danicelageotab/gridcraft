@@ -150,6 +150,18 @@ fn split_object_names_do_not_shadow_defined_names() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+#[test]
+fn split_object_names_do_not_shadow_built_in_names() -> Result<(), Box<dyn std::error::Error>> {
+    let mut wb = Workbook::new();
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.print.print_area = Some(RangeRef::parse("A1:B3").unwrap());
+    sh.tables.push(Table { xlsx_name: Some("_XLNM.print_area".into()), ..table("Costs", 0) });
+    let (back, _) = read_xlsx(&write_xlsx(&wb)?)?;
+    assert_eq!(back.sheets[0].print.print_area, wb.sheets[0].print.print_area);
+    assert_eq!(back.sheets[0].tables[0].xlsx_name, None);
+    Ok(())
+}
+
 fn xml(bytes: &[u8], path: &str) -> Result<String, Box<dyn std::error::Error>> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
     let mut text = String::new();
