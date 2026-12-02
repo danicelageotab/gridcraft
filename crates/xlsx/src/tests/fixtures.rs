@@ -29,7 +29,7 @@ fn regional_date_builtins_roundtrip_as_ids_not_codes() {
     assert_ids(&wb);
     wb.region = gridcraft_core::region::lookup("en-CA");
     let bytes = crate::write_xlsx(&wb).unwrap();
-    let pkg = crate::package::Package::open(&bytes).unwrap();
+    let mut pkg = crate::package::Package::open(&bytes).unwrap();
     let styles = String::from_utf8(pkg.read("xl/styles.xml").unwrap().unwrap()).unwrap();
     assert!(styles.contains("<xf numFmtId=\"14\"") && styles.contains("<xf numFmtId=\"22\""));
     assert!(!styles.contains("yyyy-mm-dd"));
