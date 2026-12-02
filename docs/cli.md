@@ -3,18 +3,19 @@
 Headless GridCraft: inspect, convert, evaluate, script and serve MCP without a window. Errors go to stderr with a
 non-zero exit code.
 
-`.xls` (Excel 97-2003, BIFF8) files are imported with values, formulas, number formats, merges,
-column widths, row heights and defined names; fonts, fills, borders, charts and other objects are
-not imported yet. Import warnings go to stderr. Convert to `.xlsx` to save; `.xls` output is not
-supported.
+`.xls` (Excel 97-2003, BIFF8) files are imported with values, formulas, cell formatting, merges,
+column widths, row heights, defined names and data validation; charts, pictures, comments and
+other objects are not imported yet. Import warnings go to stderr. Convert to `.xlsx` to save;
+`.xls` output is not supported.
 
 `.xlsb` files support [worksheet data import](xlsb-import.md). Formula cells use their last saved
 values; source formatting and other workbook features are omitted. Import warnings go to stderr.
 Convert to `.xlsx` to save the imported workbook; XLSB output is not supported.
 
 `.ods` and flat `.fods` files are [imported](ods-import.md) with values, formulas (translated
-from OpenFormula, with their saved results) and named ranges; source formatting and other
-workbook features are omitted. Import warnings go to stderr.
+from OpenFormula, with their saved results), named ranges, supported cell styles and sheet
+layout; charts, images, comments, conditional formatting, validation and other workbook
+features are omitted. Import warnings go to stderr.
 Convert to `.xlsx` to save the imported workbook; ODS output is not supported.
 
 ```sh

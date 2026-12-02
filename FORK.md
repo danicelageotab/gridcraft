@@ -1,17 +1,16 @@
 # GridCraft parity fork
 
 GeoSheet builds from this fork of storytold/GridCraft. The hand-off combines upstream
-[`v0.20.0`](https://github.com/storytold/gridcraft/tree/v0.20.0) (`fc9fd456`) with the
-parity work through Batch 11. Upstream was merged, not rebased; the hand-off keeps
-both histories. See the [integration notes](docs/parity/INTEGRATION_NOTES.md#upstream-sync-gridcraft-v0200)
+[`v0.20.0`](https://github.com/storytold/gridcraft/tree/v0.20.0) (`fc9fd456`) with the fork's
+Excel-parity work. Upstream was merged, not rebased; the hand-off keeps both histories. See the
+[integration notes](docs/parity/INTEGRATION_NOTES.md#upstream-sync-gridcraft-v0200)
 for the merge and its behavioral resolutions.
 
-Identify the hand-off source by the `parity-0.20.0-r1` tag, to be placed on the reviewed
-hand-off head, and identify the web artifact by its SHA-256. Record the ZIP's SHA-256
-alongside that tag when distributing it; compare the checksum before replacing an
-existing artifact. The workspace crates and web app are still version `0.20.0`, and
-`gridcraft-web-0.20.0.zip` is also the upstream artifact name. Neither the version
-string nor the filename distinguishes the fork.
+The hand-off source is the commit tagged `parity-0.20.0-r1`; identify the web artifact by its
+SHA-256. Record the ZIP's SHA-256 alongside that tag when distributing it, and compare the
+checksum before replacing an existing artifact. The workspace crates and web app are still
+version `0.20.0`, and `gridcraft-web-0.20.0.zip` is also the upstream artifact name. Neither
+the version string nor the filename distinguishes the fork.
 
 ## What differs from upstream
 
@@ -45,8 +44,9 @@ string nor the filename distinguishes the fork.
 - **Filter labels are not stable identifiers.** Checklist labels and their plain XLSX
   `<filter val>` values use regional display, but their typed identities use the effective
   `en-US` formatted result. Table slicers show regional labels but store stable tile keys
-  for their selections and plain `<filter val>` values; use the key with `slicer.toggle`.
-  It tries a key before a label and rejects ambiguous matches. Preserve the typed
+  (the tile's effective `en-US` formatted text) for their selections and plain
+  `<filter val>` values; pass the key to `slicer.toggle`. For a table slicer it tries a key
+  before a label and rejects ambiguous matches. Preserve the typed
   identities in the AutoFilter extension when preserving GridCraft selections; Excel
   ignores the extension and reads the ordinary values. Identities need not match
   upstream v0.20.0 if a conditional format changes the display, because upstream
@@ -63,6 +63,22 @@ string nor the filename distinguishes the fork.
   PDF use the cell font without the runs; superscript/subscript are stored but are not
   painted above/below the baseline. See [rich-text runs](docs/parity/INTEGRATION_NOTES.md#rich-text-runs-x80)
   and [`display`](docs/cli.md#display).
+- **Web host messages.** In host mode (`?host=parent` or `data-host="page"`), a workbook Save
+  arrives as `gridcraft:save` with `saveAs: false` and Save As with `saveAs: true`; exports such
+  as PDF have `export: true` and `saveAs: false`. Upstream v0.20.0 always sends `saveAs: false`.
+  `window.gridcraft` is installed before the app announces `gridcraft:ready`, so a ready
+  handler can call it at once. The hosting guide shipped in the ZIP (`HOSTING.md`) is upstream's
+  and does not describe these two differences.
+
+### Rust API
+
+Code that links the crates directly, rather than embedding the web build, also sees API changes.
+Among them: `gridcraft_engine::io::save_file_bytes` returns the bytes with the save warnings;
+`NumFmt` is an enum with a literal-code variant and a regional built-in date variant (use
+`as_str()` for the stable code or `display_code(region)` for the displayed one);
+`Session::with_region` and `Session::with_display_region` choose the region; and the filter and
+slicer helpers return labelled choices and tiles with stable keys. Diff the public items against
+`fc9fd456` when upgrading such code.
 
 ### Known limits
 
@@ -71,7 +87,10 @@ repair or render it the same way. OLAP slicers, timelines, some unmodelled XLSX 
 and chart options still do not survive all edits and saves. Recalculation is single-threaded;
 large or damaged workbooks can still hit limits. XLSX encrypted input can be opened with
 its password where supported but cannot be saved encrypted. Font coverage and shaping
-vary by platform. See [known gaps](docs/gaps.md), the format limits above and the
+vary by platform. GridCraft JSON workbooks (`.json`, `.scjson`) written by this fork can hold
+fields upstream v0.20.0 does not read; for example, a built-in date format is written as
+`{"builtin": …}` where upstream expects a format string. Use XLSX to exchange workbooks with
+upstream builds. See [known gaps](docs/gaps.md), the format limits above and the
 [inherited UI test exceptions](#validation-gates) below.
 
 ## Syncing with upstream
@@ -92,8 +111,8 @@ vary by platform. See [known gaps](docs/gaps.md), the format limits above and th
    in the notes. Attribute every corpus regression to a merge error (and fix it) or
    a specific, intended upstream commit. Don't accept an upstream regression silently.
 4. Push the sync branch only to the parity fork's designated writable remote, never
-   to the upstream repository or the public mirror. Get independent cross-family
-   review of the exact head before advancing the integration branch.
+   to the upstream repository or the public mirror. Get an independent review of the exact
+   head before advancing the integration branch.
 
 ### Validation gates
 
@@ -117,15 +136,16 @@ Record workspace results per crate. Run all tests, including these three inherit
 - `interaction::column_autocomplete_folds_case_beyond_ascii`
 - `interaction::language_switch_renders_the_ribbon_and_persists`
 
-The latter two have passed with the optional `craft-fonts` checkout; the Arabic caret
-failure remains with it. See the [inherited failure notes](docs/parity/INTEGRATION_NOTES.md#engine-and-ui-conflict-resolutions).
+The latter two pass in a build with the optional craft-fonts checkout at
+`b076417b5880bd4154bd22f00695b1d28c6bea83`, the ref upstream's CI and release workflows use;
+the Arabic caret failure remains with it. See the [inherited failure notes](docs/parity/INTEGRATION_NOTES.md#engine-and-ui-conflict-resolutions).
 Classify any other failure against both parents. Check the ZIP against the layout and
 URL rules below.
 
 The parity fork also runs a public-workbook regression check using the release CLI in a
 separate harness that is not part of this repository. Require zero guard regressions
-and explain every file that worsens. At the code base of this hand-off (`0dd78a7a`),
-the public run covered **40,722 files**, with **40,067 clean**, **479 failed to open**,
+and explain every file that worsens. At the code base of this hand-off (`0dd78a7a`), the
+public run covered **40,702 files**, with **40,047 clean**, **479 failed to open**,
 **2,742 gating calculation mismatches across 135 files**, and **41 round-trip differences**.
 Each figure was unchanged from the previous parity baseline; this is a regression result,
 not a claim of complete parity.
@@ -145,6 +165,13 @@ The outputs are `target/release/gridcraft-cli` and `target/release/gridcraft` by
 for usage. `CRAFT_FONTS_DIR` is an optional build input for bundled fonts; see
 [release inputs](docs/releasing.md) and the [package environment](packaging/env.sh).
 
+Compared with upstream v0.20.0, the workspace adds the `gridcraft-fontmetrics` crate
+(`crates/fontmetrics`). `gridcraft-cli` now depends on `gridcraft-ui-egui` and `gridcraft-xlsx`,
+so a CLI build also compiles the UI crate. The fork's own ODS reader replaces `craft-ods`, which
+is no longer used; `flate2` and `crc32fast` are direct dependencies of the XLSX crate. To read
+the Region setting, the desktop app adds `objc2-foundation` on macOS and winsafe's `advapi`
+feature on Windows. `Cargo.lock` gains no third-party package.
+
 For the web app, install the `wasm32-unknown-unknown` Rust target and put Trunk and `zip`
 on `PATH`. The repo does not pin Trunk; this hand-off package uses Trunk **0.22.2**.
 Run from the repository root:
@@ -156,8 +183,9 @@ shasum -a 256 dist/release/gridcraft-web-0.20.0.zip
 ```
 
 The script builds the static site in `dist/web/` and writes
-`dist/release/gridcraft-web-0.20.0.zip` by default. Keep the default version when building
-this hand-off. For GeoSuite's fetch script, check the actual ZIP, not just the staging tree:
+`dist/release/gridcraft-web-0.20.0.zip` by default (set `DIST` to write the ZIP elsewhere).
+Keep the default version when building this hand-off. For GeoSuite's fetch script, check the
+actual ZIP, not just the staging tree:
 
 - Exactly one top-level directory, `gridcraft-web-<version>/`, with `index.html`,
   `HOSTING.md`, `LICENSE-MIT`, `LICENSE-APACHE` and `NOTICE` immediately inside it.
@@ -165,12 +193,33 @@ this hand-off. For GeoSuite's fetch script, check the actual ZIP, not just the s
 - No root-absolute URLs in `index.html`; asset URLs resolve under the editor's hosting
   path, not the domain root.
 
+These commands print any offending entry and end with `layout OK` or `layout FAILED`:
+
+```sh
+zip=dist/release/gridcraft-web-0.20.0.zip top=gridcraft-web-0.20.0 ok=1
+zipinfo -1 "$zip" | grep -v "^$top/" && ok=0
+for f in index.html HOSTING.md LICENSE-MIT LICENSE-APACHE NOTICE; do
+  zipinfo -1 "$zip" | grep -qxF "$top/$f" || { echo "missing $top/$f"; ok=0; }
+done
+zipinfo "$zip" | grep -E '^[^-d][rwxsStT-]{9} ' && ok=0
+unzip -p "$zip" "$top/index.html" | grep -nE "(src|href)=\"/|'/" && ok=0
+unzip -tq "$zip" || ok=0
+[ "$ok" = 1 ] && echo "layout OK" || echo "layout FAILED"
+```
+
+This hand-off package was built without `CRAFT_FONTS_DIR`. Upstream's release workflow sets it
+to a storytold/craft-fonts checkout at `b076417b5880bd4154bd22f00695b1d28c6bea83`, which embeds
+the permitted OFL faces and adds their licences to the ZIP as `OFL-<family>.txt`. Without it, the
+web build draws text with the faces bundled with egui only.
+
 See [`packaging/web/package.sh`](packaging/web/package.sh), the
 [Trunk configuration](apps/gridcraft-web/Trunk.toml) and the
 [hosting and embed guide](packaging/web/README.md), shipped in the ZIP as `HOSTING.md`.
 
 ## Licence and attribution
 
-Upstream's dual [MIT](LICENSE-MIT) / [Apache-2.0](LICENSE-APACHE) licensing applies
-unchanged. The repository's [NOTICE](NOTICE) and [ATTRIBUTION.md](ATTRIBUTION.md) apply
-as shipped; keep them with redistributions.
+Upstream's dual [MIT](LICENSE-MIT) / [Apache-2.0](LICENSE-APACHE) licensing applies to the
+code. The fork's [NOTICE](NOTICE) adds the SIL Open Font License 1.1 terms for the numeric
+advance-width tables in `crates/fontmetrics` (from Liberation Fonts 2.1.5 and Carlito 1.104;
+no font files), and [ATTRIBUTION.md](ATTRIBUTION.md) records their sources. Keep `NOTICE` and
+`ATTRIBUTION.md` with redistributions.
