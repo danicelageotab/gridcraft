@@ -1578,17 +1578,17 @@ fn csv_writes_displayed_text() {
         (styled("yyyy-mm-dd"), styled("$#,##0.00"), styled("0.0%"), styled("# ?/?"), styled("@"), styled("0.00"), styled("#,##0"));
     let sh = wb.sheet_mut(0).unwrap();
     let cells = [
-        ("A1", Cell { value: Value::Number(46023.0), formula: None, style: date, py: None }),
-        ("B1", Cell { value: Value::Number(1234.5), formula: None, style: money, py: None }),
-        ("C1", Cell { value: Value::Number(0.125), formula: None, style: pct, py: None }),
-        ("D1", Cell { value: Value::Number(1.5), formula: None, style: frac, py: None }),
-        ("E1", Cell { value: Value::text("007"), formula: None, style: text, py: None }),
-        ("F1", Cell { value: Value::Error(CellError::NA), formula: None, style: money, py: None }),
-        ("G1", Cell { value: Value::Bool(true), formula: None, style: StyleId::DEFAULT, py: None }),
+        ("A1", Cell { value: Value::Number(46023.0), formula: None, style: date, rich: Default::default(), py: None }),
+        ("B1", Cell { value: Value::Number(1234.5), formula: None, style: money, rich: Default::default(), py: None }),
+        ("C1", Cell { value: Value::Number(0.125), formula: None, style: pct, rich: Default::default(), py: None }),
+        ("D1", Cell { value: Value::Number(1.5), formula: None, style: frac, rich: Default::default(), py: None }),
+        ("E1", Cell { value: Value::text("007"), formula: None, style: text, rich: Default::default(), py: None }),
+        ("F1", Cell { value: Value::Error(CellError::NA), formula: None, style: money, rich: Default::default(), py: None }),
+        ("G1", Cell { value: Value::Bool(true), formula: None, style: StyleId::DEFAULT, rich: Default::default(), py: None }),
         ("A2", Cell { value: Value::Number(46024.0), style: date, ..Cell::formula(Formula::new("A1+1")) }),
-        ("B2", Cell { value: Value::Number(12345678.9), formula: None, style: fixed, py: None }),
-        ("C2", Cell { value: Value::Number(-0.25), formula: None, style: StyleId::DEFAULT, py: None }),
-        ("D2", Cell { value: Value::Number(1234567.0), formula: None, style: thousands, py: None }),
+        ("B2", Cell { value: Value::Number(12345678.9), formula: None, style: fixed, rich: Default::default(), py: None }),
+        ("C2", Cell { value: Value::Number(-0.25), formula: None, style: StyleId::DEFAULT, rich: Default::default(), py: None }),
+        ("D2", Cell { value: Value::Number(1234567.0), formula: None, style: thousands, rich: Default::default(), py: None }),
     ];
     for (a, c) in cells {
         sh.set_cell(CellRef::parse(a).unwrap(), c);
@@ -1669,7 +1669,7 @@ fn delimited_exports_write_general_numbers_as_text_converts_them() {
         (Value::Number(code), unit),
     ];
     for (col, (value, style)) in cells.into_iter().enumerate() {
-        sh.set_cell(CellRef::new(0, col as u32), Cell { value, formula: None, py: None, style });
+        sh.set_cell(CellRef::new(0, col as u32), Cell { value, formula: None, py: None, style, rich: Default::default() });
     }
     for (path, sep) in [("out.csv", ","), ("out.txt", "\t")] {
         let output = String::from_utf8(save_bytes(&wb, path).unwrap()).unwrap();
@@ -1867,6 +1867,20 @@ C;Y3;X1;K\"Nuts \"\"hex\"\"\"\r\nC;X2;K40\r\nC;X3;K0.12\r\nC;X4;K4.8;ERC[-2]*RC[
 C;Y4;X1;K\"Sum\"\r\nC;X4;K9;ESUM(R[-2]C:R[-1]C)\r\nC;X5;K#DIV/0!;E1/0\r\nC;X7;K18;ESUM(C4)\r\n\
 F;P2;FG0G;Y5;X2\r\nC;Y5;X2;K45000\r\nC;X3;K\"R2C3\";E\"R2C3\"\r\nE\r\n";
 
+/// SYLK names a cell's format by its code only; the en-US short date is the built-in short date,
+/// which follows the region on screen. Another date code stays literal.
+#[test]
+fn a_sylk_short_date_is_the_built_in_short_date() {
+    let slk = "ID;PTEST;N;E\r\nP;PGeneral\r\nP;Pm/d/yyyy\r\nP;Pyyyy\\-mm\\-dd\r\n\
+F;P1;FG0G;Y1;X1\r\nC;Y1;X1;K36932\r\nF;P2;FG0G;Y1;X2\r\nC;Y1;X2;K36932\r\nE\r\n";
+    let (wb, _) = open_bytes("dates.slk", slk.as_bytes()).unwrap();
+    let sh = wb.sheet(0).unwrap();
+    let fmt = |c: u32| wb.styles.get(sh.style_id(CellRef::new(0, c))).num_fmt.clone();
+    assert_eq!(fmt(0).builtin_id(), Some(14));
+    assert_eq!(fmt(1).builtin_id(), None);
+    assert_eq!(fmt(1).as_str(), "yyyy\\-mm\\-dd");
+}
+
 #[test]
 fn sylk_files_open_with_values_formulas_formats_and_widths() {
     let (wb, warnings) = open_bytes("Parts list.slk", SYLK.as_bytes()).unwrap();
@@ -1891,7 +1905,7 @@ fn sylk_files_open_with_values_formulas_formats_and_widths() {
     assert_eq!(formula("G4").as_deref(), Some("SUM($D:$D)"), "C4 alone is the whole column");
     assert_eq!(formula("C5").as_deref(), Some("\"R2C3\""), "text in quotes isn't a reference");
     // `F;P1;X3` formats the cell on the current row only.
-    let fmt = |a: &str| wb.styles.get(sh.style_id(at(a))).num_fmt.0.to_string();
+    let fmt = |a: &str| wb.styles.get(sh.style_id(at(a))).num_fmt.as_str().to_owned();
     assert_eq!(fmt("C2"), "0.00");
     assert_eq!(fmt("C3"), "General");
     assert_eq!(fmt("B5"), "yyyy\\-mm\\-dd");

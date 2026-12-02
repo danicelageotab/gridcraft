@@ -182,7 +182,7 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
                     if !value.is_empty() || formula.is_some() {
                         sheet.cells.set(
                             CellRef::new(cell.at.row, cell.at.col),
-                            Cell { value, formula: formula.map(Arc::new), style: StyleId::DEFAULT, py: None },
+                            Cell { value, formula: formula.map(Arc::new), style: StyleId::DEFAULT, rich: Default::default(), py: None },
                         );
                     }
                 }

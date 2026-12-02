@@ -373,14 +373,14 @@ pub fn read_csv_with_report(bytes: &[u8], opts: &CsvOptions) -> Result<(Workbook
                     Some(code) => match fmt_cache.iter().find(|(c, _)| *c == code) {
                         Some((_, id)) => *id,
                         None => {
-                            let id = styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new(code));
+                            let id = styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::from_flattened(code));
                             fmt_cache.push((code, id));
                             id
                         }
                     },
                     None => StyleId::DEFAULT,
                 };
-                Cell { value: gridcraft_core::cap_value(p.value), formula: None, style, py: None }
+                Cell { value: gridcraft_core::cap_value(p.value), formula: None, style, rich: Default::default(), py: None }
             } else {
                 Cell::value(Value::Text(Arc::from(gridcraft_core::cap_text(f))))
             };

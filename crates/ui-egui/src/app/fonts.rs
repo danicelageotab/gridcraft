@@ -17,15 +17,16 @@ impl SheetApp {
         self.fonts_seen = self.fonts_key();
     }
 
-    /// The font names the open workbooks use: every style's font plus the theme's heading/body
-    /// fonts. These are the families [`fonts`] binds an installed file for. Every workbook's, as
-    /// each may be showing in a window of its own.
+    /// Typeface names used by the open workbooks' styles, rich text, themes and shapes. These are
+    /// the families [`fonts`] binds an installed file for, including workbooks in other windows.
     pub fn used_fonts(&self) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         for d in self.session.documents() {
             names.extend(d.wb.styles.iter().map(|(_, s)| s.font.name.clone()));
             names.push(d.wb.theme.major_font.clone());
             names.push(d.wb.theme.minor_font.clone());
+            let mut seen = std::collections::HashSet::new();
+            names.extend(d.wb.rich_texts.font_names().filter(|name| seen.insert(*name)).map(str::to_owned));
             // Text boxes and shapes name their own typefaces.
             names.extend(d.wb.sheets.iter().flat_map(|sh| sh.shapes.iter().filter_map(|s| s.format.font.clone())));
         }
@@ -111,5 +112,24 @@ impl SheetApp {
         self.fonts_bound = used;
         self.fonts_rebind = true;
         ctx.request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gridcraft_engine::model::{RichText, RunFont, TextRun};
+    use std::sync::Arc;
+
+    #[test]
+    fn app_discovers_typefaces_named_only_by_runs() {
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+        let wb = Arc::make_mut(&mut app.session.doc_mut().unwrap().wb);
+        let face: Arc<str> = "Run-only typeface".into();
+        wb.rich_texts
+            .intern(RichText { runs: vec![TextRun { text: "text".into(), font: Some(RunFont { name: Some(face.clone()), ..RunFont::default() }) }] });
+        assert!(app.used_fonts().iter().any(|name| name == face.as_ref()));
     }
 }

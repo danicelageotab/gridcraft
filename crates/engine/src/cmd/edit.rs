@@ -310,15 +310,11 @@ fn clear(s: &mut Session, p: &Json, what: &str) -> Result<Json> {
             if what == "contents" {
                 for (_, cell) in cells.iter_mut() {
                     let checkbox = cx.wb.styles.get(cell.style).num_fmt.as_str() == "checkbox";
-                    cell.formula = None;
-                    cell.py = None;
+                    cell.clear_content();
                     if checkbox && uncheck_only {
                         cell.value = Value::Bool(false);
-                    } else {
-                        cell.value = Value::Empty;
-                        if checkbox {
-                            cell.style = cx.wb.styles.derive(cell.style, |st| st.num_fmt = gridcraft_model::NumFmt::new("General"));
-                        }
+                    } else if checkbox {
+                        cell.style = cx.wb.styles.derive(cell.style, |st| st.num_fmt = gridcraft_model::NumFmt::new("General"));
                     }
                 }
             }

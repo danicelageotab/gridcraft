@@ -168,6 +168,10 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
             }
             *style_map.entry(id).or_insert_with(|| wb.styles.intern(src_wb.styles.get(id).clone()))
         };
+        let mut rich_map = std::collections::HashMap::new();
+        let dest_palette = cx.wb.rich_text_palette.clone();
+        let dest_palette = dest_palette.as_deref().unwrap_or(&gridcraft_core::color::INDEXED);
+        let source_palette = src_wb.run_palette();
         let protected_dest = line_axis.and_then(|_| cx.wb.sheets.get(dest_sheet).filter(|sh| sh.is_protected()).cloned());
         let mut protected_source = None;
         if let Some(axis) = line_axis {
@@ -344,6 +348,7 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
                         };
                         new.formula = Some(std::sync::Arc::new(Formula::new(&format!("={sheet_prefix}{}", sc.a1()))));
                         new.value = Value::Empty;
+                        new.rich = gridcraft_model::RichId::NONE;
                         new.py = None;
                         new_picture = None;
                     } else {
@@ -354,6 +359,14 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
                                 new.formula = shift(&sc_cell);
                                 // Keep cached values for formulas that may read an unavailable link.
                                 new.value = if new.formula.is_some() && !cut_move { Value::Empty } else { sc_cell.value.clone() };
+                                // A constant text brings its runs, which belong to its value.
+                                new.rich = if sc_cell.rich.is_none() {
+                                    sc_cell.rich
+                                } else {
+                                    *rich_map
+                                        .entry(sc_cell.rich)
+                                        .or_insert_with(|| cx.wb.rich_texts.adopt(&src_wb.rich_texts, sc_cell.rich, source_palette, dest_palette))
+                                };
                                 new.py = moved_py(&sc_cell)?;
                                 let st = map_style(sc_cell.style, &mut cx.wb);
                                 new.style = if what == What::AllExceptBorders {
@@ -367,6 +380,8 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
                                 new_picture = src_picture.clone();
                                 new.formula = shift(&sc_cell);
                                 new.value = if new.formula.is_some() && !cut_move { Value::Empty } else { sc_cell.value.clone() };
+                                // Formatting stays behind, the runs' fonts too.
+                                new.rich = gridcraft_model::RichId::NONE;
                                 new.py = moved_py(&sc_cell)?;
                                 if what == What::FormulasAndNumberFormats {
                                     let nf = src_wb.styles.get(sc_cell.style).num_fmt.clone();
@@ -378,6 +393,7 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
                                 new.formula = None;
                                 new.py = None;
                                 new.value = src_val.clone();
+                                new.rich = gridcraft_model::RichId::NONE;
                                 if what == What::ValuesAndNumberFormats {
                                     let nf = src_wb.styles.get(sc_cell.style).num_fmt.clone();
                                     new.style = cx.wb.styles.derive(old.style, |s| s.num_fmt = nf);
@@ -397,6 +413,7 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
                                 new.value = Value::Error(gridcraft_core::CellError::Value);
                             }
                             let a = old.value.clone();
+                            new.rich = gridcraft_model::RichId::NONE;
                             let b = new.value.clone();
                             // Numbers stored as text take part (multiplying by 1 turns them into
                             // numbers); other text and errors stay as they are.
@@ -419,6 +436,7 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
                                 };
                             } else if (a.is_text() || a.is_error()) && (b.is_number() || b.is_empty()) {
                                 new.value = a;
+                                new.rich = old.rich;
                             }
                             // A formula already there is kept and combined with the pasted number.
                             if let Some(f) = &old.formula

@@ -2,6 +2,7 @@ use gridcraft_core::Value;
 
 use super::{CellRef, RangeRef};
 use crate::sheet::SheetUid;
+use crate::style::NumFmt;
 use crate::workbook::DefinitionUid;
 use serde::{Deserialize, Serialize};
 
@@ -102,7 +103,7 @@ pub struct PivotField {
     pub repeat_labels: bool,
     /// Number format of the item labels (Field Settings > Number Format); `None` = the source
     /// column's format.
-    pub number_format: Option<String>,
+    pub number_format: Option<NumFmt>,
 }
 
 impl PivotField {
@@ -155,7 +156,7 @@ pub struct PivotValue {
     /// Caption, e.g. "Sum of Sales".
     pub name: String,
     pub show_as: PivotShowAs,
-    pub number_format: Option<String>,
+    pub number_format: Option<NumFmt>,
 }
 
 /// A report filter (or, for a field also in Rows/Columns, its hidden-items filter).

@@ -152,7 +152,7 @@ fn header_items(wb: &Workbook, si: usize, r: RangeRef, pivot_sheet: usize, repor
     let Some(sh) = wb.sheet(si) else { return Vec::new() };
     let text = |c: CellRef| {
         let cell = sh.cells.get(c).filter(|cell| !cell.value.is_empty())?;
-        Some(crate::display::format(&cell.value, wb.styles.get(cell.style).num_fmt.as_str(), wb).text)
+        Some(crate::display::format(&cell.value, wb.styles.get(cell.style).num_fmt.display_code(wb.region), wb).text)
     };
     let inside = report.filter(|o| si == pivot_sheet && o.area.contains(r.start));
     let top = match inside {

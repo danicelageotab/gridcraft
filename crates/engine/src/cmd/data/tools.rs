@@ -39,7 +39,10 @@ pub(super) fn remove_duplicates(s: &mut Session, p: &Json) -> Result<Json> {
         let mut keep: Vec<u32> = Vec::new();
         // Cells are compared by the text they show, as in Excel: the same date in two formats
         // isn't a duplicate, while 1.01 and 1.02 shown as 1.0 are.
-        let shown = |c: CellRef| crate::display::format(&sh.value(c), cx.wb.styles.get(sh.style_id(c)).num_fmt.as_str(), &cx.wb).text;
+        let shown = |c: CellRef| {
+            let fmt = &cx.wb.styles.get(sh.style_id(c)).num_fmt;
+            crate::display::format(&sh.value(c), fmt.display_code(cx.wb.region), &cx.wb).text
+        };
         for row in start..=r.end.row {
             let key: Vec<String> = cols.iter().map(|c| shown(CellRef::new(row, *c)).to_lowercase()).collect();
             if seen.insert(key) {
@@ -159,7 +162,7 @@ pub(super) fn text_to_columns(s: &mut Session, p: &Json) -> Result<Json> {
                 // as text rather than lost.
                 Err(_) if gridcraft_model::python::is_py_formula(&t) => {
                     let style = cx.wb.sheet(sheet).map(|sh| sh.style_id(c)).unwrap_or_default();
-                    Some(Cell { value: gridcraft_core::Value::text(t.as_str()), formula: None, style, py: None })
+                    Some(Cell { value: gridcraft_core::Value::text(t.as_str()), formula: None, style, rich: Default::default(), py: None })
                 }
                 Err(_) => None,
             };

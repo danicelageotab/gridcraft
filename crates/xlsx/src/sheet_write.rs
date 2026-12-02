@@ -13,7 +13,7 @@ use craft_xlsx::{
 use gridcraft_core::{CellError, CellRef, RangeRef, Value};
 use gridcraft_model::{
     Cell, CfOperator, CfRule, CfValueKind, Color, CondFormat, ErrorStyle, FilterCriterion, FormControl, LineInfo, NoteBox, Orientation, PageOrder,
-    Sheet, SparklineKind, Style, Table, TotalsFn, Validation, ValidationKind, Workbook, default_icon_thresholds, icon_count,
+    RichId, Sheet, SparklineKind, Style, Table, TotalsFn, Validation, ValidationKind, Workbook, default_icon_thresholds, icon_count,
 };
 
 use crate::drawing::{Obj, image_content_type, image_ext};
@@ -1288,13 +1288,17 @@ fn write_streamed_cell(
                 s.push_str("><v>0</v></c>");
             }
             Value::Error(CellError::Spill | CellError::Calc | CellError::Python | CellError::Busy | CellError::Timeout | CellError::Blocked) => {
-                write_plain_value_tail(s, &Value::Error(CellError::Value), false, value_meta, None, out);
+                write_plain_value_tail(s, &Value::Error(CellError::Value), false, value_meta, None, RichId::NONE, out);
             }
             Value::Array(a) => {
                 let v = a.get(0, 0).cloned().unwrap_or(Value::Empty);
-                write_plain_value_tail(s, &v, false, value_meta, None, out);
+                write_plain_value_tail(s, &v, false, value_meta, None, RichId::NONE, out);
             }
-            v => write_plain_value_tail(s, v, false, value_meta, reading, out),
+            v => {
+                // Runs are saved while they still spell the cell's text.
+                let rich = if workbook.cell_runs(cell_ref).is_some() { cell_ref.rich } else { RichId::NONE };
+                write_plain_value_tail(s, v, false, value_meta, reading, rich, out);
+            }
         }
         return;
     }
@@ -1335,7 +1339,12 @@ fn write_streamed_cell(
             push_u64(s, u64::from(style));
             s.push('"');
         }
-        write_plain_value_tail(s, &value, extra.is_some(), value_meta, reading.filter(|_| ov.is_none()), out);
+        // A table header is saved with its column name: the runs go with it while they spell it.
+        let rich = match (ov, cell) {
+            (Some(name), Some(cell)) if workbook.cell_runs(cell).is_some_and(|r| r.text_matches(name)) => cell.rich,
+            _ => RichId::NONE,
+        };
+        write_plain_value_tail(s, &value, extra.is_some(), value_meta, reading.filter(|_| ov.is_none()), rich, out);
         return;
     }
 
@@ -1506,9 +1515,18 @@ fn push_vm(s: &mut String, vm: Option<u32>) {
 }
 
 /// The rest of a cell with no formula after its `r` and `s`: its type, kept value metadata (`vm`)
-/// and value. `reading` is the furigana a text cell names ([`named_reading`]).
+/// and value. `reading` is the furigana a text cell names ([`named_reading`]); `rich` the runs
+/// of its text (in `Workbook::rich_texts`), which a shared string entry of their own carries.
 #[inline]
-fn write_plain_value_tail(s: &mut String, value: &Value, inline_str_as_str: bool, vm: Option<u32>, reading: Option<Option<u32>>, out: &mut Out) {
+fn write_plain_value_tail(
+    s: &mut String,
+    value: &Value,
+    inline_str_as_str: bool,
+    vm: Option<u32>,
+    reading: Option<Option<u32>>,
+    rich: RichId,
+    out: &mut Out,
+) {
     match value {
         Value::Empty | Value::Array(_) => {
             push_vm(s, vm);
@@ -1530,6 +1548,7 @@ fn write_plain_value_tail(s: &mut String, value: &Value, inline_str_as_str: bool
         }
         Value::Text(t) => {
             let idx = match reading {
+                _ if !rich.is_none() => out.sst.index_rich(t, rich, reading),
                 Some(r) => out.sst.index_with(t, r),
                 None => out.sst.index(t),
             };

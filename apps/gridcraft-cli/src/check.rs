@@ -74,6 +74,7 @@ pub struct Options {
     pub max_report: usize,
     /// `--cells`: list every formula cell with the bucket it was counted in (JSON `calc.cells`).
     pub cells: bool,
+    pub region: &'static gridcraft_engine::core::Region,
     /// What comparing the relationships of one package may spend before it reports that it did not
     /// finish. The command line doesn't change them; the tests lower them.
     pub relationship_limits: rels::Limits,
@@ -81,7 +82,13 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { tolerance: 1e-9, max_report: 20, cells: false, relationship_limits: rels::Limits::default() }
+        Options {
+            tolerance: 1e-9,
+            max_report: 20,
+            cells: false,
+            region: gridcraft_engine::core::region::default_region(),
+            relationship_limits: rels::Limits::default(),
+        }
     }
 }
 
@@ -410,14 +417,18 @@ pub fn main(args: &[String]) -> ExitCode {
         eprintln!("gridcraft-cli: {e}\n{USAGE}");
         ExitCode::from(2)
     };
-    let a = match Args::parse(args, &["tolerance", "max-report"], &["json", "cells"]) {
+    let a = match Args::parse(args, &["tolerance", "max-report", "region"], &["json", "cells"]) {
         Ok(a) => a,
         Err(e) => return usage(e),
     };
     if a.positional.is_empty() {
         return usage("missing <file-or-dir>".into());
     }
-    let mut opts = Options::default();
+    let region = match a.region() {
+        Ok(region) => region,
+        Err(e) => return usage(e),
+    };
+    let mut opts = Options { region, ..Options::default() };
     if let Some(t) = a.opt("tolerance") {
         match t.parse::<f64>() {
             Ok(t) if t.is_finite() && t >= 0.0 => opts.tolerance = t,
@@ -600,6 +611,7 @@ fn check_inner(path: &str, bytes: &[u8], opts: &Options) -> FileReport {
             return report;
         }
     };
+    wb.region = opts.region;
     report.warnings = warnings;
     let saved = snapshot_formula_values(&wb);
     let pinned = pin_volatile(&mut wb, &saved);
@@ -624,7 +636,12 @@ fn check_inner(path: &str, bytes: &[u8], opts: &Options) -> FileReport {
     // mismatch needs the pass.
     let mut opened: Option<Option<Workbook>> = None;
     let mut relocalized = |loc| {
-        let base = opened.get_or_insert_with(|| gridcraft_engine::io::open_bytes(path, bytes).ok().map(|(wb, _)| wb));
+        let base = opened.get_or_insert_with(|| {
+            gridcraft_engine::io::open_bytes(path, bytes).ok().map(|(mut wb, _)| {
+                wb.region = opts.region;
+                wb
+            })
+        });
         base.as_ref().map(|base| locale::recalculated_under(base, &saved, loc))
     };
     report.calc = oracle(&saved, &wb, &calc, cache, &pinned, opts, bytes, &mut relocalized);

@@ -25,7 +25,7 @@ fn round_trip(code: &str) -> (u32, String, String) {
     let mut wb = Workbook::new();
     let style = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new(code));
     let mut sheet = Sheet::new("Sheet1");
-    sheet.cells.set(CellRef::new(0, 0), Cell { value: Value::Number(-0.14), formula: None, style, py: None });
+    sheet.cells.set(CellRef::new(0, 0), Cell { value: Value::Number(-0.14), formula: None, style, rich: Default::default(), py: None });
     wb.sheets = vec![Arc::new(sheet)];
     let bytes = write_xlsx(&wb).unwrap();
     let xml = styles_xml(&bytes);
@@ -53,10 +53,21 @@ fn currency_and_accounting_formats_are_written_with_their_code() {
 
 #[test]
 fn locale_independent_built_ins_keep_their_id() {
-    for builtin in [3, 4, 10, 14, 37, 38, 39, 40, 41, 43, 49] {
+    for builtin in [3, 4, 10, 37, 38, 39, 40, 41, 43, 49] {
         let (id, _, back) = round_trip(builtin_format(builtin).unwrap());
         assert_eq!(id, builtin);
         assert_eq!(back, builtin_format(builtin).unwrap());
+    }
+}
+
+#[test]
+fn literal_regional_date_codes_do_not_become_built_ins() {
+    for builtin in [14, 22] {
+        let code = builtin_format(builtin).unwrap();
+        let (id, xml, back) = round_trip(code);
+        assert!(id >= 164, "literal code became built-in id {id}");
+        assert!(xml.contains(&format!("<numFmt numFmtId=\"{id}\" formatCode=\"{code}\"")));
+        assert_eq!(back, code);
     }
 }
 

@@ -47,12 +47,12 @@ enum BareTableRefs {
 fn input_to_cell_impl(input: &str, sheet: usize, at: CellRef, wb: &mut gridcraft_model::Workbook, bare: BareTableRefs) -> Result<Option<Cell>> {
     let style = wb.sheet(sheet).map(|sh| sh.style_id(at)).unwrap_or_default();
     if input.is_empty() {
-        let c = Cell { value: Value::Empty, formula: None, style, py: None };
+        let c = Cell { value: Value::Empty, formula: None, style, rich: Default::default(), py: None };
         return Ok(if c.is_blank() { None } else { Some(c) });
     }
     let fmt_is_text = wb.styles.get(style).num_fmt.as_str() == "@";
     if fmt_is_text {
-        return Ok(Some(Cell { value: gridcraft_core::cap_value(Value::text(input)), formula: None, style, py: None }));
+        return Ok(Some(Cell { value: gridcraft_core::cap_value(Value::text(input)), formula: None, style, rich: Default::default(), py: None }));
     }
     let is_formula = is_formula_input(input);
     if is_formula && gridcraft_model::python::is_py_formula(input) {
@@ -97,16 +97,16 @@ fn input_to_cell_impl(input: &str, sheet: usize, at: CellRef, wb: &mut gridcraft
                 || f.starts_with("EOMONTH(")
                 || f.starts_with("WORKDAY(")
             {
-                Some("m/d/yyyy")
+                gridcraft_model::NumFmt::from_builtin_id(14)
             } else if f.starts_with("NOW(") {
-                Some("m/d/yyyy h:mm")
+                gridcraft_model::NumFmt::from_builtin_id(22)
             } else if f.starts_with("TIME(") {
-                Some("h:mm AM/PM")
+                Some(gridcraft_model::NumFmt::new("h:mm AM/PM"))
             } else {
                 None
             };
-            if let Some(code) = auto {
-                cell.style = wb.styles.derive(style, |s| s.num_fmt = gridcraft_model::NumFmt::new(code));
+            if let Some(fmt) = auto {
+                cell.style = wb.styles.derive(style, |s| s.num_fmt = fmt);
             }
         }
         return Ok(Some(cell));
@@ -125,17 +125,17 @@ fn input_to_cell_impl(input: &str, sheet: usize, at: CellRef, wb: &mut gridcraft
         parsed.value = Value::Number(n / 100.0);
     }
     let mut style = style;
-    if let Some(code) = parsed.format {
-        let cur = wb.styles.get(style).num_fmt.as_str().to_string();
-        if cur == "General" {
-            style = wb.styles.derive(style, |s| s.num_fmt = gridcraft_model::NumFmt::new(code));
-        }
+    if let Some(code) = parsed.format
+        && wb.styles.get(style).num_fmt.as_str() == "General"
+    {
+        let fmt = gridcraft_model::NumFmt::from_flattened(code);
+        style = wb.styles.derive(style, |s| s.num_fmt = fmt);
     }
     // Wrap text automatically when the input has line breaks (Alt+Enter).
     if input.contains('\n') && !wb.styles.get(style).align.wrap {
         style = wb.styles.derive(style, |s| s.align.wrap = true);
     }
-    Ok(Some(Cell { value: parsed.value, formula: None, style, py: None }))
+    Ok(Some(Cell { value: parsed.value, formula: None, style, rich: Default::default(), py: None }))
 }
 
 /// The workbook a sheet name (or the sheet part of a qualified name) is in: `Ok(None)` = this one,
@@ -530,12 +530,14 @@ pub(super) fn range_set_values(s: &mut Session, p: &Json) -> Result<Json> {
                         value: Value::number(n.as_f64().unwrap_or(0.0)),
                         formula: None,
                         style: cx.wb.sheet(sheet).map(|sh| sh.style_id(at)).unwrap_or_default(),
+                        rich: Default::default(),
                         py: None,
                     }),
                     Json::Bool(b) => Some(Cell {
                         value: Value::Bool(*b),
                         formula: None,
                         style: cx.wb.sheet(sheet).map(|sh| sh.style_id(at)).unwrap_or_default(),
+                        rich: Default::default(),
                         py: None,
                     }),
                     // Text as given: no date or number reading, and a leading `'` is part of the
@@ -553,7 +555,13 @@ pub(super) fn range_set_values(s: &mut Session, p: &Json) -> Result<Json> {
                             if text.contains('\n') && !cx.wb.styles.get(style).align.wrap {
                                 style = cx.wb.styles.derive(style, |s| s.align.wrap = true);
                             }
-                            Some(Cell { value: gridcraft_core::cap_value(Value::Text(text.as_str().into())), formula: None, style, py: None })
+                            Some(Cell {
+                                value: gridcraft_core::cap_value(Value::Text(text.as_str().into())),
+                                formula: None,
+                                style,
+                                rich: Default::default(),
+                                py: None,
+                            })
                         }
                     }
                     _ => typed_input_to_cell(&input, sheet, at, &mut cx.wb)?,

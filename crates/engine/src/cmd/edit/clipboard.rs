@@ -191,7 +191,11 @@ fn slide_together(wb: &gridcraft_model::Workbook, sheet: usize, areas: &[RangeRe
     for (a, &(dr, dc)) in sorted.iter().zip(&shifts) {
         for (c, src_cell) in src.cells.iter_range(*a) {
             let Some(to) = c.offset(dr, dc) else { continue };
-            let cell = Cell::styled(src.value(c), src_cell.style);
+            let mut cell = Cell::styled(src.value(c), src_cell.style);
+            // A constant text keeps its runs; a formula's result is plain.
+            if src_cell.formula.is_none() && src_cell.py.is_none() {
+                cell.rich = src_cell.rich;
+            }
             if !cell.is_blank() || src_cell.is_blank() {
                 dst.set_cell(to, cell);
             }

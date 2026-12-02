@@ -36,6 +36,24 @@ cargo install --path apps/gridcraft-cli     # or: cargo run -p gridcraft-cli -- 
 | `send <port> <method> [json]` | `gridcraft-cli send 7979 engine.execute '{"command":"home.bold","params":{"range":"A1:C1"}}'` — one control-channel request to a running app (`gridcraft --control 7979`). |
 | `version` | Prints `gridcraft-cli <version>`. |
 
+Workbook commands (`info`, `convert`, `eval`, `cat`, `display`, `check`, `run`, and local `mcp`)
+accept `--region TAG`, for example `gridcraft-cli display book.xlsx --json --region en-CA` or
+`gridcraft-cli convert book.xlsx data.csv --region en-CA`. The default is `en-US` regardless of
+the host's regional settings. With `en-CA`, built-in short dates display as `yyyy-mm-dd` and
+built-in date-times as `yyyy-mm-dd h:mm` (24-hour time). This applies to displayed values,
+including CSV/TSV, HTML and PDF output; literal number-format codes and saved workbook values
+are not changed. Raw CSV exports continue to write dates and times as ISO 8601. For
+`mcp --connect`, the running app controls the region, so the CLI doesn't accept `--region`.
+
+The desktop app starts with the system's formatting region unless started with `--region TAG`:
+the Region setting on macOS (including a region that differs from the language, such as
+`en_US@rg=cazzzz`) and Windows, whether launched from Finder, the Dock, Start or a terminal,
+and `LC_ALL`, `LC_TIME` or `LANG` (in that order) on other systems.
+The web app uses the browser's formatting locale unless its URL sets `?region=TAG`. Print and
+the app's PDF export use the display region; data exports default to `en-US`.
+For per-command data exports, `file.save`, `file.saveAs`, `file.saveBytes`, `file.exportCsv`
+and `file.exportHtml` also accept a `region` parameter.
+
 `info --json` uses `document.inspect`: each sheet's `usedRange` is the reported worksheet extent
 in A1 notation, or `null` when empty. It includes qualifying row or column formatting even when
 there are no cells on those lines. `review.workbookStatistics` supplies `sheet.endOfSheet`, the
@@ -59,6 +77,7 @@ Version 1 has these fields:
 - `fill_pattern` describes the cell's own style fill (including row and column styles). It is `"gradient"` for a `<gradientFill>`; `fill` is then the first stop's colour, which is how GridCraft paints the gradient. A colour scale replaces the fill and omits the pattern. A gradient defined by a conditional format is reported as its first stop's colour, with no gradient pattern from the rule.
 - `conditional` is `null` or an object with `differential_style`, `scale_fill`, `bar` (`fraction`, `color`, `gradient`) or `null`, `icon` (`set`, zero-based `index`) or `null`, and `hide_value`. Effective font, fill, number format and border edits already include table/conditional overlays. Border sides (`left`, `right`, `top`, `bottom`, `diagonal_up`, `diagonal_down`) are each `null` or `{style,color}`. Border fields describe each cell's own format, not an edge as resolved with its neighbour: a line declared only as one cell's `bottom` is not repeated as the cell below's `top`, and where two cells declare different lines on a shared edge both are reported. A merged edge can have segments from the individual cells; the dump does not collapse them into a single border.
 - `direct_borders` has the same shape as `borders` and holds the cell's own borders (its cell, row or column style). It is present only where a table style, PivotTable style or conditional format changes an effective side, so `borders` and `direct_borders` differ; absent, the direct borders are the effective `borders`.
+- `runs` is present only on a cell whose text value has formatted runs (an XLSX string item with `<r>` elements) and no formula. It lists the runs in order, each with `text` and `font` (`name`, `size_pt`, `bold`, `italic`, `underline`, `strike`, `color`, and `vert_align`: `Baseline`, `Superscript` or `Subscript`). The texts joined are the value's text (`raw`), not the displayed `text`; a run's font is the cell's effective font with what the run states, and a run that states no colour reports the cell's displayed colour. Cells without runs have no `runs` field.
 
 Geometry is rounded to 0.01 for JSON only. `*_px` are unzoomed GridCraft logical model pixels, not Retina backing pixels; one model pixel is 0.75 pt. `standard_dimensions` describes effective inherited row and column sizes, not the source XML attributes or Excel's `StandardHeight` property. `geometry_profile` is `excel-mac` for XLSX opened on macOS and `legacy` otherwise. The Mac profile uses the digit width *d* of the XLSX font-table entry zero, calibrated in whole points, and padding of 2⌈*d*/4⌉+1 pt; the legacy profile uses a fixed 7 px digit and 5 px padding. `width_chars` divides by digit width plus padding up to one character; wider columns subtract padding before dividing by digit width. The JSON digit width and padding are always in model pixels.
 

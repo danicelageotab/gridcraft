@@ -147,7 +147,7 @@ pub fn item_label(wb: &Workbook, v: &Value, group: PivotDateGroup, fmt: &str) ->
 /// Distinct item labels of a source column, sorted like the field list shows them.
 pub fn distinct_labels(wb: &Workbook, src: &Source, col: usize, group: PivotDateGroup, limit: usize) -> Vec<String> {
     let mut fi = FieldItems::default();
-    let fmt = src.formats.get(col).map(String::as_str).unwrap_or("General");
+    let fmt = src.formats.get(col).map(|fmt| fmt.display_code(wb.region)).unwrap_or("General");
     let dates = date_flags(wb, src, col, group);
     for (i, r) in src.rows.iter().enumerate() {
         if let Some(v) = r.get(col) {
@@ -195,7 +195,7 @@ pub struct SlicerTile {
 pub fn slicer_tiles(wb: &Workbook, pt: &PivotTable, sheet: usize, field: &str, sort: PivotSort, cross: SlicerCrossFilter) -> Vec<SlicerTile> {
     let Ok(src) = read_pivot_source(wb, pt, sheet) else { return vec![] };
     let Some(col) = src.col(field) else { return vec![] };
-    let fmt_of = |c: usize| src.formats.get(c).map(String::as_str).unwrap_or("General");
+    let fmt_of = |c: usize| src.formats.get(c).map(|fmt| fmt.display_code(wb.region)).unwrap_or("General");
     let group = pt.field_group(field);
     let own_level = |f: &PivotFilter| f.source_col.eq_ignore_ascii_case(field) && pt.filter_group(f) == group;
     let own = pt.filters.iter().find(|f| own_level(f)).and_then(|f| f.selected.as_deref());

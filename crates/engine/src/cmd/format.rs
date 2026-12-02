@@ -751,19 +751,31 @@ pub fn format_code_for(name: &str) -> &str {
     }
 }
 
+/// Number format selected by a named category, not a user-authored literal code.
+pub fn category_num_fmt(name: &str) -> NumFmt {
+    if name == "Short Date" {
+        NumFmt::Builtin { builtin: gridcraft_core::region::RegionalDateFormat::ShortDate }
+    } else {
+        NumFmt::new(format_code_for(name))
+    }
+}
+
 fn number_format(s: &mut Session, p: &Json) -> Result<Json> {
-    let code = str_param(p, "code")
-        .map(str::to_string)
-        .or_else(|| str_param(p, "format").map(|f| format_code_for(f).to_string()))
-        .ok_or_else(|| bad("home.numberFormat", "missing `format` or `code`"))?;
-    set_fmt(s, p, &code)
+    if let Some(code) = str_param(p, "code") {
+        return set_fmt(s, p, code);
+    }
+    let name = str_param(p, "format").ok_or_else(|| bad("home.numberFormat", "missing `format` or `code`"))?;
+    apply_num_fmt(s, p, category_num_fmt(name))
 }
 
 /// How many stored cells [`widen_for_numbers`] looks at in one command.
 const MAX_WIDEN_CELLS: usize = 1_000_000;
 
 fn set_fmt(s: &mut Session, p: &Json, code: &str) -> Result<Json> {
-    let nf = NumFmt::new(code);
+    apply_num_fmt(s, p, NumFmt::new(code))
+}
+
+fn apply_num_fmt(s: &mut Session, p: &Json, nf: NumFmt) -> Result<Json> {
     apply_style(s, p, |st| st.num_fmt = nf.clone())?;
     widen_for_numbers(s, p)
 }

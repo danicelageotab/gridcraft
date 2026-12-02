@@ -315,7 +315,7 @@ fn nums(wb: &Workbook, sheet: usize, formula: &str, limit: usize) -> Vec<Option<
 /// Number format code of the first cell of a reference ("General" when not a reference).
 fn ref_format(wb: &Workbook, sheet: usize, formula: &str) -> String {
     parse_ref(wb, sheet, formula)
-        .and_then(|(sh, r)| wb.sheet(sh).map(|s| wb.styles.get(s.style_id(r.start)).num_fmt.0.to_string()))
+        .and_then(|(sh, r)| wb.sheet(sh).map(|s| wb.styles.get(s.style_id(r.start)).num_fmt.display_code(wb.region).to_owned()))
         .unwrap_or_else(|| "General".into())
 }
 
@@ -360,7 +360,7 @@ fn category_label(wb: &Workbook, src: Option<(&gridcraft_model::Sheet, RangeRef)
         let w = r.width().max(1) as usize;
         let at = r.start.offset((i / w) as i64, (i % w) as i64);
         if let Some(c) = at {
-            let code = &wb.styles.get(s.style_id(c)).num_fmt.0;
+            let code = wb.styles.get(s.style_id(c)).num_fmt.display_code(wb.region);
             if !code.eq_ignore_ascii_case("general") {
                 return clip_label(&format_value(v, &NumberFormat::parse_cached(code), wb.date_system).text, room);
             }
@@ -506,7 +506,7 @@ fn resolve_linked_text(wb: &Workbook, sheet: usize, f: &str) -> Option<String> {
         && let Some((sh, r)) = parse_ref(wb, sheet, f)
         && let Some(s) = wb.sheet(sh)
     {
-        let code = &wb.styles.get(s.style_id(r.start)).num_fmt.0;
+        let code = wb.styles.get(s.style_id(r.start)).num_fmt.display_code(wb.region);
         if !code.eq_ignore_ascii_case("general") {
             return Some(format_value(&val, &NumberFormat::parse_cached(code), wb.date_system).text);
         }

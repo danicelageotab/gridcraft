@@ -7,7 +7,7 @@ use super::{
     Rels, VALUES_FIELD, Value, Workbook, XML_DECL, datetime_from_serial, esc_attr, func_caption, func_name, group_by_name, group_caption, iso, key,
     label, mdy, same,
 };
-use gridcraft_model::{FoundSource, PivotSource, SavedSource};
+use gridcraft_model::{FoundSource, NumFmt, PivotSource, SavedSource};
 
 #[derive(Clone, Default)]
 struct Stats {
@@ -584,8 +584,8 @@ impl PivotWriter {
             if let Some(pt) = wb.sheet(p.sheet).and_then(|s| s.pivots.get(p.idx)) {
                 let fields = pt.rows.iter().chain(pt.columns.iter()).filter_map(|f| f.number_format.as_ref());
                 for f in pt.values.iter().filter_map(|v| v.number_format.as_ref()).chain(fields) {
-                    if !v.contains(f) {
-                        v.push(f.clone());
+                    if f.builtin_id().is_none() && !v.iter().any(|s| s == f.as_str()) {
+                        v.push(f.as_str().to_owned());
                     }
                 }
             }
@@ -593,8 +593,8 @@ impl PivotWriter {
         v
     }
 
-    /// Writes the PivotTable parts. `fmt_id` maps a number format code to its styles id.
-    pub fn finish(self, wb: &Workbook, out: &mut Out, fmt_id: &dyn Fn(&str) -> Option<u32>) {
+    /// Writes the PivotTable parts. `fmt_id` maps a number format to its styles id.
+    pub fn finish(self, wb: &Workbook, out: &mut Out, fmt_id: &dyn Fn(&NumFmt) -> Option<u32>) {
         for p in &self.pending {
             let Some(pt) = wb.sheet(p.sheet).and_then(|s| s.pivots.get(p.idx)) else { continue };
             let Some((_, _, _, cache)) = self.built.get(p.cache) else { continue };
@@ -1298,7 +1298,7 @@ fn written_order(labels: &[String], af: Option<&PivotField>) -> Vec<usize> {
     order
 }
 
-fn table_xml(pt: &PivotTable, idx: usize, cache_id: u32, c: &Cache, axis_map: &[Option<usize>], fmt_id: &dyn Fn(&str) -> Option<u32>) -> String {
+fn table_xml(pt: &PivotTable, idx: usize, cache_id: u32, c: &Cache, axis_map: &[Option<usize>], fmt_id: &dyn Fn(&NumFmt) -> Option<u32>) -> String {
     let find_db = |name: &str| c.fields.iter().position(|f| f.col.is_some() && same(&f.name, name));
     let row_idx: Vec<usize> = axis_map.iter().take(pt.rows.len()).filter_map(|x| *x).collect();
     let col_idx: Vec<usize> = axis_map.iter().skip(pt.rows.len()).filter_map(|x| *x).collect();
@@ -1529,7 +1529,7 @@ fn write_pivot_fields(
     pages: &[(usize, &PivotFilter)],
     vals: &[(usize, &PivotValue)],
     hidden: &HashMap<usize, &PivotFilter>,
-    fmt_id: &dyn Fn(&str) -> Option<u32>,
+    fmt_id: &dyn Fn(&NumFmt) -> Option<u32>,
 ) {
     let axis_field = |i: usize| -> Option<&PivotField> {
         let p = axis_map.iter().position(|x| *x == Some(i))?;
@@ -1563,7 +1563,7 @@ fn write_pivot_fields(
         }
         if f.group.is_some() {
             s.push_str(" numFmtId=\"14\"");
-        } else if let Some(id) = axis_field(i).and_then(|f| f.number_format.as_deref()).and_then(fmt_id) {
+        } else if let Some(id) = axis_field(i).and_then(|f| f.number_format.as_ref()).and_then(fmt_id) {
             let _ = write!(s, " numFmtId=\"{id}\"");
         }
         let filter = hidden.get(&i).copied();
@@ -1705,7 +1705,7 @@ fn write_data_fields(
     vals: &[(usize, &PivotValue)],
     row_idx: &[usize],
     col_idx: &[usize],
-    fmt_id: &dyn Fn(&str) -> Option<u32>,
+    fmt_id: &dyn Fn(&NumFmt) -> Option<u32>,
 ) {
     if vals.is_empty() {
         return;
@@ -1742,7 +1742,7 @@ fn write_data_fields(
                 let _ = write!(s, " baseField=\"{base_field}\" baseItem=\"0\"");
             }
         }
-        if let Some(id) = v.number_format.as_deref().and_then(fmt_id) {
+        if let Some(id) = v.number_format.as_ref().and_then(fmt_id) {
             let _ = write!(s, " numFmtId=\"{id}\"");
         }
         let mut ext = String::new();

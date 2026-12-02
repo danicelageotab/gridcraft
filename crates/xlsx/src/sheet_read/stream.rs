@@ -428,7 +428,56 @@ fn parse_f_attrs(e: &BytesStart<'_>, acc: &mut CellAcc) {
     }
 }
 
-fn decode_cell_value(cx: &mut Ctx<'_>, sheet: &mut Sheet, acc: &CellAcc, val_buf: &str, is_buf: &str) -> Value {
+/// The parts of an inline string (`<is>`): each `<t>` or `<r>` child as a span of the raw text
+/// read, with the run's `<rPr>`.
+#[derive(Default)]
+struct InlineParts {
+    spans: Vec<(std::ops::Range<usize>, Option<El>)>,
+    start: usize,
+    rpr: Option<El>,
+    has_runs: bool,
+}
+
+impl InlineParts {
+    fn clear(&mut self) {
+        self.spans.clear();
+        self.rpr = None;
+        self.has_runs = false;
+    }
+
+    /// The runs of the string, or none when the string has no `<r>`.
+    fn runs(&self, raw: &str) -> Option<gridcraft_model::RichText> {
+        if !self.has_runs {
+            return None;
+        }
+        let runs = self
+            .spans
+            .iter()
+            .map(|(span, rpr)| gridcraft_model::TextRun {
+                text: xml::decode_xstring(raw.get(span.clone()).unwrap_or_default()),
+                font: rpr.as_ref().map(crate::rich_text::run_font),
+            })
+            .collect();
+        Some(gridcraft_model::RichText { runs })
+    }
+}
+
+/// A property of a run's `<rPr>` (`<b/>`, `<sz val="..."/>`, ...), read in an inline string.
+fn push_rpr_child(parts: &mut InlineParts, e: &BytesStart<'_>) {
+    if let Some(rpr) = &mut parts.rpr {
+        rpr.children.push(xml::start_el(e));
+    }
+}
+
+fn decode_cell_value(
+    cx: &mut Ctx<'_>,
+    sheet: &mut Sheet,
+    acc: &CellAcc,
+    val_buf: &str,
+    is_buf: &str,
+    parts: &InlineParts,
+    rich: &mut gridcraft_model::RichId,
+) -> Value {
     match acc.ty {
         CellType::Shared => {
             if !acc.has_v {
@@ -439,6 +488,9 @@ fn decode_cell_value(cx: &mut Ctx<'_>, sheet: &mut Sheet, acc: &CellAcc, val_buf
                     Some(s) => {
                         if let (Some(&Some(reading)), Some(pos)) = (cx.si_phonetics.get(idx as usize), acc.pos) {
                             sheet.phonetic_cells.insert(pos, reading);
+                        }
+                        if let Some(&id) = cx.sst_rich.get(idx as usize) {
+                            *rich = id;
                         }
                         Value::Text(Arc::clone(s))
                     }
@@ -475,7 +527,14 @@ fn decode_cell_value(cx: &mut Ctx<'_>, sheet: &mut Sheet, acc: &CellAcc, val_buf
         }
         CellType::InlineStr => {
             if acc.has_is {
-                Value::Text(Arc::from(xml::decode_xstring(is_buf)))
+                let text = if let Some(runs) = parts.runs(is_buf) {
+                    let text = runs.text();
+                    *rich = cx.rich_texts.intern(runs);
+                    text
+                } else {
+                    xml::decode_xstring(is_buf)
+                };
+                Value::Text(Arc::from(text))
             } else if acc.has_v {
                 Value::Text(Arc::from(xml::decode_xstring(val_buf)))
             } else {
@@ -531,6 +590,7 @@ struct SheetStreamer {
     val_buf: String,
     fmla_buf: String,
     is_buf: String,
+    is_parts: InlineParts,
     cell_acc: CellAcc,
     damaged: Option<String>,
     /// An element completed after the root element had closed (a stray end tag closed the root
@@ -557,6 +617,7 @@ impl SheetStreamer {
             val_buf: String::with_capacity(64),
             fmla_buf: String::with_capacity(128),
             is_buf: String::new(),
+            is_parts: InlineParts::default(),
             cell_acc: CellAcc::default(),
             damaged: None,
             after_root: false,
@@ -568,14 +629,15 @@ impl SheetStreamer {
         charge_cells(cx, 1)?;
         self.total_cells += 1;
         let (vb, ib, fb) = if empty { ("", "", "") } else { (self.val_buf.as_str(), self.is_buf.as_str(), self.fmla_buf.as_str()) };
-        let value = decode_cell_value(cx, sheet, &self.cell_acc, vb, ib);
+        let mut rich = gridcraft_model::RichId::NONE;
+        let value = decode_cell_value(cx, sheet, &self.cell_acc, vb, ib, &self.is_parts, &mut rich);
         let formula = self.cell_acc.has_f.then_some(StreamedFormula {
             kind: self.cell_acc.f_kind,
             text: fb.trim(),
             shared_index: self.cell_acc.f_si,
             range: self.cell_acc.f_ref,
         });
-        apply_streamed_cell(cx, sheet, st, pos, self.cell_acc.style, value, formula, self.cell_acc.vm, self.cell_acc.cm);
+        apply_streamed_cell(cx, sheet, st, pos, self.cell_acc.style, value, formula, self.cell_acc.vm, self.cell_acc.cm, rich);
         Ok(())
     }
 
@@ -610,6 +672,7 @@ impl SheetStreamer {
                 self.val_buf.clear();
                 self.fmla_buf.clear();
                 self.is_buf.clear();
+                self.is_parts.clear();
                 if name == b"c" && self.sd_stack.first() == Some(&SdTag::Row) {
                     if let Some(r) = self.cur_row {
                         if !parse_cell_start(e, r, &mut self.next_col, &mut self.cell_acc) {
@@ -641,6 +704,7 @@ impl SheetStreamer {
                         b"is" => {
                             self.cell_acc.has_is = true;
                             self.is_buf.clear();
+                            self.is_parts.clear();
                             self.cell_acc.sub = CellSub::Is { in_t: false };
                         }
                         _ => self.cell_acc.sub = CellSub::Other,
@@ -651,6 +715,15 @@ impl SheetStreamer {
                 self.row_node_count += 1;
                 if let CellSub::Is { in_t } = &mut self.cell_acc.sub {
                     *in_t = matches!(self.sd_stack.get(3..), Some([SdTag::T] | [SdTag::R, SdTag::T]));
+                    match self.sd_stack.get(3..) {
+                        Some([SdTag::T | SdTag::R]) => {
+                            self.is_parts.start = self.is_buf.len();
+                            self.is_parts.rpr = None;
+                        }
+                        Some([SdTag::R, SdTag::Other(n)]) if n == b"rPr" => self.is_parts.rpr = Some(El { name: "rPr".into(), ..El::default() }),
+                        Some([SdTag::R, SdTag::Other(n), _]) if n == b"rPr" => push_rpr_child(&mut self.is_parts, e),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -704,6 +777,7 @@ impl SheetStreamer {
                         b"is" => {
                             self.cell_acc.has_is = true;
                             self.is_buf.clear();
+                            self.is_parts.clear();
                         }
                         _ => {}
                     }
@@ -711,15 +785,22 @@ impl SheetStreamer {
             }
             _ => {
                 self.row_node_count += 1;
+                if matches!(self.cell_acc.sub, CellSub::Is { .. }) {
+                    match self.sd_stack.get(3..) {
+                        Some([SdTag::R]) if name == b"rPr" => self.is_parts.rpr = Some(El { name: "rPr".into(), ..El::default() }),
+                        Some([SdTag::R, SdTag::Other(n)]) if n == b"rPr" => push_rpr_child(&mut self.is_parts, e),
+                        _ => {}
+                    }
+                }
             }
         }
         Ok(())
     }
 
     fn pop_sd_level(&mut self, cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState) -> Result<(), IoError> {
-        if self.sd_stack.pop().is_none() {
+        let Some(popped) = self.sd_stack.pop() else {
             return Ok(());
-        }
+        };
         match self.sd_stack.len() {
             0 => {
                 if let Some(r) = self.cur_row.take() {
@@ -739,6 +820,14 @@ impl SheetStreamer {
             _ => {
                 if let CellSub::Is { in_t } = &mut self.cell_acc.sub {
                     *in_t = matches!(self.sd_stack.get(3..), Some([SdTag::T] | [SdTag::R, SdTag::T]));
+                    if self.sd_stack.len() == 3 && matches!(popped, SdTag::T | SdTag::R) {
+                        let p = &mut self.is_parts;
+                        let rpr = if popped == SdTag::R { p.rpr.take() } else { None };
+                        p.has_runs |= popped == SdTag::R;
+                        if popped == SdTag::R || p.start != self.is_buf.len() {
+                            p.spans.push((p.start..self.is_buf.len(), rpr));
+                        }
+                    }
                 }
             }
         }

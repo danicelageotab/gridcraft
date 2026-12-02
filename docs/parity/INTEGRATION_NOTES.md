@@ -1094,7 +1094,7 @@ Evidence: Excel for Mac 16.115.2, object-model measurement. Every change is to `
 Measured on Excel for Mac 16.115.2 (en_CA), object model: a font with `<scheme val="minor"/>` or `<scheme val="major"/>` shows the theme part's `<a:minorFont>` or `<a:majorFont>` `<a:latin>` typeface, whatever its `<name>` says (`等线`/`宋体` under a Calibri or Cambria theme show Calibri or Cambria; `Calibri` under an Aptos Narrow theme shows Aptos Narrow). A font without `<scheme>` keeps its `<name>`.
 
 - Old rule: a font's face was its `<name>`; only `minor` was modelled. New rule: on read, cell fonts, cell-style fonts and the Normal font (which sets the column geometry) take the theme typeface; `Font::major` models the heading link next to `Font::minor`; the file's `<name>` is kept in `Font::stored_name` and written back while the font still follows the theme, with its `<scheme>`, so an unedited save keeps both. Differential fonts that state a `<name>` with a scheme take the theme typeface the same way and write their stored name back.
-- [inference] If the source XLSX has no theme part or no Latin typeface for a slot, the font keeps its stored face and scheme. When GridCraft regenerates the theme, it writes that Latin typeface as empty so reopening does not substitute a different face. Excel's handling of an empty Latin typeface is unmeasured. New workbooks and non-XLSX imports retain their default theme typefaces. Script-specific theme fonts are unmeasured and are not used for scheme resolution. Rich-text runs are flattened on import, so their run fonts do not participate in scheme resolution.
+- [inference] If the source XLSX has no theme part or no Latin typeface for a slot, the font keeps its stored face and scheme. When GridCraft regenerates the theme, it writes that Latin typeface as empty so reopening does not substitute a different face. Excel's handling of an empty Latin typeface is unmeasured. New workbooks and non-XLSX imports retain their default theme typefaces. Script-specific theme fonts are unmeasured and are not used for scheme resolution. A rich-text run that states a `<scheme>` shows the theme's typeface, as a cell font does (X80).
 - BIFF (`.xls`) font records name fixed faces, not theme slots. Import leaves those faces unlinked so conversion to XLSX does not introduce a theme dependency.
 - [inference] Changing the theme or pasting between workbooks keeps the face GridCraft shows. A scheme that no longer resolves to that face is omitted on save, and the shown face is written instead of the stored fallback. Naming a font explicitly with `home.fontName` detaches it even when choosing the face already shown; weight and size changes preserve the link.
 - A conditional format's font name still doesn't change the face a cell shows. Whether Excel shows a differential font's `<name>` under conditional formatting is unmeasured, so that behaviour is left as it was.
@@ -1127,7 +1127,7 @@ Evidence: Excel for Mac 16.115.2, object-model measurement of automatic row heig
 - **Merged cells (old rule: merged cells never fit their row).** In a one-row merge the anchor and the covered cells count at their font's unwrapped line height, valued or blank (measured: a three-column merge in Arial 14 reads 18 pt; an eight-column merge with a Calibri 16 anchor and Calibri 18 covered blanks reads 24 pt). A merge spanning several rows stays out of the fit: unmeasured.
 - **Floor (old rule: the sheet's default height, or the Normal font's line height on custom-height sheets).** When the `<col>` range reaching the last column has a style, the fit starts from that style's font line height instead (measured on default-height sheets: Arial 8 everywhere reads 11 pt, 12 pt with a thick edge, under an Arial 10 Normal font). Custom-height sheets follow the same rule. In one measured row on a sheet with a 12 pt custom default and a Segoe UI 8 column style under a Calibri 11 Normal font, Excel reads 12 pt, not the Normal font's 15 pt. [inference] Because that row saves `ht` below the sheet default, it may simply be left unfitted. Without a column style, custom-height sheets keep the Normal-font floor. Manually sized rows are not fitted.
 - **Not changed.** Column AutoFit, column widths, digit widths and PDF export. Accounting-underline height and Franklin Gothic's line height are out of scope.
-- **Rich-text residual.** In one measured workbook, a row whose text includes a taller rich-text run reads 18 pt in Excel and 16 pt in GridCraft. This is not a wrap-threshold difference. GridCraft flattens rich text on import, so fitting to that run's font is outside this change.
+- **Rich-text residual.** In one measured workbook, a row whose wrapped text has a superscript run reads 18 pt in Excel and 16 pt in GridCraft. This is not a wrap-threshold difference. All of that cell's runs are 11 pt like the rest of the row, so X80's fit to the tallest run doesn't change the row; how much a superscript or subscript run adds to a row's height is unmeasured and not modelled.
 
 ## X67 — Sheet defaults from the last column
 
@@ -1312,3 +1312,78 @@ Twelve files conflicted. Each resolution keeps both sides unless noted under sem
 ### Public corpus acceptance
 
 Release CLI of this merge against baseline `20261202T104329Z-75e2bad3-intb10`, every public file (40,702; geotab excluded): WORSE 0, BETTER 0, SAME 40,702, FIXED 0, NOT_RUN 0, GUARD_REGRESSIONS 0 (`lanes/upstream-sync-0.20.0/20261202T181233Z/compare.md` in the harness checkout). No public `.xlsx`/`.xlsm` file (33,370 scanned) has an empty or whitespace-only `<filter val>` in a worksheet or table part, so upstream's load-time filter migration has nothing to rewrite in them; other formats were not scanned, and every file grades the same as at baseline.
+
+## XLSX: regional built-in dates
+
+Old rule: XLSX `numFmtId` 14 and 22 became the fixed codes `m/d/yyyy` and `m/d/yyyy h:mm`,
+indistinguishable from explicitly authored codes. New rule: the workbook keeps the built-in
+identity, saves the original built-in ID, and resolves the short date or short date + `h:mm`
+before layout and overflow. The old spellings remain the `en-US` display and the stable code
+reported by `display`'s `number_format` field; width, raw numbers and literal formats are not
+rewritten. The distinction follows ECMA-376 Part 1 §18.8.30 and Microsoft's
+[built-in number format table](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.spreadsheet.numberingformat).
+
+For a differential format with an inline code, a conflicting code remains literal rather
+than being treated as a short date just because a producer supplied ID 14 or 22. When a
+differential format is a regional built-in, its required `formatCode` attribute uses the
+canonical spelling, not the host's display pattern.
+
+Excel for Mac 16.115.2, object-model measurement: on `en-CA`, IDs 14 and 22 display as
+`yyyy-mm-dd` and `yyyy-mm-dd h:mm`, with a 24-hour clock. Canadian English uses Unicode CLDR
+48 `cldr-dates-full/main/en-CA/ca-gregorian.json` and `cldr-numbers-full/main/en-CA/numbers.json`.
+[Inference] The long date, separate time patterns, date and time separators and ordering, day
+periods, month and weekday names, decimal/grouping and currency conventions come from CLDR
+rather than an independent Excel measurement. For other regions, the existing regional short
+date followed by `h:mm` for ID 22 is an inference, not an Excel measurement. Custom date codes,
+IDs 15–21 and the overflow threshold are unchanged.
+
+The native app and browser choose the display region without tying it to the interface
+language. On macOS the source is the user's Region setting (`NSLocale.currentLocale`, the
+`AppleLocale` preference), and on Windows the user's `Control Panel\International`
+`LocaleName`; shell locale variables are not consulted there, so a terminal launch whose shell
+exports `LC_TIME=C` or a fixed `LC_ALL` shows dates as a Finder, Dock or Start launch does.
+A Region setting that differs from the language's territory is written with the Unicode `rg`
+key (`en_US@rg=cazzzz`); the territory of `rg` decides the region. Other Unix systems use
+`LC_ALL`, `LC_TIME`, then `LANG`. The browser exposes only its formatting locale
+(`Intl.DateTimeFormat().resolvedOptions().locale`), which follows the browser's language
+settings rather than the operating system's Region; [inference] a browser set to US English on a
+Canadian computer therefore shows `en-US` dates unless the URL sets `?region=`. Print and the
+app's worksheet PDF use the display region too. Data export and headless commands default to
+`en-US`, not the host; the CLI can request a different explicit region.
+
+Sources that carry a format code but no built-in ID (a date recognised in typed or CSV input,
+XLS cell formats as craft-xls flattens them, SYLK formats) read the en-US spellings `m/d/yyyy`
+and `m/d/yyyy h:mm` as IDs 14 and 22, so those dates follow the region and still save as IDs
+14 and 22, as the XLSX writer saved those spellings before. Any other code from them stays
+literal; only XLSX distinguishes a custom `m/d/yyyy` (`numFmtId` 164 and up) from ID 14.
+
+XLS gap: craft-xls `read` exposes each cell format as a flattened string, not its `ifmt`, so a
+custom XLS `FORMAT` record spelled exactly `m/d/yyyy` or `m/d/yyyy h:mm` cannot be told from
+the corresponding built-in and temporarily opens as ID 14 or 22, matching the previous XLSX
+save behavior. Once craft-libs publishes the craft-xls reader that also returns the
+number-format IDs (`read_with_number_format_ids`), a separate change moves GridCraft's
+craft-xls `rev` and maps formats by ID. The XLSB importer does not read formatting. Neither
+format is a save target. The regression workbooks are generated from synthetic worksheet styles
+and serials in the tests.
+
+## Rich-text runs (X80)
+
+Behaviour reference: ISO/IEC 29500-1 §18.4.4 `r`, §18.4.7 `rPr` and §18.4.8 `si`; an inline string (`<is>`) holds the same content as a shared string item.
+
+Old rule: XLSX import flattened a shared or inline string with `<r>` runs to its plain text, and save wrote plain strings. New rule: the cell value stays the plain text, and the cell names its runs (text plus the run's `rPr` font) in a workbook table that stores each distinct rich string once. A plain cell pays nothing: the run id fits in the cell's existing padding. Formulas, sort keys, find and CSV see the plain text. Save gives each rich string its own shared-string item with its runs before any phonetic data; inline strings are saved as shared strings, as before. Runs are saved only while they still spell the cell's text, so an edit that replaces the text drops them, including retyping the same text. A formula's cached text result has no runs. A table header cell, saved with its column name, keeps its runs while they spell that name.
+
+Runs travel with the cell through copy and paste (also into another workbook), fill, sort, move, and undo and redo. Paste Values, Paste Formulas, paste-link, a fill that changes the text and Fill Without Formatting drop them. An arithmetic paste drops runs from a new result but keeps the destination's runs when it leaves that destination value alone. [inference] Dropping runs on Paste Formulas and Fill Without Formatting is unmeasured.
+
+Run colours preserve ARGB, theme or indexed source, automatic ink, and tint. Saving indexed runs keeps their workbook palette. [inference] Pasting an indexed run into a workbook where that slot differs preserves the source appearance with explicit RGB; Excel is unmeasured. Cell-level indexed colours already resolve to RGB at import, independently of these run rules. An empty run keeps its properties in the file but has no effect on paint or AutoFit. Malformed font values are normalized by the shared font reader, non-finite sizes are dropped, and font names are capped at 255 characters. XML spelling and child order are not preserved.
+
+The grid paints each run in its own font, size, colour, underline and strikethrough, including rotated text. Row AutoFit fits a row to the tallest nonempty run, by the Mac line height or by size on Legacy sheets; a run without its own font counts at the cell's font. [inference] A cell whose runs are all smaller than its font can fit smaller, subject to the sheet minimum. [inference] Superscript and subscript runs are painted on the baseline and do not independently change row height, as with cell-level vertical alignment today. Excel is unmeasured for these rules. Wrapping for AutoFit uses the tallest run's metrics for the whole cell. The grid uses one underline stroke for all run underline variants, and retains but does not paint outline, shadow, condense and extend. `display --json` adds a `runs` field on cells that have runs (see `docs/cli.md`). The BIFF8 SST reader skips font-run records; XLSB and ODS readers also expose only text to GridCraft, and CSV has no run metadata. Runs in comments, headers and footers and shapes stay plain, and the cell editor can't format part of a cell's text.
+
+Under a conditional format, the grid and `display --json` lay each run over the cell's font after the format, so a run that states no font part shows the format's font, including the stated defaults of the conditional font resets above (an automatic colour, `u val="none"`, bold, italic or strike off). A part a run states itself is kept over the format's. [inference] Excel's precedence between a conditional font and a run's own font is unmeasured. Print and PDF draw a rich cell in its cell font, without its runs.
+
+Typeface discovery includes names stated only by rich runs, so those faces can be bound even when no cell-level style names them. Text escapes decode within each `<t>` before its text is joined with the next run.
+
+**Tests.** Synthetic workbooks cover the shared and inline round trip, runs not saved once they no longer spell the text, a formula result without runs, a table header keeping its runs, formulas seeing plain text, copy, cut, paste into another workbook, undo and redo, sort, fill, a taller run raising AutoFit, and the `display --json` field. The tests use the new rich-text API, so they don't compile on the previous base; that is their fail-before.
+
+**Corpus.** 6,539 of 33,341 public `.xlsx`/`.xlsm` files have `<r>` runs: 137,442 cells name a rich shared string and 85 hold a rich inline string. Over those files plus the 3,000 guard files (9,041 in all), every result was unchanged: WORSE 0, BETTER 0, SAME 9,041, guard regressions 0. On the 6,539 files, 12 differ in a round-trip category before and after (11 `package`, 1 `condFormats`); that check doesn't compare runs. A separate open-save-reopen comparison of each cell's runs covered 215 of the files before the machine's memory limit stopped it: 3,837 cells with runs before and after, none lost, changed or gained. Before the table-header rule, five header cells in one file lost their runs.
+
+**Visual.** On the 120-file visual set, 16 files have runs and 9 were compared; the comparison doesn't read runs, and no row changed against the previous build. Every cell where Excel reports a mixed font has runs that differ in that property: 8 bold or italic, 14 underline, 2 name. Excel also reports strikethrough as unknown on any mixed cell (22 cells). No row in the set has a run taller than its cell's font; the one rich row Excel sizes differently is the superscript case in the X68 notes.

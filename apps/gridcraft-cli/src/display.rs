@@ -5,36 +5,25 @@ use gridcraft_engine::cf::{CfCache, CfLook};
 use gridcraft_engine::core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, col_to_letters};
 use gridcraft_engine::display::{CellLook, cell_look};
 use gridcraft_engine::model::{
-    Alignment, Anchor, AnchorMode, BorderLine, BorderStyle, Color, DrawingRef, Font, HAlign, LineIndex, LineInfo, NoteBox, Sheet, StyleId, Theme,
-    Underline, Workbook,
+    Alignment, Anchor, AnchorMode, BorderLine, BorderStyle, Color, DrawingRef, Font, HAlign, LineIndex, LineInfo, NoteBox, RichText, Sheet, StyleId,
+    Theme, Underline, VertAlign, Workbook,
 };
 use gridcraft_ui_egui::grid::display::{DisplayText, SheetText, TextContext};
 use serde::Serialize;
 use serde_json::json;
 
 pub(super) fn run(args: &[String]) -> Result<(), String> {
-    let Some((path, flags)) = args.split_first() else {
-        return Err("usage: gridcraft-cli display <file> --json [--sheet NAME] [--range A1:Z99]".into());
-    };
-    let (mut json, mut sheet, mut range) = (false, None, None);
-    let mut flags = flags.iter();
-    while let Some(flag) = flags.next() {
-        match flag.as_str() {
-            "--json" if !json => json = true,
-            "--sheet" if sheet.is_none() => sheet = Some(flags.next().filter(|s| !s.starts_with("--")).ok_or("--sheet requires a name")?.as_str()),
-            "--range" if range.is_none() => {
-                let arg = flags.next().ok_or("--range requires an A1 range")?;
-                range = Some(RangeRef::parse(arg).ok_or_else(|| format!("invalid display range: {arg}"))?);
-            }
-            _ => return Err(format!("unexpected display argument: {flag}")),
-        }
-    }
-    if !json {
+    let a = super::Args::parse(args, &["sheet", "range", "region"], &["json"])?;
+    let path = a.pos(0, "<file>")?;
+    a.no_extra(1)?;
+    let range = a.opt("range").map(|arg| RangeRef::parse(arg).ok_or_else(|| format!("invalid display range: {arg}"))).transpose()?;
+    if !a.has("json") {
         return Err("display requires --json".into());
     }
-    let session = super::open(path)?;
+    let session = super::open(path, a.region()?)?;
     let wb = &session.doc().map_err(|err| err.to_string())?.wb;
-    let index = sheet.map(|name| wb.sheets.iter().position(|sh| sh.name == name).ok_or_else(|| format!("sheet not found: {name}"))).transpose()?;
+    let index =
+        a.opt("sheet").map(|name| wb.sheets.iter().position(|sh| sh.name == name).ok_or_else(|| format!("sheet not found: {name}"))).transpose()?;
     let mut out = BufWriter::new(io::stdout().lock());
     dump(&mut out, wb, index, range).and_then(|()| out.flush()).map_err(|err| err.to_string())
 }
@@ -168,7 +157,11 @@ fn dump_sheet(out: &mut impl Write, wb: &Workbook, si: usize, sh: &Sheet, select
             let text = layout.cell(&frame, c, raw, &look);
             let direct = &wb.styles.get(sh.style_id(c)).borders;
             comma(out, &mut first)?;
-            serde_json::to_writer(&mut *out, &CellRecord::new(c, raw, &look, direct, text, &wb.theme))?;
+            let mut record = CellRecord::new(c, raw, &look, direct, text, &wb.theme);
+            if let Some(rich) = sh.cell(c).and_then(|cell| wb.cell_runs(cell)) {
+                record.runs = Some(RunRecord::list(rich, &look.style.font, &record.font, wb));
+            }
+            serde_json::to_writer(&mut *out, &record)?;
         }
     }
     write!(out, "],\"columns\":")?;
@@ -284,6 +277,59 @@ struct CellRecord<'a> {
     direct_borders: Option<Borders>,
     alignment: Alignment,
     painted_horizontal: Option<HAlign>,
+    /// The formatted runs of a rich text value, each with the font it shows; absent for plain text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runs: Option<Vec<RunRecord<'a>>>,
+}
+
+#[derive(Serialize)]
+struct RunRecord<'a> {
+    text: &'a str,
+    font: RunFontRecord<'a>,
+}
+
+/// A run's font: [`FontRecord`]'s fields, with the vertical alignment runs often state.
+#[derive(Serialize)]
+struct RunFontRecord<'a> {
+    name: std::borrow::Cow<'a, str>,
+    size_pt: f32,
+    bold: bool,
+    italic: bool,
+    underline: Underline,
+    strike: bool,
+    color: [u8; 3],
+    vert_align: VertAlign,
+}
+
+impl<'a> RunRecord<'a> {
+    /// The runs over the cell's effective font `base`. A run that states no colour shows the
+    /// cell's displayed colour (`shown`, which a number format can set).
+    fn list(rich: &'a RichText, base: &'a Font, shown: &FontRecord<'_>, wb: &Workbook) -> Vec<Self> {
+        rich.runs
+            .iter()
+            .map(|r| {
+                let f = r.font.as_ref().map_or(std::borrow::Cow::Borrowed(base), |rf| std::borrow::Cow::Owned(rf.over(base, &wb.theme)));
+                let color =
+                    r.font.as_ref().and_then(|rf| rf.color).map_or(shown.color, |ink| ink.resolve(&wb.theme, wb.run_palette()).unwrap_or([0, 0, 0]));
+                RunRecord {
+                    text: &r.text,
+                    font: RunFontRecord {
+                        size_pt: f.size,
+                        bold: f.bold,
+                        italic: f.italic,
+                        underline: f.underline,
+                        strike: f.strike,
+                        color,
+                        vert_align: f.vert,
+                        name: match f {
+                            std::borrow::Cow::Borrowed(f) => std::borrow::Cow::Borrowed(&f.name),
+                            std::borrow::Cow::Owned(f) => std::borrow::Cow::Owned(f.name),
+                        },
+                    },
+                }
+            })
+            .collect()
+    }
 }
 
 impl<'a> CellRecord<'a> {
@@ -321,6 +367,7 @@ impl<'a> CellRecord<'a> {
             borders,
             alignment: s.align,
             painted_horizontal,
+            runs: None,
         }
     }
 }
@@ -868,6 +915,87 @@ mod tests {
                 "painted_horizontal": "Left"
             })
         );
+    }
+
+    #[test]
+    fn display_lists_the_runs_of_a_rich_text_value() {
+        use gridcraft_engine::model::{RichText, RunColor, RunColorSource, RunFont, TextRun};
+        let mut wb = Workbook::new();
+        let style = wb.styles.derive(StyleId::DEFAULT, |s| {
+            s.font.name = "Example Font".into();
+            s.font.size = 9.0;
+        });
+        let rich = RichText {
+            runs: vec![
+                TextRun { text: "x".into(), font: None },
+                TextRun {
+                    text: "2".into(),
+                    font: Some(RunFont {
+                        size: Some(14.0),
+                        bold: Some(true),
+                        color: Some(RunColor { source: RunColorSource::Rgb(0xFFFF0000), tint: 0.0 }),
+                        vert: Some(VertAlign::Superscript),
+                        ..Default::default()
+                    }),
+                },
+            ],
+        };
+        let id = wb.rich_texts.intern(rich);
+        let sheet = Arc::make_mut(&mut wb.sheets[0]);
+        sheet.set_cell(address("A1"), Cell { value: Value::text("x2"), rich: id, ..Cell::styled(Value::Empty, style) });
+        sheet.set_cell(address("A2"), Cell::styled(Value::text("x2"), style));
+        let cells = render(&wb, None)["sheets"][0]["cells"].clone();
+        assert_eq!(
+            cells[0]["runs"],
+            json!([
+                {"text": "x", "font": {"name":"Example Font", "size_pt":9.0, "bold":false, "italic":false, "underline":"None", "strike":false, "color":[0,0,0], "vert_align":"Baseline"}},
+                {"text": "2", "font": {"name":"Example Font", "size_pt":14.0, "bold":true, "italic":false, "underline":"None", "strike":false, "color":[255,0,0], "vert_align":"Superscript"}}
+            ])
+        );
+        assert_eq!(cells[0]["text"], "x2");
+        assert!(cells[1].get("runs").is_none(), "plain text has no runs field");
+    }
+
+    /// A run that states no font part shows the cell's font after a conditional format, so a
+    /// format that states an automatic colour, no underline and bold, italic and strike off
+    /// clears them on that run as on the cell.
+    #[test]
+    fn display_runs_without_a_font_follow_conditional_font_resets() {
+        use gridcraft_engine::model::{RichText, RunColor, RunColorSource, RunFont, TextRun};
+        let mut wb = Workbook::new();
+        let own = wb.styles.derive(StyleId::DEFAULT, |s| {
+            s.font.color = Color::rgb(200, 30, 40);
+            s.font.underline = Underline::Single;
+            (s.font.bold, s.font.italic, s.font.strike) = (true, true, true);
+        });
+        let ink = RunColor { source: RunColorSource::Rgb(0xFF00AA00), tint: 0.0 };
+        let rich = wb.rich_texts.intern(RichText {
+            runs: vec![
+                TextRun { text: "plain".into(), font: None },
+                TextRun { text: "own".into(), font: Some(RunFont { color: Some(ink), ..Default::default() }) },
+            ],
+        });
+        let mut dxf = Style::default();
+        let st = &mut dxf.dxf_stated;
+        (st.color, st.underline, st.bold, st.italic, st.strike) = (true, true, true, true, true);
+        let sh = Arc::make_mut(&mut wb.sheets[0]);
+        for a1 in ["A1", "B1"] {
+            sh.set_cell(address(a1), Cell { value: Value::text("plainown"), rich, ..Cell::styled(Value::Empty, own) });
+        }
+        let rule = CfRule::Expression { formula: "TRUE".into(), style: Box::new(dxf) };
+        sh.cond_formats.push(CondFormat { ranges: vec![range("A1")], rule, priority: 1, stop_if_true: false });
+        let cells = render(&wb, Some("A1:B1"))["sheets"][0]["cells"].clone();
+        let (shown, plain) = (&cells[0]["runs"], &cells[1]["runs"]);
+        for field in ["color", "underline", "bold", "italic", "strike"] {
+            assert_eq!(shown[0]["font"][field], cells[0]["font"][field], "{field}: the unstated run shows the cell's font");
+            assert_ne!(shown[0]["font"][field], plain[0]["font"][field], "{field}: the conditional format reset it");
+        }
+        assert_eq!(shown[0]["font"]["color"], json!([0, 0, 0]));
+        assert_eq!(shown[0]["font"]["underline"], "None");
+        assert_eq!([&shown[0]["font"]["bold"], &shown[0]["font"]["italic"], &shown[0]["font"]["strike"]], [&json!(false); 3]);
+        for field in ["underline", "bold", "italic", "strike"] {
+            assert_eq!(shown[1]["font"][field], shown[0]["font"][field], "{field}: the run states no {field}");
+        }
     }
 
     fn cells_of(s: &Session, sheet: usize) -> Vec<Json> {

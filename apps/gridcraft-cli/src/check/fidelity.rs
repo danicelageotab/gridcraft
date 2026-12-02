@@ -42,7 +42,10 @@ pub(super) fn compare_written(wb: Workbook, source: &[u8], bytes: Vec<u8>, name:
     let package = validate_round_trip_package(source, &bytes, opts);
     let snap = WorkbookSnap::from_workbook(wb);
     let back = match gridcraft_engine::io::open_bytes(name, &bytes) {
-        Ok((b, _)) => b,
+        Ok((mut b, _)) => {
+            b.region = opts.region;
+            b
+        }
         Err(e) => {
             return RoundTrip { error: Some(format!("reading the written file failed: {e}")), categories: vec![package.done()], non_gating: vec![] };
         }
@@ -289,11 +292,21 @@ impl WorkbookSnap {
     }
 }
 
+fn format_description(fmt: Option<&gridcraft_engine::model::NumFmt>) -> std::borrow::Cow<'_, str> {
+    match fmt {
+        Some(f) => match f.builtin_id() {
+            Some(id) => format!("built-in {id} ({})", f.as_str()).into(),
+            None => f.as_str().into(),
+        },
+        None => "inherited".into(),
+    }
+}
+
 /// Formats inherited by an unformatted row are uniform only if all columns agree, including
 /// implicit Normal columns. A mixed fallback cannot equal any single explicit row format.
-fn uniform_column_format<'a>(sheet: &Sheet, styles: &'a gridcraft_engine::model::StyleTable) -> Option<&'a str> {
-    let normal = styles.get(Default::default()).num_fmt.as_str();
-    let mut formats = sheet.cols.values().map(|info| styles.get(info.style.unwrap_or_default()).num_fmt.as_str());
+fn uniform_column_format<'a>(sheet: &Sheet, styles: &'a gridcraft_engine::model::StyleTable) -> Option<&'a gridcraft_engine::model::NumFmt> {
+    let normal = &styles.get(Default::default()).num_fmt;
+    let mut formats = sheet.cols.values().map(|info| &styles.get(info.style.unwrap_or_default()).num_fmt);
     let first = if sheet.cols.len() == gridcraft_engine::core::MAX_COLS as usize { formats.next().unwrap_or(normal) } else { normal };
     formats.all(|fmt| fmt == first).then_some(first)
 }
@@ -318,17 +331,17 @@ fn diff_line_number_formats(
             let na = if rows && a.is_none() {
                 *inherited_a.get_or_init(|| uniform_column_format(sa, styles_a))
             } else {
-                Some(styles_a.get(a.unwrap_or_default()).num_fmt.as_str())
+                Some(&styles_a.get(a.unwrap_or_default()).num_fmt)
             };
             let nb = if rows && b.is_none() {
                 *inherited_b.get_or_init(|| uniform_column_format(sb, styles_b))
             } else {
-                Some(styles_b.get(b.unwrap_or_default()).num_fmt.as_str())
+                Some(&styles_b.get(b.unwrap_or_default()).num_fmt)
             };
             if na != nb {
                 diffs.push(|| {
                     let line = if rows { gridcraft_engine::core::RangeRef::rows(i, i) } else { gridcraft_engine::core::RangeRef::cols(i, i) };
-                    format!("{name}!{}: {} → {}", line.a1(), na.unwrap_or("inherited"), nb.unwrap_or("inherited"))
+                    format!("{name}!{}: {} → {}", line.a1(), format_description(na), format_description(nb))
                 });
             }
         }
@@ -414,11 +427,11 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
                     spelling.push(|| format!("{name}!{}: {} → {}", c.a1(), shown_formula(a_f, &a_f.bar_body()), shown_formula(b_f, &b_f.bar_body())));
                 }
             }
-            let na = styles_a.get(style_a).num_fmt.as_str();
+            let na = &styles_a.get(style_a).num_fmt;
             let style_b = cb.map_or_else(|| sb.inherited_style_id(c), |x| x.style);
-            let nb = styles_b.get(style_b).num_fmt.as_str();
+            let nb = &styles_b.get(style_b).num_fmt;
             if na != nb {
-                num_fmts.push(|| format!("{name}!{}: {na} → {nb}", c.a1()));
+                num_fmts.push(|| format!("{name}!{}: {} → {}", c.a1(), format_description(Some(na)), format_description(Some(nb))));
             }
         }
         for (c, cb) in sb.cells.iter() {
@@ -434,10 +447,10 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
                         formulas.push(|| format!("{name}!{}:  → {fb}", c.a1()));
                     }
                 }
-                let na = styles_a.get(sa.inherited.inherited_style_id(c)).num_fmt.as_str();
-                let nb = styles_b.get(cb.style).num_fmt.as_str();
+                let na = &styles_a.get(sa.inherited.inherited_style_id(c)).num_fmt;
+                let nb = &styles_b.get(cb.style).num_fmt;
                 if na != nb {
-                    num_fmts.push(|| format!("{name}!{}: {na} → {nb}", c.a1()));
+                    num_fmts.push(|| format!("{name}!{}: {} → {}", c.a1(), format_description(Some(na)), format_description(Some(nb))));
                 }
             }
         }

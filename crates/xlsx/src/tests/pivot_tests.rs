@@ -52,7 +52,7 @@ fn workbook() -> Workbook {
         let r = r as u32 + 1;
         data.cells.set(CellRef::new(r, 0), Cell::value(Value::text(*a)));
         data.cells.set(CellRef::new(r, 1), Cell::value(Value::text(*b)));
-        data.cells.set(CellRef::new(r, 2), Cell { value: Value::number(*d), formula: None, style: date_style, py: None });
+        data.cells.set(CellRef::new(r, 2), Cell { value: Value::number(*d), formula: None, style: date_style, rich: Default::default(), py: None });
         data.cells.set(CellRef::new(r, 3), Cell::value(Value::number(*u)));
         data.cells.set(CellRef::new(r, 4), Cell::value(Value::number(*s)));
         data.cells.set(CellRef::new(r, 5), Cell::value(Value::text(*ch)));
@@ -267,6 +267,19 @@ fn pivots_round_trip() {
     // A second trip is stable.
     let (again, _) = read_xlsx(&write_xlsx(&back).unwrap()).unwrap();
     assert_eq!(&again.sheet(1).unwrap().pivots, read);
+}
+
+#[test]
+fn pivot_fields_keep_built_in_date_ids() {
+    let mut wb = workbook();
+    let pivot = &mut wb.sheet_mut(1).unwrap().pivots[0];
+    pivot.rows[0].number_format = NumFmt::from_builtin_id(14);
+    pivot.values[0].number_format = NumFmt::from_builtin_id(22);
+    let bytes = write_xlsx(&wb).unwrap();
+    let (back, _) = read_xlsx(&bytes).unwrap();
+    let pivot = &back.sheet(1).unwrap().pivots[0];
+    assert_eq!(pivot.rows[0].number_format.as_ref().and_then(NumFmt::builtin_id), Some(14));
+    assert_eq!(pivot.values[0].number_format.as_ref().and_then(NumFmt::builtin_id), Some(22));
 }
 
 #[test]
@@ -1166,7 +1179,10 @@ fn early_dates_in_caches_count_real_days() {
     // 1900 calendar's 1900-01-01, which it reads as serial 2.
     let mut wb = workbook();
     let date_style = wb.sheet(0).unwrap().cells.get(at("C2")).unwrap().style;
-    wb.sheet_mut(0).unwrap().cells.set(at("C2"), Cell { value: Value::number(1.5), formula: None, style: date_style, py: None });
+    wb.sheet_mut(0)
+        .unwrap()
+        .cells
+        .set(at("C2"), Cell { value: Value::number(1.5), formula: None, style: date_style, rich: Default::default(), py: None });
     let parts = unzip(&write_xlsx(&wb).unwrap());
     let caches: String =
         parts.iter().filter(|(k, _)| k.contains("pivotCacheDefinition")).map(|(_, v)| String::from_utf8_lossy(v).into_owned()).collect();

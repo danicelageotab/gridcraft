@@ -206,6 +206,11 @@ No alpha blockers: every core workflow passes the [alpha gate](roadmap.md#alpha-
 ### 24. Fonts and look (U)
 - Font weights beyond regular/bold (#168), system font list (#4), Calibri metrics (#29), macOS
   chrome (#169, #170), Linux title bar (#54), icon consistency across apps (#173). **Estimate:** 7–12 h.
+- Rich text in a cell: GridCraft keeps, saves and paints the formatted runs of an XLSX text, but
+  the cell editor can't format part of a cell's text, and editing a rich cell's text replaces its
+  runs. Runs in comments, headers and footers, and shapes stay plain; XLSB, XLS and ODS import
+  plain text. Superscript and subscript runs are painted on the baseline, as cell-level ones are.
+  Print and PDF draw a rich cell in its cell font, without its runs.
 
 ### 25. Used worksheet extent and whole-line Paste Special (F)
 
@@ -261,6 +266,7 @@ No alpha blockers: every core workflow passes the [alpha gate](roadmap.md#alpha-
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-01 | minor | §24: rich text runs are kept, saved and painted; formatting part of a cell's text in the editor remains a gap |
 | 2026-11-26 | minor | §26: copy tabs increment from the source suffix; inherited local table bindings on in-session copies of copies match the measured readbacks |
 | 2026-11-26 | minor | §26: sheet copy names a copy of `Data (2)` `Data (4)` and gives the copy sheet-level copies of workbook names that refer to its source; the copy-of-copy name binding remains |
 | 2026-11-25 | minor | §3: table slicers are written to XLSX (they were dropped on save); OLAP slicers remain |
