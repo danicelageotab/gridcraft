@@ -75,7 +75,8 @@ fn shared_runs() -> RichText {
 #[test]
 fn shared_and_inline_string_runs_survive_open_and_save() {
     let (wb, report) = read_xlsx(&minimal(SHEET_BODY, &[("xl/sharedStrings.xml", SST)], SST_RELS, "")).unwrap();
-    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    // The minimal package has no styles part; nothing about the strings is reported.
+    assert!(report.warnings.iter().all(|w| w == "no styles part"), "{:?}", report.warnings);
     let sheet = wb.sheet(0).unwrap();
     // The value is the whole text; runs only say how its parts look.
     assert_eq!(sheet.value(at("A1")), Value::text("Area m2"));
