@@ -23,8 +23,11 @@ mod sort;
 mod tools;
 mod validation;
 
-pub use filter::{FilterOwner, filter_selection, filter_selection_for, filter_values, filter_values_for};
-pub(crate) use filter::{apply_filters, clear_table_filter, grow_autofilter};
+pub use filter::{
+    FilterChoice, FilterOwner, filter_by_cell_params, filter_choices, filter_choices_for, filter_choices_params, filter_choices_selection,
+    filter_choices_selection_for, filter_selection, filter_selection_for, filter_values, filter_values_for,
+};
+pub(crate) use filter::{apply_filters, clear_table_filter, filter_dropdown_blank, grow_autofilter, migrate_loaded_autofilters};
 use filter::{clear_filter, filter_by, reapply, toggle_filter};
 use grouping::{detail, group, outline_settings, show_levels, subtotal};
 pub use sort::sort_context;

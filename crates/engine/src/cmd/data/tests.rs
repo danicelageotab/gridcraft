@@ -7,7 +7,7 @@ fn filter_blanks_include_empty_text_and_formula_results() {
     s.execute("range.setValues", json!({"range": "A1", "values": [["id", "f"], ["e", null], ["ef", "=\"\""], ["sp", " "], ["z", 0]]})).unwrap();
     s.execute("data.filter", json!({"range": "A1:B5"})).unwrap();
     let r = s.execute("data.filterBy", json!({"column": "B", "values": [], "blanks": true})).unwrap();
-    assert_eq!(r["hiddenRows"], json!(2));
+    assert_eq!(r["hiddenRows"], json!(1));
     let vals = filter_values(&s.doc().unwrap().wb, 0, 1);
     // The `=""` result joins (Blanks) instead of showing as its own empty entry.
     assert!(!vals.iter().any(|(t, _)| t.is_empty()), "{vals:?}");
@@ -105,7 +105,7 @@ fn table_autofilter_reapplies_to_data_but_not_totals() {
     s.execute("table.totalRow", json!({"table": "Sales", "on": true})).unwrap();
     let bytes = crate::io::save_bytes(&s.doc().unwrap().wb, "sales.xlsx").unwrap();
     let (mut wb, _) = crate::io::open_bytes("sales.xlsx", &bytes).unwrap();
-    wb.sheet_mut(0).unwrap().tables[0].filter = vec![(0, FilterCriterion::Values { values: vec!["East".into()], blanks: false })];
+    wb.sheet_mut(0).unwrap().tables[0].filter = vec![(0, FilterCriterion::Values { values: vec!["East".into()], blanks: false, identities: vec![] })];
     s.add_document(crate::DocState::new(wb, None, "Sales".into(), crate::Trust::FromFile));
     s.execute("data.reapply", json!({})).unwrap();
     let sh = s.doc().unwrap().wb.active().unwrap();
@@ -231,7 +231,7 @@ fn filter_by_table_changes_only_that_tables_own_filter() {
     s.execute("data.filterBy", json!({"table": "sales", "column": "B", "values": ["20"]})).unwrap();
     assert_eq!(s.doc().unwrap().undo.len(), depth + 1, "one undo step");
     let sh = s.doc().unwrap().wb.active().unwrap();
-    assert_eq!(sh.tables[0].filter, [(1, FilterCriterion::Values { values: vec!["20".into()], blanks: false })]);
+    assert_eq!(sh.tables[0].filter, [(1, FilterCriterion::Values { values: vec!["20".into()], blanks: false, identities: vec![] })]);
     assert!(sh.autofilter.as_ref().unwrap().criteria.is_empty(), "the worksheet AutoFilter is untouched");
     assert_eq!(hidden(&s), [6], "East's row only; the totals row 9 shows");
     // Saved in the table part and read back as the table's own criteria.
@@ -339,7 +339,7 @@ fn filtering_a_table_does_not_adopt_other_overlapping_worksheet_ranges() {
         s.execute("data.filterBy", json!({"table":"Sales", "column":"B", "values":["30"]})).unwrap();
         let sh = s.doc().unwrap().wb.active().unwrap();
         assert_eq!(sh.autofilter, worksheet, "{range} is not the table's proxy");
-        assert_eq!(sh.tables[0].filter, [(1, FilterCriterion::Values { values: vec!["30".into()], blanks: false })]);
+        assert_eq!(sh.tables[0].filter, [(1, FilterCriterion::Values { values: vec!["30".into()], blanks: false, identities: vec![] })]);
     }
 }
 
@@ -1005,6 +1005,64 @@ fn a_rule_with_an_unknown_type_operator_or_error_style_is_refused() {
     let sh = s.doc().unwrap().wb.active().unwrap().clone();
     assert_eq!(sh.validations.len(), 3);
     assert!(check_validation(&s.doc().unwrap().wb, 0, CellRef::parse("A2").unwrap(), "0").is_some());
+}
+/// Excel AutoFilter ignores surrounding spaces when matching text values.
+#[test]
+fn autofilter_value_lists_and_equality_ignore_surrounding_spaces() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "parse": false,
+            "values": [
+                ["Name"],
+                ["Card"],
+                ["Card "],
+                [" Card"],
+                ["  Card  "],
+                ["card"],
+                ["CARD"],
+                ["Cardx"],
+                ["Ca rd"],
+                [" "],
+                [""]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute("data.filter", json!({"range": "A1:A11"})).unwrap();
+
+    let assert_rows = |session: &Session| {
+        let sh = session.doc().unwrap().wb.active().unwrap();
+        for row in 1..=6 {
+            assert!(!sh.is_row_hidden(row), "row {row} should be visible");
+        }
+        for row in 7..=10 {
+            assert!(sh.is_row_hidden(row), "row {row} should be hidden");
+        }
+    };
+
+    for value in ["Card", " Card"] {
+        let result = s.execute("data.filterBy", json!({"column": "A", "values": [value]})).unwrap();
+        assert_eq!(result["hiddenRows"], json!(4), "{value:?}");
+        assert_rows(&s);
+
+        let choices = filter_values(&s.doc().unwrap().wb, 0, 0);
+        let card_entries: Vec<_> = choices.iter().filter(|(text, _)| text.trim().eq_ignore_ascii_case("Card")).collect();
+        assert_eq!(card_entries.len(), 1, "{choices:?}");
+        assert!(card_entries[0].1, "{choices:?}");
+        assert!(!choices.iter().any(|(text, _)| text.trim().is_empty()), "{choices:?}");
+        assert_eq!(choices.iter().filter(|(text, _)| text == "(Blanks)").count(), 1, "{choices:?}");
+        assert!(choices.iter().any(|(text, on)| text == "(Blanks)" && !on), "{choices:?}");
+    }
+
+    for value in ["Card", " Card"] {
+        let result = s.execute("data.filterBy", json!({"column": "A", "custom": {"op": "=", "value": value}})).unwrap();
+        assert_eq!(result["hiddenRows"], json!(4));
+        assert_rows(&s);
+    }
 }
 
 fn finds(item: &str, typed: &str) -> bool {

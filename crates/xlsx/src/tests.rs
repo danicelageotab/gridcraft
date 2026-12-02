@@ -15,6 +15,7 @@ mod chart_line_percent_stacked;
 mod chart_number_format;
 mod chart_read_tests;
 mod chart_ref_offsets;
+mod chart_style_roundtrip;
 mod check_box_tests;
 mod controls_tests;
 mod csv_tests;

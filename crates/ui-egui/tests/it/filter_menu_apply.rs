@@ -40,17 +40,29 @@ fn hidden(h: &Harness) -> TestResult<Vec<u32>> {
     Ok((0..20).filter(|&r| sh.is_row_hidden(r)).map(|r| r + 1).collect())
 }
 
+/// `criteria` without the checklist identities the popup adds to `Values` criteria, so the
+/// assertions compare the values that were applied.
+fn without_identities(criteria: Vec<(u32, FilterCriterion)>) -> Vec<(u32, FilterCriterion)> {
+    criteria
+        .into_iter()
+        .map(|(off, c)| match c {
+            FilterCriterion::Values { values, blanks, .. } => (off, FilterCriterion::Values { values, blanks, identities: vec![] }),
+            c => (off, c),
+        })
+        .collect()
+}
+
 /// The worksheet AutoFilter's criteria, or `None` without one.
 fn sheet_criteria(h: &Harness) -> TestResult<Option<Vec<(u32, FilterCriterion)>>> {
-    Ok(sheet(h)?.autofilter.as_ref().map(|af| af.criteria.clone()))
+    Ok(sheet(h)?.autofilter.as_ref().map(|af| without_identities(af.criteria.clone())))
 }
 
 fn table_criteria(h: &Harness, name: &str) -> TestResult<Vec<(u32, FilterCriterion)>> {
-    Ok(sheet(h)?.tables.iter().find(|t| t.name == name).ok_or("table")?.filter.clone())
+    Ok(without_identities(sheet(h)?.tables.iter().find(|t| t.name == name).ok_or("table")?.filter.clone()))
 }
 
 fn values(v: &[&str]) -> FilterCriterion {
-    FilterCriterion::Values { values: v.iter().map(|s| s.to_string()).collect(), blanks: false }
+    FilterCriterion::Values { values: v.iter().map(|s| s.to_string()).collect(), blanks: false, identities: vec![] }
 }
 
 fn click(h: &mut Harness, pos: Pos2) {

@@ -69,7 +69,8 @@ fn workbook() -> Workbook {
         uid: Default::default(),
     });
     let selected = vec!["East".to_string(), "West".to_string()];
-    data.autofilter = Some(AutoFilter { range, criteria: vec![(1, FilterCriterion::Values { values: selected.clone(), blanks: false })] });
+    data.autofilter =
+        Some(AutoFilter { range, criteria: vec![(1, FilterCriterion::Values { values: selected.clone(), blanks: false, identities: vec![] })] });
     let mut dash = Sheet::new("Dash");
     dash.slicers.push(Slicer {
         id: 7,

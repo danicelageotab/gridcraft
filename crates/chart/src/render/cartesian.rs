@@ -61,6 +61,15 @@ fn has_markers(k: ChartKind) -> bool {
     matches!(k, ChartKind::LineMarkers | ChartKind::LineStacked100Markers)
 }
 
+/// Stroke widths for explicitly selected Excel chart styles.
+fn line_style_width(style: u32) -> f32 {
+    match style {
+        1 => 3.0,
+        9 => 5.0,
+        _ => 2.25,
+    }
+}
+
 /// Bars that fall into one pixel column, merged: extent along the category axis (`a0..=a1`, the
 /// bars' start positions) and along the value axis (`lo..hi`).
 struct BarRun {
@@ -74,6 +83,7 @@ struct BarRun {
 }
 
 impl BarRun {
+    /// Starts a single-bar run at `pos` spanning `lo..hi`.
     fn new(pos: f32, lo: f32, hi: f32) -> Self {
         BarRun { bucket: pos.floor(), a0: pos, a1: pos, lo, hi, merged: false }
     }
@@ -81,6 +91,7 @@ impl BarRun {
     fn touches(&self, lo: f32, hi: f32) -> bool {
         lo <= self.hi && hi >= self.lo
     }
+    /// Extends the merged run to cover `pos` and `lo..hi`.
     fn add(&mut self, pos: f32, lo: f32, hi: f32) {
         self.merged = true;
         self.a0 = self.a0.min(pos);
@@ -120,6 +131,7 @@ struct BarSink {
 }
 
 impl BarSink {
+    /// Creates a bar emitter for series slot `k` of `nslots`.
     fn new(bw: f32, horizontal: bool, color: Rgba, nslots: f32, k: f32) -> Self {
         BarSink { run: None, bw, horizontal, color, nslots, k }
     }
@@ -157,6 +169,7 @@ impl BarSink {
             }
         }
     }
+    /// Flushes any pending hairline bar run at the end of the series.
     fn finish(self, ctx: &mut Ctx) {
         let band = self.band();
         if let Some(m) = self.run {
@@ -165,8 +178,9 @@ impl BarSink {
     }
 }
 
-/// Resolved fill and outline stroke for bar/column point `j` of series `s`.
-fn bar_style(s: &SeriesData, j: usize) -> (Option<Rgba>, Option<(Rgba, f32)>) {
+/// Resolved fill and outline stroke for bar/column point `j` of series `s`; `style_stroke` is the
+/// chart style's outline, used where neither the point nor the series states one.
+fn bar_style(s: &SeriesData, j: usize, style_stroke: Option<(Rgba, f32)>) -> (Option<Rgba>, Option<(Rgba, f32)>) {
     let pt = s.point_style(j);
     let fill = match pt {
         Some(p) if p.no_fill => None,
@@ -177,7 +191,7 @@ fn bar_style(s: &SeriesData, j: usize) -> (Option<Rgba>, Option<(Rgba, f32)>) {
         Some(p) if p.no_line => None,
         Some(p) if p.stroke.is_some() => p.stroke,
         _ if s.no_line => None,
-        _ => s.line,
+        _ => s.line.or(style_stroke),
     };
     (fill, stroke)
 }
@@ -387,6 +401,12 @@ fn column_slots(fams: &[Fam], sec: &[bool]) -> (Vec<usize>, f32) {
     (slot_of, slot_keys.len().max(1) as f32)
 }
 
+/// Renders Cartesian column, bar, line, area, and combination charts.
+///
+/// Resolves series families and their axes, calculates stacking and
+/// category positions, and draws the corresponding primitives.
+/// Explicit chart style 9 adds white outlines to column and bar
+/// rectangles, including stacked and 100%-stacked variants.
 pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx, horizontal: bool) {
     let ncat = data.categories.len().max(data.series.iter().map(|s| s.values.len()).max().unwrap_or(0)).min(MAX_CATS);
     if ncat == 0 {
@@ -485,6 +505,8 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
                     let has_styled_bars = !s.points.is_empty() || (!s.no_line && s.line.is_some());
                     // Hairline bars are merged per pixel column unless individually styled or labelled.
                     let cull = merge_hairlines(bw, labels_on || has_styled_bars);
+                    // Chart style 9 outlines bars in white where neither the point nor the series states an outline.
+                    let style_stroke = (chart.style == 9).then_some((WHITE, 1.0));
                     let mut sink = BarSink::new(bw, horizontal, s.color, nslots, k);
                     let pos = s.data_labels.as_ref().map_or(DataLabelPos::Auto, |d| d.pos);
                     for (j, sp) in row.iter().enumerate() {
@@ -493,7 +515,9 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
                         let c = center(j);
                         let lo = pb.min(pt);
                         let len = (pb - pt).abs();
-                        let style = bar_style(s, j);
+                        // The style outline is omitted when a bar is no wider/taller than the stroke, so the inner fill never disappears.
+                        let (w, h) = if horizontal { (len, bw) } else { (bw, len) };
+                        let style = bar_style(s, j, style_stroke.filter(|(_, sw)| w > *sw && h > *sw));
                         let fill = style.0;
                         sink.bar(ctx, cull, c, lo, len, style);
                         if labels_on
@@ -523,7 +547,7 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
                 }
                 _ => {
                     let pts: Vec<Option<[f32; 2]>> = row.iter().enumerate().map(|(j, sp)| sp.map(|(_, t)| [center(j), vpos(t, &sc)])).collect();
-                    draw_runs(ctx, &pts, s.color, 2.25, s.smooth.then_some(plot));
+                    draw_runs(ctx, &pts, s.color, line_style_width(chart.style), s.smooth.then_some(plot));
                     let k = kinds.get(i).copied().unwrap_or(ChartKind::Line);
                     if has_markers(k) && cw >= 3.0 {
                         draw_markers(ctx, pts.iter().flatten().copied(), 3.5, s.color);
