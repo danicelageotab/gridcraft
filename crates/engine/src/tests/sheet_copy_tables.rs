@@ -182,6 +182,8 @@ fn renaming_a_split_name_table_drops_its_imported_name_until_undone() {
     let mut s = single_table("Sales");
     let name = Some("Sales-Data".to_string());
     set_imported_name(&mut s, name.as_deref().unwrap());
+    assert!(save_and_reopen(&mut s).is_empty());
+    assert_eq!(imported_names(&s), std::slice::from_ref(&name));
     s.execute("table.rename", json!({"table": "Sales", "name": "Revenue"})).unwrap();
     assert_eq!(imported_names(&s), [None]);
     s.execute("edit.undo", json!({})).unwrap();

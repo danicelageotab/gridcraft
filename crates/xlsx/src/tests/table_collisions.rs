@@ -123,6 +123,33 @@ fn split_object_names_are_guarded_across_sheets() -> Result<(), Box<dyn std::err
     Ok(())
 }
 
+#[test]
+fn split_object_names_do_not_shadow_defined_names() -> Result<(), Box<dyn std::error::Error>> {
+    let mut wb = Workbook::new();
+    wb.sheets.push(Arc::new(Sheet::new("Two")));
+    for (col, (name, object, scope)) in [("Costs", "Budget", None), ("Totals", "Maße", Some(1))].into_iter().enumerate() {
+        wb.names.push(DefinedName {
+            name: gridcraft_formula::fold_name(object),
+            formula: "1".into(),
+            scope,
+            hidden: false,
+            comment: String::new(),
+            uid: Default::default(),
+            legacy_grid: false,
+        });
+        wb.sheet_mut(0).unwrap().tables.push(Table { xlsx_name: Some(object.into()), ..table(name, col as u32 * 2) });
+    }
+    let (back, _) = read_xlsx(&write_xlsx(&wb)?)?;
+    for (saved, original) in back.sheets[0].tables.iter().zip(&wb.sheets[0].tables) {
+        assert_eq!(saved.name, original.name);
+        assert!(saved.xlsx_name.is_none());
+    }
+    assert_eq!(back.sheets[0].tables.len(), wb.sheets[0].tables.len());
+    assert_eq!(back.names.len(), wb.names.len());
+    assert_eq!(back.names[1].scope, Some(1));
+    Ok(())
+}
+
 fn xml(bytes: &[u8], path: &str) -> Result<String, Box<dyn std::error::Error>> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
     let mut text = String::new();
