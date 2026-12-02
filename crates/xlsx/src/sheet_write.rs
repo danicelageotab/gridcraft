@@ -1338,7 +1338,12 @@ fn write_streamed_cell(
             push_u64(s, u64::from(style));
             s.push('"');
         }
-        write_plain_value_tail(s, &value, extra.is_some(), value_meta, reading.filter(|_| ov.is_none()), RichId::NONE, out);
+        // A table header is saved with its column name: the runs go with it while they spell it.
+        let rich = match (ov, cell) {
+            (Some(name), Some(cell)) if workbook.cell_runs(cell).is_some_and(|r| r.text_matches(name)) => cell.rich,
+            _ => RichId::NONE,
+        };
+        write_plain_value_tail(s, &value, extra.is_some(), value_meta, reading.filter(|_| ov.is_none()), rich, out);
         return;
     }
 
