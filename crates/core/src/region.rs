@@ -690,10 +690,14 @@ pub fn find(tag: &str) -> Option<&'static Region> {
 /// The region for a tag as operating systems and browsers write it: `pt-BR`, `pt_BR.UTF-8`,
 /// `de`, `en-AU`, `zh-Hant`, `sr_RS@latin`. An exact match wins; otherwise the language's main
 /// region (with the usual variants: `en-AU`→`en-GB`, `pt-AO`→`pt-PT`, `zh-Hant`→`zh-TW`).
+/// A regional override (`rg`, see [`region_override`]) replaces the tag's own territory.
 /// An unknown language is English (United States).
 pub fn lookup(tag: &str) -> &'static Region {
     if let Some(r) = find(tag) {
         return r;
+    }
+    if let Some((lang, territory)) = region_override(tag) {
+        return lookup(&format!("{lang}-{territory}"));
     }
     let base = tag.split(['.', '@']).next().unwrap_or("");
     let norm = base.trim().replace('_', "-");
@@ -754,6 +758,32 @@ pub fn lookup(tag: &str) -> &'static Region {
         _ => "en-US",
     };
     find(tag).unwrap_or(&EN_US)
+}
+
+/// The territory of a tag's regional override, with the tag's language: the Unicode `rg` key,
+/// which macOS writes when the Region setting differs from the language's own territory
+/// (`en_US@rg=cazzzz`: English, formatted as in Canada) and BCP 47 writes as `-u-rg-cazzzz`.
+/// Its value is a territory followed by a subdivision suffix (`zzzz` for none).
+fn region_override(tag: &str) -> Option<(&str, &str)> {
+    let tag = tag.trim();
+    let lang = tag.split(['-', '_', '.', '@']).next().filter(|l| !l.is_empty())?;
+    let value = match tag.split_once('@') {
+        Some((_, keywords)) => keywords.split(';').find_map(|kv| kv.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case("rg")))?.1.trim(),
+        None => {
+            let subtags: Vec<&str> = tag.split('.').next().unwrap_or("").split(['-', '_']).collect();
+            let u = subtags.iter().position(|s| s.eq_ignore_ascii_case("u"))?;
+            let ext = subtags[u + 1..].iter().take_while(|s| s.len() != 1);
+            let mut ext = ext.skip_while(|s| !s.eq_ignore_ascii_case("rg"));
+            ext.next()?;
+            *ext.next()?
+        }
+    };
+    let territory = match value.as_bytes() {
+        [a, b, ..] if a.is_ascii_alphabetic() && b.is_ascii_alphabetic() => &value[..2],
+        [a, b, c, ..] if a.is_ascii_digit() && b.is_ascii_digit() && c.is_ascii_digit() => &value[..3],
+        _ => return None,
+    };
+    Some((lang, territory))
 }
 
 impl Region {
@@ -872,6 +902,30 @@ mod tests {
         }
         assert_eq!(find("DE-de").map(|r| r.tag), Some("de-DE"));
         assert!(find("xx").is_none());
+    }
+
+    /// macOS writes the Region setting as an `rg` override when it differs from the language's
+    /// territory (Language "English (US)", Region "Canada": `en_US@rg=cazzzz`); BCP 47 tags carry
+    /// the same key as `-u-rg-`. The override formats like the language in that territory.
+    #[test]
+    fn a_regional_override_selects_its_territory() {
+        let cases = [
+            ("en_US@rg=cazzzz", "en-CA"),
+            ("en-US-u-rg-cazzzz", "en-CA"),
+            ("en_GB@calendar=gregorian;rg=uszzzz", "en-US"),
+            ("fr_FR@rg=chzzzz", "fr-CH"),
+            ("de-DE-u-ca-gregory-rg-chzzzz", "de-CH"),
+            ("zh_Hant_TW@rg=cnzzzz", "zh-CN"),
+        ];
+        for (tag, same_as) in cases {
+            assert_eq!(lookup(tag).tag, lookup(same_as).tag, "{tag}");
+            assert_ne!(lookup(tag).tag, lookup(tag.split(['@', '-'].as_ref()).next().unwrap_or("")).tag, "{tag} ignored its override");
+        }
+        // An unlisted territory keeps the language's fallback; keywords and extensions without
+        // `rg` keep the tag's own territory.
+        assert_eq!(lookup("de_DE@rg=atzzzz").tag, lookup("de-AT").tag);
+        assert_eq!(lookup("en_CA@calendar=gregorian").tag, "en-CA");
+        assert_eq!(lookup("en-CA-u-ca-gregory").tag, "en-CA");
     }
 
     #[test]

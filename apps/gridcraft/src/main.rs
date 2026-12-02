@@ -387,22 +387,31 @@ fn desktop_args(args: &[String], control_port: Option<u16>, control_token: Optio
     parsed
 }
 
-/// The formatting region is independent of the system's preferred interface language.
+/// The computer's formatting region (its Region setting), independent of the interface language.
 fn host_region_tag() -> Option<String> {
-    if let Some(locale) = ["LC_ALL", "LC_TIME"].into_iter().find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty())) {
-        return Some(locale);
+    host_region_tag_from(|key| std::env::var(key).ok())
+}
+
+/// macOS and Windows keep the Region setting in the user's preferences, which a Finder, Dock or
+/// Start launch and a terminal launch share. The POSIX locale variables a shell exports (often
+/// `C`, or a fixed `en_US.UTF-8`) are not that setting, so they are not consulted there.
+#[cfg(target_os = "macos")]
+fn host_region_tag_from(_env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    Some(objc2_foundation::NSLocale::currentLocale().localeIdentifier().to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn host_region_tag_from(_env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    match winsafe::HKEY::CURRENT_USER.RegGetValue(Some("Control Panel\\International"), Some("LocaleName"), winsafe::co::RRF::RT_REG_SZ).ok()? {
+        winsafe::RegistryValue::Sz(tag) => Some(tag),
+        _ => None,
     }
-    #[cfg(target_os = "macos")]
-    return Some(objc2_foundation::NSLocale::currentLocale().localeIdentifier().to_string());
-    #[cfg(target_os = "windows")]
-    {
-        match winsafe::HKEY::CURRENT_USER.RegGetValue(Some("Control Panel\\International"), Some("LocaleName"), winsafe::co::RRF::RT_REG_SZ).ok()? {
-            winsafe::RegistryValue::Sz(tag) => Some(tag),
-            _ => None,
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    return std::env::var("LANG").ok();
+}
+
+/// Elsewhere the POSIX variables are the setting, in their precedence for dates.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn host_region_tag_from(env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    ["LC_ALL", "LC_TIME", "LANG"].into_iter().find_map(|key| env(key).filter(|v| !v.is_empty()))
 }
 
 /// A nightly owns no control channel, and only options count: everything after `--` is a file, so a
@@ -676,6 +685,36 @@ mod packaging_tests {
         for ext in &mac {
             assert!(FileKind::from_path(&format!("book.{ext}")).is_some(), "GridCraft doesn't open .{ext}");
         }
+    }
+}
+
+#[cfg(test)]
+mod host_region_tests {
+    fn vars(set: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |key: &str| set.iter().find(|(name, _)| *name == key).map(|(_, value)| (*value).to_owned())
+    }
+
+    /// A terminal launch with a shell's locale variables shows dates as a Finder or Start launch
+    /// does on macOS and Windows, where the Region setting is not a process variable.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn shell_locale_variables_do_not_replace_the_region_setting() {
+        let setting = super::host_region_tag_from(vars(&[]));
+        assert!(setting.is_some());
+        for shell in [&[("LC_ALL", "C")][..], &[("LC_TIME", "C"), ("LANG", "C")], &[("LC_ALL", "ja_JP.UTF-8"), ("LC_TIME", "ja_JP.UTF-8")]] {
+            assert_eq!(super::host_region_tag_from(vars(shell)), setting, "{shell:?}");
+        }
+    }
+
+    /// Elsewhere the variables are the setting: `LC_ALL` over `LC_TIME` over `LANG`, empty unset.
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[test]
+    fn posix_locale_variables_follow_their_precedence() {
+        let tag = |set: &'static [(&'static str, &'static str)]| super::host_region_tag_from(vars(set));
+        assert_eq!(tag(&[("LC_TIME", "en_CA.UTF-8"), ("LANG", "en_US.UTF-8")]), tag(&[("LANG", "en_CA.UTF-8")]));
+        assert_eq!(tag(&[("LC_ALL", "fr_CH.UTF-8"), ("LC_TIME", "en_CA.UTF-8")]), tag(&[("LANG", "fr_CH.UTF-8")]));
+        assert_eq!(tag(&[("LC_ALL", ""), ("LANG", "de_DE.UTF-8")]), tag(&[("LANG", "de_DE.UTF-8")]));
+        assert_eq!(tag(&[]), None);
     }
 }
 

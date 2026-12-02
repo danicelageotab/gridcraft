@@ -1272,10 +1272,29 @@ date followed by `h:mm` for ID 22 is an inference, not an Excel measurement. Cus
 IDs 15–21 and the overflow threshold are unchanged.
 
 The native app and browser choose the display region without tying it to the interface
-language. Print and the app's worksheet PDF use it too. Data export and headless commands
-default to `en-US`, not the host; the CLI can request a different explicit region.
+language. On macOS the source is the user's Region setting (`NSLocale.currentLocale`, the
+`AppleLocale` preference), and on Windows the user's `Control Panel\International`
+`LocaleName`; shell locale variables are not consulted there, so a terminal launch whose shell
+exports `LC_TIME=C` or a fixed `LC_ALL` shows dates as a Finder, Dock or Start launch does.
+A Region setting that differs from the language's territory is written with the Unicode `rg`
+key (`en_US@rg=cazzzz`); the territory of `rg` decides the region. Other Unix systems use
+`LC_ALL`, `LC_TIME`, then `LANG`. The browser exposes only its formatting locale
+(`Intl.DateTimeFormat().resolvedOptions().locale`), which follows the browser's language
+settings rather than the operating system's Region; [inference] a browser set to US English on a
+Canadian computer therefore shows `en-US` dates unless the URL sets `?region=`. Print and the
+app's worksheet PDF use the display region too. Data export and headless commands default to
+`en-US`, not the host; the CLI can request a different explicit region.
 
-Legacy formats keep their previous behaviour: the XLS reader exposes a flattened format
-string, not the built-in ID, and the XLSB importer does not read formatting. Neither format is
-a save target. The regression workbooks are generated from synthetic worksheet styles and
-serials in the tests.
+Sources that carry a format code but no built-in ID (a date recognised in typed or CSV input,
+XLS cell formats as craft-xls flattens them, SYLK formats) read the en-US spellings `m/d/yyyy`
+and `m/d/yyyy h:mm` as IDs 14 and 22, so those dates follow the region and still save as IDs
+14 and 22, as the XLSX writer saved those spellings before. Any other code from them stays
+literal; only XLSX distinguishes a custom `m/d/yyyy` (`numFmtId` 164 and up) from ID 14.
+
+XLS gap: craft-xls `read` exposes each cell format as a flattened string, not its `ifmt`, so a
+custom XLS `FORMAT` record spelled `m/d/yyyy` can't be told from built-in 14 and opens as the
+built-in. Follow-up: once craft-libs publishes the craft-xls reader that also returns the
+number-format IDs (`read_with_number_format_ids`), a separate change moves GridCraft's
+craft-xls `rev` and maps formats by ID. The XLSB importer does not read formatting. Neither
+format is a save target. The regression workbooks are generated from synthetic worksheet styles
+and serials in the tests.

@@ -45,7 +45,10 @@ including CSV/TSV, HTML and PDF output; literal number-format codes and saved wo
 are not changed. Raw CSV exports continue to write dates and times as ISO 8601. For
 `mcp --connect`, the running app controls the region, so the CLI doesn't accept `--region`.
 
-The desktop app starts with the system's formatting region unless started with `--region TAG`.
+The desktop app starts with the system's formatting region unless started with `--region TAG`:
+the Region setting on macOS (including a region that differs from the language, such as
+`en_US@rg=cazzzz`) and Windows, whether launched from Finder, the Dock, Start or a terminal,
+and `LC_ALL`, `LC_TIME` or `LANG` (in that order) on other systems.
 The web app uses the browser's formatting locale unless its URL sets `?region=TAG`. Print and
 the app's PDF export use the display region; data exports default to `en-US`.
 For per-command data exports, `file.save`, `file.saveAs`, `file.saveBytes`, `file.exportCsv`
