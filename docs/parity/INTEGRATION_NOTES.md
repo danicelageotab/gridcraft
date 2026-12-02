@@ -1298,7 +1298,7 @@ Twelve files conflicted. Each resolution keeps both sides unless noted under sem
 ### Upstream changes that alter parity behaviour
 
 - Charts: an explicit `c:style` of 1 or 9 now gives grey default series colours for 1 to 16 series; style 9 outlines bars in white; styles 1 and 9 widen line series (3 and 5 px). The XLSX reader also takes `c:style` from an `mc:AlternateContent` fallback (8e0d621a, 14bc6757, 9777459e and their follow-ups).
-- Filters: a saved `<filter val=" "/>` (whitespace only) becomes (Blanks) on open and can unhide rows it hid before; matching ignores surrounding spaces and folds Unicode case (67bea056, 9187049f, 5f55b755, b1a1eee4, 8cc5022a and follow-ups). A filter changed in the app saves its identities in an `autoFilter` `extLst` that Excel ignores.
+- Filters: a saved `<filter val=" "/>` (whitespace only) becomes (Blanks) plus a `fmtws:` identity on open and can unhide rows it hid before; matching ignores surrounding spaces and folds Unicode case (67bea056, 9187049f, 5f55b755, b1a1eee4, 8cc5022a and follow-ups). The migration runs in the common byte-open path (desktop, CLI and web; XLSX/XLSM and GridCraft JSON can carry such values) and is not an edit: the opened workbook stays clean (`dirty: false`) and has no undo step for the rows it unhides. In the fork a `fmtws:` identity matches the effective formatted result, so a conditional number format that shows whitespace counts, as for `w:` identities. A filter changed in the app saves its identities in an `autoFilter` `extLst` that Excel ignores.
 - Workbook text defaults (`Workbook::text_defaults`) are in the model and GridCraft JSON; no file reader fills them yet (989782f1 and follow-ups).
 - UI: Enter and Escape no longer dismiss a dialog's error box (#2189).
 

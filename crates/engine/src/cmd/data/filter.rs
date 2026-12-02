@@ -697,11 +697,14 @@ impl<'a> FilterMatcher<'a> {
 
     /// Whether non-blank `v` in cell `c` (shown as `text`) is among criterion `i`'s values or identities.
     fn value_listed(&self, i: usize, c: CellRef, v: &Value, text: &str, identities: &[String]) -> bool {
-        if identities.iter().filter_map(|id| id.strip_prefix("fmtws:")).any(|ws_enc| {
-            let shown = crate::display::value_text_as(self.wb, v, self.wb.styles.get(self.sh.style_id(c)).num_fmt.as_str());
-            shown.trim().is_empty() && pct_encode(&shown.to_ascii_lowercase()) == ws_enc
-        }) {
-            return true;
+        // A migrated whitespace-only saved value names the formatted result, as `w:` identities do:
+        // conditional number formats count, and Show Formulas doesn't.
+        let mut ws = identities.iter().filter_map(|id| id.strip_prefix("fmtws:")).peekable();
+        if ws.peek().is_some() {
+            let shown = self.result_text(c, v);
+            if shown.trim().is_empty() && ws.any(|enc| pct_encode(&shown.to_ascii_lowercase()) == enc) {
+                return true;
+            }
         }
         if identities.iter().any(|id| !id.starts_with("fmtws:")) {
             return row_matches_primary_identities(self, c, v, text, identities);

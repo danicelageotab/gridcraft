@@ -14,6 +14,7 @@ mod custom_filter_blanks;
 mod custom_view_freeze;
 mod dynamicmetadata;
 mod extreme_selection_moves;
+mod filter_identity_roundtrip;
 mod filter_whitespace;
 mod font_scheme_minor;
 mod format_as_table_restyle;
