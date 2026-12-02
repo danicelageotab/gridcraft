@@ -8236,6 +8236,8 @@ version = "0.20.0"
 dependencies = [
  "gridcraft-engine",
  "serde_json",
+ "tempfile",
+ "zip",
 ]
 
 [[package]]

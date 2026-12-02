@@ -171,60 +171,30 @@ is no longer used; `flate2` and `crc32fast` are direct dependencies of the XLSX 
 the Region setting, the desktop app adds `objc2-foundation` on macOS and winsafe's `advapi`
 feature on Windows. `Cargo.lock` gains no third-party package.
 
-For the web app, put Trunk, `zip` and Python 3 on `PATH`. This hand-off uses Rust **1.100.0**
+For the web app, put Trunk on `PATH`. This hand-off uses Rust **1.100.0**
 and Trunk **0.22.2**. Like upstream's published v0.20.0 web release, it does not bundle
 craft-fonts. For native release builds that bundle fonts, use [storytold/craft-fonts](https://github.com/storytold/craft-fonts)
 at `b076417b5880bd4154bd22f00695b1d28c6bea83`, the same ref as upstream's native release workflow.
 
-Run from the repository root in Bash with a stock Cargo/Trunk setup. The repository sets no
-Rust flags. `CARGO_ENCODED_RUSTFLAGS` overrides other Rust flags and separates arguments with
-unit separators so paths with spaces remain intact; later mappings take precedence. The
-parentheses run the block in a subshell, so its settings and `set -e` don't stay in an
-interactive shell.
+The fork adds `packaging/web/package.sh --reproducible` and `cargo xtask web-zip`.
+The flag rebuilds with the locked Cargo dependencies and remaps the checkout, home, Cargo and
+rustup paths. It replaces custom Rust flags for the build. The `web-zip <site-directory> <out.zip>`
+command writes sorted entries, fixed timestamps and permissions, and fixed compression with the
+locked Rust ZIP library. The default package command still calls the `zip` CLI. Neither Python
+nor the `zip` CLI is needed to produce a reproducible ZIP. Use the same Rust and Trunk versions
+and build inputs when comparing hashes; neither tool is pinned by this repository.
+
+From the repository root:
 
 ```bash
-(set -euo pipefail
 rustup target add wasm32-unknown-unknown
-repo=$(pwd -P)
-unset RUSTFLAGS DIST GRIDCRAFT_VERSION CRAFT_FONTS_DIR CRAFT_FONTS_REQUIRED
-export CARGO_TARGET_DIR="$repo/target"
-export CARGO_ENCODED_RUSTFLAGS=$(printf '%s\x1f' \
-  "--remap-path-prefix=$HOME=/build/home" \
-  "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/build/cargo" \
-  "--remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/build/rustup" \
-  "--remap-path-prefix=$repo=/build/gridcraft")
-export CARGO_ENCODED_RUSTFLAGS=${CARGO_ENCODED_RUSTFLAGS%$'\x1f'}
-packaging/web/package.sh)
-```
-
-Normalize the ZIP's entry order, timestamps and metadata before hashing it. Rust path remapping
-normalizes the web payload, not the ZIP container. Use the same tool versions (including Python
-and zlib) when comparing hashes:
-
-```bash
-python3 - <<'PY'
-import stat
-from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
-
-archive = Path('dist/release/gridcraft-web-0.20.0.zip')
-normalized = archive.with_suffix('.normalized.zip')
-with ZipFile(archive) as source, ZipFile(normalized, 'w') as output:
-    for entry in sorted(source.infolist(), key=lambda item: item.filename):
-        kind = stat.S_IFDIR if entry.is_dir() else stat.S_IFREG
-        assert stat.S_IFMT(entry.external_attr >> 16) == kind, entry.filename
-        info = ZipInfo(entry.filename, (1980, 1, 1, 0, 0, 0))
-        info.create_system = 3  # Unix mode bits, independent of the build host.
-        info.external_attr = ((0o40755 << 16) | 0x10) if entry.is_dir() else (0o100644 << 16)
-        output.writestr(info, source.read(entry), ZIP_STORED if entry.is_dir() else ZIP_DEFLATED, 9)
-normalized.replace(archive)
-PY
+env -u CRAFT_FONTS_DIR -u CRAFT_FONTS_REQUIRED -u GRIDCRAFT_VERSION -u DIST \
+  packaging/web/package.sh --reproducible
 shasum -a 256 dist/release/gridcraft-web-0.20.0.zip
 ```
 
 The script builds the static site in `dist/web/` and writes
-`dist/release/gridcraft-web-0.20.0.zip` by default; the recipe unsets `DIST` so the
-normalization step finds the ZIP there.
+`dist/release/gridcraft-web-0.20.0.zip` by default. Set `DIST` to put the ZIP elsewhere.
 Keep the default version when building this hand-off. For GeoSuite's fetch script, check the
 actual ZIP, not just the staging tree:
 
@@ -247,8 +217,12 @@ from zipfile import ZipFile
 archive = 'dist/release/gridcraft-web-0.20.0.zip'
 root = 'gridcraft-web-0.20.0/'
 required = {'index.html', 'HOSTING.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE'}
-# Build-host paths; the bare user name is not checked because a short one matches by chance.
-private = {b'/Users/', b'/home/', b'C:\\Users\\', os.fsencode(Path.home()), os.fsencode(Path.cwd())}
+# Check concrete build-host paths, not a bare username or the generic URL fragment /home/.
+home = Path.home()
+build_dirs = (home, Path.cwd(), Path(os.environ.get('CARGO_HOME') or home / '.cargo'),
+              Path(os.environ.get('RUSTUP_HOME') or home / '.rustup'))
+private = {b'/Users/', b'C:\\Users\\'} | {os.fsencode(path.resolve()) + os.fsencode(os.sep)
+                                          for path in build_dirs if path.resolve().parent != path.resolve()}
 with ZipFile(archive) as package:
     entries = {entry.filename: entry for entry in package.infolist()}
     assert len(entries) == len(package.infolist()), 'duplicate ZIP entry'
