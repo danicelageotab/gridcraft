@@ -15,8 +15,14 @@ trunk_args=()
 if [[ "${1:-}" == "--reproducible" ]]; then
   [[ $# == 1 ]] || { echo "error: --reproducible requires a fresh build and takes no other arguments" >&2; exit 1; }
   reproducible=true
+  : "${HOME:?--reproducible needs HOME to remap build paths}"
   ROOT=$(cd "$ROOT" && pwd -P)
   DIST=$(cd "$DIST" && pwd -P)
+  # The target directory's path reaches the wasm (build-script outputs), so keep it under the
+  # remapped checkout rather than wherever CARGO_TARGET_DIR points.
+  export CARGO_TARGET_DIR="$ROOT/target"
+  # Trunk 0.22.2 otherwise uses any wasm-opt on PATH; pin the version it downloads by default.
+  export TRUNK_TOOLS_WASM_OPT=version_131
   trunk_args+=(--locked)
   # Cargo prefers these flags to RUSTFLAGS. Later mappings override broader ones.
   CARGO_ENCODED_RUSTFLAGS=$(printf '%s\x1f' \

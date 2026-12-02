@@ -99,4 +99,53 @@ mod tests {
         let second = write_archive(Cursor::new(Vec::new()), &mut entries).unwrap().into_inner();
         assert_eq!(first, second);
     }
+
+    #[test]
+    fn archive_has_one_root_sorted_entries_and_fixed_metadata() {
+        let fixture = tempfile::tempdir().unwrap();
+        let site = fixture.path().join("gridcraft-web-0.0.0");
+        fs::create_dir_all(site.join("snippets/eframe")).unwrap();
+        fs::write(site.join("index.html"), "editor").unwrap();
+        fs::write(site.join("snippets/eframe/inline0.js"), "export {};").unwrap();
+        let mut entries = list_entries(&site).unwrap();
+        let bytes = write_archive(Cursor::new(Vec::new()), &mut entries).unwrap().into_inner();
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let names: Vec<_> = (0..archive.len()).map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned()).collect();
+        let expected = [
+            "gridcraft-web-0.0.0/",
+            "gridcraft-web-0.0.0/index.html",
+            "gridcraft-web-0.0.0/snippets/",
+            "gridcraft-web-0.0.0/snippets/eframe/",
+            "gridcraft-web-0.0.0/snippets/eframe/inline0.js",
+        ];
+        assert_eq!(names, expected);
+        for (i, name) in names.iter().enumerate() {
+            let entry = archive.by_index(i).unwrap();
+            assert_eq!(entry.last_modified(), Some(DateTime::DEFAULT), "{name}");
+            let (mode, method) = if entry.is_dir() { (0o40755, CompressionMethod::Stored) } else { (0o100644, CompressionMethod::Deflated) };
+            assert_eq!(entry.unix_mode(), Some(mode), "{name}");
+            assert_eq!(entry.compression(), method, "{name}");
+        }
+        let mut index = String::new();
+        io::Read::read_to_string(&mut archive.by_name("gridcraft-web-0.0.0/index.html").unwrap(), &mut index).unwrap();
+        assert_eq!(index, "editor");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_refused_inside_and_as_the_root() {
+        let fixture = tempfile::tempdir().unwrap();
+        let site = fixture.path().join("site");
+        fs::create_dir(&site).unwrap();
+        fs::write(site.join("index.html"), "editor").unwrap();
+        std::os::unix::fs::symlink("index.html", site.join("alias.html")).unwrap();
+        let err = list_entries(&site).err().unwrap();
+        assert!(err.contains("not a regular file or directory"), "{err}");
+
+        let root_link = fixture.path().join("linked-site");
+        std::os::unix::fs::symlink(&site, &root_link).unwrap();
+        let err = list_entries(&root_link).err().unwrap();
+        assert!(err.contains("expected a real directory"), "{err}");
+    }
 }

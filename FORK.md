@@ -177,12 +177,18 @@ craft-fonts. For native release builds that bundle fonts, use [storytold/craft-f
 at `b076417b5880bd4154bd22f00695b1d28c6bea83`, the same ref as upstream's native release workflow.
 
 The fork adds `packaging/web/package.sh --reproducible` and `cargo xtask web-zip`.
-The flag rebuilds with the locked Cargo dependencies and remaps the checkout, home, Cargo and
-rustup paths. It replaces custom Rust flags for the build. The `web-zip <site-directory> <out.zip>`
-command writes sorted entries, fixed timestamps and permissions, and fixed compression with the
-locked Rust ZIP library. The default package command still calls the `zip` CLI. Neither Python
-nor the `zip` CLI is needed to produce a reproducible ZIP. Use the same Rust and Trunk versions
-and build inputs when comparing hashes; neither tool is pinned by this repository.
+The flag rebuilds with the locked Cargo dependencies, builds in `target/` under the checkout
+(ignoring `CARGO_TARGET_DIR`), remaps the checkout, home, Cargo and rustup paths, and pins
+Trunk's `wasm-opt` to `version_131` so a `wasm-opt` on `PATH` is not used. It replaces custom
+Rust flags for the build. The `web-zip <site-directory> <out.zip>` command writes sorted entries,
+fixed timestamps and permissions, and Deflate level 9 from the locked `zip` crate (its
+`zlib-rs` backend). The default package command still calls the `zip` CLI. Neither Python nor
+the `zip` CLI is needed to produce a reproducible ZIP.
+
+The hash still depends on the Rust toolchain (this hand-off: 1.100.0), the Trunk version
+(0.22.2), the `wasm-bindgen` version Trunk takes from `Cargo.lock`, and the build inputs
+(version, no `CRAFT_FONTS_DIR`). Neither Rust nor Trunk is pinned by this repository. Matching
+hashes have been checked across checkout paths on macOS arm64, not across operating systems.
 
 From the repository root:
 
