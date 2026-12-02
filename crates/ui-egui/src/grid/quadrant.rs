@@ -888,7 +888,7 @@ mod tests {
         let sh = wb.sheet(0).unwrap();
         let ctx = egui::Context::default();
         ctx.set_fonts(theme::pinned_font_definitions());
-        let output = ctx.run_ui(Default::default(), |ui| {
+        let mut output = ctx.run_ui(Default::default(), |ui| {
             let rect = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 200.0));
             let geo = Geo::new(sh, rect, egui::Vec2::ZERO);
             let (cell, cf) = look(&wb, 0, sh, at, &mut CfCache::new());
@@ -906,6 +906,7 @@ mod tests {
             };
             paint_cell(&q, &(at, rect, cell, cf), &[], false);
         });
+        output.textures_delta.clear();
         let rotated = output
             .shapes
             .iter()
