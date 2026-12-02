@@ -1306,3 +1306,7 @@ Twelve files conflicted. Each resolution keeps both sides unless noted under sem
 - `crates/ui-egui/tests/it/filter_menu_apply.rs` (X50): criteria compare without identities (`without_identities`, also in `autofilter` and the Filter by Selected Cell's Value undo test), since the popup and the context action now record upstream's checklist identities (the two `context_filter_by_value_*` tests failed on exactly that field after the merge); the asserted values, hidden rows and undo steps are unchanged.
 - `FilterCriterion::Values` literals in `crates/engine/src/cmd/data/tests.rs` and `crates/xlsx/src/tests/table_slicers.rs` gain `identities: vec![]`.
 - `crates/engine/tests/it/cascading_filter_values.rs`: the fork's expectation (slicer criteria outside the worksheet filter's columns leave its choices checked) is kept over upstream's older one; upstream's change that whitespace-only text joins (Blanks) (#2911) merged cleanly into the fork's formatted-value test.
+
+### Public corpus acceptance
+
+Release CLI of this merge against baseline `20261202T104329Z-75e2bad3-intb10`, every public file (40,702; geotab excluded): WORSE 0, BETTER 0, SAME 40,702, FIXED 0, NOT_RUN 0, GUARD_REGRESSIONS 0 (`lanes/upstream-sync-0.20.0/20261202T181233Z/compare.md` in the harness checkout). No public `.xlsx`/`.xlsm` file (33,370 scanned) has an empty or whitespace-only `<filter val>` in a worksheet or table part, so upstream's load-time filter migration has nothing to rewrite in them; other formats were not scanned, and every file grades the same as at baseline.
