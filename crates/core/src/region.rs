@@ -764,7 +764,9 @@ pub fn lookup(tag: &str) -> &'static Region {
 }
 
 /// The Unicode `rg` key's territory. macOS writes `@rg=cazzzz` and BCP 47 writes
-/// `-u-rg-cazzzz`; `zzzz` follows the two-letter or three-digit region code.
+/// `-u-rg-cazzzz`. The value is a UTS #35 subdivision ID: a two-letter or three-digit region
+/// code, then a one-to-four character alphanumeric subdivision suffix (`zzzz` for the whole
+/// region, `ca` in `usca`); a subdivision formats as its region.
 fn region_override(tag: &str) -> Option<&str> {
     let tag = tag.trim();
     let value = match tag.split_once('@') {
@@ -781,13 +783,13 @@ fn region_override(tag: &str) -> Option<&str> {
             keywords.next()?
         }
     };
-    match value.as_bytes() {
-        [a, b, suffix @ ..] if a.is_ascii_alphabetic() && b.is_ascii_alphabetic() && suffix.eq_ignore_ascii_case(b"zzzz") => Some(&value[..2]),
-        [a, b, c, suffix @ ..] if a.is_ascii_digit() && b.is_ascii_digit() && c.is_ascii_digit() && suffix.eq_ignore_ascii_case(b"zzzz") => {
-            Some(&value[..3])
-        }
-        _ => None,
-    }
+    let region_len = match value.as_bytes() {
+        [a, b, ..] if a.is_ascii_alphabetic() && b.is_ascii_alphabetic() => 2,
+        [a, b, c, ..] if a.is_ascii_digit() && b.is_ascii_digit() && c.is_ascii_digit() => 3,
+        _ => return None,
+    };
+    let suffix = &value.as_bytes()[region_len..];
+    ((1..=4).contains(&suffix.len()) && suffix.iter().all(u8::is_ascii_alphanumeric)).then(|| &value[..region_len])
 }
 
 impl Region {
@@ -933,6 +935,12 @@ mod tests {
         assert_eq!(lookup("en-CA-x-u-rg-uszzzz").tag, "en-CA");
         assert_eq!(lookup("en-CA-u-rg-nu-latn").tag, "en-CA");
         assert_eq!(lookup("zh-Hant-CN-u-rg-mmzzzz").tag, "zh-TW");
+        // A subdivision formats as its region; a value without a valid suffix is no override.
+        assert_eq!(lookup("en_US@rg=cazzzz").tag, lookup("en-US-u-rg-caqc").tag);
+        assert_eq!(lookup("en_US@rg=caqc").tag, lookup("en-CA").tag);
+        for bad in ["en_US@rg=ca", "en_US@rg=cazzzzz", "en-US-u-rg-ca-zzzz", "en_US@rg=ca_qc"] {
+            assert_eq!(lookup(bad).tag, "en-US", "{bad}");
+        }
         for (tag, expected) in [("zh-Hant-CN", "zh-CN"), ("pt-AO", "pt-PT"), ("de-AT", "de-DE")] {
             assert_eq!(lookup(tag).tag, expected, "{tag}");
         }
