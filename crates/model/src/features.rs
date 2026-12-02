@@ -1771,6 +1771,9 @@ pub enum FilterCriterion {
     AboveAverage(bool),
     FillColor(Color),
     FontColor(Color),
+    /// A font-colour criterion imported as `<color auto="1"/>`. Matches the same cells as
+    /// `FontColor(Color::Auto)`, but preserves the differential colour spelling on save.
+    AutomaticFontColor,
     /// Rows whose cell shows icon `id` (0-based; `None` = no icon) of conditional-format icon set
     /// `set` (`iconFilter`). Kept from files; re-applying the filter leaves those rows as they are.
     Icon {

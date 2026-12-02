@@ -446,6 +446,7 @@ impl<'a> FilterMatcher<'a> {
             },
             FilterCriterion::FillColor(col) => self.wb.styles.get(self.sh.style_id(c)).fill.fg == *col,
             FilterCriterion::FontColor(col) => self.wb.styles.get(self.sh.style_id(c)).font.color == *col,
+            FilterCriterion::AutomaticFontColor => self.wb.styles.get(self.sh.style_id(c)).font.color == gridcraft_model::Color::Auto,
             // Icon criteria are retained from files but cannot be evaluated yet.
             FilterCriterion::Icon { .. } => true,
         }

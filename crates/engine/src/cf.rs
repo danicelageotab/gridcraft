@@ -1124,14 +1124,19 @@ mod tests {
         let sh = wb.sheet_mut(0).unwrap();
         let c = CellRef::new(0, 0);
         sh.set_value(c, Value::Number(5.0));
-        for (style, priority) in [(&higher, 1), (&lower, 2)] {
+        let first = Style { fill: gridcraft_model::Fill::solid(Color::rgb(30, 40, 50)), ..Style::default() };
+        for (style, priority) in [(&lower, 3), (&higher, 2), (&first, 1)] {
             let rule = CfRule::Expression { formula: "TRUE".into(), style: Box::new(style.clone()) };
             sh.cond_formats.push(CondFormat { ranges: vec![RangeRef::cell(c)], priority, stop_if_true: false, rule });
         }
-        let shown = CfCache::new().look(&wb, 0, c).and_then(|l| l.style).unwrap();
-        assert_eq!(shown.font, higher.font, "the lower rule's font parts stay out");
-        assert_ne!(shown.font, lower.font);
-        assert_eq!(shown.dxf_stated, higher.dxf_stated);
+        let shown = |wb: &Workbook| CfCache::new().look(wb, 0, c).and_then(|l| l.style).unwrap();
+        let merged = shown(&wb);
+        assert_eq!(merged.fill, first.fill);
+        assert_eq!(merged.font, higher.font, "the middle rule's stated defaults keep the lowest rule's font out");
+        assert_eq!(merged.dxf_stated, higher.dxf_stated);
+
+        wb.sheet_mut(0).unwrap().cond_formats[2].stop_if_true = true;
+        assert_eq!(shown(&wb), first, "stopIfTrue prevents all lower-priority rules from supplying unstated parts");
     }
 
     #[test]

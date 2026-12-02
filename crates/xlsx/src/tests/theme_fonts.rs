@@ -229,3 +229,27 @@ fn automatic_font_filter_saves_an_explicit_text_1_criterion() {
     assert_eq!(back.sheets[0].autofilter.as_ref().unwrap().criteria, [(0, gridcraft_model::FilterCriterion::FontColor(Color::Auto))]);
     assert_eq!(cell_font(&back, 1).color, Color::Auto);
 }
+
+#[test]
+fn explicit_auto_roundtrips_in_cell_fonts_and_font_filter_dxfs() {
+    let input = book(
+        &[r#"<name val="Arial"/><color theme="1"/>"#, r#"<name val="Arial"/><color auto="1"/>"#],
+        r#"<dxf><font><color auto="1"/></font></dxf>"#,
+        "",
+        r#"<autoFilter ref="A1:A2"><filterColumn colId="0"><colorFilter dxfId="0" cellColor="0"/></filterColumn></autoFilter>"#,
+        "",
+    );
+    let saved = write_xlsx(&read(&input)).unwrap();
+    let mut pkg = Package::open(&saved).unwrap();
+    let styles = pkg.read_xml("xl/styles.xml").unwrap().unwrap();
+    let sheet = pkg.read_xml("xl/worksheets/sheet1.xml").unwrap().unwrap();
+    let filter = sheet.path(&["autoFilter", "filterColumn", "colorFilter"]).unwrap();
+    let dxf = styles.child("dxfs").unwrap().kids("dxf").nth(filter.attr_u32("dxfId").unwrap() as usize).unwrap();
+    assert_eq!(dxf.path(&["font", "color"]).and_then(|c| c.attr("auto")), Some("1"));
+    let back = read(&saved);
+    for row in [0, 1] {
+        assert_eq!(cell_font(&back, row).color, Color::Auto);
+        assert_eq!(cell_font(&back, row).auto_color, row == 1);
+    }
+    assert_eq!(back.sheets[0].autofilter.as_ref().unwrap().criteria, [(0, gridcraft_model::FilterCriterion::AutomaticFontColor)]);
+}

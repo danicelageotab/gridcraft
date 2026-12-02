@@ -155,6 +155,8 @@ pub fn read_autofilter(cx: &mut Ctx<'_>, e: &El) -> Option<AutoFilter> {
             // A font-colour filter matches cell fonts, which keep Text 1 as automatic.
             if c.flag("cellColor", true) {
                 FilterCriterion::FillColor(dxf.fill.fg)
+            } else if dxf.dxf_stated.color {
+                FilterCriterion::AutomaticFontColor
             } else {
                 FilterCriterion::FontColor(crate::styles::cell_font_color(dxf.font.color))
             }

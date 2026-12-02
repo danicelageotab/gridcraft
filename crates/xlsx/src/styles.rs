@@ -123,7 +123,9 @@ pub fn read_font(e: &El, palette: &[u32]) -> Font {
         .filter(|v| *v <= MAX_FONT_FAMILY && *v != DEFAULT_FONT_FAMILY);
     f.minor = e.child_val("scheme") == Some("minor");
     f.major = e.child_val("scheme") == Some("major");
-    f.color = cell_font_color(opt_color(e.child("color"), palette));
+    let color = e.child("color");
+    f.color = cell_font_color(opt_color(color, palette));
+    f.auto_color = color.is_some_and(|c| c.flag("auto", false));
     f
 }
 
@@ -490,12 +492,12 @@ fn read_dxf<'a>(x: &'a El, palette: &[u32], fmts: &HashMap<u32, NumFmt>, inline_
         st.outline = shared_outline(e) == Some(false);
         st.underline = e.child("u").is_some() && f.underline == Underline::None;
         // `auto="1"` states the automatic (window text) colour, which overrides the cell's.
-        st.color = e.child("color").is_some_and(|c| c.flag("auto", false));
+        st.color = f.auto_color;
         st.size = has_size && size == def.size;
         st.scheme = e.child_val("scheme").map(str::to_string);
         // A stated colour, Text 1 included, overrides the cell's own (Excel for Mac 16.115.2,
         // object-model measurement: `<color theme="1"/>` over a white cell font shows black).
-        let mut font = Font { name, size, color: opt_color(e.child("color"), palette), ..f };
+        let mut font = Font { name, size, color: opt_color(e.child("color"), palette), auto_color: false, ..f };
         if has_name {
             follow_scheme(&mut font, faces);
         }
@@ -587,10 +589,10 @@ fn font_xml(f: &Font, dxf: Option<&DxfStated>, scheme: Option<&str>) -> String {
     }
     if f.color != Color::Auto {
         let _ = write!(s, "<color {}/>", color_attrs(&f.color));
+    } else if stated.color || (dxf.is_none() && f.auto_color) {
+        s.push_str("<color auto=\"1\"/>");
     } else if dxf.is_none() {
         s.push_str("<color theme=\"1\"/>");
-    } else if stated.color {
-        s.push_str("<color auto=\"1\"/>");
     }
     let stored_name = f.stored_name.as_deref().unwrap_or(&f.name);
     if dxf.is_none() {

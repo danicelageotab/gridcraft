@@ -194,6 +194,10 @@ pub struct Font {
     pub underline: Underline,
     pub strike: bool,
     pub color: Color,
+    /// The cell font was imported with `<color auto="1"/>`, rather than the default Text 1.
+    /// Both have the same model colour; this preserves the XLSX spelling on save.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_color: bool,
     pub vert: VertAlign,
     /// Windows character set the font was chosen for (178 = Arabic); kept so Excel substitutes a font for the same script.
     #[serde(default)]
@@ -231,6 +235,7 @@ impl Hash for Font {
         (self.bold, self.italic, self.underline, self.strike, self.color, self.vert, self.charset, self.family, self.minor, self.major, self.outline)
             .hash(h);
         self.stored_name.hash(h);
+        self.auto_color.hash(h);
     }
 }
 
@@ -244,6 +249,7 @@ impl Default for Font {
             underline: Underline::None,
             strike: false,
             color: Color::Auto,
+            auto_color: false,
             vert: VertAlign::Baseline,
             charset: None,
             family: None,
@@ -597,6 +603,19 @@ mod tests {
         let mut stated = serde_json::to_value(DxfStated::default())?;
         assert!(stated.as_object_mut().ok_or("none")?.remove("outline").is_some());
         assert_eq!(serde_json::from_value::<DxfStated>(stated)?, DxfStated::default());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_auto_colour_reads_old_json_and_roundtrips() -> Result<(), Box<dyn std::error::Error>> {
+        let mut font = serde_json::to_value(Font { auto_color: true, ..Font::default() })?;
+        let mut dxf = serde_json::to_value(DxfStated { color: true, ..DxfStated::default() })?;
+        assert!(serde_json::from_value::<Font>(font.clone())?.auto_color);
+        assert!(serde_json::from_value::<DxfStated>(dxf.clone())?.color);
+        assert!(font.as_object_mut().ok_or("font object")?.remove("auto_color").is_some());
+        assert!(dxf.as_object_mut().ok_or("dxf object")?.remove("color").is_some());
+        assert_eq!(serde_json::from_value::<Font>(font)?, Font::default());
+        assert_eq!(serde_json::from_value::<DxfStated>(dxf)?, DxfStated::default());
         Ok(())
     }
 
