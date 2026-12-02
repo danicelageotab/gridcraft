@@ -210,6 +210,7 @@ No alpha blockers: every core workflow passes the [alpha gate](roadmap.md#alpha-
   the cell editor can't format part of a cell's text, and editing a rich cell's text replaces its
   runs. Runs in comments, headers and footers, and shapes stay plain; XLSB, XLS and ODS import
   plain text. Superscript and subscript runs are painted on the baseline, as cell-level ones are.
+  Print and PDF draw a rich cell in its cell font, without its runs.
 
 ### 25. Used worksheet extent and whole-line Paste Special (F)
 

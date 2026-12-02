@@ -956,6 +956,48 @@ mod tests {
         assert!(cells[1].get("runs").is_none(), "plain text has no runs field");
     }
 
+    /// A run that states no font part shows the cell's font after a conditional format, so a
+    /// format that states an automatic colour, no underline and bold, italic and strike off
+    /// clears them on that run as on the cell.
+    #[test]
+    fn display_runs_without_a_font_follow_conditional_font_resets() {
+        use gridcraft_engine::model::{RichText, RunColor, RunColorSource, RunFont, TextRun};
+        let mut wb = Workbook::new();
+        let own = wb.styles.derive(StyleId::DEFAULT, |s| {
+            s.font.color = Color::rgb(200, 30, 40);
+            s.font.underline = Underline::Single;
+            (s.font.bold, s.font.italic, s.font.strike) = (true, true, true);
+        });
+        let ink = RunColor { source: RunColorSource::Rgb(0xFF00AA00), tint: 0.0 };
+        let rich = wb.rich_texts.intern(RichText {
+            runs: vec![
+                TextRun { text: "plain".into(), font: None },
+                TextRun { text: "own".into(), font: Some(RunFont { color: Some(ink), ..Default::default() }) },
+            ],
+        });
+        let mut dxf = Style::default();
+        let st = &mut dxf.dxf_stated;
+        (st.color, st.underline, st.bold, st.italic, st.strike) = (true, true, true, true, true);
+        let sh = Arc::make_mut(&mut wb.sheets[0]);
+        for a1 in ["A1", "B1"] {
+            sh.set_cell(address(a1), Cell { value: Value::text("plainown"), rich, ..Cell::styled(Value::Empty, own) });
+        }
+        let rule = CfRule::Expression { formula: "TRUE".into(), style: Box::new(dxf) };
+        sh.cond_formats.push(CondFormat { ranges: vec![range("A1")], rule, priority: 1, stop_if_true: false });
+        let cells = render(&wb, Some("A1:B1"))["sheets"][0]["cells"].clone();
+        let (shown, plain) = (&cells[0]["runs"], &cells[1]["runs"]);
+        for field in ["color", "underline", "bold", "italic", "strike"] {
+            assert_eq!(shown[0]["font"][field], cells[0]["font"][field], "{field}: the unstated run shows the cell's font");
+            assert_ne!(shown[0]["font"][field], plain[0]["font"][field], "{field}: the conditional format reset it");
+        }
+        assert_eq!(shown[0]["font"]["color"], json!([0, 0, 0]));
+        assert_eq!(shown[0]["font"]["underline"], "None");
+        assert_eq!([&shown[0]["font"]["bold"], &shown[0]["font"]["italic"], &shown[0]["font"]["strike"]], [&json!(false); 3]);
+        for field in ["underline", "bold", "italic", "strike"] {
+            assert_eq!(shown[1]["font"][field], shown[0]["font"][field], "{field}: the run states no {field}");
+        }
+    }
+
     fn cells_of(s: &Session, sheet: usize) -> Vec<Json> {
         let wb = &s.doc().unwrap().wb;
         let mut out = Vec::new();
