@@ -85,7 +85,8 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
         let mut taken = std::collections::HashSet::new();
         let mut next_suffix = std::collections::HashMap::new();
         for c in r.start.col..=r.end.col {
-            let mut n = sh.value(CellRef::new(r.start.row, c)).display();
+            let at = CellRef::new(r.start.row, c);
+            let mut n = sh.value(at).display();
             if n.is_empty() {
                 n = format!("Column{}", c - r.start.col + 1);
             }
@@ -98,8 +99,12 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
             }
             next_suffix.insert(key, k);
             taken.insert(n.to_ascii_lowercase());
-            // Headers are text.
-            sh.set_value(CellRef::new(r.start.row, c), gridcraft_core::Value::text(n.as_str()));
+            // Keep a constant text header when the name did not change, including its runs.
+            if sh.cell_pictures.contains_key(&at)
+                || !sh.cell(at).is_some_and(|cell| cell.formula.is_none() && cell.py.is_none() && cell.value.as_text() == Some(n.as_str()))
+            {
+                sh.set_value(at, gridcraft_core::Value::text(n.as_str()));
+            }
             names.push(n);
         }
         sh.tables.push(Table {
@@ -231,7 +236,13 @@ fn write_totals(sh: &mut Sheet, ti: usize) {
             let f = format!("=SUBTOTAL({code},{}[{}])", t.name, col.name);
             sh.set_cell(
                 c,
-                Cell { formula: Some(std::sync::Arc::new(Formula::new(&f))), value: gridcraft_core::Value::Empty, style: sh.style_id(c), py: None },
+                Cell {
+                    formula: Some(std::sync::Arc::new(Formula::new(&f))),
+                    value: gridcraft_core::Value::Empty,
+                    style: sh.style_id(c),
+                    rich: Default::default(),
+                    py: None,
+                },
             );
         } else if let Some(l) = &col.totals_label {
             sh.set_value(c, gridcraft_core::Value::text(l.as_str()));

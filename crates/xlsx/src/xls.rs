@@ -304,7 +304,7 @@ fn sheet_of(s: &x::Sheet, styles: &[StyleId], names: &[x::DefinedName], unparsed
         });
         // The line formats are in place, so an empty record is kept only where it overrides its
         // row or column format.
-        sheet.set_cell_record(cell_ref(*at), Cell { value: value(&c.value), formula, style: style(c.format), py: None });
+        sheet.set_cell_record(cell_ref(*at), Cell { value: value(&c.value), formula, style: style(c.format), rich: Default::default(), py: None });
     }
     if let Some(v) = s.view {
         sheet.show_formulas = v.show_formulas;

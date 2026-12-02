@@ -918,7 +918,17 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
     let _ = write!(s, "<cellXfs count=\"{count}\">{xfs}</cellXfs>");
     let _ = write!(s, "<cellStyles count=\"{named}\">{cell_styles}</cellStyles>");
     let _ = write!(s, "<dxfs count=\"{}\">{dx}</dxfs>", dxfs.len());
-    s.push_str("<tableStyles count=\"0\" defaultTableStyle=\"TableStyleMedium2\" defaultPivotStyle=\"PivotStyleLight16\"/></styleSheet>");
+    s.push_str("<tableStyles count=\"0\" defaultTableStyle=\"TableStyleMedium2\" defaultPivotStyle=\"PivotStyleLight16\"/>");
+    if !wb.rich_texts.is_empty()
+        && let Some(palette) = &wb.rich_text_palette
+    {
+        s.push_str("<colors><indexedColors>");
+        for rgb in palette.iter() {
+            let _ = write!(s, "<rgbColor rgb=\"FF{:06X}\"/>", rgb & 0xFF_FFFF);
+        }
+        s.push_str("</indexedColors></colors>");
+    }
+    s.push_str("</styleSheet>");
     (s, nf.map)
 }
 

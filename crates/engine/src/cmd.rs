@@ -973,6 +973,32 @@ fn mac_fits_automatic_row(sh: &gridcraft_model::Sheet, row: u32) -> bool {
             || sh.row_has_cells(row))
 }
 
+/// The font a cell's row fits to: its style's `font`, or for rich text the font of the run with
+/// the tallest line (by its Mac line height on `mac` sheets, its size otherwise). Each run shows
+/// its own font, a run without properties the cell's; [inference] Excel fits a row to the runs
+/// shown, not to the cell font under them.
+fn fit_font<'a>(
+    wb: &Workbook,
+    cell: &gridcraft_model::Cell,
+    font: &'a gridcraft_model::Font,
+    mac: bool,
+) -> std::borrow::Cow<'a, gridcraft_model::Font> {
+    let Some(rich) = wb.cell_runs(cell) else { return std::borrow::Cow::Borrowed(font) };
+    let height = |f: &gridcraft_model::Font| if mac { gridcraft_model::geometry::mac_line_height_pt(f) } else { f.size };
+    let mut best: Option<(f32, std::borrow::Cow<'a, gridcraft_model::Font>)> = None;
+    for r in rich.runs.iter().filter(|r| !r.text.is_empty()) {
+        let f = match &r.font {
+            Some(rf) => std::borrow::Cow::Owned(rf.over(font, &wb.theme)),
+            None => std::borrow::Cow::Borrowed(font),
+        };
+        let h = height(&f);
+        if best.as_ref().is_none_or(|(b, _)| h > *b) {
+            best = Some((h, f));
+        }
+    }
+    best.map_or(std::borrow::Cow::Borrowed(font), |(_, f)| f)
+}
+
 /// [`auto_row_height`] with the sheet's merges taken from `sweep`.
 pub(crate) fn fit_row_height(wb: &mut Workbook, si: usize, row: u32, sweep: &mut MergeSweep) {
     let mut cf = crate::cf::CfCache::new();
@@ -999,7 +1025,7 @@ pub(crate) fn fit_row_height_with_cf(wb: &mut Workbook, si: usize, row: u32, swe
     } else {
         !mac && sh.cells.row(row, 0, gridcraft_core::MAX_COLS - 1).all(|(_, cell)| {
             let st = wb.styles.get(cell.style);
-            st.font.size <= gridcraft_model::DEFAULT_FONT_SIZE && !st.align.wrap
+            fit_font(wb, cell, &st.font, false).size <= gridcraft_model::DEFAULT_FONT_SIZE && !st.align.wrap
         })
     };
     if plain {
@@ -1058,7 +1084,8 @@ pub(crate) fn fit_row_height_with_cf(wb: &mut Workbook, si: usize, row: u32, swe
         }
         let st = wb.styles.get(cell.style);
         let wrap = merged.is_none() && st.align.wrap;
-        let size = st.font.size;
+        let font = fit_font(wb, cell, &st.font, mac);
+        let size = font.size;
         let mut lines = 1.0f32;
         if !cell.value.is_empty() || cell.formula.is_some() {
             // Only a wrapping cell is laid out over several lines: each explicit line break
@@ -1070,8 +1097,8 @@ pub(crate) fn fit_row_height_with_cf(wb: &mut Workbook, si: usize, row: u32, swe
                 let col_w = sh.cols.get(&c).and_then(|i| i.size).unwrap_or(sh.default_col_width);
                 if col_w > 0.0 {
                     let text = crate::display::cell_text_with_cf(wb, si, sh, CellRef::new(row, c), cf);
-                    let bold = st.font.bold;
-                    lines = match (mac, if mac { crate::cmd::format::mac_wrap_face(&st.font) } else { None }) {
+                    let bold = font.bold;
+                    lines = match (mac, if mac { crate::cmd::format::mac_wrap_face(&font) } else { None }) {
                         // Measured faces wrap in points at Excel for Mac's whole-point advances.
                         (true, Some(face)) => {
                             let width = (col_w * 0.75 - crate::cmd::format::MAC_WRAP_INSET_PT).max(1.0);
@@ -1089,11 +1116,11 @@ pub(crate) fn fit_row_height_with_cf(wb: &mut Workbook, si: usize, row: u32, swe
                     };
                 }
             }
-        } else if !mac && st.font.size <= gridcraft_model::DEFAULT_FONT_SIZE {
+        } else if !mac && font.size <= gridcraft_model::DEFAULT_FONT_SIZE {
             continue;
         }
         let h = if mac {
-            let points = gridcraft_model::geometry::mac_line_height_pt(&st.font);
+            let points = gridcraft_model::geometry::mac_line_height_pt(&font);
             let text = !cell.value.is_empty() || cell.formula.is_some();
             let points = if wrap && text { (points + 1.0) * lines } else { points };
             points * (4.0 / 3.0)

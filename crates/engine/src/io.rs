@@ -105,10 +105,9 @@ pub fn open_bytes_with(name: &str, bytes: &[u8], password: Option<&str>, csv_as_
 /// Floating objects are then placed over the fitted rows: the reader placed them over the
 /// heights the file saved.
 fn fit_imported_rows(wb: &mut Workbook) {
-    // Fast path: if no style in the workbook has a larger-than-default font or text wrapping,
-    // every row of a Legacy-geometry sheet is plain and fitting it is an exact no-op (custom and
-    // taller explicit heights are preserved verbatim). Mac-geometry sheets still fit, since row
-    // styles, saved heights and thick edges change their automatic heights.
+    // Fast path: without rich text or a style with a large font or wrapping, fitting a Legacy
+    // sheet is a no-op. Mac-geometry sheets still fit: row styles, saved heights and thick edges
+    // affect their automatic heights.
     let any_tall_or_wrap = (0..wb.styles.len()).any(|i| {
         let st = wb.styles.get(gridcraft_model::StyleId(i as u32));
         st.font.size > gridcraft_model::DEFAULT_FONT_SIZE || st.align.wrap
@@ -118,7 +117,7 @@ fn fit_imported_rows(wb: &mut Workbook) {
     for si in 0..wb.sheets.len() {
         let Some(sh) = wb.sheet(si) else { continue };
         let mac = sh.geometry != gridcraft_model::Geometry::Legacy;
-        if !mac && !any_tall_or_wrap {
+        if !mac && !any_tall_or_wrap && wb.rich_texts.is_empty() {
             continue;
         }
         let read = sh.object_anchors().next().is_some().then(|| sh.line_geometry());

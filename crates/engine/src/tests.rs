@@ -11200,6 +11200,7 @@ mod objects;
 mod python_cells;
 mod python_commands;
 mod python_files;
+mod rich_text;
 mod table_name_scopes;
 
 #[test]

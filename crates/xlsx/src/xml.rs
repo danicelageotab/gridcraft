@@ -476,16 +476,24 @@ pub fn t_el(s: &str) -> String {
     }
 }
 
-/// The contents of a shared string item (`<si>`): the base text, then — when the string has
-/// phonetic (furigana) data — its `<rPh sb="…" eb="…"><t>…</t></rPh>` runs in document order and
-/// its `<phoneticPr …/>`. Behaviour reference: ISO/IEC 29500-1 §18.4.8 `si` with §18.4.6 `rPh` and
-/// §18.4.7 `phoneticPr`. A string without phonetic data gives exactly [`t_el`]'s output.
+/// The contents of a shared string item (`<si>`): the base text — as its formatted runs (`<r>`,
+/// §18.4.4) when it has them — then, when the string has phonetic (furigana) data, its
+/// `<rPh sb="…" eb="…"><t>…</t></rPh>` runs in document order and its `<phoneticPr …/>`.
+/// Behaviour reference: ISO/IEC 29500-1 §18.4.8 `si` with §18.4.6 `rPh` and §18.4.7
+/// `phoneticPr`. A plain string without phonetic data gives exactly [`t_el`]'s output.
 ///
 /// The runs and the properties are independent: `<phoneticPr>` is a valid child of `<si>` on its
 /// own (§18.4.8's `CT_SharedStringItem` allows it without any `rPh`), so a string whose runs were
 /// all dropped still keeps its settings.
-pub fn si_body(text: &str, phonetic: Option<&PhoneticString>) -> String {
-    let mut s = t_el(text);
+pub fn si_body(text: &str, rich: Option<&gridcraft_model::RichText>, phonetic: Option<&PhoneticString>) -> String {
+    let mut s = match rich {
+        Some(rich) => {
+            let mut s = String::new();
+            crate::rich_text::push_runs(&mut s, rich);
+            s
+        }
+        None => t_el(text),
+    };
     let Some(p) = phonetic else { return s };
     // The model is public and restored from GridCraft JSON too, so the reader's checks are not the
     // only way data gets here: validate again and write only what the schema allows (§18.4.6: an
@@ -548,7 +556,7 @@ mod tests {
     #[test]
     fn si_without_phonetics_is_written_exactly_as_before() {
         for s in ["plain", " leading ", "a & <b>", "line\nbreak", "日本語", "x_x0041_"] {
-            assert_eq!(si_body(s, None), t_el(s));
+            assert_eq!(si_body(s, None, None), t_el(s));
         }
     }
 
@@ -637,22 +645,25 @@ mod tests {
             ],
             props: Some(PhoneticProps { font_id: 7, kind: Some("bogus".into()), alignment: Some("center".into()) }),
         };
-        let s = si_body(text, Some(&damaged));
+        let s = si_body(text, None, Some(&damaged));
         assert_eq!(s, "<t>課きく</t><rPh sb=\"1\" eb=\"3\"><t>く</t></rPh><phoneticPr fontId=\"7\" alignment=\"center\"/>");
         // With no run left, valid properties are still written: `<phoneticPr>` is a legal child of
         // `<si>` on its own, and Excel keeps the settings when the last reading is removed.
         let empty = PhoneticString { text: text.into(), runs: vec![], props: damaged.props.clone() };
-        assert_eq!(si_body(text, Some(&empty)), "<t>課きく</t><phoneticPr fontId=\"7\" alignment=\"center\"/>");
+        assert_eq!(si_body(text, None, Some(&empty)), "<t>課きく</t><phoneticPr fontId=\"7\" alignment=\"center\"/>");
         // With neither runs nor properties there is nothing to write.
         let none = PhoneticString { text: text.into(), runs: vec![], props: None };
-        assert_eq!(si_body(text, Some(&none)), t_el(text));
+        assert_eq!(si_body(text, None, Some(&none)), t_el(text));
         // A known kind is written; the schema default ("none") is not invented for a missing one.
         let known = PhoneticString {
             text: text.into(),
             runs: vec![PhoneticRun { start: 0, end: 1, text: "カ".into() }],
             props: Some(PhoneticProps { font_id: 1, kind: Some("Hiragana".into()), alignment: None }),
         };
-        assert_eq!(si_body(text, Some(&known)), "<t>課きく</t><rPh sb=\"0\" eb=\"1\"><t>カ</t></rPh><phoneticPr fontId=\"1\" type=\"Hiragana\"/>");
+        assert_eq!(
+            si_body(text, None, Some(&known)),
+            "<t>課きく</t><rPh sb=\"0\" eb=\"1\"><t>カ</t></rPh><phoneticPr fontId=\"1\" type=\"Hiragana\"/>"
+        );
     }
 
     #[test]

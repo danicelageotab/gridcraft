@@ -541,6 +541,7 @@ pub(super) fn apply_streamed_cell(
     raw_formula: Option<StreamedFormula<'_>>,
     value_metadata: Option<u32>,
     cell_metadata: Option<u32>,
+    rich: gridcraft_model::RichId,
 ) {
     let style = cx.style((raw_style != 0).then_some(raw_style));
     let picture = value_metadata.and_then(|vm| {
@@ -603,7 +604,9 @@ pub(super) fn apply_streamed_cell(
     {
         sheet.spill_ranges.insert(pos, *r);
     }
-    sheet.set_cell_record(pos, Cell { value, formula: formula.map(Arc::new), style, py });
+    // Runs belong to a constant text; a formula's cached text has none.
+    let rich = if formula.is_none() && py.is_none() { rich } else { gridcraft_model::RichId::NONE };
+    sheet.set_cell_record(pos, Cell { value, formula: formula.map(Arc::new), style, rich, py });
 }
 
 /// Whether `e` contains no `Name`, `Struct`, or `LinkedRefError` whose identifier case is
@@ -1278,6 +1281,8 @@ mod tests {
             sst: vec![],
             phonetics: vec![],
             si_phonetics: vec![],
+            sst_rich: vec![],
+            rich_texts: Default::default(),
             xf_map: vec![],
             dxfs: vec![],
             palette: vec![],

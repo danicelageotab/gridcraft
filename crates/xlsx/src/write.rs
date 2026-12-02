@@ -86,13 +86,17 @@ impl Rels {
 }
 
 /// Shared string table being built: one entry per text, plus one per other reading of a text
-/// that some cells carry (`Sheet::phonetic_cells`).
+/// that some cells carry (`Sheet::phonetic_cells`) and one per formatted runs of a text
+/// (`Cell::rich`).
 #[derive(Default)]
 pub struct Sst {
-    /// Text, and the reading the entry names (`None`: the text's first, `Workbook::phonetics`).
-    list: Vec<(std::sync::Arc<str>, Option<Option<u32>>)>,
+    /// Text, the reading the entry names (`None`: the text's first, `Workbook::phonetics`), and
+    /// its runs in `Workbook::rich_texts`.
+    list: Vec<(std::sync::Arc<str>, Option<Option<u32>>, gridcraft_model::RichId)>,
     map: HashMap<std::sync::Arc<str>, u32>,
     named: HashMap<(std::sync::Arc<str>, Option<u32>), u32>,
+    /// Rich entries by runs and reading; the runs spell the text.
+    rich: HashMap<(gridcraft_model::RichId, Option<Option<u32>>), u32>,
     pub count: u64,
 }
 
@@ -104,7 +108,7 @@ impl Sst {
         }
         let i = self.list.len() as u32;
         let rc: std::sync::Arc<str> = std::sync::Arc::from(s);
-        self.list.push((std::sync::Arc::clone(&rc), None));
+        self.list.push((std::sync::Arc::clone(&rc), None, gridcraft_model::RichId::NONE));
         self.map.insert(rc, i);
         i
     }
@@ -117,8 +121,21 @@ impl Sst {
             return i;
         }
         let i = self.list.len() as u32;
-        self.list.push((std::sync::Arc::clone(&key.0), Some(reading)));
+        self.list.push((std::sync::Arc::clone(&key.0), Some(reading), gridcraft_model::RichId::NONE));
         self.named.insert(key, i);
+        i
+    }
+
+    /// The entry of `s` written as the runs `rich`, with the reading a cell names (as for
+    /// [`Sst::index_with`]) or its text's first.
+    pub fn index_rich(&mut self, s: &str, rich: gridcraft_model::RichId, reading: Option<Option<u32>>) -> u32 {
+        self.count += 1;
+        if let Some(&i) = self.rich.get(&(rich, reading)) {
+            return i;
+        }
+        let i = self.list.len() as u32;
+        self.list.push((std::sync::Arc::from(s), reading, rich));
+        self.rich.insert((rich, reading), i);
         i
     }
 }
@@ -524,18 +541,19 @@ fn write_package(
     // (`Workbook::phonetics`), or the one it names (`Sheet::phonetic_cells`).
     out.sst.map = HashMap::new();
     out.sst.named = HashMap::new();
+    out.sst.rich = HashMap::new();
     let sst_list = std::mem::take(&mut out.sst.list);
     let mut phonetics: HashMap<&str, &PhoneticString> = HashMap::new();
     for p in &wb.phonetics {
         phonetics.entry(p.text.as_str()).or_insert(p);
     }
     let mut sst = format!("{XML_DECL}<sst xmlns=\"{NS_MAIN}\" count=\"{}\" uniqueCount=\"{}\">", out.sst.count, sst_list.len());
-    for (t, named) in sst_list {
+    for (t, named, rich) in sst_list {
         let reading = match named {
             None => phonetics.get(t.as_ref()).copied(),
             Some(i) => i.and_then(|i| wb.phonetics.get(i as usize)),
         };
-        let _ = write!(sst, "<si>{}</si>", crate::xml::si_body(&t, reading));
+        let _ = write!(sst, "<si>{}</si>", crate::xml::si_body(&t, wb.rich_texts.get(rich), reading));
     }
     drop(phonetics);
     sst.push_str("</sst>");

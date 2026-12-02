@@ -8,6 +8,7 @@ use gridcraft_formula::Expr;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::python::PyCode;
+use crate::rich::RichId;
 use crate::style::StyleId;
 
 /// Shared formula template: a master [`Expr`] shifted by `(dr, dc)` without cloning the AST
@@ -313,21 +314,29 @@ pub struct Cell {
     pub value: Value,
     pub formula: Option<Arc<Formula>>,
     pub style: StyleId,
+    /// The formatted runs of a text value ([`crate::Workbook::rich_texts`]), or none. They apply
+    /// only while the value is the runs' text ([`crate::Workbook::cell_runs`]).
+    #[serde(default, skip_serializing_if = "RichId::is_none")]
+    pub rich: RichId,
     /// Python code, for a Python cell (which has no formula).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub py: Option<Arc<PyCode>>,
 }
 
+// Rich text costs plain cells nothing: its id sits in the padding after `style`.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Cell>() <= 48);
+
 impl Cell {
     pub fn value(v: Value) -> Cell {
-        Cell { value: v, formula: None, style: StyleId::DEFAULT, py: None }
+        Cell { value: v, ..Cell::default() }
     }
     pub fn formula(f: Formula) -> Cell {
-        Cell { value: Value::Empty, formula: Some(Arc::new(f)), style: StyleId::DEFAULT, py: None }
+        Cell { formula: Some(Arc::new(f)), ..Cell::default() }
     }
     /// A value cell with this style.
     pub fn styled(v: Value, style: StyleId) -> Cell {
-        Cell { value: v, formula: None, style, py: None }
+        Cell { value: v, style, ..Cell::default() }
     }
     /// An empty Normal cell. This does not say whether it overrides a line style.
     pub fn is_blank(&self) -> bool {
@@ -341,9 +350,10 @@ impl Cell {
     pub fn has_content(&self) -> bool {
         !self.value.is_empty() || self.formula.is_some() || self.py.is_some()
     }
-    /// Removes the content (value, formula and Python code), keeping the style.
+    /// Removes the content (value, its runs, formula and Python code), keeping the style.
     pub fn clear_content(&mut self) {
         self.value = Value::Empty;
+        self.rich = RichId::NONE;
         self.formula = None;
         self.py = None;
     }
