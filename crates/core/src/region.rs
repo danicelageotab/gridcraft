@@ -764,9 +764,9 @@ pub fn lookup(tag: &str) -> &'static Region {
 }
 
 /// The Unicode `rg` key's territory. macOS writes `@rg=cazzzz` and BCP 47 writes
-/// `-u-rg-cazzzz`. The value is a UTS #35 subdivision ID: a two-letter or three-digit region
-/// code, then a one-to-four character alphanumeric subdivision suffix (`zzzz` for the whole
-/// region, `ca` in `usca`); a subdivision formats as its region.
+/// `-u-rg-cazzzz`. UTS #35 requires a regular region (not a macroregion) and a
+/// one-to-four character ASCII alphanumeric subdivision suffix. A subdivision
+/// formats as its region (`usca` and `uszzzz` both select US).
 fn region_override(tag: &str) -> Option<&str> {
     let tag = tag.trim();
     let value = match tag.split_once('@') {
@@ -780,16 +780,20 @@ fn region_override(tag: &str) -> Option<&str> {
             }
             let mut keywords = subtags.take_while(|s| s.len() != 1);
             keywords.find(|s| s.eq_ignore_ascii_case("rg"))?;
-            keywords.next()?
+            let value = keywords.next()?;
+            // `rg` takes one subdivision ID, not a sequence of type subtags.
+            if keywords.next().is_some_and(|next| !matches!(next.as_bytes(), [a, b] if a.is_ascii_alphanumeric() && b.is_ascii_alphabetic())) {
+                return None;
+            }
+            value
         }
     };
-    let region_len = match value.as_bytes() {
-        [a, b, ..] if a.is_ascii_alphabetic() && b.is_ascii_alphabetic() => 2,
-        [a, b, c, ..] if a.is_ascii_digit() && b.is_ascii_digit() && c.is_ascii_digit() => 3,
-        _ => return None,
-    };
-    let suffix = &value.as_bytes()[region_len..];
-    ((1..=4).contains(&suffix.len()) && suffix.iter().all(u8::is_ascii_alphanumeric)).then(|| &value[..region_len])
+    let (territory, suffix) = value.split_at_checked(2)?;
+    // CLDR has no numeric regular regions; its lettered macroregions are EU, EZ, QO and UN.
+    if !territory.bytes().all(|b| b.is_ascii_alphabetic()) || ["EU", "EZ", "QO", "UN"].iter().any(|r| territory.eq_ignore_ascii_case(r)) {
+        return None;
+    }
+    ((1..=4).contains(&suffix.len()) && suffix.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(territory)
 }
 
 impl Region {
@@ -940,6 +944,10 @@ mod tests {
         assert_eq!(lookup("en_US@rg=caqc").tag, lookup("en-CA").tag);
         for bad in ["en_US@rg=ca", "en_US@rg=cazzzzz", "en-US-u-rg-ca-zzzz", "en_US@rg=ca_qc"] {
             assert_eq!(lookup(bad).tag, "en-US", "{bad}");
+        }
+        assert_eq!(lookup("en-US-u-RG-CAqC-nu-latn").tag, "en-CA");
+        for ignored in ["en-CA-u-rg-419zzzz", "en_CA@rg=euzzzz", "en-CA-u-rg-usca-extra", "en-CA-u-rg-usca-12", "en-CA-u-sd-usca"] {
+            assert_eq!(lookup(ignored).tag, "en-CA", "{ignored}");
         }
         for (tag, expected) in [("zh-Hant-CN", "zh-CN"), ("pt-AO", "pt-PT"), ("de-AT", "de-DE")] {
             assert_eq!(lookup(tag).tag, expected, "{tag}");
