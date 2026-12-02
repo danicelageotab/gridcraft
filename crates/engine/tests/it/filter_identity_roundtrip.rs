@@ -253,3 +253,52 @@ fn legacy_plain_dates_use_default_region_only_when_regional_value_is_absent() {
         }
     }
 }
+
+/// Sets `criteria` on the active sheet's worksheet AutoFilter over `range` as plain legacy values
+/// (no identities) and reapplies them.
+fn reapply_legacy(s: &mut Session, range: &str, criteria: &[(u32, &[&str])]) {
+    let criteria = criteria
+        .iter()
+        .map(|(col, vals)| {
+            (*col, FilterCriterion::Values { values: vals.iter().map(|v| v.to_string()).collect(), blanks: false, identities: vec![] })
+        })
+        .collect();
+    Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap().autofilter =
+        Some(AutoFilter { range: RangeRef::parse(range).unwrap(), criteria });
+    s.execute("data.reapply", json!({})).unwrap();
+}
+
+/// One legacy criterion mixes values that match regionally with one that only an en-US date
+/// spelling names; each value is resolved on its own, and an en-US spelling found only outside the
+/// criterion's own range doesn't stop the fallback.
+#[test]
+fn legacy_values_fall_back_one_by_one_within_their_own_range() {
+    let mut s = Session::with_display_region(gridcraft_core::region::lookup("en-CA"));
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({"range": "A1", "values": [["When"], ["=DATE(2001,2,10)"], ["=DATE(2001,2,11)"], ["=DATE(2001,2,12)"], ["Other"], ["Rest"]]}),
+    )
+    .unwrap();
+    s.execute("range.setValues", json!({"range": "C1", "values": [["2/11/2001"]], "parse": false})).unwrap();
+    reapply_legacy(&mut s, "A1:A6", &[(0, &["2/11/2001", "2001-02-12", "other"])]);
+    assert_eq!(hidden(&s, 0, 1..=5), [1, 5], "11 Feb by its en-US spelling, 12 Feb and Other regionally");
+}
+
+/// Whether a legacy value has a regional match is decided over every row of its criterion's
+/// range, hidden or not, so another criterion hiding the regional match doesn't flip the value
+/// to its en-US meaning.
+#[test]
+fn legacy_value_resolution_ignores_rows_hidden_by_other_criteria() {
+    let mut s = Session::with_display_region(gridcraft_core::region::lookup("en-CA"));
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["When", "Tag"], ["=DATE(2001,2,11)", "x"], ["2/11/2001", "y"]], "parse": false}))
+        .unwrap();
+    s.execute("range.setValues", json!({"range": "A2", "values": [["=DATE(2001,2,11)"]]})).unwrap();
+    reapply_legacy(&mut s, "A1:B3", &[(0, &["2/11/2001"]), (1, &["x"])]);
+    assert_eq!(hidden(&s, 0, 1..=2), [1, 2], "the text row keeps the regional meaning while column B hides it");
+    s.execute("data.reapply", json!({})).unwrap();
+    assert_eq!(hidden(&s, 0, 1..=2), [1, 2], "reapplying with rows already hidden resolves the same way");
+    reapply_legacy(&mut s, "A1:B3", &[(0, &["2/11/2001"]), (1, &["x", "y"])]);
+    assert_eq!(hidden(&s, 0, 1..=2), [1]);
+}
