@@ -659,6 +659,18 @@ mod tests {
     }
 
     #[test]
+    fn display_drops_chart_parent_once_the_chart_is_gone() {
+        let mut wb = drawing_workbook();
+        let sh = wb.sheet_mut(0).unwrap();
+        let text_box = sh.shapes.iter().find(|s| s.text == "Inside chart").unwrap().id;
+        sh.charts.retain(|c| c.title.as_deref() != Some("Annotated"));
+        let result = render(&wb, None);
+        let drawings = result["sheets"][0]["drawings"].as_array().unwrap();
+        let shape = drawings.iter().find(|d| d["kind"] == "shape" && d["id"] == text_box).unwrap();
+        assert!(shape.get("parent").is_none());
+    }
+
+    #[test]
     fn display_text_and_effective_styles() {
         let mut wb = Workbook::new();
         let mut values = Vec::new();
