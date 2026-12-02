@@ -5,8 +5,8 @@ use gridcraft_engine::cf::{CfCache, CfLook};
 use gridcraft_engine::core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, col_to_letters};
 use gridcraft_engine::display::{CellLook, cell_look};
 use gridcraft_engine::model::{
-    Alignment, Anchor, AnchorMode, BorderLine, BorderStyle, Color, DrawingRef, Font, HAlign, LineIndex, LineInfo, NoteBox, RichText, Sheet,
-    StyleId, Theme, Underline, VertAlign, Workbook,
+    Alignment, Anchor, AnchorMode, BorderLine, BorderStyle, Color, DrawingRef, Font, HAlign, LineIndex, LineInfo, NoteBox, RichText, Sheet, StyleId,
+    Theme, Underline, VertAlign, Workbook,
 };
 use gridcraft_ui_egui::grid::display::{DisplayText, SheetText, TextContext};
 use serde::Serialize;
