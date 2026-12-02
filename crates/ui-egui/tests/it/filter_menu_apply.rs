@@ -343,7 +343,8 @@ fn context_filter_by_value_with_buttons_off_undoes_and_redoes_as_one_step() -> T
         let state = |h: &Harness| -> TestResult<_> {
             let sh = sheet(h)?;
             let t = sh.tables.iter().find(|t| t.name == "People").ok_or("People")?;
-            Ok((t.filter_button, t.filter.clone(), sh.autofilter.as_ref().map(|af| (af.range.a1(), af.criteria.clone())), hidden(h)?))
+            let af = sh.autofilter.as_ref().map(|af| (af.range.a1(), without_identities(af.criteria.clone())));
+            Ok((t.filter_button, without_identities(t.filter.clone()), af, hidden(h)?))
         };
         let before = (false, vec![(1, values(&["West"]))], has_worksheet_filter.then(|| ("A1:B4".into(), vec![])), vec![4]);
         let after = (!has_worksheet_filter, vec![(1, values(&["West"])), (0, values(&["Ann"]))], None, vec![3, 4]);
@@ -365,7 +366,7 @@ fn context_filter_by_value_with_buttons_off_undoes_and_redoes_as_one_step() -> T
 type SheetFilter = Option<(String, Vec<(u32, FilterCriterion)>)>;
 
 fn autofilter(h: &Harness) -> TestResult<SheetFilter> {
-    Ok(sheet(h)?.autofilter.as_ref().map(|af| (af.range.a1(), af.criteria.clone())))
+    Ok(sheet(h)?.autofilter.as_ref().map(|af| (af.range.a1(), without_identities(af.criteria.clone()))))
 }
 
 fn undo_label(h: &Harness) -> TestResult<String> {
