@@ -1314,6 +1314,8 @@ Twelve files conflicted. Each resolution keeps both sides unless noted under sem
 
 Release CLI of this merge against baseline `20261202T104329Z-75e2bad3-intb10`, every public file (40,702; geotab excluded): WORSE 0, BETTER 0, SAME 40,702, FIXED 0, NOT_RUN 0, GUARD_REGRESSIONS 0 (`lanes/upstream-sync-0.20.0/20261202T181233Z/compare.md` in the harness checkout). No public `.xlsx`/`.xlsm` file (33,370 scanned) has an empty or whitespace-only `<filter val>` in a worksheet or table part, so upstream's load-time filter migration has nothing to rewrite in them; other formats were not scanned, and every file grades the same as at baseline.
 
+After the Batch 11 merge (`627a5914`) and the display-region identity fix (`518de368`), the release CLI of `518de368` against baseline `20261202T193124Z-9a099584-intb11`, every public file (40,702; geotab excluded): WORSE 0, BETTER 0, SAME 40,702, FIXED 0, NOT_RUN 0, GUARD_REGRESSIONS 0 (`lanes/upstream-sync-0.20.0/20261202T202650Z/compare.md`). X80 rich-text run survival on the same CLI (6,539 files with runs, `display --json` before and after a `convert` save): 134,902 run cells, 0 lost, 0 changed, 0 gained, 69 files over the 256 MB display cap, identical per file to Batch 11.
+
 ## XLSX: regional built-in dates
 
 Old rule: XLSX `numFmtId` 14 and 22 became the fixed codes `m/d/yyyy` and `m/d/yyyy h:mm`,
