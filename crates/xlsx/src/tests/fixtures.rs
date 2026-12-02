@@ -9,6 +9,47 @@ fn at(a: &str) -> CellRef {
     CellRef::parse(a).unwrap()
 }
 
+#[test]
+fn regional_date_builtins_roundtrip_as_ids_not_codes() {
+    // Synthetic OOXML: the two implicit date formats and a literal with the same en-US spelling.
+    let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <numFmts count="1"><numFmt numFmtId="164" formatCode="m/d/yyyy"/></numFmts>
+      <cellXfs count="4"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="22"/><xf numFmtId="164"/></cellXfs>
+    </styleSheet>"#;
+    let body = r#"<sheetData><row r="1"><c r="A1" s="1"><v>36932</v></c><c r="B1" s="2"><v>37292.62013888889</v></c><c r="C1" s="3"><v>36932</v></c></row></sheetData>"#;
+    let rel = r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#;
+    let (mut wb, _) = read_xlsx(&minimal(body, &[("xl/styles.xml", styles)], rel, "")).unwrap();
+    let assert_ids = |wb: &gridcraft_model::Workbook| {
+        let sh = wb.sheet(0).unwrap();
+        for (cell, id) in [("A1", Some(14)), ("B1", Some(22)), ("C1", None)] {
+            assert_eq!(wb.styles.get(sh.style_id(at(cell))).num_fmt.builtin_id(), id, "{cell}");
+        }
+        assert_eq!(wb.styles.get(sh.style_id(at("C1"))).num_fmt.as_str(), "m/d/yyyy");
+    };
+    assert_ids(&wb);
+    wb.region = gridcraft_core::region::lookup("en-CA");
+    let bytes = crate::write_xlsx(&wb).unwrap();
+    let mut pkg = crate::package::Package::open(&bytes).unwrap();
+    let styles = String::from_utf8(pkg.read("xl/styles.xml").unwrap().unwrap()).unwrap();
+    assert!(styles.contains("<xf numFmtId=\"14\"") && styles.contains("<xf numFmtId=\"22\""));
+    assert!(!styles.contains("yyyy-mm-dd"));
+    assert_ids(&read_xlsx(&bytes).unwrap().0);
+}
+
+/// craft-xls reports an XLS cell format as its code only; its spelling of built-in 14 is the
+/// built-in short date, which XLSX saves by ID (as before formats kept their IDs), not as a
+/// custom code.
+#[test]
+fn an_xls_short_date_stays_built_in_through_xlsx() {
+    let xls = craft_xls::testing::workbook(&[("Sheet1", vec![vec!["date:36932".to_owned()]])]).unwrap();
+    let (wb, _) = crate::read_xls(&xls).unwrap();
+    assert_eq!(wb.styles.get(wb.sheet(0).unwrap().style_id(at("A1"))).num_fmt.builtin_id(), Some(14));
+    let bytes = crate::write_xlsx(&wb).unwrap();
+    let mut pkg = crate::package::Package::open(&bytes).unwrap();
+    let styles = String::from_utf8(pkg.read("xl/styles.xml").unwrap().unwrap()).unwrap();
+    assert!(styles.contains("<xf numFmtId=\"14\""), "{styles}");
+}
+
 // Synthetic style definitions shaped like the Excel for Mac 16.115.2 object-model measurements.
 const BLANK_OVERRIDE_STYLES: &str = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <fonts><font><name val="Calibri"/><sz val="11"/></font><font><name val="Calibri"/><sz val="11"/><b/></font></fonts>
@@ -1828,7 +1869,26 @@ fn inline_dxf_number_formats_are_shared() {
     let read = crate::styles::read_styles(&root, &[], &Default::default());
     assert_eq!(read.dxfs.len(), 3);
     assert_eq!(read.dxfs[0].num_fmt.as_str(), code);
-    assert!(read.dxfs.iter().all(|d| std::sync::Arc::ptr_eq(&d.num_fmt.0, &read.dxfs[0].num_fmt.0)));
+    let gridcraft_model::NumFmt::Code(first) = &read.dxfs[0].num_fmt else { panic!("expected literal code") };
+    assert!(read.dxfs.iter().all(|d| matches!(&d.num_fmt, gridcraft_model::NumFmt::Code(code) if std::sync::Arc::ptr_eq(code, first))));
+}
+
+#[test]
+fn differential_number_formats_keep_regional_identity_without_overriding_literals() {
+    let styles = br#"<styleSheet><dxfs>
+        <dxf><numFmt numFmtId="14"/></dxf>
+        <dxf><numFmt numFmtId="22" formatCode="m/d/yyyy h:mm"/></dxf>
+        <dxf><numFmt numFmtId="14" formatCode="0.00%"/></dxf>
+    </dxfs></styleSheet>"#;
+    let input = crate::styles::read_styles(&crate::xml::parse(styles).unwrap(), &[], &Default::default());
+    let mut wb = gridcraft_model::Workbook::new();
+    wb.region = gridcraft_core::region::lookup("en-CA");
+    let (saved, _) = crate::styles::write_styles(&wb, &input.dxfs, &[], Default::default());
+    assert!(saved.contains("numFmtId=\"14\" formatCode=\"m/d/yyyy\""));
+    assert!(saved.contains("numFmtId=\"22\" formatCode=\"m/d/yyyy h:mm\""));
+    let output = crate::styles::read_styles(&crate::xml::parse(saved.as_bytes()).unwrap(), &[], &Default::default());
+    let formats: Vec<_> = output.dxfs.iter().map(|d| (d.num_fmt.builtin_id(), d.num_fmt.display_code(wb.region))).collect();
+    assert_eq!(formats, [(Some(14), "yyyy-mm-dd"), (Some(22), "yyyy-mm-dd h:mm"), (None, "0.00%")]);
 }
 
 #[test]

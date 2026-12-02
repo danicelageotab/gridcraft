@@ -472,21 +472,66 @@ pub struct DxfStated {
     pub num_fmt: bool,
 }
 
+/// A literal format code, or a short date whose pattern is chosen at display time.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct NumFmt(pub Arc<str>);
+#[serde(untagged)]
+pub enum NumFmt {
+    Code(Arc<str>),
+    Builtin { builtin: gridcraft_core::region::RegionalDateFormat },
+}
 
 impl Default for NumFmt {
     fn default() -> Self {
-        NumFmt(Arc::from("General"))
+        Self::new("General")
     }
 }
 
 impl NumFmt {
     pub fn new(s: &str) -> NumFmt {
-        NumFmt(Arc::from(s))
+        Self::Code(Arc::from(s))
     }
+
+    pub fn from_builtin_id(id: u32) -> Option<Self> {
+        gridcraft_core::region::RegionalDateFormat::from_id(id).map(|builtin| Self::Builtin { builtin })
+    }
+
+    /// A format from a source that carries a code but never a built-in ID: a date recognised in
+    /// typed or CSV input, and XLS and SYLK cell formats as their readers flatten them. There the
+    /// en-US spellings of IDs 14 and 22 stand for those built-ins, as saving always read them;
+    /// any other code is literal. XLSX states which one it means and doesn't come through here.
+    pub fn from_flattened(code: &str) -> Self {
+        use gridcraft_core::region::RegionalDateFormat;
+        let us = gridcraft_core::region::default_region();
+        [RegionalDateFormat::ShortDate, RegionalDateFormat::ShortDateTime]
+            .into_iter()
+            .find(|f| f.pattern(us) == code)
+            .map_or_else(|| Self::new(code), |builtin| Self::Builtin { builtin })
+    }
+
+    pub fn builtin_id(&self) -> Option<u32> {
+        match self {
+            Self::Builtin { builtin } => Some(*builtin as u32),
+            Self::Code(_) => None,
+        }
+    }
+
+    /// The stable, en-US spelling, independent of where a workbook is opened.
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.display_code(gridcraft_core::region::default_region())
+    }
+
+    /// The format as rendered; literal codes are never localized here.
+    pub fn display_code(&self, region: &gridcraft_core::Region) -> &str {
+        match self {
+            Self::Builtin { builtin } => builtin.pattern(region),
+            Self::Code(code) => code,
+        }
+    }
+}
+
+impl From<&str> for NumFmt {
+    fn from(code: &str) -> Self {
+        Self::new(code)
     }
 }
 
@@ -697,5 +742,27 @@ mod tests {
         assert!(json.contains("major_font_ea") && json.contains("游ゴシック"), "{json}");
         assert_eq!(serde_json::from_str::<Theme>(&json)?, t);
         Ok(())
+    }
+
+    #[test]
+    fn regional_formats_are_distinct_from_legacy_json_codes() -> serde_json::Result<()> {
+        let literal: super::NumFmt = serde_json::from_str(r#""m/d/yyyy""#)?;
+        let builtin = super::NumFmt::from_builtin_id(14).unwrap();
+        let ca = gridcraft_core::region::lookup("en-CA");
+        assert_eq!(literal.as_str(), builtin.as_str());
+        assert_ne!(literal.display_code(ca), builtin.display_code(ca));
+        assert_eq!(serde_json::from_str::<super::NumFmt>(&serde_json::to_string(&builtin)?)?, builtin);
+        Ok(())
+    }
+
+    #[test]
+    fn only_exact_flattened_spellings_become_regional_dates() {
+        use super::NumFmt;
+        for (code, id) in [("m/d/yyyy", 14), ("m/d/yyyy h:mm", 22)] {
+            assert_eq!(NumFmt::from_flattened(code).builtin_id(), Some(id));
+        }
+        for code in ["M/D/YYYY", "m/d/yy", "m/d/yyyy hh:mm", "m/d/yyyy ", "yyyy-mm-dd"] {
+            assert_eq!(NumFmt::from_flattened(code), NumFmt::new(code));
+        }
     }
 }

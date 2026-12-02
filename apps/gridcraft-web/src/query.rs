@@ -10,6 +10,7 @@ pub struct WebQuery {
     pub sample: Option<String>,
     pub chrome: Chrome,
     pub author: Option<String>,
+    pub region: Option<String>,
 }
 
 impl WebQuery {
@@ -40,6 +41,9 @@ impl WebQuery {
                 }
                 "author" if out.author.is_none() => {
                     out.author = Some(value);
+                }
+                "region" if out.region.is_none() => {
+                    out.region = Some(value);
                 }
                 _ => {}
             }

@@ -373,7 +373,7 @@ pub fn read_csv_with_report(bytes: &[u8], opts: &CsvOptions) -> Result<(Workbook
                     Some(code) => match fmt_cache.iter().find(|(c, _)| *c == code) {
                         Some((_, id)) => *id,
                         None => {
-                            let id = styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new(code));
+                            let id = styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::from_flattened(code));
                             fmt_cache.push((code, id));
                             id
                         }

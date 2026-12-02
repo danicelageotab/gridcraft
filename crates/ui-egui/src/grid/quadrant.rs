@@ -364,7 +364,7 @@ impl CellTextInput<'_> {
         let font = FontId::new(st.font.size * 96.0 / 72.0 * z, theme::cell_family(&st.font.name, st.font.bold, st.font.italic));
         let room = width - 5.0 * z;
         let mut general_fit_by_table = false;
-        let formatted = gridcraft_engine::display::grid_text(wb, sh, c, value, st.num_fmt.as_str(), |n| {
+        let formatted = gridcraft_engine::display::grid_text(wb, sh, c, value, &st.num_fmt, |n| {
             let table = general_face(&st.font).map(|face| (face, font.size / f32::from(face.units_per_em())));
             gridcraft_engine::numfmt::format_general_layout(n, |s| {
                 if let Some((face, unit)) = table

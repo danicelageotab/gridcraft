@@ -13,28 +13,17 @@ use serde::Serialize;
 use serde_json::json;
 
 pub(super) fn run(args: &[String]) -> Result<(), String> {
-    let Some((path, flags)) = args.split_first() else {
-        return Err("usage: gridcraft-cli display <file> --json [--sheet NAME] [--range A1:Z99]".into());
-    };
-    let (mut json, mut sheet, mut range) = (false, None, None);
-    let mut flags = flags.iter();
-    while let Some(flag) = flags.next() {
-        match flag.as_str() {
-            "--json" if !json => json = true,
-            "--sheet" if sheet.is_none() => sheet = Some(flags.next().filter(|s| !s.starts_with("--")).ok_or("--sheet requires a name")?.as_str()),
-            "--range" if range.is_none() => {
-                let arg = flags.next().ok_or("--range requires an A1 range")?;
-                range = Some(RangeRef::parse(arg).ok_or_else(|| format!("invalid display range: {arg}"))?);
-            }
-            _ => return Err(format!("unexpected display argument: {flag}")),
-        }
-    }
-    if !json {
+    let a = super::Args::parse(args, &["sheet", "range", "region"], &["json"])?;
+    let path = a.pos(0, "<file>")?;
+    a.no_extra(1)?;
+    let range = a.opt("range").map(|arg| RangeRef::parse(arg).ok_or_else(|| format!("invalid display range: {arg}"))).transpose()?;
+    if !a.has("json") {
         return Err("display requires --json".into());
     }
-    let session = super::open(path)?;
+    let session = super::open(path, a.region()?)?;
     let wb = &session.doc().map_err(|err| err.to_string())?.wb;
-    let index = sheet.map(|name| wb.sheets.iter().position(|sh| sh.name == name).ok_or_else(|| format!("sheet not found: {name}"))).transpose()?;
+    let index =
+        a.opt("sheet").map(|name| wb.sheets.iter().position(|sh| sh.name == name).ok_or_else(|| format!("sheet not found: {name}"))).transpose()?;
     let mut out = BufWriter::new(io::stdout().lock());
     dump(&mut out, wb, index, range).and_then(|()| out.flush()).map_err(|err| err.to_string())
 }

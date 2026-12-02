@@ -270,6 +270,19 @@ fn pivots_round_trip() {
 }
 
 #[test]
+fn pivot_fields_keep_built_in_date_ids() {
+    let mut wb = workbook();
+    let pivot = &mut wb.sheet_mut(1).unwrap().pivots[0];
+    pivot.rows[0].number_format = NumFmt::from_builtin_id(14);
+    pivot.values[0].number_format = NumFmt::from_builtin_id(22);
+    let bytes = write_xlsx(&wb).unwrap();
+    let (back, _) = read_xlsx(&bytes).unwrap();
+    let pivot = &back.sheet(1).unwrap().pivots[0];
+    assert_eq!(pivot.rows[0].number_format.as_ref().and_then(NumFmt::builtin_id), Some(14));
+    assert_eq!(pivot.values[0].number_format.as_ref().and_then(NumFmt::builtin_id), Some(22));
+}
+
+#[test]
 fn pivot_package_structure() {
     let parts = unzip(&write_xlsx(&workbook()).unwrap());
     assert_pivot_content_types(&parts);

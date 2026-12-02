@@ -26,23 +26,31 @@ pub(super) fn format_cells(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
     let sample = app.session.active().and_then(|doc| doc.wb.active().map(|s| s.value(doc.selection.active))).unwrap_or_default();
     match d.tab.as_str() {
         "Number" => {
+            use gridcraft_engine::model::NumFmt;
             let mut code = st.num_fmt.as_str().to_string();
             ui.columns(2, |cols| {
                 cols[0].label(egui::RichText::new(lang.tr("Category:")).strong());
                 for name in
                     ["General", "Number", "Currency", "Accounting", "Short Date", "Long Date", "Time", "Percentage", "Fraction", "Scientific", "Text"]
                 {
-                    let c = gridcraft_engine::cmd::format::format_code_for(name).to_string();
-                    if cols[0].selectable_label(code == c, lang.tr(name)).clicked() {
-                        code = c;
+                    let fmt = gridcraft_engine::cmd::format::category_num_fmt(name);
+                    if cols[0].selectable_label(st.num_fmt == fmt, lang.tr(name)).clicked() {
+                        code = fmt.as_str().to_owned();
+                        st.num_fmt = fmt;
                     }
                 }
                 cols[1].label(egui::RichText::new(lang.tr("Sample")).strong());
-                let preview = app.session.active().map(|doc| gridcraft_engine::display::format(&sample, &code, &doc.wb).text).unwrap_or_default();
+                let preview = app
+                    .session
+                    .active()
+                    .map(|doc| gridcraft_engine::display::format(&sample, st.num_fmt.display_code(doc.wb.region), &doc.wb).text)
+                    .unwrap_or_default();
                 cols[1].label(egui::RichText::new(preview).font(theme::ui_font(15.0)));
                 cols[1].add_space(8.0);
                 let label = cols[1].label(lang.tr("Type (custom format code):"));
-                cols[1].text_edit_singleline(&mut code).labelled_by(label.id);
+                if cols[1].text_edit_singleline(&mut code).labelled_by(label.id).changed() {
+                    st.num_fmt = NumFmt::new(&code);
+                }
                 for c in [
                     "0",
                     "0.00",
@@ -62,11 +70,10 @@ pub(super) fn format_cells(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
                     "@",
                 ] {
                     if cols[1].small_button(c).clicked() {
-                        code = c.to_string();
+                        st.num_fmt = NumFmt::new(c);
                     }
                 }
             });
-            st.num_fmt = gridcraft_engine::model::NumFmt::new(&code);
         }
         "Alignment" => {
             use gridcraft_engine::model::{HAlign, ReadingOrder, VAlign};

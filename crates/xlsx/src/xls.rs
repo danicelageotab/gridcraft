@@ -471,7 +471,7 @@ fn style_of(f: &x::CellFormat) -> Style {
     let b = f.borders;
     Style {
         font: font_of(&f.font),
-        num_fmt: if f.number_format.eq_ignore_ascii_case("General") { NumFmt::default() } else { NumFmt::new(&f.number_format) },
+        num_fmt: if f.number_format.eq_ignore_ascii_case("General") { NumFmt::default() } else { NumFmt::from_flattened(&f.number_format) },
         protection: Protection { locked: f.locked, hidden: f.hidden },
         align: Alignment {
             h: match a.h {

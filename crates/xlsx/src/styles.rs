@@ -357,13 +357,12 @@ fn read_protection(p: &El) -> Protection {
     Protection { locked: p.flag("locked", true), hidden: p.flag("hidden", false) }
 }
 
-/// A number format by id. Custom formats are built once and shared (`NumFmt` is an `Arc`), so
-/// many cell formats naming one long code don't each copy it.
+/// A number format by id. Explicit codes take precedence and are shared across referring styles.
 fn num_fmt_code(id: u32, custom: &HashMap<u32, NumFmt>) -> NumFmt {
     if let Some(c) = custom.get(&id) {
         return c.clone();
     }
-    NumFmt::new(builtin_format(id).unwrap_or("General"))
+    NumFmt::from_builtin_id(id).unwrap_or_else(|| NumFmt::new(builtin_format(id).unwrap_or("General")))
 }
 
 fn read_xf(xf: &El, fonts: &[Font], fills: &[Fill], borders: &[Borders], fmts: &HashMap<u32, NumFmt>, checkboxes: &[bool]) -> Style {
@@ -506,11 +505,20 @@ fn read_dxf<'a>(x: &'a El, palette: &[u32], fmts: &HashMap<u32, NumFmt>, inline_
         s.font = Font { minor: s.font.minor, major: false, ..font };
     }
     if let Some(n) = x.child("numFmt") {
-        if let Some(code) = n.attr("formatCode") {
+        let id = n.attr_u32("numFmtId");
+        let code = n.attr("formatCode");
+        // A differential format carries its code inline, even beside an id. Keep a stated
+        // custom code (some producers use 14 for percentages) rather than treating the id
+        // alone as proof. An id-only reference, or the canonical built-in code, keeps identity.
+        let builtin = id.and_then(NumFmt::from_builtin_id).filter(|fmt| code.is_none_or(|c| c == fmt.as_str()));
+        if let Some(builtin) = builtin {
+            s.num_fmt = builtin;
+        } else if let Some(code) = code {
             s.num_fmt = inline_fmts.entry(code).or_insert_with(|| NumFmt::new(code)).clone();
-            s.dxf_stated.num_fmt = s.num_fmt.as_str() == "General";
-        } else if let Some(id) = n.attr_u32("numFmtId") {
+        } else if let Some(id) = id {
             s.num_fmt = num_fmt_code(id, fmts);
+        }
+        if id.is_some() || code.is_some() {
             s.dxf_stated.num_fmt = s.num_fmt.as_str() == "General";
         }
     }
@@ -753,6 +761,10 @@ pub struct NumFmts {
 }
 
 impl NumFmts {
+    fn style_id(&mut self, fmt: &NumFmt) -> u32 {
+        fmt.builtin_id().unwrap_or_else(|| self.id(fmt.as_str()))
+    }
+
     pub fn id(&mut self, code: &str) -> u32 {
         if let Some(id) = builtin_id(code) {
             return id;
@@ -793,7 +805,7 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
         let border = intern(&mut borders, &mut border_map, &st.borders);
         // A checkbox is General plus the feature-property-bag complement (see `feature_bags`).
         let checkbox = st.num_fmt.as_str() == "checkbox";
-        let fmt = if checkbox { 0 } else { nf.id(st.num_fmt.as_str()) };
+        let fmt = if checkbox { 0 } else { nf.style_id(&st.num_fmt) };
         let _ = write!(xfs, "<xf numFmtId=\"{fmt}\" fontId=\"{font}\" fillId=\"{fill}\" borderId=\"{border}\" xfId=\"0\"");
         if fmt != 0 {
             xfs.push_str(" applyNumberFormat=\"1\"");
@@ -846,7 +858,7 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
         let font = intern(&mut fonts, &mut font_map, &st.font);
         let fill = intern_fill(st.fill);
         let border = intern(&mut borders, &mut border_map, &st.borders);
-        let fmt = nf.id(st.num_fmt.as_str());
+        let fmt = nf.style_id(&st.num_fmt);
         let _ = write!(style_xfs, "<xf numFmtId=\"{fmt}\" fontId=\"{font}\" fillId=\"{fill}\" borderId=\"{border}\"");
         if fmt == 0 && wb.xlsx_empty_general_declaration {
             style_xfs.push_str(" applyNumberFormat=\"0\"");
@@ -938,7 +950,7 @@ pub fn dxf_xml(tag: &str, d: &Style, nf: &mut NumFmts, theme: &gridcraft_model::
         dx.push_str(&font_xml(&d.font, Some(&d.dxf_stated), scheme));
     }
     if d.num_fmt != def.num_fmt || d.dxf_stated.num_fmt {
-        let id = nf.id(d.num_fmt.as_str());
+        let id = nf.style_id(&d.num_fmt);
         let _ = write!(dx, "<numFmt numFmtId=\"{id}\" formatCode=\"{}\"/>", esc_attr(d.num_fmt.as_str()));
     }
     if d.fill != def.fill {

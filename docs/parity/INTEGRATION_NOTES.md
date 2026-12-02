@@ -1267,3 +1267,56 @@ A differential font can state a part at its default value: `<color auto="1"/>`, 
 - Custom table styles are not saved (pre-existing), so table-style `auto="1"` does not round-trip.
 
 The regression workbooks are synthetic and created in the tests.
+
+## XLSX: regional built-in dates
+
+Old rule: XLSX `numFmtId` 14 and 22 became the fixed codes `m/d/yyyy` and `m/d/yyyy h:mm`,
+indistinguishable from explicitly authored codes. New rule: the workbook keeps the built-in
+identity, saves the original built-in ID, and resolves the short date or short date + `h:mm`
+before layout and overflow. The old spellings remain the `en-US` display and the stable code
+reported by `display`'s `number_format` field; width, raw numbers and literal formats are not
+rewritten. The distinction follows ECMA-376 Part 1 §18.8.30 and Microsoft's
+[built-in number format table](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.spreadsheet.numberingformat).
+
+For a differential format with an inline code, a conflicting code remains literal rather
+than being treated as a short date just because a producer supplied ID 14 or 22. When a
+differential format is a regional built-in, its required `formatCode` attribute uses the
+canonical spelling, not the host's display pattern.
+
+Excel for Mac 16.115.2, object-model measurement: on `en-CA`, IDs 14 and 22 display as
+`yyyy-mm-dd` and `yyyy-mm-dd h:mm`, with a 24-hour clock. Canadian English uses Unicode CLDR
+48 `cldr-dates-full/main/en-CA/ca-gregorian.json` and `cldr-numbers-full/main/en-CA/numbers.json`.
+[Inference] The long date, separate time patterns, date and time separators and ordering, day
+periods, month and weekday names, decimal/grouping and currency conventions come from CLDR
+rather than an independent Excel measurement. For other regions, the existing regional short
+date followed by `h:mm` for ID 22 is an inference, not an Excel measurement. Custom date codes,
+IDs 15–21 and the overflow threshold are unchanged.
+
+The native app and browser choose the display region without tying it to the interface
+language. On macOS the source is the user's Region setting (`NSLocale.currentLocale`, the
+`AppleLocale` preference), and on Windows the user's `Control Panel\International`
+`LocaleName`; shell locale variables are not consulted there, so a terminal launch whose shell
+exports `LC_TIME=C` or a fixed `LC_ALL` shows dates as a Finder, Dock or Start launch does.
+A Region setting that differs from the language's territory is written with the Unicode `rg`
+key (`en_US@rg=cazzzz`); the territory of `rg` decides the region. Other Unix systems use
+`LC_ALL`, `LC_TIME`, then `LANG`. The browser exposes only its formatting locale
+(`Intl.DateTimeFormat().resolvedOptions().locale`), which follows the browser's language
+settings rather than the operating system's Region; [inference] a browser set to US English on a
+Canadian computer therefore shows `en-US` dates unless the URL sets `?region=`. Print and the
+app's worksheet PDF use the display region too. Data export and headless commands default to
+`en-US`, not the host; the CLI can request a different explicit region.
+
+Sources that carry a format code but no built-in ID (a date recognised in typed or CSV input,
+XLS cell formats as craft-xls flattens them, SYLK formats) read the en-US spellings `m/d/yyyy`
+and `m/d/yyyy h:mm` as IDs 14 and 22, so those dates follow the region and still save as IDs
+14 and 22, as the XLSX writer saved those spellings before. Any other code from them stays
+literal; only XLSX distinguishes a custom `m/d/yyyy` (`numFmtId` 164 and up) from ID 14.
+
+XLS gap: craft-xls `read` exposes each cell format as a flattened string, not its `ifmt`, so a
+custom XLS `FORMAT` record spelled exactly `m/d/yyyy` or `m/d/yyyy h:mm` cannot be told from
+the corresponding built-in and temporarily opens as ID 14 or 22, matching the previous XLSX
+save behavior. Once craft-libs publishes the craft-xls reader that also returns the
+number-format IDs (`read_with_number_format_ids`), a separate change moves GridCraft's
+craft-xls `rev` and maps formats by ID. The XLSB importer does not read formatting. Neither
+format is a save target. The regression workbooks are generated from synthetic worksheet styles
+and serials in the tests.

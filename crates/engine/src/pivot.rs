@@ -58,7 +58,7 @@ pub struct Source {
     pub sheet: usize,
     pub range: RangeRef,
     pub headers: Vec<String>,
-    pub formats: Vec<String>,
+    pub formats: Vec<NumFmt>,
     /// Every non-blank value in the column is a number.
     pub numeric: Vec<bool>,
     /// Numeric with a date number format.
@@ -239,11 +239,8 @@ fn read_range(wb: &Workbook, (si, r): (usize, RangeRef)) -> Result<Source, Strin
         next_suffix.insert(key, k);
         taken.insert(n.to_ascii_lowercase());
         headers.push(n);
-        let fmt = if r.end.row > r.start.row {
-            wb.styles.get(sh.style_id(CellRef::new(r.start.row + 1, c))).num_fmt.as_str().to_string()
-        } else {
-            "General".into()
-        };
+        let fmt =
+            if r.end.row > r.start.row { wb.styles.get(sh.style_id(CellRef::new(r.start.row + 1, c))).num_fmt.clone() } else { NumFmt::default() };
         formats.push(fmt);
     }
     let w = headers.len();
@@ -276,7 +273,7 @@ fn read_range(wb: &Workbook, (si, r): (usize, RangeRef)) -> Result<Source, Strin
     for (n, a) in numeric.iter_mut().zip(any.iter()) {
         *n = *n && *a;
     }
-    let dates = numeric.iter().zip(formats.iter()).map(|(n, f)| *n && crate::display::parsed(f).is_date()).collect();
+    let dates = numeric.iter().zip(formats.iter()).map(|(n, f)| *n && crate::display::parsed(f.as_str()).is_date()).collect();
     Ok(Source { sheet: si, range: r, headers, formats, numeric, dates, rows, record_rows })
 }
 
@@ -378,7 +375,7 @@ pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Re
             continue;
         }
         let st = wb.styles.get(cell.style);
-        let text = crate::display::format(&cell.value, st.num_fmt.as_str(), wb).text;
+        let text = crate::display::format(&cell.value, st.num_fmt.display_code(wb.region), wb).text;
         let wpt = crate::cmd::format::approx_text_width(&text, st.font.size, st.font.bold) + st.align.indent as f32 * 9.0 + 14.0;
         let e = widths.entry(c.col).or_insert(0.0);
         *e = e.max(wpt.min(320.0));

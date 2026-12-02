@@ -565,3 +565,17 @@ fn sep_line_without_a_free_stand_in_is_refused() {
     let opts = CsvOptions { delimiter: 0, parse_values: false, ..Default::default() };
     assert!(matches!(read_csv(text.as_bytes(), &opts), Err(IoError::Format(_))));
 }
+
+/// A date CSV recognises gets the built-in short date (with time: short date and time), as a
+/// typed date does: it follows the region on screen and saves as ID 14 or 22.
+#[test]
+fn recognised_dates_get_the_built_in_date_formats() {
+    let wb = read_csv(b"2/10/2001,2/5/2002 14:53\n", &CsvOptions::default()).unwrap();
+    let sh = wb.sheet(0).unwrap();
+    let fmt = |c| wb.styles.get(sh.style_id(CellRef::new(0, c))).num_fmt.clone();
+    assert_eq!((fmt(0).builtin_id(), fmt(1).builtin_id()), (Some(14), Some(22)));
+    let bytes = crate::write_xlsx(&wb).unwrap();
+    let mut pkg = crate::package::Package::open(&bytes).unwrap();
+    let styles = String::from_utf8(pkg.read("xl/styles.xml").unwrap().unwrap()).unwrap();
+    assert!(styles.contains("<xf numFmtId=\"14\"") && styles.contains("<xf numFmtId=\"22\""), "{styles}");
+}

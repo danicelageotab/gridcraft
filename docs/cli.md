@@ -36,6 +36,24 @@ cargo install --path apps/gridcraft-cli     # or: cargo run -p gridcraft-cli -- 
 | `send <port> <method> [json]` | `gridcraft-cli send 7979 engine.execute '{"command":"home.bold","params":{"range":"A1:C1"}}'` — one control-channel request to a running app (`gridcraft --control 7979`). |
 | `version` | Prints `gridcraft-cli <version>`. |
 
+Workbook commands (`info`, `convert`, `eval`, `cat`, `display`, `check`, `run`, and local `mcp`)
+accept `--region TAG`, for example `gridcraft-cli display book.xlsx --json --region en-CA` or
+`gridcraft-cli convert book.xlsx data.csv --region en-CA`. The default is `en-US` regardless of
+the host's regional settings. With `en-CA`, built-in short dates display as `yyyy-mm-dd` and
+built-in date-times as `yyyy-mm-dd h:mm` (24-hour time). This applies to displayed values,
+including CSV/TSV, HTML and PDF output; literal number-format codes and saved workbook values
+are not changed. Raw CSV exports continue to write dates and times as ISO 8601. For
+`mcp --connect`, the running app controls the region, so the CLI doesn't accept `--region`.
+
+The desktop app starts with the system's formatting region unless started with `--region TAG`:
+the Region setting on macOS (including a region that differs from the language, such as
+`en_US@rg=cazzzz`) and Windows, whether launched from Finder, the Dock, Start or a terminal,
+and `LC_ALL`, `LC_TIME` or `LANG` (in that order) on other systems.
+The web app uses the browser's formatting locale unless its URL sets `?region=TAG`. Print and
+the app's PDF export use the display region; data exports default to `en-US`.
+For per-command data exports, `file.save`, `file.saveAs`, `file.saveBytes`, `file.exportCsv`
+and `file.exportHtml` also accept a `region` parameter.
+
 `info --json` uses `document.inspect`: each sheet's `usedRange` is the reported worksheet extent
 in A1 notation, or `null` when empty. It includes qualifying row or column formatting even when
 there are no cells on those lines. `review.workbookStatistics` supplies `sheet.endOfSheet`, the
