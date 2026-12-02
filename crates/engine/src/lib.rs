@@ -705,9 +705,16 @@ impl Session {
     }
     /// Opens a workbook in a new window, which becomes the active one.
     pub fn add_document(&mut self, mut d: DocState) -> usize {
+        // The region is how the session shows the workbook, not an edit: it leaves a clean
+        // workbook clean and a modified one modified.
         if let Some(region) = self.region.filter(|&region| region != d.wb.region) {
+            let clean = !d.is_dirty();
             Arc::make_mut(&mut d.wb).region = region;
-            d.saved = d.wb.clone();
+            if clean {
+                d.saved = d.wb.clone();
+            } else {
+                Arc::make_mut(&mut d.saved).region = region;
+            }
         }
         let uid = d.uid;
         self.docs.push(d);

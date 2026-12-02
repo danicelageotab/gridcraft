@@ -458,6 +458,24 @@ mod tests {
         assert_eq!(export(&mut session, serde_json::json!({"format": "csv", "region": "en-CA"})).trim_end(), "2001-02-10");
     }
 
+    /// Showing a workbook in the session's region is not an edit and doesn't undo one.
+    #[test]
+    fn the_display_region_keeps_a_documents_saved_state() {
+        let ca = gridcraft_core::region::lookup("en-CA");
+        for modified in [false, true] {
+            let mut session = crate::Session::with_display_region(ca);
+            let mut doc = crate::DocState::new(Workbook::new(), None, "Book".into(), crate::Trust::Local);
+            if modified {
+                doc.wb = std::sync::Arc::new((*doc.wb).clone());
+            }
+            assert_eq!(doc.is_dirty(), modified);
+            let i = session.add_document(doc);
+            let doc = &session.documents()[i];
+            assert_eq!(doc.is_dirty(), modified);
+            assert!(std::ptr::eq(doc.wb.region, ca) && std::ptr::eq(doc.saved.region, ca));
+        }
+    }
+
     /// A format code far past Excel's 255 characters shows its values as General, for every cell
     /// that shares it, without being hashed into the cache each time.
     #[test]
