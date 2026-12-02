@@ -178,10 +178,12 @@ at `b076417b5880bd4154bd22f00695b1d28c6bea83`, the same ref as upstream's native
 
 Run from the repository root in Bash with a stock Cargo/Trunk setup. The repository sets no
 Rust flags. `CARGO_ENCODED_RUSTFLAGS` overrides other Rust flags and separates arguments with
-unit separators so paths with spaces remain intact; later mappings take precedence.
+unit separators so paths with spaces remain intact; later mappings take precedence. The
+parentheses run the block in a subshell, so its settings and `set -e` don't stay in an
+interactive shell.
 
 ```bash
-set -euo pipefail
+(set -euo pipefail
 rustup target add wasm32-unknown-unknown
 repo=$(pwd -P)
 unset RUSTFLAGS DIST GRIDCRAFT_VERSION CRAFT_FONTS_DIR CRAFT_FONTS_REQUIRED
@@ -192,7 +194,7 @@ export CARGO_ENCODED_RUSTFLAGS=$(printf '%s\x1f' \
   "--remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/build/rustup" \
   "--remap-path-prefix=$repo=/build/gridcraft")
 export CARGO_ENCODED_RUSTFLAGS=${CARGO_ENCODED_RUSTFLAGS%$'\x1f'}
-packaging/web/package.sh
+packaging/web/package.sh)
 ```
 
 Normalize the ZIP's entry order, timestamps and metadata before hashing it. Rust path remapping
@@ -221,7 +223,8 @@ shasum -a 256 dist/release/gridcraft-web-0.20.0.zip
 ```
 
 The script builds the static site in `dist/web/` and writes
-`dist/release/gridcraft-web-0.20.0.zip` by default (set `DIST` to write the ZIP elsewhere).
+`dist/release/gridcraft-web-0.20.0.zip` by default; the recipe unsets `DIST` so the
+normalization step finds the ZIP there.
 Keep the default version when building this hand-off. For GeoSuite's fetch script, check the
 actual ZIP, not just the staging tree:
 
@@ -235,7 +238,6 @@ Check the finished ZIP with Python 3, without depending on how `zipinfo` prints 
 
 ```bash
 python3 - <<'PY'
-import getpass
 import os
 import re
 import stat
@@ -245,8 +247,8 @@ from zipfile import ZipFile
 archive = 'dist/release/gridcraft-web-0.20.0.zip'
 root = 'gridcraft-web-0.20.0/'
 required = {'index.html', 'HOSTING.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE'}
-private = {b'/Users/', os.fsencode(getpass.getuser()), os.fsencode(Path.home()),
-           os.fsencode(Path.cwd())}
+# Build-host paths; the bare user name is not checked because a short one matches by chance.
+private = {b'/Users/', b'/home/', b'C:\\Users\\', os.fsencode(Path.home()), os.fsencode(Path.cwd())}
 with ZipFile(archive) as package:
     entries = {entry.filename: entry for entry in package.infolist()}
     assert len(entries) == len(package.infolist()), 'duplicate ZIP entry'
@@ -262,7 +264,9 @@ with ZipFile(archive) as package:
     for name in required:
         assert root + name in entries and not entries[root + name].is_dir(), name
     index = package.read(root + 'index.html')
-    assert not re.search(rb'''(?:[\w:-]+\s*=\s*|\b(?:from|import)\s+)["']/(?!/)''', index), 'root-absolute URL'
+    # Attribute values, JS strings (including `module_or_path: '/…'`) and CSS `url(/…)`.
+    root_absolute = rb'''(?:[=:(,]|\bfrom|\bimport)\s*["'`]/(?!/)|\burl\(\s*/(?!/)'''
+    assert not re.search(root_absolute, index), 'root-absolute URL'
 print('ZIP layout, CRCs, URLs and local-path checks passed')
 PY
 ```
