@@ -42,9 +42,15 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// Distinct, non-blank display values of a table column, in first-seen order. Used to populate a
-/// slicer's tiles and to detect "everything selected".
+/// Distinct, non-blank values of a table column as their tile keys, in first-seen order. Used to
+/// detect "everything selected".
 pub fn column_values(wb: &Workbook, sheet: usize, table: &str, column: &str) -> Vec<String> {
+    column_tiles(wb, sheet, table, column).into_iter().map(|(key, _)| key).collect()
+}
+
+/// Distinct, non-blank values of a table column as `(key, label)` tiles, in first-seen order: the
+/// key is region-independent (it names the tile's `s:` identity), the label is what the slicer shows.
+fn column_tiles(wb: &Workbook, sheet: usize, table: &str, column: &str) -> Vec<(String, String)> {
     let (si, sh, t) = match wb.sheet(sheet).and_then(|sh| sh.tables.iter().find(|t| t.name.eq_ignore_ascii_case(table)).map(|t| (sheet, sh, t))) {
         Some(triple) => triple,
         None => match wb.table(table).and_then(|(si, ti)| {
@@ -65,7 +71,7 @@ pub fn column_values(wb: &Workbook, sheet: usize, table: &str, column: &str) -> 
         let Some(tile) = super::data::slicer_tile_text(wb, si, sh, CellRef::new(row, col), &mut cf) else {
             continue;
         };
-        if seen.insert(tile.to_lowercase()) {
+        if seen.insert(tile.0.to_lowercase()) {
             out.push(tile);
         }
     }
@@ -75,14 +81,14 @@ pub fn column_values(wb: &Workbook, sheet: usize, table: &str, column: &str) -> 
 /// A slicer's tiles, for the UI. Every tile is selected when the slicer has no filter.
 pub fn slicer_items(wb: &Workbook, sheet: usize, sl: &Slicer) -> Vec<SlicerTile> {
     match &sl.source {
-        SlicerSource::Table { table, column, selected } => column_values(wb, sheet, table, column)
+        SlicerSource::Table { table, column, selected } => column_tiles(wb, sheet, table, column)
             .into_iter()
-            .map(|v| {
+            .map(|(key, label)| {
                 let on = match selected {
                     None => true,
-                    Some(set) => set.iter().any(|x| same_tile(x, &v)),
+                    Some(set) => set.iter().any(|x| same_tile(x, &key)),
                 };
-                SlicerTile { key: v.clone(), label: v, selected: on, has_data: true }
+                SlicerTile { key, label, selected: on, has_data: true }
             })
             .collect(),
         SlicerSource::Pivot { pivots, field, sort, cross_filter, .. } => {

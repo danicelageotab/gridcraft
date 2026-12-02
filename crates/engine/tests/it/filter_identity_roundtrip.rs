@@ -138,3 +138,49 @@ fn slicer_identity_on_another_sheets_table_survives_xlsx_and_spares_the_workshee
     let Some(SlicerSource::Table { selected, .. }) = dash.slicers.first().map(|sl| &sl.source) else { panic!("slicer kept") };
     assert_eq!(selected.as_deref(), Some(&["West".to_string()][..]));
 }
+
+/// A checklist identity saved for a built-in short date in one display region selects the same
+/// row when the file is opened in another region.
+#[test]
+fn date_identity_selects_the_same_row_in_another_display_region() {
+    use gridcraft_core::region::lookup;
+    let mut s = Session::with_display_region(lookup("en-CA"));
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["When"], ["=DATE(2001,2,10)"], ["=DATE(2001,2,11)"]]})).unwrap();
+    s.execute("data.filter", json!({"range": "A1:A3"})).unwrap();
+    let id = filter_choices(&s.doc().unwrap().wb, 0, 0).into_iter().find_map(|c| c.identity.filter(|i| i.contains("36932"))).unwrap();
+    check_only(&mut s, 0, 0, "A", &id);
+    assert_eq!(hidden(&s, 0, 1..=2), [2]);
+    let bytes = gridcraft_xlsx::write_xlsx(&s.doc().unwrap().wb).unwrap();
+    let mut us = Session::with_display_region(lookup("en-US"));
+    let (wb, _) = gridcraft_engine::io::open_bytes("book.xlsx", &bytes).unwrap();
+    us.add_document(DocState::from_saved(wb, None, "Book".into(), Trust::FromFile));
+    us.execute("data.reapply", json!({})).unwrap();
+    assert_eq!(hidden(&us, 0, 1..=2), [2], "{id} still selects 10 Feb 2001");
+}
+
+/// A table slicer shows dates in the display region but names its selection region-independently,
+/// so a tile picked in one region selects the same rows (and tile) in another.
+#[test]
+fn slicer_date_tile_selects_the_same_row_in_another_display_region() {
+    use gridcraft_core::region::lookup;
+    let tiles = |s: &Session| -> Vec<(String, bool)> {
+        let sh = s.doc().unwrap().wb.sheet(0).unwrap();
+        gridcraft_engine::cmd::slicer::slicer_items(&s.doc().unwrap().wb, 0, &sh.slicers[0]).into_iter().map(|t| (t.label, t.selected)).collect()
+    };
+    let mut s = Session::with_display_region(lookup("en-CA"));
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["When"], ["=DATE(2001,2,10)"], ["=DATE(2001,2,11)"]]})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:A3", "header": true, "name": "Days"})).unwrap();
+    let id = s.execute("insert.slicer", json!({"table": "Days", "column": "When"})).unwrap()["slicer"].as_u64().unwrap();
+    s.execute("slicer.toggle", json!({"slicer": id, "value": "2001-02-10"})).unwrap();
+    assert_eq!(tiles(&s), [("2001-02-10".into(), true), ("2001-02-11".into(), false)]);
+    assert_eq!(hidden(&s, 0, 1..=2), [2]);
+    let bytes = gridcraft_xlsx::write_xlsx(&s.doc().unwrap().wb).unwrap();
+    let mut us = Session::with_display_region(lookup("en-US"));
+    let (wb, _) = gridcraft_engine::io::open_bytes("book.xlsx", &bytes).unwrap();
+    us.add_document(DocState::from_saved(wb, None, "Book".into(), Trust::FromFile));
+    us.execute("data.reapply", json!({})).unwrap();
+    assert_eq!(tiles(&us), [("2/10/2001".into(), true), ("2/11/2001".into(), false)]);
+    assert_eq!(hidden(&us, 0, 1..=2), [2], "the 10 Feb 2001 tile still selects its row");
+}
