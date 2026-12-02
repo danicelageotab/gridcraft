@@ -130,3 +130,34 @@ fn a_formula_text_result_has_no_runs() {
     assert!(wb.sheet(0).unwrap().cell(at("A1")).is_some_and(|c| c.formula.is_some()));
     assert!(runs_of(&wb, "A1").is_none());
 }
+
+#[test]
+fn a_table_header_keeps_runs_that_spell_its_column_name() {
+    use gridcraft_model::{Table, TableColumn, TotalsFn};
+    let (mut wb, _) = read_xlsx(&minimal(SHEET_BODY, &[("xl/sharedStrings.xml", SST)], SST_RELS, "")).unwrap();
+    let header = runs_of(&wb, "B1").cloned().expect("inline runs");
+    let column =
+        |name: &str| TableColumn { name: name.into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None };
+    // A header cell is saved with its column's name, here the cell's own text.
+    wb.sheet_mut(0).unwrap().tables.push(Table {
+        id: 1,
+        name: "Sizes".into(),
+        range: gridcraft_core::RangeRef::parse("B1:B2").unwrap(),
+        header_row: true,
+        totals_row: false,
+        columns: vec![column("Big small")],
+        style: "TableStyleLight1".into(),
+        banded_rows: true,
+        banded_cols: false,
+        first_col: false,
+        last_col: false,
+        filter_button: true,
+        filter: vec![],
+        table_type: None,
+        connection_id: None,
+        uid: Default::default(),
+    });
+    let (again, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    assert_eq!(again.sheet(0).unwrap().value(at("B1")), Value::text("Big small"));
+    assert_eq!(runs_of(&again, "B1"), Some(&header));
+}
