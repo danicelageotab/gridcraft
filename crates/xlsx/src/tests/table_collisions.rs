@@ -104,6 +104,25 @@ fn split_object_names_do_not_collide_with_saved_table_names() -> Result<(), Box<
     Ok(())
 }
 
+#[test]
+fn split_object_names_are_guarded_across_sheets() -> Result<(), Box<dyn std::error::Error>> {
+    let split = |name: &str, col: u32, object: &str| Table { xlsx_name: Some(object.into()), ..table(name, col) };
+    let mut wb = Workbook::new();
+    // An object name that a later sheet's table displays, and one that a later sheet's object
+    // name repeats in another case.
+    wb.sheet_mut(0).unwrap().tables.extend([split("Sales", 0, "Ledger"), split("Items", 2, "Budget-Plan")]);
+    let mut two = Sheet::new("Two");
+    two.tables.extend([table("Ledger", 4), split("Costs", 6, "BUDGET-PLAN")]);
+    wb.sheets.push(Arc::new(two));
+
+    let (back, _) = read_xlsx(&write_xlsx(&wb)?)?;
+    let names = |wb: &Workbook| -> Vec<Vec<String>> { wb.sheets.iter().map(|s| s.tables.iter().map(|t| t.name.clone()).collect()).collect() };
+    assert_eq!(names(&back), names(&wb));
+    let objects: Vec<_> = back.sheets.iter().flat_map(|s| &s.tables).map(|t| t.xlsx_name.as_deref()).collect();
+    assert_eq!(objects, [None, Some("Budget-Plan"), None, None]);
+    Ok(())
+}
+
 fn xml(bytes: &[u8], path: &str) -> Result<String, Box<dyn std::error::Error>> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
     let mut text = String::new();
