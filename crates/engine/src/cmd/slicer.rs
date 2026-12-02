@@ -289,6 +289,23 @@ fn find_slicer(s: &Session, p: &Json) -> Result<(usize, u32)> {
     idx.and_then(|i| sh.slicers.get(i).map(|x| (i, x.id))).ok_or_else(|| bad("slicer", "no slicer on this sheet"))
 }
 
+/// UI clicks carry stable table keys; a label is only an alias when no key matches it.
+fn table_tile<'a>(tiles: &'a [SlicerTile], value: &str) -> Result<Option<&'a SlicerTile>> {
+    let mut keys = tiles.iter().filter(|t| same_tile(&t.key, value));
+    if let Some(tile) = keys.next() {
+        if keys.next().is_some() {
+            return Err(bad("slicer.toggle", "ambiguous table slicer key"));
+        }
+        return Ok(Some(tile));
+    }
+    let mut labels = tiles.iter().filter(|t| same_tile(&t.label, value));
+    let tile = labels.next();
+    if labels.next().is_some() {
+        return Err(bad("slicer.toggle", "ambiguous table slicer label; pass a tile key"));
+    }
+    Ok(tile)
+}
+
 fn slicer_toggle(s: &mut Session, p: &Json) -> Result<Json> {
     let (idx, id) = find_slicer(s, p)?;
     let value = str_param(p, "value").ok_or_else(|| bad("slicer.toggle", "missing `value`"))?;
@@ -303,20 +320,7 @@ fn slicer_toggle(s: &mut Session, p: &Json) -> Result<Json> {
             SlicerSource::Pivot { .. } => str::eq_ignore_ascii_case,
         };
         let Some(tile) = (if matches!(sl.source, SlicerSource::Table { .. }) {
-            let mut matches = tiles.iter().filter(|t| same(&t.key, value));
-            if let Some(tile) = matches.next() {
-                if matches.next().is_some() {
-                    return Err(bad("slicer.toggle", "ambiguous table slicer key"));
-                }
-                Some(tile)
-            } else {
-                let mut matches = tiles.iter().filter(|t| same(&t.label, value));
-                let tile = matches.next();
-                if matches.next().is_some() {
-                    return Err(bad("slicer.toggle", "ambiguous table slicer label; pass a tile key"));
-                }
-                tile
-            }
+            table_tile(&tiles, value)?
         } else {
             tiles.iter().find(|t| same(&t.label, value) || same(&t.key, value))
         }) else {
