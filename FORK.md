@@ -6,11 +6,10 @@ Excel-parity work. Upstream was merged, not rebased; the hand-off keeps both his
 [integration notes](docs/parity/INTEGRATION_NOTES.md#upstream-sync-gridcraft-v0200)
 for the merge and its behavioral resolutions.
 
-The hand-off source is the commit tagged `parity-0.20.0-r1`; identify the web artifact by its
-SHA-256. Record the ZIP's SHA-256 alongside that tag when distributing it, and compare the
-checksum before replacing an existing artifact. The workspace crates and web app are still
-version `0.20.0`, and `gridcraft-web-0.20.0.zip` is also the upstream artifact name. Neither
-the version string nor the filename distinguishes the fork.
+Identify the hand-off by the `parity-0.20.0-r1` tag and the web ZIP's SHA-256 published in
+the tag annotation. Compare that checksum before replacing an existing artifact. The workspace
+crates and web app are still version `0.20.0`, and `gridcraft-web-0.20.0.zip` is also the
+upstream artifact name. Neither the version string nor the filename distinguishes the fork.
 
 ## What differs from upstream
 
@@ -67,8 +66,8 @@ the version string nor the filename distinguishes the fork.
   arrives as `gridcraft:save` with `saveAs: false` and Save As with `saveAs: true`; exports such
   as PDF have `export: true` and `saveAs: false`. Upstream v0.20.0 always sends `saveAs: false`.
   `window.gridcraft` is installed before the app announces `gridcraft:ready`, so a ready
-  handler can call it at once. The hosting guide shipped in the ZIP (`HOSTING.md`) is upstream's
-  and does not describe these two differences.
+  handler can call it at once. See the [hosting guide](packaging/web/README.md) shipped as
+  `HOSTING.md` in the ZIP.
 
 ### Rust API
 
@@ -172,13 +171,52 @@ is no longer used; `flate2` and `crc32fast` are direct dependencies of the XLSX 
 the Region setting, the desktop app adds `objc2-foundation` on macOS and winsafe's `advapi`
 feature on Windows. `Cargo.lock` gains no third-party package.
 
-For the web app, install the `wasm32-unknown-unknown` Rust target and put Trunk and `zip`
-on `PATH`. The repo does not pin Trunk; this hand-off package uses Trunk **0.22.2**.
-Run from the repository root:
+For the web app, put Trunk, `zip` and Python 3 on `PATH`. This hand-off uses Rust **1.100.0**
+and Trunk **0.22.2**. Like upstream's published v0.20.0 web release, it does not bundle
+craft-fonts. For native release builds that bundle fonts, use [storytold/craft-fonts](https://github.com/storytold/craft-fonts)
+at `b076417b5880bd4154bd22f00695b1d28c6bea83`, the same ref as upstream's native release workflow.
 
-```sh
+Run from the repository root in Bash with a stock Cargo/Trunk setup. The repository sets no
+Rust flags. `CARGO_ENCODED_RUSTFLAGS` overrides other Rust flags and separates arguments with
+unit separators so paths with spaces remain intact; later mappings take precedence.
+
+```bash
+set -euo pipefail
 rustup target add wasm32-unknown-unknown
+repo=$(pwd -P)
+unset RUSTFLAGS DIST GRIDCRAFT_VERSION CRAFT_FONTS_DIR CRAFT_FONTS_REQUIRED
+export CARGO_TARGET_DIR="$repo/target"
+export CARGO_ENCODED_RUSTFLAGS=$(printf '%s\x1f' \
+  "--remap-path-prefix=$HOME=/build/home" \
+  "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/build/cargo" \
+  "--remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/build/rustup" \
+  "--remap-path-prefix=$repo=/build/gridcraft")
+export CARGO_ENCODED_RUSTFLAGS=${CARGO_ENCODED_RUSTFLAGS%$'\x1f'}
 packaging/web/package.sh
+```
+
+Normalize the ZIP's entry order, timestamps and metadata before hashing it. Rust path remapping
+normalizes the web payload, not the ZIP container. Use the same tool versions (including Python
+and zlib) when comparing hashes:
+
+```bash
+python3 - <<'PY'
+import stat
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
+
+archive = Path('dist/release/gridcraft-web-0.20.0.zip')
+normalized = archive.with_suffix('.normalized.zip')
+with ZipFile(archive) as source, ZipFile(normalized, 'w') as output:
+    for entry in sorted(source.infolist(), key=lambda item: item.filename):
+        kind = stat.S_IFDIR if entry.is_dir() else stat.S_IFREG
+        assert stat.S_IFMT(entry.external_attr >> 16) == kind, entry.filename
+        info = ZipInfo(entry.filename, (1980, 1, 1, 0, 0, 0))
+        info.create_system = 3  # Unix mode bits, independent of the build host.
+        info.external_attr = ((0o40755 << 16) | 0x10) if entry.is_dir() else (0o100644 << 16)
+        output.writestr(info, source.read(entry), ZIP_STORED if entry.is_dir() else ZIP_DEFLATED, 9)
+normalized.replace(archive)
+PY
 shasum -a 256 dist/release/gridcraft-web-0.20.0.zip
 ```
 
@@ -193,24 +231,41 @@ actual ZIP, not just the staging tree:
 - No root-absolute URLs in `index.html`; asset URLs resolve under the editor's hosting
   path, not the domain root.
 
-These commands print any offending entry and end with `layout OK` or `layout FAILED`:
+Check the finished ZIP with Python 3, without depending on how `zipinfo` prints modes:
 
-```sh
-zip=dist/release/gridcraft-web-0.20.0.zip top=gridcraft-web-0.20.0 ok=1
-zipinfo -1 "$zip" | grep -v "^$top/" && ok=0
-for f in index.html HOSTING.md LICENSE-MIT LICENSE-APACHE NOTICE; do
-  zipinfo -1 "$zip" | grep -qxF "$top/$f" || { echo "missing $top/$f"; ok=0; }
-done
-zipinfo "$zip" | grep -E '^[^-d][rwxsStT-]{9} ' && ok=0
-unzip -p "$zip" "$top/index.html" | grep -nE "(src|href)=\"/|'/" && ok=0
-unzip -tq "$zip" || ok=0
-[ "$ok" = 1 ] && echo "layout OK" || echo "layout FAILED"
+```bash
+python3 - <<'PY'
+import getpass
+import os
+import re
+import stat
+from pathlib import Path
+from zipfile import ZipFile
+
+archive = 'dist/release/gridcraft-web-0.20.0.zip'
+root = 'gridcraft-web-0.20.0/'
+required = {'index.html', 'HOSTING.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE'}
+private = {b'/Users/', os.fsencode(getpass.getuser()), os.fsencode(Path.home()),
+           os.fsencode(Path.cwd())}
+with ZipFile(archive) as package:
+    entries = {entry.filename: entry for entry in package.infolist()}
+    assert len(entries) == len(package.infolist()), 'duplicate ZIP entry'
+    assert root in entries and entries[root].is_dir(), 'missing ZIP root'
+    assert package.testzip() is None, 'CRC check failed'
+    for name, entry in entries.items():
+        assert name.startswith(root), f'outside ZIP root: {name}'
+        assert not {'', '.', '..'}.intersection(name.rstrip('/').split('/')) and '\\' not in name, name
+        kind = stat.S_IFDIR if entry.is_dir() else stat.S_IFREG
+        assert stat.S_IFMT(entry.external_attr >> 16) == kind, f'special ZIP entry: {name}'
+        contents = package.read(entry)
+        assert not any(token in contents or token in os.fsencode(name) for token in private), name
+    for name in required:
+        assert root + name in entries and not entries[root + name].is_dir(), name
+    index = package.read(root + 'index.html')
+    assert not re.search(rb'''(?:[\w:-]+\s*=\s*|\b(?:from|import)\s+)["']/(?!/)''', index), 'root-absolute URL'
+print('ZIP layout, CRCs, URLs and local-path checks passed')
+PY
 ```
-
-This hand-off package was built without `CRAFT_FONTS_DIR`. Upstream's release workflow sets it
-to a storytold/craft-fonts checkout at `b076417b5880bd4154bd22f00695b1d28c6bea83`, which embeds
-the permitted OFL faces and adds their licences to the ZIP as `OFL-<family>.txt`. Without it, the
-web build draws text with the faces bundled with egui only.
 
 See [`packaging/web/package.sh`](packaging/web/package.sh), the
 [Trunk configuration](apps/gridcraft-web/Trunk.toml) and the

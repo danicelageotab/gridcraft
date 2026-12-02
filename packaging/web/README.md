@@ -89,7 +89,7 @@ downloading them. The two sides talk `postMessage` with plain window messages th
 |---|---|---|
 | `gridcraft:ready` | app → page | `version`, `appVersion`: the app is listening; send a file now |
 | `gridcraft:open` | page → app | `name`, `bytes` (an `ArrayBuffer` or `Uint8Array`): open like File › Open |
-| `gridcraft:save` | app → page | `name`, `bytes` (a transferred `ArrayBuffer`): every file the app would otherwise download (Save, Save As, Export as PDF). The page stores it and reports failures itself. |
+| `gridcraft:save` | app → page | `name`, `bytes` (a transferred `ArrayBuffer`), `saveAs`, `export`: `saveAs` is true only for workbook Save As; `export` is true for exports such as PDF. The page stores the bytes and reports failures itself. |
 | `gridcraft:dirty` | app → page | `dirty`: unsaved changes appeared or went away |
 | `gridcraft:failed` | app → page | `error`: the app couldn't start |
 
@@ -168,6 +168,8 @@ const { data } = await gridcraft.screenshot();          // the canvas as PNG (ba
 ```
 
 The API is there in every mode, with or without a host. Opening a workbook, handing a saved or exported file to the page, the file name and the unsaved flag stay with the host messages above.
+`window.gridcraft` is installed before `gridcraft:ready`, so a ready handler can call it
+immediately, including a synchronous listener in page host mode.
 
 ## Renderer selection
 
