@@ -719,6 +719,12 @@ pub fn lookup(tag: &str) -> &'static Region {
             country = p.to_ascii_uppercase();
         }
     }
+    // A listed language-territory pair wins, whatever script or extensions came with it.
+    if !country.is_empty()
+        && let Some(r) = find(&format!("{lang}-{country}"))
+    {
+        return r;
+    }
     let tag = match lang.as_str() {
         "en" => match country.as_str() {
             "GB" | "AU" | "NZ" | "IE" => "en-GB",
@@ -926,6 +932,16 @@ mod tests {
         assert_eq!(lookup("de_DE@rg=atzzzz").tag, lookup("de-AT").tag);
         assert_eq!(lookup("en_CA@calendar=gregorian").tag, "en-CA");
         assert_eq!(lookup("en-CA-u-ca-gregory").tag, "en-CA");
+    }
+
+    #[test]
+    fn extensions_and_keywords_keep_a_listed_region() {
+        for r in all() {
+            let posix = r.tag.replace('-', "_");
+            for tag in [format!("{}-u-ca-gregory", r.tag), format!("{}-x-private", r.tag), format!("{posix}.UTF-8@calendar=gregorian")] {
+                assert_eq!(lookup(&tag).tag, r.tag, "{tag}");
+            }
+        }
     }
 
     #[test]
