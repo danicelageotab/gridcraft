@@ -717,4 +717,15 @@ mod tests {
         assert_eq!(serde_json::from_str::<super::NumFmt>(&serde_json::to_string(&builtin)?)?, builtin);
         Ok(())
     }
+
+    #[test]
+    fn only_exact_flattened_spellings_become_regional_dates() {
+        use super::NumFmt;
+        for (code, id) in [("m/d/yyyy", 14), ("m/d/yyyy h:mm", 22)] {
+            assert_eq!(NumFmt::from_flattened(code).builtin_id(), Some(id));
+        }
+        for code in ["M/D/YYYY", "m/d/yy", "m/d/yyyy hh:mm", "m/d/yyyy ", "yyyy-mm-dd"] {
+            assert_eq!(NumFmt::from_flattened(code), NumFmt::new(code));
+        }
+    }
 }

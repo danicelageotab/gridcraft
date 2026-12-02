@@ -1292,8 +1292,9 @@ and `m/d/yyyy h:mm` as IDs 14 and 22, so those dates follow the region and still
 literal; only XLSX distinguishes a custom `m/d/yyyy` (`numFmtId` 164 and up) from ID 14.
 
 XLS gap: craft-xls `read` exposes each cell format as a flattened string, not its `ifmt`, so a
-custom XLS `FORMAT` record spelled `m/d/yyyy` can't be told from built-in 14 and opens as the
-built-in. Follow-up: once craft-libs publishes the craft-xls reader that also returns the
+custom XLS `FORMAT` record spelled exactly `m/d/yyyy` or `m/d/yyyy h:mm` cannot be told from
+the corresponding built-in and temporarily opens as ID 14 or 22, matching the previous XLSX
+save behavior. Once craft-libs publishes the craft-xls reader that also returns the
 number-format IDs (`read_with_number_format_ids`), a separate change moves GridCraft's
 craft-xls `rev` and maps formats by ID. The XLSB importer does not read formatting. Neither
 format is a save target. The regression workbooks are generated from synthetic worksheet styles

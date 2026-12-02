@@ -177,7 +177,10 @@ impl Args {
     fn region(&self) -> Result<&'static gridcraft_engine::core::Region, String> {
         use gridcraft_engine::core::region;
         match self.opt("region") {
-            Some(tag) => region::find(tag).ok_or_else(|| format!("unsupported --region `{tag}`")),
+            Some(tag) => region::find(tag).ok_or_else(|| {
+                let accepted = region::all().iter().map(|r| r.tag).collect::<Vec<_>>().join(", ");
+                format!("unsupported --region `{tag}`; accepted tags: {accepted}")
+            }),
             None => Ok(region::default_region()),
         }
     }

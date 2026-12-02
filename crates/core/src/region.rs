@@ -696,14 +696,8 @@ pub fn lookup(tag: &str) -> &'static Region {
     if let Some(r) = find(tag) {
         return r;
     }
-    if let Some((lang, territory)) = region_override(tag) {
-        return lookup(&format!("{lang}-{territory}"));
-    }
     let base = tag.split(['.', '@']).next().unwrap_or("");
     let norm = base.trim().replace('_', "-");
-    if let Some(r) = find(&norm) {
-        return r;
-    }
     let mut parts = norm.split('-').filter(|p| !p.is_empty());
     let lang = parts.next().unwrap_or("").to_ascii_lowercase();
     let mut script = String::new();
@@ -718,6 +712,9 @@ pub fn lookup(tag: &str) -> &'static Region {
         } else if (p.len() == 2 && p.chars().all(|c| c.is_ascii_alphabetic())) || (p.len() == 3 && p.chars().all(|c| c.is_ascii_digit())) {
             country = p.to_ascii_uppercase();
         }
+    }
+    if let Some(territory) = region_override(tag) {
+        country = territory.to_ascii_uppercase();
     }
     // A listed language-territory pair wins, whatever script or extensions came with it.
     if !country.is_empty()
@@ -766,30 +763,31 @@ pub fn lookup(tag: &str) -> &'static Region {
     find(tag).unwrap_or(&EN_US)
 }
 
-/// The territory of a tag's regional override, with the tag's language: the Unicode `rg` key,
-/// which macOS writes when the Region setting differs from the language's own territory
-/// (`en_US@rg=cazzzz`: English, formatted as in Canada) and BCP 47 writes as `-u-rg-cazzzz`.
-/// Its value is a territory followed by a subdivision suffix (`zzzz` for none).
-fn region_override(tag: &str) -> Option<(&str, &str)> {
+/// The Unicode `rg` key's territory. macOS writes `@rg=cazzzz` and BCP 47 writes
+/// `-u-rg-cazzzz`; `zzzz` follows the two-letter or three-digit region code.
+fn region_override(tag: &str) -> Option<&str> {
     let tag = tag.trim();
-    let lang = tag.split(['-', '_', '.', '@']).next().filter(|l| !l.is_empty())?;
     let value = match tag.split_once('@') {
         Some((_, keywords)) => keywords.split(';').find_map(|kv| kv.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case("rg")))?.1.trim(),
         None => {
-            let subtags: Vec<&str> = tag.split('.').next().unwrap_or("").split(['-', '_']).collect();
-            let u = subtags.iter().position(|s| s.eq_ignore_ascii_case("u"))?;
-            let ext = subtags[u + 1..].iter().take_while(|s| s.len() != 1);
-            let mut ext = ext.skip_while(|s| !s.eq_ignore_ascii_case("rg"));
-            ext.next()?;
-            *ext.next()?
+            let mut subtags = tag.split('.').next()?.split(['-', '_']).skip(1);
+            // Private use consumes the remainder, even if it contains `u-rg-`.
+            let extension = subtags.find(|s| s.eq_ignore_ascii_case("u") || s.eq_ignore_ascii_case("x"))?;
+            if extension.eq_ignore_ascii_case("x") {
+                return None;
+            }
+            let mut keywords = subtags.take_while(|s| s.len() != 1);
+            keywords.find(|s| s.eq_ignore_ascii_case("rg"))?;
+            keywords.next()?
         }
     };
-    let territory = match value.as_bytes() {
-        [a, b, ..] if a.is_ascii_alphabetic() && b.is_ascii_alphabetic() => &value[..2],
-        [a, b, c, ..] if a.is_ascii_digit() && b.is_ascii_digit() && c.is_ascii_digit() => &value[..3],
-        _ => return None,
-    };
-    Some((lang, territory))
+    match value.as_bytes() {
+        [a, b, suffix @ ..] if a.is_ascii_alphabetic() && b.is_ascii_alphabetic() && suffix.eq_ignore_ascii_case(b"zzzz") => Some(&value[..2]),
+        [a, b, c, suffix @ ..] if a.is_ascii_digit() && b.is_ascii_digit() && c.is_ascii_digit() && suffix.eq_ignore_ascii_case(b"zzzz") => {
+            Some(&value[..3])
+        }
+        _ => None,
+    }
 }
 
 impl Region {
@@ -932,6 +930,12 @@ mod tests {
         assert_eq!(lookup("de_DE@rg=atzzzz").tag, lookup("de-AT").tag);
         assert_eq!(lookup("en_CA@calendar=gregorian").tag, "en-CA");
         assert_eq!(lookup("en-CA-u-ca-gregory").tag, "en-CA");
+        assert_eq!(lookup("en-CA-x-u-rg-uszzzz").tag, "en-CA");
+        assert_eq!(lookup("en-CA-u-rg-nu-latn").tag, "en-CA");
+        assert_eq!(lookup("zh-Hant-CN-u-rg-mmzzzz").tag, "zh-TW");
+        for (tag, expected) in [("zh-Hant-CN", "zh-CN"), ("pt-AO", "pt-PT"), ("de-AT", "de-DE")] {
+            assert_eq!(lookup(tag).tag, expected, "{tag}");
+        }
     }
 
     #[test]

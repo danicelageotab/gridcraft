@@ -71,6 +71,15 @@ fn displayed_builtin_dates_use_only_the_requested_region() {
 }
 
 #[test]
+fn region_option_lists_supported_tags_on_rejection() {
+    let out = run(&["eval", "=1", "--region", "en-CA-u-ca-gregory"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8(out.stderr).unwrap();
+    let (_, tags) = err.split_once("accepted tags: ").unwrap();
+    assert!(tags.trim().split(", ").any(|tag| tag == "en-CA"));
+}
+
+#[test]
 fn version_and_usage() {
     assert_eq!(ok(&["--version"]).trim(), format!("gridcraft-cli {}", env!("CARGO_PKG_VERSION")));
     assert_eq!(ok(&["version"]).trim(), format!("gridcraft-cli {}", env!("CARGO_PKG_VERSION")));
