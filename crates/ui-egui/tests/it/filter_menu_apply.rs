@@ -305,7 +305,10 @@ fn context_filter_by_value_targets_the_table_not_the_worksheet() -> TestResult {
     let depth = undo_depth(&h)?;
     filter_by_cell_value(&mut h, CellRef::new(8, 0))?;
     assert_eq!(sheet_criteria(&h)?, Some(vec![]), "the context action leaves the worksheet filter alone");
-    assert_eq!(table_criteria(&h, "People")?, [(0, values(&["Dan"]))]);
+    let sh = sheet(&h)?;
+    let t = sh.tables.iter().find(|t| t.name == "People").ok_or("People")?;
+    let dan = FilterCriterion::Values { values: vec!["Dan".into()], blanks: false, identities: vec!["d:t:dan:dan".into()] };
+    assert_eq!(t.filter, [(0, dan)]);
     assert_eq!(hidden(&h)?, [10, 11]);
     assert_eq!(undo_depth(&h)?, depth + 1);
     Ok(())
@@ -343,11 +346,12 @@ fn context_filter_by_value_with_buttons_off_undoes_and_redoes_as_one_step() -> T
         let state = |h: &Harness| -> TestResult<_> {
             let sh = sheet(h)?;
             let t = sh.tables.iter().find(|t| t.name == "People").ok_or("People")?;
-            let af = sh.autofilter.as_ref().map(|af| (af.range.a1(), without_identities(af.criteria.clone())));
-            Ok((t.filter_button, without_identities(t.filter.clone()), af, hidden(h)?))
+            Ok((t.filter_button, t.filter.clone(), sh.autofilter.as_ref().map(|af| (af.range.a1(), af.criteria.clone())), hidden(h)?))
         };
-        let before = (false, vec![(1, values(&["West"]))], has_worksheet_filter.then(|| ("A1:B4".into(), vec![])), vec![4]);
-        let after = (!has_worksheet_filter, vec![(1, values(&["West"])), (0, values(&["Ann"]))], None, vec![3, 4]);
+        let west = FilterCriterion::Values { values: vec!["West".into()], blanks: false, identities: vec!["s:west".into()] };
+        let ann = FilterCriterion::Values { values: vec!["Ann".into()], blanks: false, identities: vec!["d:t:ann:ann".into()] };
+        let before = (false, vec![(1, west.clone())], has_worksheet_filter.then(|| ("A1:B4".into(), vec![])), vec![4]);
+        let after = (!has_worksheet_filter, vec![(1, west), (0, ann)], None, vec![3, 4]);
         assert_eq!(state(&h)?, before);
         let depth = undo_depth(&h)?;
         filter_by_cell_value(&mut h, CellRef::new(1, 0))?;

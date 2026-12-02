@@ -329,38 +329,48 @@ fn visible_formula_text<'a>(wb: &Workbook, sh: &'a Sheet, c: CellRef) -> Option<
 /// Cells with distinct non-empty formatted displays (`42` vs `42.00`) stay distinct, whereas a cell
 /// whose custom format displays only whitespace falls back to its underlying value (`42`), keeping
 /// General `42` stable if later formatted as spaces.
-fn cell_base_token(wb: &Workbook, sh: &Sheet, c: CellRef, v: &Value) -> String {
+fn cell_base_token(v: &Value, shown: &str) -> String {
     let typed = typed_value_token(v);
-    let vtext = crate::display::value_text_as(wb, v, wb.styles.get(sh.style_id(c)).num_fmt.as_str());
-    let eff = filter_case_key(if vtext.trim().is_empty() { v.display() } else { vtext }.trim());
+    let fallback;
+    let shown = if shown.trim().is_empty() {
+        fallback = v.display();
+        fallback.trim()
+    } else {
+        shown.trim()
+    };
+    let eff = filter_case_key(shown);
     format!("{typed}:{}", pct_encode(&eff))
 }
 
-/// The slicer tile text an `s:` checklist identity names: the formatted value, falling back to
-/// the value's display when a non-blank cell's format shows nothing. Table slicers filter by
-/// value text, so this only matches identities read from a file.
-fn slicer_tile_text(wb: &Workbook, sh: &Sheet, c: CellRef) -> Option<String> {
+/// A table slicer's formatted result, independent of Show Formulas. A nonblank value
+/// whose number format shows nothing gets a tile for its underlying value.
+pub(crate) fn slicer_tile_text(wb: &Workbook, sheet: usize, sh: &Sheet, c: CellRef, cf: &mut crate::cf::CfCache) -> Option<String> {
     let v = sh.value(c);
     if filter_dropdown_blank(&v) {
         return None;
     }
-    let vtext = crate::display::value_text_as(wb, &v, wb.styles.get(sh.style_id(c)).num_fmt.as_str());
-    let tile = if vtext.trim().is_empty() { v.display().trim().to_string() } else { vtext.trim().to_string() };
+    let code = cf.effective_num_fmt(wb, sheet, sh, c);
+    let shown = crate::display::value_text_as(wb, &v, &code);
+    let tile = if shown.trim().is_empty() { v.display().trim().to_string() } else { shown.trim().to_string() };
     (!tile.is_empty()).then_some(tile)
+}
+
+/// Encodes a tile key with the same spelling as the upstream XLSX checklist extension.
+pub(crate) fn slicer_identity_token(tile: &str) -> String {
+    format!("s:{}", pct_encode(&tile.trim().to_lowercase()))
 }
 
 /// Canonical checklist identity for `c`: `"d:<base>"` when formulas and constants share a value
 /// group, `"f:<base>:<formula>"` / `"c:<base>"` when formulas are distinguished, or `"w:<base>:<ws>"`
 /// when disambiguating whitespace-formatted cells.
-fn cell_identity_token(wb: &Workbook, sh: &Sheet, c: CellRef, v: &Value, shown: &str, split_formulas: bool, split_fmtws: bool) -> String {
-    let base = cell_base_token(wb, sh, c, v);
+fn cell_identity_token(base: &str, shown: &str, formula: Option<&str>, split_formulas: bool, split_fmtws: bool) -> String {
     if split_fmtws && shown.trim().is_empty() {
         return format!("w:{base}:{}", pct_encode(&shown.to_ascii_lowercase()));
     }
     if !split_formulas {
         return format!("d:{base}");
     }
-    match visible_formula_text(wb, sh, c) {
+    match formula {
         Some(ft) => format!("f:{base}:{}", pct_encode(&ft.trim().to_ascii_lowercase())),
         None => format!("c:{base}"),
     }
@@ -373,9 +383,17 @@ fn id_splits_base(id: &str, base: &str) -> bool {
         || id.strip_prefix("f:").and_then(stored).is_some_and(|(_, tail)| tail.is_some())
 }
 
-/// Checks whether a non-blank cell matches any primary stored identity (`d:`, `c:`, `f:`, `w:`, `s:`).
-fn row_matches_primary_identities(wb: &Workbook, sh: &Sheet, c: CellRef, v: &Value, identities: &[String]) -> bool {
-    let base = cell_base_token(wb, sh, c, v);
+/// Checks whether a non-blank cell matches any primary checklist identity.
+fn row_matches_primary_identities(m: &FilterMatcher<'_>, c: CellRef, v: &Value, text: &str, identities: &[String]) -> bool {
+    let (wb, sh) = (m.wb, m.sh);
+    let result;
+    let shown = if sh.show_formulas && sh.cell(c).is_some_and(|cell| cell.formula.is_some()) && !crate::display::formula_hidden(wb, sh, c) {
+        result = m.result_text(c, v);
+        result.as_str()
+    } else {
+        text
+    };
+    let base = cell_base_token(v, shown);
     // Stored bases are re-folded, so identities saved with ASCII-only folding match every row of their merged entry.
     let stored = |rest| normalized_identity_base(rest).filter(|(b, _)| *b == base).map(|(_, tail)| tail);
     let mut formula_enc: Option<Option<String>> = None;
@@ -398,10 +416,12 @@ fn row_matches_primary_identities(wb: &Workbook, sh: &Sheet, c: CellRef, v: &Val
             let Some(Some(tail)) = stored(rest) else {
                 return false;
             };
-            let shown = crate::display::value_text_as(wb, v, wb.styles.get(sh.style_id(c)).num_fmt.as_str());
             shown.trim().is_empty() && pct_encode(&shown.to_ascii_lowercase()) == tail
         } else if let Some(rest) = id.strip_prefix("s:") {
-            slicer_enc.get_or_insert_with(|| slicer_tile_text(wb, sh, c).map(|t| pct_encode(&t.to_lowercase()))).as_deref() == Some(rest)
+            slicer_enc
+                .get_or_insert_with(|| slicer_tile_text(wb, m.sheet, sh, c, &mut m.cf.borrow_mut()).map(|t| pct_encode(&t.to_lowercase())))
+                .as_deref()
+                == Some(rest)
         } else {
             false
         }
@@ -659,6 +679,11 @@ impl<'a> FilterMatcher<'a> {
         crate::display::cell_text_with_cf(self.wb, self.sheet, self.sh, c, &mut self.cf.borrow_mut())
     }
 
+    fn result_text(&self, c: CellRef, v: &Value) -> String {
+        let code = self.cf.borrow_mut().effective_num_fmt(self.wb, self.sheet, self.sh, c);
+        crate::display::value_text_as(self.wb, v, &code)
+    }
+
     fn row_matches(&self, row: u32, excluded_offset: Option<u32>) -> bool {
         self.scope.criteria.iter().enumerate().all(|(i, (off, crit))| Some(*off) == excluded_offset || self.criterion_matches(row, i, *off, crit))
     }
@@ -672,16 +697,14 @@ impl<'a> FilterMatcher<'a> {
 
     /// Whether non-blank `v` in cell `c` (shown as `text`) is among criterion `i`'s values or identities.
     fn value_listed(&self, i: usize, c: CellRef, v: &Value, text: &str, identities: &[String]) -> bool {
-        let shown = crate::display::value_text_as(self.wb, v, self.wb.styles.get(self.sh.style_id(c)).num_fmt.as_str());
-        if identities
-            .iter()
-            .filter_map(|id| id.strip_prefix("fmtws:"))
-            .any(|ws_enc| shown.trim().is_empty() && pct_encode(&shown.to_ascii_lowercase()) == ws_enc)
-        {
+        if identities.iter().filter_map(|id| id.strip_prefix("fmtws:")).any(|ws_enc| {
+            let shown = crate::display::value_text_as(self.wb, v, self.wb.styles.get(self.sh.style_id(c)).num_fmt.as_str());
+            shown.trim().is_empty() && pct_encode(&shown.to_ascii_lowercase()) == ws_enc
+        }) {
             return true;
         }
         if identities.iter().any(|id| !id.starts_with("fmtws:")) {
-            return row_matches_primary_identities(self.wb, self.sh, c, v, identities);
+            return row_matches_primary_identities(self, c, v, text, identities);
         }
         self.values.get(&i).is_some_and(|(set, _)| set.contains(&filter_case_key(text.trim())) || set.contains(&filter_case_key(v.display().trim())))
     }
@@ -807,10 +830,16 @@ pub fn filter_by_cell_params(wb: &Workbook, sh: &Sheet, c: CellRef, col: &str) -
     if filter_dropdown_blank(&v) {
         return json!({"column": col, "values": [], "blanks": true});
     }
-    let t = crate::display::cell_text(wb, sh, c);
-    let has_visible_formula = sh.show_formulas && visible_formula_text(wb, sh, c).is_some();
-    let raw = if has_visible_formula || t.trim().is_empty() { v.display().trim().to_string() } else { t.trim().to_string() };
-    let id = cell_identity_token(wb, sh, c, &v, &t, sh.show_formulas, false);
+    let shown = crate::display::shown_value_text(wb, sh, c, &v);
+    let formula = if sh.show_formulas { visible_formula_text(wb, sh, c) } else { None };
+    let fallback;
+    let raw = if formula.is_some() || shown.trim().is_empty() {
+        fallback = v.display();
+        fallback.trim()
+    } else {
+        shown.trim()
+    };
+    let id = cell_identity_token(&cell_base_token(&v, &shown), &shown, formula.as_deref(), sh.show_formulas, false);
     json!({"column": col, "values": [raw], "identities": [id], "blanks": false})
 }
 
@@ -956,14 +985,19 @@ fn column_filter_choices(wb: &Workbook, sheet: usize, owner: FilterOwner<'_>, co
             ));
             continue;
         }
-        let base = cell_base_token(wb, sh, c, &v);
-        let split_formulas = sh.show_formulas || selected_identities.is_some_and(|ids| ids.iter().any(|id| id_splits_base(id, &base)));
-        let split_fmtws = true;
-        let shown = crate::display::value_text_as(wb, &v, wb.styles.get(sh.style_id(c)).num_fmt.as_str());
-        let id = cell_identity_token(wb, sh, c, &v, &shown, split_formulas, split_fmtws);
-        let val_trimmed = v.display().trim().to_string();
         let formula_src = visible_formula_text(wb, sh, c);
         let has_visible_formula = sh.show_formulas && formula_src.is_some();
+        let result;
+        let shown = if has_visible_formula {
+            result = matcher.result_text(c, &v);
+            result.as_str()
+        } else {
+            t.as_str()
+        };
+        let base = cell_base_token(&v, shown);
+        let split_formulas = sh.show_formulas || selected_identities.is_some_and(|ids| ids.iter().any(|id| id_splits_base(id, &base)));
+        let id = cell_identity_token(&base, shown, formula_src.as_deref(), split_formulas, true);
+        let val_trimmed = v.display().trim().to_string();
         let trimmed = t.trim();
         let disp_empty = trimmed.is_empty();
         let base_label = if disp_empty { escape_reserved_blanks_label(&val_trimmed) } else { escape_reserved_blanks_label(trimmed) };

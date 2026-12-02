@@ -331,8 +331,12 @@ pub fn value_text_with_cf(wb: &Workbook, sheet: usize, sh: &Sheet, c: CellRef, c
 
 /// A cell's value through its number format, General at the 11-character cell width.
 fn shown_text(wb: &Workbook, sheet: &Sheet, c: CellRef) -> String {
+    shown_value_text(wb, sheet, c, &sheet.value(c))
+}
+
+pub(crate) fn shown_value_text(wb: &Workbook, sheet: &Sheet, c: CellRef, v: &Value) -> String {
     let code = effective_code(wb, sheet, c);
-    value_text_as(wb, &sheet.value(c), &code)
+    value_text_as(wb, v, &code)
 }
 
 /// A value through a format code given apart from a cell, as a cell shows it (General at the

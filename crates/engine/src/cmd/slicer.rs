@@ -62,13 +62,7 @@ pub fn column_values(wb: &Workbook, sheet: usize, table: &str, column: &str) -> 
     let mut out = Vec::new();
     let mut cf = crate::cf::CfCache::new();
     for row in dr.start.row..=dr.end.row {
-        let c = CellRef::new(row, col);
-        let v = sh.value(c);
-        // Whitespace-only text is in the (Blanks) group, as in the filter dropdown; a value whose
-        // format shows nothing gets a tile with its value.
-        let text = crate::display::cell_text_with_cf(wb, si, sh, c, &mut cf);
-        let tile = if text.trim().is_empty() { v.display().trim().to_string() } else { text.trim().to_string() };
-        let Some(tile) = Some(tile).filter(|t| !t.is_empty() && !super::data::filter_dropdown_blank(&v)) else {
+        let Some(tile) = super::data::slicer_tile_text(wb, si, sh, CellRef::new(row, col), &mut cf) else {
             continue;
         };
         if seen.insert(tile.to_lowercase()) {
@@ -132,20 +126,20 @@ fn set_pivot_selection(wb: &mut Workbook, pivots: &[(usize, usize)], field: &str
 /// The selection after clicking `value` among `all`: a single click shows only that value (or,
 /// on the sole selected value, clears the filter); `multi` toggles it, except that the last
 /// selected value stays selected, as in Excel. Everything selected is the same as no filter.
-fn next_selection(current: Option<Vec<String>>, all: &[String], value: &str, multi: bool) -> Option<Vec<String>> {
+fn next_selection(current: Option<Vec<String>>, all: &[String], value: &str, multi: bool, same: fn(&str, &str) -> bool) -> Option<Vec<String>> {
     if multi {
         let mut set: Vec<String> = current.unwrap_or_else(|| all.to_vec());
-        match set.iter().position(|x| same_tile(x, value)) {
+        match set.iter().position(|x| same(x, value)) {
             Some(pos) if set.len() > 1 => {
                 set.remove(pos);
             }
             Some(_) => {}
             None => set.push(value.to_string()),
         }
-        if set.len() == all.len() && all.iter().all(|a| set.iter().any(|x| same_tile(x, a))) { None } else { Some(set) }
+        if set.len() == all.len() && all.iter().all(|a| set.iter().any(|x| same(x, a))) { None } else { Some(set) }
     } else {
         match &current {
-            Some(set) if set.len() == 1 && set.iter().any(|x| same_tile(x, value)) => None,
+            Some(set) if set.len() == 1 && set.iter().any(|x| same(x, value)) => None,
             _ => Some(vec![value.to_string()]),
         }
     }
@@ -199,9 +193,8 @@ fn set_table_filter(wb: &mut Workbook, sheet: usize, table: usize, column: u32, 
     let t = &mut sh.tables[table];
     t.filter.retain(|(off, _)| *off != column);
     if let Some(values) = selected {
-        // Tiles are matched by their text (the filter's case-folded, trimmed values match), so
-        // no checklist identities are needed.
-        t.filter.push((column, FilterCriterion::Values { values, blanks: false, identities: vec![] }));
+        let identities = values.iter().map(|v| super::data::slicer_identity_token(v)).collect();
+        t.filter.push((column, FilterCriterion::Values { values, blanks: false, identities }));
     }
     super::data::apply_filters(wb, sheet, Some(table), false);
 }
@@ -291,12 +284,16 @@ fn slicer_toggle(s: &mut Session, p: &Json) -> Result<Json> {
         let d = s.doc()?;
         let sl = d.wb.active().and_then(|sh| sh.slicers.get(idx)).ok_or_else(|| bad("slicer.toggle", "no slicer"))?;
         let tiles = slicer_items(&d.wb, sheet, sl);
-        let Some(tile) = tiles.iter().find(|t| same_tile(&t.label, &value) || same_tile(&t.key, &value)) else {
+        let same = match sl.source {
+            SlicerSource::Table { .. } => same_tile,
+            SlicerSource::Pivot { .. } => str::eq_ignore_ascii_case,
+        };
+        let Some(tile) = tiles.iter().find(|t| same(&t.label, &value) || same(&t.key, &value)) else {
             return Err(bad("slicer.toggle", "value is not one of the slicer's items"));
         };
         let all: Vec<String> = tiles.iter().map(|t| t.key.clone()).collect();
         let current = (!tiles.iter().all(|t| t.selected)).then(|| tiles.iter().filter(|t| t.selected).map(|t| t.key.clone()).collect());
-        let new_selected = next_selection(current, &all, &tile.key, multi);
+        let new_selected = next_selection(current, &all, &tile.key, multi, same);
         let pivot = match &sl.source {
             SlicerSource::Pivot { pivots, field, .. } => Some((slicer_pivots(&d.wb, pivots), field.clone())),
             SlicerSource::Table { .. } => None,

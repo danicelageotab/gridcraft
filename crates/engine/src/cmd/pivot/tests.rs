@@ -1750,6 +1750,7 @@ fn pivot_slicer_selects_items_of_its_pivot_tables() {
 
     // A field the table doesn't show: a hidden filter, with no report filter cell.
     let anchor = pt(&s).anchor;
+    assert!(s.execute("slicer.toggle", json!({"slicer": 2, "value": " Apples "})).is_err(), "PivotTable item keys must not be trimmed");
     s.execute("slicer.toggle", json!({"slicer": 2, "value": "Apples"})).unwrap();
     let f = pt(&s).filters.into_iter().find(|f| f.source_col == "Product").unwrap();
     assert_eq!((f.selected, f.hidden), (Some(vec!["Apples".to_string()]), true));
