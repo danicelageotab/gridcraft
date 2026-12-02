@@ -517,6 +517,48 @@ Check this</t></r></text></comment></commentList></comments>"#;
     assert_eq!(s.sparklines[0].kind, gridcraft_model::SparklineKind::Column);
 }
 
+#[test]
+fn split_table_names_round_trip_without_changing_the_formula_name() {
+    // Synthetic package based on the separate names in ECMA-376 Part 1 §18.5.1.2.
+    let body = r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Qty</t></is></c><c r="C1"><f>SUM(Sales_Data[Qty])</f></c></row><row r="2"><c r="A2"><v>7</v></c></row></sheetData><tableParts count="1"><tablePart r:id="rId1"/></tableParts>"#;
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>"#;
+    let table = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="Sales-Data" displayName="Sales_Data" ref="A1:A2"><tableColumns count="1"><tableColumn id="1" name="Qty"/></tableColumns></table>"#;
+    let source = minimal(body, &[("xl/worksheets/_rels/sheet1.xml.rels", rels), ("xl/tables/table1.xml", table)], "", "");
+    let names = |bytes: &[u8]| {
+        let mut pkg = crate::package::Package::open(bytes).unwrap();
+        let xml = pkg.read_xml("xl/tables/table1.xml").unwrap().unwrap();
+        (xml.attr("name").unwrap().to_owned(), xml.attr("displayName").unwrap().to_owned())
+    };
+    let check_formula = |bytes: &[u8]| {
+        let (wb, _) = crate::read_xlsx(bytes).unwrap();
+        let text = wb.sheets[0].cell(at("C1")).unwrap().formula.as_ref().unwrap().text();
+        assert_eq!(text, "SUM(Sales_Data[Qty])");
+        assert_eq!(wb.table("Sales_Data"), Some((0, 0)));
+        assert_eq!(wb.table("Sales-Data"), None);
+        wb
+    };
+    let mut wb = check_formula(&source);
+    let saved = crate::write_xlsx(&wb).unwrap();
+    assert_eq!(names(&saved), names(&source));
+    check_formula(&saved);
+
+    wb.rename_table(0, 0, "Revenue");
+    let (name, display_name) = names(&crate::write_xlsx(&wb).unwrap());
+    assert_eq!(name, display_name);
+    assert_eq!(display_name, wb.sheets[0].tables[0].name);
+
+    // An empty or whitespace-only object name names nothing: it reads as missing.
+    for blank in ["", " ", "&#9; "] {
+        let blank_name = table.replace("name=\"Sales-Data\"", &format!("name=\"{blank}\""));
+        let source = minimal(body, &[("xl/worksheets/_rels/sheet1.xml.rels", rels), ("xl/tables/table1.xml", &blank_name)], "", "");
+        let wb = check_formula(&source);
+        assert_eq!(wb.sheets[0].tables[0].xlsx_name, None, "{blank:?}");
+        let (name, display_name) = names(&crate::write_xlsx(&wb).unwrap());
+        assert_eq!(name, display_name);
+        assert_eq!(display_name, names(&source).1);
+    }
+}
+
 /// The sheet's hyperlinks as written: cell, relationship target (external only), location.
 fn written_links(bytes: &[u8]) -> Vec<(String, Option<String>, Option<String>)> {
     let mut pkg = crate::package::Package::open(bytes).unwrap();

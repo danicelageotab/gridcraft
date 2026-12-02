@@ -278,6 +278,7 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
             for (t, name) in sh.tables.iter_mut().zip(renames) {
                 t.id = fresh();
                 t.uid = Default::default();
+                t.xlsx_name = None;
                 retargets.push((std::mem::replace(&mut t.name, name), t.name.clone()));
             }
             sh.controls.iter_mut().for_each(|o| o.id = fresh());

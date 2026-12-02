@@ -52,6 +52,7 @@ fn workbook() -> Workbook {
     data.tables.push(Table {
         id: 1,
         name: "Sales".into(),
+        xlsx_name: None,
         range,
         header_row: true,
         totals_row: false,

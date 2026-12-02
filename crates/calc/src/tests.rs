@@ -2130,6 +2130,7 @@ fn arrays_do_not_spill_in_tables() {
     t.wb.sheet_mut(0).unwrap().tables.push(gridcraft_model::Table {
         id: 1,
         name: "Table1".into(),
+        xlsx_name: None,
         range: gridcraft_core::RangeRef::parse("B3:C6").unwrap(),
         header_row: true,
         totals_row: false,
@@ -2161,6 +2162,7 @@ fn one_value_array_in_a_table_is_not_a_spill() {
         id: 1,
         uid: Default::default(),
         name: "Table1".into(),
+        xlsx_name: None,
         range: gridcraft_core::RangeRef::parse(range).unwrap(),
         header_row: true,
         totals_row: false,
@@ -3291,6 +3293,7 @@ fn subtotal_skips_filtered_rows() {
     sh.tables.push(gridcraft_model::Table {
         id: 1,
         name: "Sales".into(),
+        xlsx_name: None,
         range: gridcraft_core::RangeRef::parse("A1:A7").unwrap(),
         header_row: true,
         totals_row: false,
@@ -5041,6 +5044,7 @@ fn vlookup_hlookup_and_lookup_do_not_trigger_false_circular_refs_across_unused_c
     t2.wb.sheet_mut(0).unwrap().tables.push(Table {
         id: 1,
         name: "T".into(),
+        xlsx_name: None,
         range: gridcraft_core::RangeRef::parse("A1:D3").unwrap(),
         header_row: true,
         totals_row: false,

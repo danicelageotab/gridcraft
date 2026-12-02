@@ -459,6 +459,7 @@ fn kv_table(name: &str) -> Table {
     Table {
         id: 1,
         name: name.into(),
+        xlsx_name: None,
         range: RangeRef::parse("A1:B3").unwrap(),
         header_row: true,
         totals_row: false,

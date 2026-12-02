@@ -18,15 +18,7 @@ pub(crate) fn repair(wb: &mut Cow<'_, Workbook>, extra_names: impl IntoIterator<
         return;
     }
     let mut used: HashSet<String> = extra_names.into_iter().map(|n| fold_name(&n)).collect();
-    used.extend(wb.names.iter().filter(|n| !n.name.is_empty()).map(|n| fold_name(&n.name)));
-    if wb.sheets.iter().any(|s| s.print.print_area.is_some()) {
-        used.insert(fold_name("_xlnm.Print_Area"));
-    }
-    if wb.sheets.iter().any(|s| s.print.title_cols.is_some() || s.print.title_rows.is_some()) {
-        used.insert(fold_name("_xlnm.Print_Titles"));
-    }
-    let kept = wb.preserved.iter().flat_map(|p| &p.sheets).flat_map(|s| &s.names);
-    used.extend(kept.map(|n| fold_name(&n.name)));
+    reserve_defined_names(wb, &mut used);
     let mut pending = Vec::new();
     for (si, sheet) in wb.sheets.iter().enumerate() {
         for (ti, t) in sheet.tables.iter().enumerate() {
@@ -99,6 +91,45 @@ pub(crate) fn repair(wb: &mut Cow<'_, Workbook>, extra_names: impl IntoIterator<
         }
     };
     Rewrite { original: &original, renamed, first, repaired_names }.apply(target);
+}
+
+fn reserve_defined_names(wb: &Workbook, used: &mut HashSet<String>) {
+    used.extend(wb.names.iter().filter(|n| !n.name.is_empty()).map(|n| fold_name(&n.name)));
+    if wb.sheets.iter().any(|s| s.print.print_area.is_some()) {
+        used.insert(fold_name("_xlnm.Print_Area"));
+    }
+    if wb.sheets.iter().any(|s| s.print.title_cols.is_some() || s.print.title_rows.is_some()) {
+        used.insert(fold_name("_xlnm.Print_Titles"));
+    }
+    let kept = wb.preserved.iter().flat_map(|p| &p.sheets).flat_map(|s| &s.names);
+    used.extend(kept.map(|n| fold_name(&n.name)));
+}
+
+/// Preserve imported object names unless they would collide in the written workbook.
+/// Display names and defined names take precedence. The first table in workbook
+/// order keeps an otherwise unclaimed object name.
+pub(crate) fn reconcile_xlsx_names(wb: &mut Cow<'_, Workbook>) {
+    let tables = || {
+        wb.sheets.iter().enumerate().flat_map(|(si, sheet)| {
+            sheet.tables.iter().enumerate().filter(|(_, t)| crate::sheet_write::writes_table(t)).map(move |(ti, t)| ((si, ti), t))
+        })
+    };
+    if !tables().any(|(_, t)| t.xlsx_name.is_some()) {
+        return;
+    }
+    let mut used: HashSet<_> = tables().map(|(_, t)| fold_name(&t.name)).collect();
+    reserve_defined_names(wb, &mut used);
+    let collisions: Vec<_> = tables()
+        .filter_map(|(at, t)| {
+            let name = t.xlsx_name.as_deref()?;
+            (!gridcraft_formula::same_name(name, &t.name) && !used.insert(fold_name(name))).then_some(at)
+        })
+        .collect();
+    for (si, ti) in collisions {
+        if let Some(t) = wb.to_mut().sheet_mut(si).and_then(|sh| sh.tables.get_mut(ti)) {
+            t.xlsx_name = None;
+        }
+    }
 }
 
 struct Rewrite<'a> {

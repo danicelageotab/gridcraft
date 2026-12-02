@@ -84,6 +84,84 @@ fn malformed_tables_keep_their_reference_identity_through_three_saves() -> Resul
     Ok(())
 }
 
+#[test]
+fn split_object_names_do_not_collide_with_saved_table_names() -> Result<(), Box<dyn std::error::Error>> {
+    let mut wb = Workbook::new();
+    let sh = wb.sheet_mut(0).unwrap();
+    let mut repaired = table("Sales?", 0);
+    repaired.xlsx_name = Some("Sales-Data".into());
+    let mut duplicate = table("Costs", 2);
+    duplicate.xlsx_name = Some("sales-data".into());
+    let mut shadow = table("Orders", 4);
+    shadow.xlsx_name = Some("sales_".into());
+    sh.tables.extend([repaired, duplicate, shadow]);
+
+    let (back, _) = read_xlsx(&write_xlsx(&wb)?)?;
+    let tables = &back.sheets[0].tables;
+    assert_ne!(tables[0].name, wb.sheets[0].tables[0].name);
+    assert_eq!(tables[0].xlsx_name, wb.sheets[0].tables[0].xlsx_name);
+    assert!(tables[1..].iter().all(|t| t.xlsx_name.is_none()));
+    Ok(())
+}
+
+#[test]
+fn split_object_names_are_guarded_across_sheets() -> Result<(), Box<dyn std::error::Error>> {
+    let split = |name: &str, col: u32, object: &str| Table { xlsx_name: Some(object.into()), ..table(name, col) };
+    let mut wb = Workbook::new();
+    // An object name that a later sheet's table displays, and one that a later sheet's object
+    // name repeats in another case.
+    wb.sheet_mut(0).unwrap().tables.extend([split("Sales", 0, "Ledger"), split("Items", 2, "Budget-Plan")]);
+    let mut two = Sheet::new("Two");
+    two.tables.extend([table("Ledger", 4), split("Costs", 6, "BUDGET-PLAN")]);
+    wb.sheets.push(Arc::new(two));
+
+    let (back, _) = read_xlsx(&write_xlsx(&wb)?)?;
+    let names = |wb: &Workbook| -> Vec<Vec<String>> { wb.sheets.iter().map(|s| s.tables.iter().map(|t| t.name.clone()).collect()).collect() };
+    assert_eq!(names(&back), names(&wb));
+    let objects: Vec<_> = back.sheets.iter().flat_map(|s| &s.tables).map(|t| t.xlsx_name.as_deref()).collect();
+    assert_eq!(objects, [None, Some("Budget-Plan"), None, None]);
+    Ok(())
+}
+
+#[test]
+fn split_object_names_do_not_shadow_defined_names() -> Result<(), Box<dyn std::error::Error>> {
+    let mut wb = Workbook::new();
+    wb.sheets.push(Arc::new(Sheet::new("Two")));
+    for (col, (name, object, scope)) in [("Costs", "Budget", None), ("Totals", "Maße", Some(1))].into_iter().enumerate() {
+        wb.names.push(DefinedName {
+            name: gridcraft_formula::fold_name(object),
+            formula: "1".into(),
+            scope,
+            hidden: false,
+            comment: String::new(),
+            uid: Default::default(),
+            legacy_grid: false,
+        });
+        wb.sheet_mut(0).unwrap().tables.push(Table { xlsx_name: Some(object.into()), ..table(name, col as u32 * 2) });
+    }
+    let (back, _) = read_xlsx(&write_xlsx(&wb)?)?;
+    for (saved, original) in back.sheets[0].tables.iter().zip(&wb.sheets[0].tables) {
+        assert_eq!(saved.name, original.name);
+        assert!(saved.xlsx_name.is_none());
+    }
+    assert_eq!(back.sheets[0].tables.len(), wb.sheets[0].tables.len());
+    assert_eq!(back.names.len(), wb.names.len());
+    assert_eq!(back.names[1].scope, Some(1));
+    Ok(())
+}
+
+#[test]
+fn split_object_names_do_not_shadow_built_in_names() -> Result<(), Box<dyn std::error::Error>> {
+    let mut wb = Workbook::new();
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.print.print_area = Some(RangeRef::parse("A1:B3").unwrap());
+    sh.tables.push(Table { xlsx_name: Some("_XLNM.print_area".into()), ..table("Costs", 0) });
+    let (back, _) = read_xlsx(&write_xlsx(&wb)?)?;
+    assert_eq!(back.sheets[0].print.print_area, wb.sheets[0].print.print_area);
+    assert_eq!(back.sheets[0].tables[0].xlsx_name, None);
+    Ok(())
+}
+
 fn xml(bytes: &[u8], path: &str) -> Result<String, Box<dyn std::error::Error>> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
     let mut text = String::new();
@@ -142,6 +220,7 @@ fn table(name: &str, col: u32) -> Table {
     Table {
         id: col + 1,
         name: name.into(),
+        xlsx_name: None,
         range: RangeRef::new(CellRef::new(0, col), CellRef::new(2, col + 1)),
         header_row: true,
         totals_row: false,

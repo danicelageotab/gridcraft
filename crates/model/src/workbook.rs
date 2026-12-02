@@ -1426,6 +1426,7 @@ mod tests {
             sh.tables.push(crate::Table {
                 id: 1,
                 name: "Items".into(),
+                xlsx_name: None,
                 range: range("A1:A3"),
                 header_row: true,
                 totals_row: false,

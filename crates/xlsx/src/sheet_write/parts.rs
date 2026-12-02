@@ -135,8 +135,10 @@ pub(super) fn table_xml(
     bound: Option<&TableBinding<'_>>,
     out: &mut Out,
 ) -> String {
-    let mut s =
-        format!("{XML_DECL}<table xmlns=\"{NS_MAIN}\" id=\"{id}\" name=\"{0}\" displayName=\"{0}\" ref=\"{1}\"", esc_attr(name), t.range.a1());
+    let display_name = esc_attr(name);
+    let xlsx_name = t.xlsx_name.as_deref().map(esc_attr);
+    let name = xlsx_name.as_deref().unwrap_or(&display_name);
+    let mut s = format!("{XML_DECL}<table xmlns=\"{NS_MAIN}\" id=\"{id}\" name=\"{name}\" displayName=\"{display_name}\" ref=\"{}\"", t.range.a1());
     if !t.header_row {
         s.push_str(" headerRowCount=\"0\"");
     }
@@ -429,6 +431,7 @@ mod tests {
         let t = Table {
             id: 1,
             name: "T".into(),
+            xlsx_name: None,
             range: RangeRef::parse("A1:NTP2").unwrap(),
             header_row: true,
             totals_row: false,

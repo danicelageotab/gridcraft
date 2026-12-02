@@ -81,7 +81,11 @@ pub struct XmlColumnPr {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Table {
     pub id: u32,
+    /// The display name used in formulas, commands and the UI (XLSX `displayName`).
     pub name: String,
+    /// The XLSX object-model `name`, kept only when imported with a different spelling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xlsx_name: Option<String>,
     /// Whole table including header and totals rows.
     pub range: RangeRef,
     pub header_row: bool,

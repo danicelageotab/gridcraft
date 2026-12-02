@@ -1099,6 +1099,7 @@ mod tests {
         let mut catalog = wb.clone();
         catalog.sheet_mut(0).unwrap().tables.push(Table {
             name: "Data!$A$1:$A$2".into(),
+            xlsx_name: None,
             range: RangeRef::parse("A4:A5").unwrap(),
             id: 1,
             uid: Default::default(),

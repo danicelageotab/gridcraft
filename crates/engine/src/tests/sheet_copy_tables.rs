@@ -143,6 +143,57 @@ fn single_table(name: &str) -> Session {
     s
 }
 
+fn set_imported_name(s: &mut Session, name: &str) {
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap().tables[0].xlsx_name = Some(name.into());
+}
+
+fn imported_names(s: &Session) -> Vec<Option<String>> {
+    wb(s).sheets.iter().flat_map(|sh| sh.tables.iter().map(|t| t.xlsx_name.clone())).collect()
+}
+
+#[test]
+fn copying_a_split_name_table_keeps_only_the_sources_imported_name() {
+    let mut s = single_table("Sales");
+    let name = "Sales-Data";
+    set_imported_name(&mut s, name);
+    // The copy goes first, so the save's first-in-workbook-order collision guard would hand the
+    // object name to the copy if the copy carried it.
+    s.execute("sheet.move", json!({"sheet": "Data", "to": 0, "copy": true})).unwrap();
+    assert_eq!(wb(&s).sheets[0].name, "Data (2)");
+    assert_eq!(imported_names(&s), [None, Some(name.to_string())]);
+    assert!(save_and_reopen(&mut s).is_empty());
+    let wb = wb(&s);
+    let source = wb.sheet_index("Data").unwrap();
+    let copy = wb.sheet_index("Data (2)").unwrap();
+    assert_eq!(wb.sheets[source].tables[0].xlsx_name.as_deref(), Some(name));
+    assert_eq!(wb.sheets[copy].tables[0].xlsx_name, None);
+
+    let at = CellRef::parse("H1").unwrap();
+    let qty = CellRef::parse("A2").unwrap();
+    for sheet in [source, copy] {
+        let sh = &wb.sheets[sheet];
+        let formula = sh.cell(at).unwrap().formula.as_ref().unwrap().text();
+        assert_eq!(gridcraft_calc::evaluate(wb, sheet, at, &formula), sh.value(qty));
+    }
+}
+
+#[test]
+fn renaming_a_split_name_table_drops_its_imported_name_until_undone() {
+    let mut s = single_table("Sales");
+    let name = Some("Sales-Data".to_string());
+    set_imported_name(&mut s, name.as_deref().unwrap());
+    assert!(save_and_reopen(&mut s).is_empty());
+    assert_eq!(imported_names(&s), std::slice::from_ref(&name));
+    s.execute("table.rename", json!({"table": "Sales", "name": "Revenue"})).unwrap();
+    assert_eq!(imported_names(&s), [None]);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(tables(&s, "Data"), ["Sales"]);
+    assert_eq!(imported_names(&s), [name]);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(tables(&s, "Data"), ["Revenue"]);
+    assert_eq!(imported_names(&s), [None]);
+}
+
 #[test]
 fn copy_skips_workbook_name_with_one_source_table() {
     let mut s = single_table("Sales");
