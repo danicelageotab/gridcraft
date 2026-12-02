@@ -517,7 +517,10 @@ impl StyleTable {
     pub fn get(&self, id: StyleId) -> &Style {
         self.styles.get(id.0 as usize).or_else(|| self.styles.first()).unwrap_or(&DEFAULT_STYLE)
     }
-    pub fn intern(&mut self, s: Style) -> StyleId {
+    pub fn intern(&mut self, mut s: Style) -> StyleId {
+        // `auto_color` only spells an automatic colour; a font recoloured since keeps none, so it
+        // interns with the same font recoloured from Text 1.
+        s.font.auto_color &= s.font.color == Color::Auto;
         if self.index.is_empty() && !self.styles.is_empty() {
             self.rebuild_index();
         }
@@ -572,6 +575,17 @@ mod tests {
         assert_eq!(styles.derive(ltr, |s| s.align.reading_order = Some(ReadingOrder::RightToLeft)), rtl);
         assert_eq!(styles.derive(rtl, |s| s.align.reading_order = Some(ReadingOrder::Context)), context);
         assert_eq!(styles.derive(context, |s| s.align.reading_order = None), StyleId::DEFAULT);
+    }
+
+    /// A font read as `<color auto="1"/>` stays apart from Text 1 while automatic; recoloured,
+    /// it is the same style as a Text 1 font given that colour, so a save writes one font.
+    #[test]
+    fn recolouring_an_explicit_automatic_font_drops_its_spelling() {
+        let mut t = StyleTable::default();
+        let auto = t.derive(StyleId::DEFAULT, |s| s.font.auto_color = true);
+        assert_ne!(auto, StyleId::DEFAULT);
+        let red = Color::rgb(255, 0, 0);
+        assert_eq!(t.derive(auto, |s| s.font.color = red), t.derive(StyleId::DEFAULT, |s| s.font.color = red));
     }
 
     #[test]
