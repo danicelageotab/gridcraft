@@ -1267,3 +1267,42 @@ A differential font can state a part at its default value: `<color auto="1"/>`, 
 - Custom table styles are not saved (pre-existing), so table-style `auto="1"` does not round-trip.
 
 The regression workbooks are synthetic and created in the tests.
+
+## Upstream sync: GridCraft v0.20.0
+
+`parity/upstream-sync-0.20.0`: upstream release `v0.20.0` (`fc9fd456`) merged into `parity/integration` at `75e2bad3` (Batch 10) by one `--no-ff` merge commit. Merge base `5aa0bd29`; 67 upstream commits, 8 of them release-branch only (version bumps, release merges, nightly signing).
+
+### Conflicts
+
+Twelve files conflicted. Each resolution keeps both sides unless noted under semantic resolutions.
+
+- `Cargo.toml`: takes upstream's `0.20.0`. `Cargo.lock`: the workspace crates move to `0.20.0`, including the fork-only `gridcraft-fontmetrics` (`version.workspace = true`), which is the one lock entry neither parent has. No third-party package version differs from both parents; upstream's `craft-odf`/`craft-ods` entries stay out, as on the fork side.
+- `crates/chart/src/render/cartesian.rs`: upstream's style 9 white bar outline and style line widths (`line_style_width`) combined with the fork's per-point bar styles and hairline merging (`BarSink`). `bar_style` takes the style outline as a fallback below the point's and the series' own outline.
+- `crates/chart/src/resolve.rs`: upstream's grey palette for explicit styles 1 and 9 (`chart_style_series_color`) beside the fork's chart area fill, area stroke and user shapes in `ChartData`.
+- `crates/chart/src/tests.rs`: both test sets; upstream's two `ChartData` literals gain `..ChartData::default()` for the fork's extra fields.
+- `crates/xlsx/src/chart.rs`: upstream's `parse_chart_style` (with the `mc:AlternateContent` fallback) beside the fork's number-format helpers.
+- `crates/xlsx/src/tests.rs`, `crates/xlsx/src/tests/chart_combo_kinds.rs`, `crates/engine/src/io/tests.rs`: both sides' tests and modules.
+- `crates/model/src/lib.rs`: upstream's `ScriptDefault`/`TextDefaults` exported beside the fork's names.
+- `crates/engine/src/cmd/data.rs`: the union of both sides' filter exports.
+- `crates/engine/src/cmd/data/filter.rs`, `crates/engine/src/cmd/slicer.rs`, `crates/ui-egui/src/grid/menus.rs`: see below.
+
+### Semantic resolutions
+
+- Filters (`crates/engine/src/cmd/data/filter.rs`). Upstream reworked the AutoFilter checklist (#2911, #2912, #2943): `FilterCriterion::Values` gains `identities` (typed checklist identities, saved in an `autoFilter` `extLst`), whitespace-only text joins (Blanks), values match trimmed and Unicode case-folded, and `migrate_loaded_autofilters` rewrites whitespace-only saved values on open. The fork's side had table-owned filters (X50: `FilterOwner`, `filter_values_for`, `data.filterBy` `table`), the formatted display text in choices and colour-filter matching. The merged `filter_by` (line 123) keeps the fork's owner targeting and takes upstream's identities and blanks inference; the choice builders are upstream's, with `filter_choices_for`/`filter_choices_selection_for` (lines 862, 867) added to route them through a `FilterOwner`.
+- `visible_formula_text` (`filter.rs:322`) uses the fork's `Formula::text()` (canonical, no `=`) where upstream read the `text` field the fork no longer has. This is upstream's spelling, so `f:` identities in files saved by either build match.
+- Slicers (`crates/engine/src/cmd/slicer.rs`). The fork's table and PivotTable slicer sources (`SlicerSource`, `SlicerTile`, table-owned filters) stay; `column_values` (line 47) takes upstream's whitespace/(Blanks) tile grouping and Unicode case folding, and `same_tile` (line 103) matches selections by trimmed Unicode lowercase as upstream does. Table slicers write a `Values` criterion with no identities (`set_table_filter`, line 196): their tiles match by text, so upstream's `slicer_identity_token` has no caller and is dropped; `slicer_tile_text` stays private to match `s:` identities read from a file.
+- Filter menu (`crates/ui-egui/src/grid/menus.rs`). The popup checklist (lines 97, 143, 148) uses upstream's `FilterChoice` lists and identity-carrying apply parameters, built for the filter that owns the clicked header (X50). Filter by Selected Cell's Value (line 236) uses upstream's `filter_by_cell_params` and then the fork's owning-table routing.
+
+### Upstream changes that alter parity behaviour
+
+- Charts: an explicit `c:style` of 1 or 9 now gives grey default series colours for 1 to 16 series; style 9 outlines bars in white; styles 1 and 9 widen line series (3 and 5 px). The XLSX reader also takes `c:style` from an `mc:AlternateContent` fallback (8e0d621a, 14bc6757, 9777459e and their follow-ups).
+- Filters: a saved `<filter val=" "/>` (whitespace only) becomes (Blanks) on open and can unhide rows it hid before; matching ignores surrounding spaces and folds Unicode case (67bea056, 9187049f, 5f55b755, b1a1eee4, 8cc5022a and follow-ups). A filter changed in the app saves its identities in an `autoFilter` `extLst` that Excel ignores.
+- Workbook text defaults (`Workbook::text_defaults`) are in the model and GridCraft JSON; no file reader fills them yet (989782f1 and follow-ups).
+- UI: Enter and Escape no longer dismiss a dialog's error box (#2189).
+
+### Test changes
+
+- `crates/engine/tests/it/filter_whitespace.rs` (upstream): `Table` literals gain the fork's `xlsx_name` and `uid`; slicer tiles are compared by `(label, selected)` from the fork's `SlicerTile`.
+- `crates/ui-egui/tests/it/filter_menu_apply.rs` (X50): criteria compare without identities (`without_identities`, also in `autofilter` and the Filter by Selected Cell's Value undo test), since the popup and the context action now record upstream's checklist identities (the two `context_filter_by_value_*` tests failed on exactly that field after the merge); the asserted values, hidden rows and undo steps are unchanged.
+- `FilterCriterion::Values` literals in `crates/engine/src/cmd/data/tests.rs` and `crates/xlsx/src/tests/table_slicers.rs` gain `identities: vec![]`.
+- `crates/engine/tests/it/cascading_filter_values.rs`: the fork's expectation (slicer criteria outside the worksheet filter's columns leave its choices checked) is kept over upstream's older one; upstream's change that whitespace-only text joins (Blanks) (#2911) merged cleanly into the fork's formatted-value test.
