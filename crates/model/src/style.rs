@@ -194,6 +194,10 @@ pub struct Font {
     pub underline: Underline,
     pub strike: bool,
     pub color: Color,
+    /// The cell font was imported with `<color auto="1"/>`, rather than the default Text 1.
+    /// Both have the same model colour; this preserves the XLSX spelling on save.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_color: bool,
     pub vert: VertAlign,
     /// Windows character set the font was chosen for (178 = Arabic); kept so Excel substitutes a font for the same script.
     #[serde(default)]
@@ -231,6 +235,7 @@ impl Hash for Font {
         (self.bold, self.italic, self.underline, self.strike, self.color, self.vert, self.charset, self.family, self.minor, self.major, self.outline)
             .hash(h);
         self.stored_name.hash(h);
+        self.auto_color.hash(h);
     }
 }
 
@@ -244,6 +249,7 @@ impl Default for Font {
             underline: Underline::None,
             strike: false,
             color: Color::Auto,
+            auto_color: false,
             vert: VertAlign::Baseline,
             charset: None,
             family: None,
@@ -439,10 +445,11 @@ pub struct Style {
 }
 
 /// The parts a differential format states at a value its `Style` can't tell from unset: a dxf's
-/// default parts are unset, so a bold turned off, a face, a size or a protection that matches the
-/// defaults would otherwise read as nothing. The values are the style's own; this records that
-/// the format states them, and only where they match the defaults, so a format built in the app
-/// and the same format read back from a file stay equal.
+/// default parts are unset, so a bold turned off, an automatic colour, a face, a size or a
+/// protection that matches the defaults would otherwise read as nothing. The values are the
+/// style's own; this records that the format states them, and only where they match the
+/// defaults, so a format built in the app and the same format read back from a file stay equal.
+/// A stated part overrides the cell's own when a conditional format applies the style.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DxfStated {
     pub bold: bool,
@@ -452,6 +459,9 @@ pub struct DxfStated {
     #[serde(default)]
     pub outline: bool,
     pub underline: bool,
+    /// An automatic font colour (`<color auto="1"/>`), which `Color::Auto` can't tell from unset.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub color: bool,
     pub size: bool,
     pub name: bool,
     /// `<scheme val>`: the theme font the face follows (`major`, `minor` or `none`).
@@ -507,7 +517,10 @@ impl StyleTable {
     pub fn get(&self, id: StyleId) -> &Style {
         self.styles.get(id.0 as usize).or_else(|| self.styles.first()).unwrap_or(&DEFAULT_STYLE)
     }
-    pub fn intern(&mut self, s: Style) -> StyleId {
+    pub fn intern(&mut self, mut s: Style) -> StyleId {
+        // `auto_color` only spells an automatic colour; a font recoloured since keeps none, so it
+        // interns with the same font recoloured from Text 1.
+        s.font.auto_color &= s.font.color == Color::Auto;
         if self.index.is_empty() && !self.styles.is_empty() {
             self.rebuild_index();
         }
@@ -564,6 +577,17 @@ mod tests {
         assert_eq!(styles.derive(context, |s| s.align.reading_order = None), StyleId::DEFAULT);
     }
 
+    /// A font read as `<color auto="1"/>` stays apart from Text 1 while automatic; recoloured,
+    /// it is the same style as a Text 1 font given that colour, so a save writes one font.
+    #[test]
+    fn recolouring_an_explicit_automatic_font_drops_its_spelling() {
+        let mut t = StyleTable::default();
+        let auto = t.derive(StyleId::DEFAULT, |s| s.font.auto_color = true);
+        assert_ne!(auto, StyleId::DEFAULT);
+        let red = Color::rgb(255, 0, 0);
+        assert_eq!(t.derive(auto, |s| s.font.color = red), t.derive(StyleId::DEFAULT, |s| s.font.color = red));
+    }
+
     #[test]
     fn interning() {
         let mut t = StyleTable::default();
@@ -593,6 +617,19 @@ mod tests {
         let mut stated = serde_json::to_value(DxfStated::default())?;
         assert!(stated.as_object_mut().ok_or("none")?.remove("outline").is_some());
         assert_eq!(serde_json::from_value::<DxfStated>(stated)?, DxfStated::default());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_auto_colour_reads_old_json_and_roundtrips() -> Result<(), Box<dyn std::error::Error>> {
+        let mut font = serde_json::to_value(Font { auto_color: true, ..Font::default() })?;
+        let mut dxf = serde_json::to_value(DxfStated { color: true, ..DxfStated::default() })?;
+        assert!(serde_json::from_value::<Font>(font.clone())?.auto_color);
+        assert!(serde_json::from_value::<DxfStated>(dxf.clone())?.color);
+        assert!(font.as_object_mut().ok_or("font object")?.remove("auto_color").is_some());
+        assert!(dxf.as_object_mut().ok_or("dxf object")?.remove("color").is_some());
+        assert_eq!(serde_json::from_value::<Font>(font)?, Font::default());
+        assert_eq!(serde_json::from_value::<DxfStated>(dxf)?, DxfStated::default());
         Ok(())
     }
 

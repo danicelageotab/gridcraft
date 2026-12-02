@@ -236,6 +236,19 @@ fn choices_match_color_criteria_and_do_not_infer_icon_matches_from_hidden_rows()
 }
 
 #[test]
+fn stated_automatic_font_colour_filter_matches_automatic_cell_fonts() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Name", "Color"], ["red", 1], ["plain", 2]]})).unwrap();
+    s.execute("home.fontColor", json!({"range": "B2", "color": "#FF0000"})).unwrap();
+    s.execute("data.filter", json!({"range": "A1:B3"})).unwrap();
+    let sh = Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap();
+    sh.autofilter.as_mut().unwrap().criteria = vec![(1, FilterCriterion::AutomaticFontColor)];
+    s.execute("data.reapply", json!({})).unwrap();
+    assert_eq!(filter_values(&s.doc().unwrap().wb, 0, 0), vec![("plain".into(), true)]);
+}
+
+#[test]
 fn duplicate_color_choices_keep_any_eligible_match() {
     for font in [false, true] {
         for matching_cell in ["B2", "B3"] {

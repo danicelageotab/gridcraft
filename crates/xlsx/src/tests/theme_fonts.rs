@@ -145,6 +145,40 @@ fn differential_fonts_keep_text_1_and_their_scheme_name() {
     assert_eq!(rule_font(&back, 0).color, Color::Theme(1, 0));
 }
 
+/// A differential font that states the defaults (automatic colour, no underline, bold, italic and
+/// strike off) keeps each as stated through a save; a dxf that states none of them gains none.
+#[test]
+fn differential_font_resets_are_kept_as_stated() {
+    let resets = r#"<b val="0"/><i val="0"/><strike val="0"/><u val="none"/><color auto="1"/>"#;
+    let dxfs = format!(r#"<dxf><font>{resets}</font></dxf><dxf><font><b/></font></dxf>"#);
+    let cf = r#"<conditionalFormatting sqref="A1"><cfRule type="cellIs" dxfId="0" priority="1" operator="greaterThan"><formula>1</formula></cfRule><cfRule type="cellIs" dxfId="1" priority="2" operator="greaterThan"><formula>1</formula></cfRule></conditionalFormatting>"#;
+    let own = r#"<b/><i/><strike/><u/><sz val="11"/><color rgb="FFC81E28"/><name val="Arial"/>"#;
+    let wb = read(&book(&[own], &dxfs, "", cf, &theme("Cambria", "Calibri")));
+    let rule_style = |wb: &Workbook, i: usize| match &wb.sheets[0].cond_formats[i].rule {
+        gridcraft_model::CfRule::CellIs { style, .. } => (**style).clone(),
+        other => panic!("{other:?}"),
+    };
+    let stated = rule_style(&wb, 0).dxf_stated;
+    assert!(stated.color && stated.underline && stated.bold && stated.italic && stated.strike, "{stated:?}");
+    assert!(!rule_style(&wb, 1).dxf_stated.color, "a dxf without a colour states none");
+
+    let saved = write_xlsx(&wb).unwrap();
+    let mut pkg = Package::open(&saved).unwrap();
+    let styles = pkg.read_xml("xl/styles.xml").unwrap().unwrap();
+    let fonts: Vec<_> = styles.child("dxfs").unwrap().kids("dxf").map(|d| d.child("font").unwrap()).collect();
+    assert_eq!(fonts.len(), 2);
+    let reset = fonts[0];
+    assert_eq!(reset.child("color").and_then(|c| c.attr("auto")), Some("1"));
+    assert_eq!(reset.child_val("u"), Some("none"));
+    for tag in ["b", "i", "strike"] {
+        assert_eq!(reset.child_val(tag), Some("0"), "{tag}");
+    }
+    assert!(fonts[1].child("color").is_none() && fonts[1].child("u").is_none());
+    let back = read(&saved);
+    assert_eq!(rule_style(&back, 0), rule_style(&wb, 0));
+    assert_eq!(rule_style(&back, 1), rule_style(&wb, 1));
+}
+
 #[test]
 fn stale_differential_scheme_saves_the_displayed_default_face() {
     let dxfs = r#"<dxf><font><name val="Old face"/><scheme val="minor"/></font></dxf>"#;
@@ -194,4 +228,28 @@ fn automatic_font_filter_saves_an_explicit_text_1_criterion() {
     let back = read(&saved);
     assert_eq!(back.sheets[0].autofilter.as_ref().unwrap().criteria, [(0, gridcraft_model::FilterCriterion::FontColor(Color::Auto))]);
     assert_eq!(cell_font(&back, 1).color, Color::Auto);
+}
+
+#[test]
+fn explicit_auto_roundtrips_in_cell_fonts_and_font_filter_dxfs() {
+    let input = book(
+        &[r#"<name val="Arial"/><color theme="1"/>"#, r#"<name val="Arial"/><color auto="1"/>"#],
+        r#"<dxf><font><color auto="1"/></font></dxf>"#,
+        "",
+        r#"<autoFilter ref="A1:A2"><filterColumn colId="0"><colorFilter dxfId="0" cellColor="0"/></filterColumn></autoFilter>"#,
+        "",
+    );
+    let saved = write_xlsx(&read(&input)).unwrap();
+    let mut pkg = Package::open(&saved).unwrap();
+    let styles = pkg.read_xml("xl/styles.xml").unwrap().unwrap();
+    let sheet = pkg.read_xml("xl/worksheets/sheet1.xml").unwrap().unwrap();
+    let filter = sheet.path(&["autoFilter", "filterColumn", "colorFilter"]).unwrap();
+    let dxf = styles.child("dxfs").unwrap().kids("dxf").nth(filter.attr_u32("dxfId").unwrap() as usize).unwrap();
+    assert_eq!(dxf.path(&["font", "color"]).and_then(|c| c.attr("auto")), Some("1"));
+    let back = read(&saved);
+    for row in [0, 1] {
+        assert_eq!(cell_font(&back, row).color, Color::Auto);
+        assert_eq!(cell_font(&back, row).auto_color, row == 1);
+    }
+    assert_eq!(back.sheets[0].autofilter.as_ref().unwrap().criteria, [(0, gridcraft_model::FilterCriterion::AutomaticFontColor)]);
 }

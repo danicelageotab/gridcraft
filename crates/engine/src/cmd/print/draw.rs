@@ -2,8 +2,8 @@ use super::layout::{DENSE_BLOCK, SheetLayout};
 use super::objects::{PicCache, draw_cell_picture};
 use super::text::{TextPlacement, draw_text};
 use super::{
-    BorderLine, BorderStyle, Borders, CellRef, Color, Font, Page, PatternType, Point, RangeRef, Rgb, Sheet, Style, StyleId, Underline, Value,
-    Workbook, split_sheet,
+    BorderLine, BorderStyle, Borders, CellRef, Color, Font, Page, PatternType, Point, RangeRef, Rgb, Sheet, Style, StyleId, Value, Workbook,
+    split_sheet,
 };
 
 // ---------------------------------------------------------------- drawing
@@ -46,15 +46,7 @@ fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crate::c
         if st.fill.pattern != PatternType::None {
             style.fill = crate::display::conditional_fill(st.fill);
         }
-        if st.font.color != Color::Auto {
-            style.font.color = st.font.color;
-        }
-        style.font.bold |= st.font.bold;
-        style.font.italic |= st.font.italic;
-        style.font.strike |= st.font.strike;
-        if st.font.underline != Underline::None {
-            style.font.underline = st.font.underline;
-        }
+        crate::display::conditional_font(&mut style.font, st);
         // In a differential style General means "not set" (#1163).
         if st.num_fmt.as_str() != "General" {
             style.num_fmt = st.num_fmt.clone();

@@ -1021,7 +1021,8 @@ fn rule_style(rule: &CfRule) -> Option<&Style> {
 }
 
 /// Adds the parts `lower` sets that `style` leaves unset (differential styles: default parts
-/// are unset).
+/// are unset). A font part `style` states at its default (an automatic colour, `u val="none"`,
+/// a bold, italic or strike turned off) is set, and keeps `lower`'s out.
 fn layer_under(style: &mut Style, lower: &Style) {
     if style.align.reading_order.is_none() {
         style.align.reading_order = lower.align.reading_order;
@@ -1029,14 +1030,23 @@ fn layer_under(style: &mut Style, lower: &Style) {
     if style.fill.pattern == PatternType::None {
         style.fill = lower.fill;
     }
-    if style.font.color == Color::Auto {
-        style.font.color = lower.font.color;
+    let (font, stated) = (&mut style.font, &mut style.dxf_stated);
+    if font.color == Color::Auto && !stated.color {
+        font.color = lower.font.color;
+        stated.color = lower.dxf_stated.color;
     }
-    style.font.bold |= lower.font.bold;
-    style.font.italic |= lower.font.italic;
-    style.font.strike |= lower.font.strike;
-    if style.font.underline == Underline::None {
-        style.font.underline = lower.font.underline;
+    for (on, off, lower_on, lower_off) in [
+        (&mut font.bold, &mut stated.bold, lower.font.bold, lower.dxf_stated.bold),
+        (&mut font.italic, &mut stated.italic, lower.font.italic, lower.dxf_stated.italic),
+        (&mut font.strike, &mut stated.strike, lower.font.strike, lower.dxf_stated.strike),
+    ] {
+        if !*on && !*off {
+            (*on, *off) = (lower_on, lower_off);
+        }
+    }
+    if font.underline == Underline::None && !stated.underline {
+        font.underline = lower.font.underline;
+        stated.underline = lower.dxf_stated.underline;
     }
     let b = &mut style.borders;
     for (dst, src) in [
@@ -1097,6 +1107,45 @@ mod tests {
                 assert_eq!(serde_json::to_value(style.align).unwrap()["reading_order"], expected);
             }
         }
+    }
+
+    /// Where two matching rules state the same font part, the higher priority's wins even when it
+    /// states the default: an automatic colour, `u val="none"`, a bold, italic or strike off.
+    #[test]
+    fn a_higher_rule_stating_font_defaults_keeps_a_lower_rules_parts_out() {
+        let mut lower = Style::default();
+        lower.font.color = Color::rgb(200, 30, 40);
+        lower.font.underline = Underline::Single;
+        (lower.font.bold, lower.font.italic, lower.font.strike) = (true, true, true);
+        let mut higher = Style::default();
+        let st = &mut higher.dxf_stated;
+        (st.color, st.underline, st.bold, st.italic, st.strike) = (true, true, true, true, true);
+        let mut wb = Workbook::new();
+        let sh = wb.sheet_mut(0).unwrap();
+        let c = CellRef::new(0, 0);
+        sh.set_value(c, Value::Number(5.0));
+        let first = Style { fill: gridcraft_model::Fill::solid(Color::rgb(30, 40, 50)), ..Style::default() };
+        for (style, priority) in [(&lower, 3), (&higher, 2), (&first, 1)] {
+            let formula = if priority == 2 { "A1>0" } else { "TRUE" };
+            let rule = CfRule::Expression { formula: formula.into(), style: Box::new(style.clone()) };
+            sh.cond_formats.push(CondFormat { ranges: vec![RangeRef::cell(c)], priority, stop_if_true: false, rule });
+        }
+        let shown = |wb: &Workbook| CfCache::new().look(wb, 0, c).and_then(|l| l.style).unwrap();
+        let merged = shown(&wb);
+        assert_eq!(merged.fill, first.fill);
+        assert_eq!(merged.font, higher.font, "the middle rule's stated defaults keep the lowest rule's font out");
+        assert_eq!(merged.dxf_stated, higher.dxf_stated);
+
+        wb.sheet_mut(0).unwrap().cond_formats[2].stop_if_true = true;
+        assert_eq!(shown(&wb), first, "stopIfTrue prevents all lower-priority rules from supplying unstated parts");
+
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.cond_formats[2].stop_if_true = false;
+        sh.set_value(c, Value::Number(-5.0));
+        let merged = shown(&wb);
+        assert_eq!(merged.fill, first.fill);
+        assert_eq!(merged.font, lower.font, "a nonmatching middle rule does not block the lowest rule's font");
+        assert_eq!(merged.dxf_stated, lower.dxf_stated);
     }
 
     #[test]

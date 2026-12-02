@@ -759,6 +759,36 @@ mod tests {
         assert_eq!(cells[8]["conditional"]["icon"], json!({"set": "3Arrows", "index": 2}));
     }
 
+    /// A conditional format whose font states an automatic colour, no underline and bold,
+    /// italic and strike off reports the effective font: the cell's own parts are cleared.
+    #[test]
+    fn display_reports_conditional_font_resets() {
+        let mut wb = Workbook::new();
+        let own = wb.styles.derive(StyleId::DEFAULT, |s| {
+            s.font.color = Color::rgb(200, 30, 40);
+            s.font.underline = Underline::Single;
+            (s.font.bold, s.font.italic, s.font.strike) = (true, true, true);
+        });
+        let mut dxf = Style::default();
+        let st = &mut dxf.dxf_stated;
+        (st.color, st.underline, st.bold, st.italic, st.strike) = (true, true, true, true, true);
+        let sh = Arc::make_mut(&mut wb.sheets[0]);
+        for a1 in ["A1", "B1"] {
+            sh.set_cell(address(a1), Cell::styled(Value::Number(5.0), own));
+        }
+        let rule = CfRule::CellIs { op: CfOperator::Greater, a: "1".into(), b: None, style: Box::new(dxf) };
+        sh.cond_formats.push(CondFormat { ranges: vec![range("A1")], rule, priority: 1, stop_if_true: false });
+        let result = render(&wb, Some("A1:B1"));
+        let cells = result["sheets"][0]["cells"].as_array().unwrap();
+        let (shown, plain) = (&cells[0]["font"], &cells[1]["font"]);
+        for field in ["color", "underline", "bold", "italic", "strike"] {
+            assert_ne!(shown[field], plain[field], "{field}");
+        }
+        assert_eq!(shown["color"], json!([0, 0, 0]));
+        assert_eq!(shown["underline"], "None");
+        assert_eq!([&shown["bold"], &shown["italic"], &shown["strike"]], [&json!(false); 3]);
+    }
+
     #[test]
     fn display_sparse_cells_geometry_and_drawing_intersection() {
         let mut wb = Workbook::new();
