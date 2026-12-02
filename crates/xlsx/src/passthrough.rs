@@ -115,7 +115,6 @@ pub use names::rewrite_kept_names;
 pub use pivots::{kept_pivot, kept_pivot_out, write_pivot_cache, write_pivot_table};
 pub use read::{KeptReader, drawing_fragments, seal_cell_meta};
 pub use rebase::{SheetKept, TableBinding, rebase_links};
-pub use write::place_after_open_sizing;
 #[cfg(test)]
 pub(crate) use write::sheet_names_in;
 pub(crate) use write::{ChartSave, attach_chart_user_shapes, attach_svg_blips, chart_save_plans};
@@ -123,6 +122,7 @@ pub use write::{
     KeptOut, SheetIds, WorkbookKept, cell_meta_holds, cell_meta_index, finish_style_ids, metadata_fits_dynamic_arrays, workbook_elements,
     write_kept_chart, write_metadata, write_package_rels, write_rich_types, write_theme, write_workbook,
 };
+pub use write::{chart_drawing_parents, place_after_open_sizing};
 pub(crate) use write::{fingerprint_image, fingerprint_shape};
 
 /// Slot for a picture's preserved Office 2016+ SVG companion (`asvg:svgBlip`).

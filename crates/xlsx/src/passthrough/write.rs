@@ -951,6 +951,26 @@ fn parse_user_shapes_meta(xml: &str) -> Option<UserShapesMeta<'_>> {
     Some(UserShapesMeta { chart_id, target, mirrored_images, mirrored_shapes })
 }
 
+/// The pictures and shapes drawn inside a chart (its imported `userShapes`), each with the id of
+/// that chart. The sheet lists them as its own drawings; only charts still on the sheet count.
+pub fn chart_drawing_parents(sheet: &Sheet) -> impl Iterator<Item = (gridcraft_model::DrawingRef, u32)> + '_ {
+    use gridcraft_model::DrawingRef;
+    sheet
+        .preserved
+        .iter()
+        .flat_map(|p| &p.elements)
+        .filter(|e| e.slot == SLOT_CHART_USER_SHAPES)
+        .filter_map(|e| parse_user_shapes_meta(&e.xml))
+        .filter(|m| sheet.charts.iter().any(|c| c.id == m.chart_id))
+        .flat_map(|m| {
+            let chart = m.chart_id;
+            m.mirrored_images
+                .into_iter()
+                .map(move |(id, _)| (DrawingRef::Image(id), chart))
+                .chain(m.mirrored_shapes.into_iter().map(move |(id, _)| (DrawingRef::Shape(id), chart)))
+        })
+}
+
 fn parse_svg_blip_meta(xml: &str) -> Option<(u32, &str)> {
     let (id, target) = xml.split_once('\t')?;
     Some((id.parse::<u32>().ok()?, target))
