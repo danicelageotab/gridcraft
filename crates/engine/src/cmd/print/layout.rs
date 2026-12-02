@@ -1,7 +1,9 @@
+use super::draw::cell_look;
 use super::header_footer::HF_FIXED_SIDE_MARGIN;
+use super::text::{PAD_PX, font_for};
 use super::{
     Anchor, Borders, CellRef, Font, Json, MAX_COLS, MAX_PAGES, MAX_ROWS, Orientation, PX_TO_PT, PageOrder, PatternType, PrintSettings, RangeRef,
-    Result, Sheet, StyleId, Visibility, Workbook, bad, bool_param, split_sheet, str_param,
+    Result, Sheet, StyleId, Value, Visibility, Workbook, bad, bool_param, split_sheet, str_param,
 };
 
 /// Cells in a page block above which only stored cells are visited (not every grid position).
@@ -505,7 +507,7 @@ fn printable_cells_range(
     }
     extend_printable_cf_cells(wb, si, sh, cf, cf_budget, &mut out);
     let overflows = if let Some(cur_out) = out {
-        let (ovs, min_col, max_col) = collect_text_overflows(wb, sh, hidden_cols, cur_out.start.col, cur_out.end.col);
+        let (ovs, min_col, max_col) = collect_text_overflows(wb, si, sh, hidden_cols, cf, cur_out.start.col, cur_out.end.col);
         let mut updated = cur_out;
         if min_col < updated.start.col {
             updated = updated.union(&RangeRef::cell(CellRef::new(updated.start.row, min_col)));
@@ -599,8 +601,10 @@ fn extend_printable_cf_cells(wb: &Workbook, si: usize, sh: &Sheet, cf: &mut crat
 /// reached beyond `initial_min_col..=initial_max_col`.
 fn collect_text_overflows(
     wb: &Workbook,
+    si: usize,
     sh: &Sheet,
     hidden_cols: &[(u32, u32)],
+    cf: &mut crate::cf::CfCache,
     initial_min_col: u32,
     initial_max_col: u32,
 ) -> (Vec<TextOverflow>, u32, u32) {
@@ -627,17 +631,28 @@ fn collect_text_overflows(
         !tall_merges.is_empty() && tall_merges.iter().any(|m| m.contains(CellRef::new(row, col)))
     };
     let col_kx = excel_col_px_to_pt(wb);
-    let pad = 2.0 * PX_TO_PT;
+    let pad = PAD_PX * PX_TO_PT;
     let mut overflows = Vec::new();
     let mut min_col = initial_min_col;
     let mut max_col = initial_max_col;
     for (pos, cell) in sh.cells.iter() {
-        if sh.is_row_hidden(pos.row) || sh.is_col_hidden(pos.col) {
+        let col_width = sh.col_width(pos.col);
+        if !cell.has_content() || col_width <= 0.0 || sh.row_height(pos.row) <= 0.0 {
             continue;
         }
-        let st = wb.styles.get(sh.style_id(pos));
+        // Measure the same font and number format as the renderer (#2333).
+        let look;
+        let st = if !sh.cond_formats.is_empty() || sh.table_at(pos).is_some() {
+            look = cell_look(wb, si, sh, pos, cf);
+            if look.cf.as_ref().is_some_and(|l| l.hide_value) {
+                continue;
+            }
+            &look.style
+        } else {
+            wb.styles.get(sh.style_id(pos))
+        };
         if st.align.h == super::HAlign::CenterAcross {
-            if !cell.has_content() || (!sh.show_formulas && cell.value.is_empty()) || st.align.wrap || st.align.rotation != 0 {
+            if (!sh.show_formulas && cell.value.is_empty()) || st.align.wrap || st.align.rotation != 0 {
                 continue;
             }
             let row_merges = merges_by_row.get(&pos.row).map(Vec::as_slice).unwrap_or(&[]);
@@ -668,13 +683,13 @@ fn collect_text_overflows(
                 continue;
             }
         }
-        if !matches!(&cell.value, gridcraft_core::Value::Text(_)) && !sh.show_formulas {
+        if !matches!(&cell.value, Value::Text(_) | Value::Bool(_) | Value::Error(_)) && !sh.show_formulas {
             continue;
         }
         if st.align.wrap || st.align.shrink || st.align.rotation != 0 || st.align.h == super::HAlign::Fill {
             continue;
         }
-        let cell_w = sh.col_width(pos.col) * col_kx;
+        let cell_w = col_width * col_kx;
         let text = if sh.show_formulas {
             crate::display::cell_text(wb, sh, pos)
         } else {
@@ -692,7 +707,7 @@ fn collect_text_overflows(
         }
         let direction = super::text::text_direction(st.align.reading_order.unwrap_or_default()).resolve(&text);
         let h_align = super::text::text_align(st.align.h, &cell.value, direction, sh.right_to_left);
-        let font = Font::styled(Font::family_for(&st.font.name), st.font.bold, st.font.italic);
+        let font = font_for(st);
         let excess = gridcraft_pdf::text_width_with_direction(font, size, &text, direction) + 2.0 * pad + indent - cell_w;
         if excess <= 0.5 {
             continue;
@@ -1120,10 +1135,21 @@ pub fn layouts(wb: &Workbook, opts: &PrintOptions) -> Vec<SheetLayout> {
     let mut out = Vec::new();
     let mut pages = 0usize;
     let sheets: Vec<usize> = if opts.all_sheets {
-        (0..wb.sheets.len()).filter(|i| wb.sheet(*i).is_some_and(|s| s.visibility == Visibility::Visible)).collect()
+        let visible: Vec<usize> = (0..wb.sheets.len()).filter(|i| wb.sheet(*i).is_some_and(|s| s.visibility == Visibility::Visible)).collect();
+        // Sheets left out of workbook printing are skipped, unless that would leave none. A range
+        // given for the active sheet is asked for explicitly, so that sheet prints regardless.
+        if visible.iter().all(|i| wb.sheet(*i).is_some_and(|s| s.print.excluded)) {
+            visible
+        } else {
+            let keep = |i: usize| (i == wb.active_sheet() && !opts.ranges.is_empty()) || wb.sheet(i).is_some_and(|s| !s.print.excluded);
+            visible.into_iter().filter(|i| keep(*i)).collect()
+        }
     } else {
         vec![wb.active_sheet()]
     };
+    // When every sheet is empty, one blank page: the active sheet's if it would print, else the
+    // first sheet that would (never one left out of workbook printing).
+    let fallback = if sheets.contains(&wb.active_sheet()) { wb.active_sheet() } else { sheets.first().copied().unwrap_or(wb.active_sheet()) };
     for si in sheets {
         if pages >= MAX_PAGES {
             break;
@@ -1145,7 +1171,7 @@ pub fn layouts(wb: &Workbook, opts: &PrintOptions) -> Vec<SheetLayout> {
         }
     }
     if out.is_empty() && opts.all_sheets {
-        out.extend(layout_sheet(wb, wb.active_sheet(), opts, None));
+        out.extend(layout_sheet(wb, fallback, opts, None));
     }
     out
 }

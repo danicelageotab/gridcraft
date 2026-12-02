@@ -24,7 +24,8 @@ pub(super) struct Look {
     fill: Option<Rgb>,
     pub(super) cf: Option<crate::cf::CfLook>,
 }
-fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crate::cf::CfCache) -> Look {
+
+pub(super) fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crate::cf::CfCache) -> Look {
     let mut style = match sh.table_at(c) {
         Some(t) => crate::tables::table_cell_shown_style(wb, si, t, cf.table_edges(sh, t), c),
         None => match sh.pivot_at(c) {

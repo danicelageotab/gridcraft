@@ -320,6 +320,7 @@ fn sample() -> Workbook {
         hf_scale_with_doc: false,
         hf_align_with_margins: true,
         page_order: PageOrder::OverThenDown,
+        excluded: false,
         first_page_number: Some(7),
     };
     s.sparklines.push(Sparkline { cell: at("J2"), source: "B2:B3".into(), kind: SparklineKind::WinLoss, color: Color::Rgb(0x112233), markers: true });
@@ -2702,20 +2703,19 @@ fn shared_formula_export_assigns_monotonic_deterministic_si_and_skips_struct_spi
     let mut follower_count = 0usize;
     loop {
         match reader.read_event().unwrap() {
-            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"f" => {
-                let mut t = None;
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == "f" => {
+                let mut shared = false;
                 let mut r = None;
                 let mut si = None;
                 for attr in e.attributes().flatten() {
-                    let val = std::str::from_utf8(&attr.value).unwrap().to_string();
                     match attr.key.as_ref() {
-                        b"t" => t = Some(val),
-                        b"ref" => r = Some(val),
-                        b"si" => si = Some(val.parse::<u32>().unwrap()),
+                        "t" => shared = attr.value == "shared",
+                        "ref" => r = Some(attr.value.into_owned()),
+                        "si" => si = Some(attr.value.parse::<u32>().unwrap()),
                         _ => {}
                     }
                 }
-                if t.as_deref() == Some("shared") {
+                if shared {
                     let id = si.expect("shared formula must have si");
                     if let Some(ref_attr) = r {
                         assert!(seen_masters.insert(id), "duplicate shared master si={id}");

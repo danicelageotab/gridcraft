@@ -1284,10 +1284,13 @@ mod tests {
 
     #[test]
     fn stream_preserves_invalid_utf8_bytes_lossily() {
-        let mut sheet_xml = Vec::new();
-        sheet_xml.extend_from_slice(
-            br#"<?xml version="1.0" encoding="ISO-8859-1"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="str"><v>caf"#,
-        );
+        let mut sheet_xml =
+            br#"<?xml version="1.0" encoding="ISO-8859-1"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#.to_vec();
+        let cell = br#"<sheetData><row r="1"><c r="A1" t="str"><v>caf"#;
+        // A valid multibyte character straddles the UTF-8 validation window.
+        sheet_xml.resize(64 * 1024 - 1 - cell.len(), b' ');
+        sheet_xml.extend_from_slice(cell);
+        sheet_xml.extend_from_slice("é".as_bytes());
         sheet_xml.push(0xE9);
         sheet_xml.extend_from_slice(br#"</v></c><c r="B1" t="inlineStr"><is><t>na"#);
         sheet_xml.push(0xEF);
@@ -1304,7 +1307,7 @@ mod tests {
         let pkg = crate::package::Package::open(&bytes).unwrap();
         let mut cx = ctx(pkg);
         let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
-        assert_eq!(sheet.value(CellRef::parse("A1").unwrap()), Value::text("caf\u{FFFD}"));
+        assert_eq!(sheet.value(CellRef::parse("A1").unwrap()), Value::text("café\u{FFFD}"));
         assert_eq!(sheet.value(CellRef::parse("B1").unwrap()), Value::text("na\u{FFFD}ve\nok"));
     }
 
