@@ -165,7 +165,8 @@ fn a_table_header_keeps_runs_that_spell_its_column_name() {
     // A header cell is saved with its column's name, here the cell's own text.
     wb.sheet_mut(0).unwrap().tables.push(Table {
         id: 1,
-        name: "Sizes".into(),
+        name: "Sizes?".into(),
+        xlsx_name: Some("SizeData".into()),
         range: gridcraft_core::RangeRef::parse("B1:B2").unwrap(),
         header_row: true,
         totals_row: false,
@@ -182,6 +183,9 @@ fn a_table_header_keeps_runs_that_spell_its_column_name() {
         uid: Default::default(),
     });
     let (again, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    let table = &again.sheet(0).unwrap().tables[0];
+    assert_eq!(table.name, "Sizes_");
+    assert_eq!(table.xlsx_name.as_deref(), Some("SizeData"));
     assert_eq!(again.sheet(0).unwrap().value(at("B1")), Value::text("Big small"));
     assert_eq!(runs_of(&again, "B1"), Some(&header));
 }
