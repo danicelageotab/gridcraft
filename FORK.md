@@ -289,8 +289,15 @@ commit SHA, branch, toolchain and tool versions, build command and ZIP SHA-256. 
 version and asset filename can repeat across commits; use the release tag or full SHA as identity.
 
 Both assets are uploaded to a draft before it becomes a published, non-prerelease GitHub
-release marked latest. A rerun leaves an already-published release untouched; an interrupted
-draft for the same commit can be completed on retry.
+release marked latest. The body also names the runner image version, because the `ubuntu-24.04`
+label moves to newer images. After publishing, the workflow checks that the tag points to the
+commit and that the release is the latest. A rerun leaves an already-published release
+untouched; an interrupted draft for the same commit can be completed on retry. A commit that was
+superseded mid-run can be left as a draft, which only maintainers see.
+
+Rerunning an older run also cancels any run in progress for the current tip, and the older run
+then declines to publish. If the tip has no published release, dispatch the workflow on
+`integrated` (or rerun the tip's own run).
 
 To pick up a build, query the fork's GitHub Releases API and select a published `web-*` release
 (`GET /repos/neilcawse/gridcraft/releases/latest` when the latest release is a web release).

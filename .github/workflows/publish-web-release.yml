@@ -19,6 +19,10 @@ defaults:
 env:
   RUSTUP_TOOLCHAIN: '1.100.0'
   TRUNK_VERSION: '0.22.2'
+  # SHA-256 of the trunk binary in v0.22.2's trunk-x86_64-unknown-linux-gnu.tar.gz (tarball
+  # 26fca8a9952e46cd7d8b8b9a2e2c1786c090fc14b8e10b6678ab4d0f9f1a385f). The shared installer only
+  # checks the tarball against a .sha256 file from the same release. Update both pins together.
+  TRUNK_SHA256: 'c9488e09be27e23abf036674722dd21afafe928bfb8a2c5ffa83f3a52c13c675'
 
 jobs:
   build:
@@ -43,23 +47,30 @@ jobs:
         uses: storytold/craft-common-actions/actions/install-trunk@94c8262155ee5424556db4e4983fe80ef9e779ba
         with:
           trunk-version: ${{ env.TRUNK_VERSION }}
+      - name: Check the installed Trunk binary against its pin
+        run: echo "$TRUNK_SHA256  $(command -v trunk)" | sha256sum -c -
       - name: Build reproducible web ZIP and checksum
         run: |
           env -u CRAFT_FONTS_DIR -u CRAFT_FONTS_REQUIRED -u GRIDCRAFT_VERSION -u DIST \
             packaging/web/package.sh --reproducible
           wasm_bindgen=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)
           [[ "$wasm_bindgen" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          wasm_opt=$(sed -n 's/^ *export TRUNK_TOOLS_WASM_OPT=//p' packaging/web/package.sh)
+          [[ "$wasm_opt" =~ ^version_[0-9]+$ ]]
           cd dist/release
           shopt -s nullglob
           zips=(gridcraft-web-*.zip)
           [[ ${#zips[@]} == 1 ]] || { echo 'Expected exactly one GridCraft web ZIP' >&2; exit 1; }
           zip=${zips[0]}
           sha256sum -- "$zip" | tee "$zip.sha256"
-          printf 'Commit: %s\n\nBranch: %s\n\n' "$GITHUB_SHA" "$GITHUB_REF_NAME" > release-notes.md
-          printf 'Toolchain: Rust %s, Trunk %s, wasm-bindgen %s, wasm-opt version_131 (Ubuntu 24.04 x64)\n\n' \
-            "$RUSTUP_TOOLCHAIN" "$TRUNK_VERSION" "$wasm_bindgen" >> release-notes.md
-          printf 'Build: packaging/web/package.sh --reproducible\n\nSHA-256:\n\n    %s\n' \
-            "$(<"$zip.sha256")" >> release-notes.md
+          {
+            printf 'Commit: %s\n\nBranch: %s\n\n' "$GITHUB_SHA" "$GITHUB_REF_NAME"
+            printf 'Toolchain: Rust %s, Trunk %s, wasm-bindgen %s, wasm-opt %s\n\n' \
+              "$RUSTUP_TOOLCHAIN" "$TRUNK_VERSION" "$wasm_bindgen" "$wasm_opt"
+            printf 'Runner: %s %s, image %s\n\n' "$ImageOS" "$RUNNER_ARCH" "$ImageVersion"
+            printf 'Build: packaging/web/package.sh --reproducible\n\nSHA-256:\n\n    %s\n' \
+              "$(<"$zip.sha256")"
+          } > release-notes.md
       - name: Transfer release package to the publish job
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -98,6 +109,19 @@ jobs:
           current_tip() {
             gh api "repos/$GH_REPO/git/ref/heads/integrated" --jq .object.sha
           }
+          # For a draft, GitHub creates the tag when the release is published, so either call can
+          # hit the token's workflow-file restriction.
+          release_or_explain() {
+            local output
+            if ! output=$(gh release "$@" 2>&1); then
+              printf '%s\n' "$output" >&2
+              if [[ "$output" =~ HTTP\ (403|404) ]]; then
+                echo '::error::GITHUB_TOKEN cannot release a commit that changes workflows relative to the default branch. Verify the default branch is integrated and this run is still its tip.'
+              fi
+              exit 1
+            fi
+            printf '%s\n' "$output"
+          }
 
           # Use an exact match: GitHub's matching-refs endpoint also returns prefix matches.
           tag_sha=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" \
@@ -106,10 +130,18 @@ jobs:
             echo "Tag $tag already points to another object" >&2
             exit 1
           fi
-          release=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
-            --jq ".[] | select(.tag_name == \"$tag\")")
+          releases=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$tag\")" | jq -sc .)
+          if [[ $(jq length <<< "$releases") -gt 1 ]]; then
+            echo "::error::More than one release uses tag $tag; delete the extra drafts and rerun."
+            exit 1
+          fi
+          release=$(jq -c '.[0] // empty' <<< "$releases")
           if [[ -n "$release" ]] && jq -e '.draft == false' <<< "$release" >/dev/null; then
-            [[ "$tag_sha" == "$GITHUB_SHA" ]]
+            if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
+              echo "::error::Release $tag is published but its tag does not point to $GITHUB_SHA."
+              exit 1
+            fi
             echo "Release $tag is already published; leaving it unchanged."
             exit 0
           fi
@@ -127,15 +159,8 @@ jobs:
           sha256sum -- "$zip" | cmp - "$zip.sha256"
           cat "$zip.sha256"
           if [[ -z "$release" ]]; then
-            if ! create_output=$(gh release create "$tag" --draft --target "$GITHUB_SHA" \
-              --title "GridCraft web $tag" --notes-file release-notes.md 2>&1); then
-              printf '%s\n' "$create_output" >&2
-              if [[ "$create_output" =~ HTTP\ (403|404) ]]; then
-                echo '::error::GITHUB_TOKEN cannot release a commit that changes workflows relative to the default branch. Verify the default branch is integrated and this run is still its tip.'
-              fi
-              exit 1
-            fi
-            printf '%s\n' "$create_output"
+            release_or_explain create "$tag" --draft --target "$GITHUB_SHA" \
+              --title "GridCraft web $tag" --notes-file release-notes.md
           else
             # A cancelled run can leave a draft, but must not let this run take over a different commit.
             jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish == $sha' <<< "$release" >/dev/null
@@ -152,4 +177,15 @@ jobs:
             echo "Commit $GITHUB_SHA has been superseded by $tip; leaving $tag as a draft."
             exit 0
           fi
-          gh release edit "$tag" --draft=false --latest
+          release_or_explain edit "$tag" --draft=false --latest
+
+          tag_sha=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)
+          if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::Published tag $tag points to $tag_sha, not $GITHUB_SHA."
+            exit 1
+          fi
+          latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          if [[ "$latest" != "$tag" ]]; then
+            echo "::error::The latest release is $latest, not $tag."
+            exit 1
+          fi
