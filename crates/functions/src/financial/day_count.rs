@@ -193,9 +193,22 @@ pub(super) fn coupdaybs(a: &[Arg], cx: &mut dyn Ctx) -> R<Value> {
     num_val(coup_daybs(cx.date_system(), &c, s, b)?)
 }
 
+/// Microsoft documents COUPDAYS as the days in the coupon period holding settlement. Under
+/// Actual/actual Excel measures it from the previous coupon date to that date plus 12/frequency
+/// months by DATE arithmetic (no month-end rule, a day past the month's end rolls into the next
+/// month), not to the next coupon date: its cached `COUPDAYS(2024-04-01, 2026-08-31, 2, 1)` = 182
+/// (2024-02-29 to 2024-08-29) and `COUPDAYS(2024-01-15, 2026-08-30, 2, 1)` = 184 (2023-08-30 to
+/// "2024-02-30", 1 March) in a public test workbook. PRICE and the other coupon functions keep the
+/// actual period. See `docs/parity/INTEGRATION_NOTES.md` (empirical).
 pub(super) fn coupdays(a: &[Arg], cx: &mut dyn Ctx) -> R<Value> {
-    let (_, _, f, b, c) = coup_args(a, cx.date_system())?;
-    num_val(coup_days(&c, f, b))
+    let sys = cx.date_system();
+    let (_, _, f, b, c) = coup_args(a, sys)?;
+    if b != 1 {
+        return num_val(coup_days(&c, f, b));
+    }
+    let (y, m, d) = ymd(sys, c.pcd)?;
+    let end = serial(sys, y, m + (12.0 / f) as u32, d)?;
+    num_val(end - c.pcd)
 }
 
 pub(super) fn coupdaysnc(a: &[Arg], cx: &mut dyn Ctx) -> R<Value> {

@@ -1,6 +1,4 @@
-use super::day_count::{
-    basis_arg, coup_daybs, coup_days, coup_daysnc, coupons, date, date_no_logical, day_count, freq_arg, shift_months, year_frac, ymd,
-};
+use super::day_count::{basis_arg, coup_daybs, coup_days, coupons, date, date_no_logical, day_count, freq_arg, shift_months, year_frac, ymd};
 use super::{Arg, CellError, Ctx, DateSystem, R, Value, days_in_month, has, num, num_no_logical, num_val, opt_bool};
 
 // ---------------------------------------------------------------------------------------------
@@ -225,15 +223,20 @@ struct Bond {
     freq: f64,
 }
 
+/// Microsoft's PRICE formula takes DSC as the days from settlement to the next coupon, but Excel
+/// uses E - A: its cached PRICE results in a public test workbook under Actual/360 and Actual/365
+/// (where COUPDAYSNC counts actual days and COUPDAYS does not) match E - A exactly, e.g.
+/// `PRICE(2020-03-01, 2030-03-01, 4%, 5%, 155, 1, 2)` = 126.04349401555694 with DSC/E = 1 at a
+/// coupon date, and `PRICE(2025-04-01, 2028-03-13, 22%, 12%, 15, 1, 2)` = 62.736929069290866. Under
+/// the other bases E - A is DSC.
 fn bond(sys: DateSystem, settle: f64, mat: f64, freq: f64, basis: u32) -> R<Bond> {
     let c = coupons(sys, settle, mat, freq)?;
     let e = coup_days(&c, freq, basis);
     let a = coup_daybs(sys, &c, settle, basis)?;
-    let dsc = coup_daysnc(sys, &c, settle, freq, basis)?;
     if e <= 0.0 {
         return Err(CellError::Num);
     }
-    Ok(Bond { n: c.num, e, a, dsc, freq })
+    Ok(Bond { n: c.num, e, a, dsc: e - a, freq })
 }
 
 fn bond_price(b: &Bond, rate: f64, yld: f64, red: f64) -> f64 {

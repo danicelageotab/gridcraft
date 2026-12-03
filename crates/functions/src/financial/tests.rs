@@ -766,13 +766,43 @@ fn odd_period_prices_follow_excels_cached_results() {
 #[test]
 fn discount_securities_follow_excels_cached_results() {
     // Actual/actual over seven years divides by YEARFRAC's average year, 365.25 here.
-    let s = n(46170.0);
-    close(ev("DISC", vec![s.clone(), n(48728.0), n(12.5), n(123.0), n(1.0)]), 0.1282764259425237);
+    close(ev("DISC", vec![n(46170.0), n(48728.0), n(12.5), n(123.0), n(1.0)]), 0.1282764259425237);
     // Within one leap year it is still 366.
     close(ev("DISC", vec![n(39472.0), n(39614.0), n(97.975), n(100.0), n(1.0)]), 0.05219366197183125);
     // A 366-day T-bill is one year for TBILLEQ; 365 days is unchanged.
     close(ev("TBILLEQ", vec![d(1940, 1, 30), d(1941, 1, 30), n(0.5)]), 0.8522961312491701);
     close(ev("TBILLEQ", vec![d(1940, 1, 30), d(1941, 1, 29), n(0.5)]), 0.8482759796652481);
+}
+
+/// Excel's cached PRICE results in public test workbooks: DSC is E - A, which differs from the
+/// days to the next coupon under Actual/360 and Actual/365.
+#[test]
+fn price_takes_dsc_as_e_minus_a() {
+    let price =
+        |s: Arg, m: Arg, rate: f64, yld: f64, red: f64, freq: f64, basis: f64| ev("PRICE", vec![s, m, n(rate), n(yld), n(red), n(freq), n(basis)]);
+    let (s, m) = (|| d(2020, 3, 1), || d(2030, 3, 1));
+    close(price(s(), m(), 0.04, 0.05, 155.0, 1.0, 2.0), 126.04349401555694);
+    close(price(s(), m(), 0.04, 0.05, 155.0, 2.0, 2.0), 125.77032071441235);
+    close(price(s(), m(), 0.06, 0.07, 23.0, 2.0, 3.0), 54.196225247785335);
+    close(price(s(), m(), 0.06, 0.07, 23.0, 1.0, 3.0), 53.83352296469412);
+    close(price(d(2025, 4, 1), d(2028, 3, 13), 0.22, 0.12, 15.0, 1.0, 2.0), 62.736929069290866);
+    // Actual/actual keeps the actual coupon period, 182 days here (not COUPDAYS's 184).
+    close(price(d(2024, 1, 15), d(2026, 8, 31), 0.05, 0.06, 100.0, 2.0, 1.0), 97.59856272392635);
+}
+
+/// Excel's cached COUPDAYS results in public test workbooks: under Actual/actual the period runs
+/// from the previous coupon date to that date plus 12/frequency months by DATE arithmetic.
+#[test]
+fn coupdays_actual_actual_follows_excel() {
+    let days = |s: Arg, m: Arg, basis: f64| ev("COUPDAYS", vec![s, m, n(2.0), n(basis)]);
+    close(days(d(2024, 4, 1), d(2026, 8, 31), 1.0), 182.0);
+    close(days(d(2024, 1, 15), d(2026, 8, 30), 1.0), 184.0);
+    close(days(d(2020, 1, 1), d(2021, 1, 1), 1.0), 182.0);
+    // The other bases, and the coupon dates themselves, are unchanged.
+    close(days(d(2024, 1, 15), d(2026, 8, 30), 0.0), 180.0);
+    close(days(d(2024, 1, 15), d(2026, 8, 30), 3.0), 182.5);
+    close(ev("COUPDAYSNC", vec![d(2024, 1, 15), d(2026, 8, 30), n(2.0), n(1.0)]), 45.0);
+    close(ev("COUPPCD", vec![d(2024, 1, 15), d(2026, 8, 30), n(2.0), n(0.0)]), 45168.0);
 }
 
 /// Excel's cached CUMIPMT/CUMPRINC, IPMT/PPMT, FV and XNPV results in public test workbooks.
