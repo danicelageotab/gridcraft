@@ -189,8 +189,9 @@ backend). The default package command still calls the `zip` CLI. Neither Python 
 CLI is needed to produce a reproducible ZIP.
 
 The hash still depends on the Rust toolchain (this hand-off: 1.100.0), the Trunk version
-(0.22.2), the `wasm-bindgen` version (selected from `Cargo.lock` unless overridden in Trunk's
-configuration), and the build inputs (version, no `CRAFT_FONTS_DIR`). Neither Rust nor Trunk
+(0.22.2), the `wasm-bindgen` version (taken from `Cargo.lock` unless a `[tools]` entry in
+`Trunk.toml` or the `TRUNK_TOOLS_WASM_BINDGEN` environment variable sets it; this repository
+sets neither), and the build inputs (version, no `CRAFT_FONTS_DIR`). Neither Rust nor Trunk
 is pinned by this repository. Matching hashes have been checked across checkout paths on
 macOS arm64, not across operating systems.
 
