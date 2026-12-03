@@ -1907,6 +1907,9 @@ fn default_true() -> bool {
 pub struct SlicerPivot {
     pub sheet: String,
     pub name: String,
+    /// Native reports have an ID; older and XLSX bindings resolve by sheet and name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
 }
 
 /// How a slicer shows items that have no data under its PivotTables' other filters (Excel's

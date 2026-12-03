@@ -421,7 +421,7 @@ pub fn resolve(
             .iter()
             .filter_map(|&(psi, pi)| {
                 let sh = wb.sheet(psi)?;
-                Some(SlicerPivot { sheet: sh.name.clone(), name: sh.pivots.get(pi)?.name.clone() })
+                Some(SlicerPivot { sheet: sh.name.clone(), name: sh.pivots.get(pi)?.name.clone(), id: None })
             })
             .collect();
         let slicer = Slicer {
@@ -630,7 +630,10 @@ impl SlicerWriter {
                         for p in pivots {
                             let Some(psi) = wb.sheet_index(&p.sheet) else { continue };
                             let Some(sh) = wb.sheet(psi) else { continue };
-                            let Some(pi) = sh.pivots.iter().position(|t| t.name.eq_ignore_ascii_case(&p.name)) else { continue };
+                            let Some(pi) = sh.pivots.iter().position(|t| t.name.eq_ignore_ascii_case(&p.name) && p.id.is_none_or(|id| id == t.id))
+                            else {
+                                continue;
+                            };
                             let ok = sh.pivots.get(pi).is_some_and(|pt| crate::pivot::slicer_field_ok(wb, wb, pt, psi, field));
                             if ok && !targets.contains(&(psi, pi)) {
                                 targets.push((psi, pi));
@@ -945,8 +948,8 @@ fn pivot_cache_xml(
             continue;
         }
         let Some(tab) = sheet_ids.get(psi) else { continue };
-        let pname = if t.name.trim().is_empty() { format!("PivotTable{}", pi + 1) } else { t.name.clone() };
-        let _ = write!(x, "<pivotTable tabId=\"{tab}\" name=\"{}\"/>", esc_attr(&pname));
+        let pname = pivots.renamed_table(psi, pi).unwrap_or(&t.name);
+        let _ = write!(x, "<pivotTable tabId=\"{tab}\" name=\"{}\"/>", esc_attr(pname));
     }
     let _ = write!(x, "</pivotTables><data><tabular pivotCacheId=\"{}\"", info.cache_id);
     if sort == PivotSort::Desc {
@@ -1083,7 +1086,7 @@ mod tests {
                 row_height: None,
                 imported_cache: Default::default(),
                 source: SlicerSource::Pivot {
-                    pivots: targets.iter().map(|n| SlicerPivot { sheet: "Data".into(), name: (*n).into() }).collect(),
+                    pivots: targets.iter().map(|n| SlicerPivot { sheet: "Data".into(), name: (*n).into(), id: None }).collect(),
                     field: "K".into(),
                     sort: PivotSort::Asc,
                     cross_filter: SlicerCrossFilter::ShowItemsWithDataAtTop,

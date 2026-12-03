@@ -4,6 +4,7 @@ use super::editor::{in_cell_editor, list_picker, list_search, validation_arrow};
 use super::geo::Geo;
 use super::interact::{interact, paint_freeze_handles};
 use super::menus::{context_menu, error_check_tag, fill_menu, fill_options_tag, filter_menu, header_menu, object_menu};
+use super::pivot_buttons::{self, Buttons};
 use super::quadrant::{QuadrantPaint, mirror_painted, paint_quadrant};
 use super::selection::{SelectionPaintInput, paint_selection};
 use super::tables::{TableHeading, paint_filter_button, table_headings};
@@ -178,6 +179,7 @@ pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
     // not every frame.
     let cf_sheet = wb.sheets.get(si).map(Arc::downgrade);
     let mut cf = kept_cf(app, &wb, si);
+    let pivot_buttons = pivot_buttons::on_sheet(sh);
     let quads = if geo.paper.is_some() {
         crate::paper_view::paint_pages(
             crate::paper_view::PagePaintInput {
@@ -190,12 +192,24 @@ pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
                 selection: &sel,
                 outline,
                 tokens: &t,
+                pivot_buttons: &pivot_buttons,
             },
             &mut cf,
         )
     } else {
         paint_panes(
-            PanesInput { app, painter: &painter, geo: &geo, workbook: &wb, sheet_index: si, sheet: sh, selection: &sel, outline, tokens: &t },
+            PanesInput {
+                app,
+                painter: &painter,
+                geo: &geo,
+                workbook: &wb,
+                sheet_index: si,
+                sheet: sh,
+                selection: &sel,
+                outline,
+                tokens: &t,
+                pivot_buttons: &pivot_buttons,
+            },
             &mut cf,
         )
     };
@@ -236,13 +250,14 @@ pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
     if geo.paper.is_some() {
         crate::paper_view::paint_rulers(app, &painter, rect, &geo, &t);
     }
-    show_grid_interactions(app, ui, &resp, &geo, sh, &wb);
+    show_grid_interactions(app, ui, &resp, &geo, sh, &wb, &pivot_buttons);
     let track_x = vertical_scroll_track(available, rect, rtl);
     // The track starts below the column headings and frozen rows; the bar's column beside them
     // takes its colour too instead of showing a light square in dark mode.
     ui.painter().rect_filled(Rect::from_min_max(pos2(track_x.0, rect.top()), pos2(track_x.1, rect.bottom())), 0.0, t.tab_bar);
     vertical_scrollbar(app, ui, sh, &geo, track_x, max_y, &t);
     update_clipboard_repaint(app, ui, now);
+    crate::pivot_filter::show(app, ui);
 }
 
 /// A small viewport may not fit the lines after the legacy caps. Keep the selected endpoint
@@ -422,7 +437,7 @@ impl<F: Fn(&mut SheetApp, egui::Vec2) -> Geo> ActiveCellVisibility<'_, F> {
     }
 }
 
-fn show_grid_interactions(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Response, geo: &Geo, sh: &Sheet, wb: &Workbook) {
+fn show_grid_interactions(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Response, geo: &Geo, sh: &Sheet, wb: &Workbook, buttons: &Buttons<'_>) {
     let window = app.session.active_window();
     let previous_popups = (app.grid.filter_menu, app.grid.list_picker, app.grid.header_menu, app.grid.fill_menu);
     let previous_drop = app.grid.drop_open;
@@ -437,7 +452,7 @@ fn show_grid_interactions(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Re
         }
     } else {
         crate::paper_view::interact(app, ui, resp, geo, sh, wb);
-        interact(app, ui, resp, geo, sh, wb);
+        interact(app, ui, resp, geo, sh, wb, buttons);
     }
     // A form button can switch windows and swap GridState; the old popup and geometry belong to the outgoing window.
     if app.session.active_window() != window {
@@ -494,10 +509,11 @@ struct PanesInput<'a> {
     selection: &'a gridcraft_engine::Selection,
     outline: Rect,
     tokens: &'a Tokens,
+    pivot_buttons: &'a Buttons<'a>,
 }
 
 fn paint_panes(input: PanesInput<'_>, cf: &mut CfCache) -> Vec<PaneQuad> {
-    let PanesInput { app, painter, geo, workbook: wb, sheet_index: si, sheet: sh, selection: sel, outline, tokens: t } = input;
+    let PanesInput { app, painter, geo, workbook: wb, sheet_index: si, sheet: sh, selection: sel, outline, tokens: t, pivot_buttons } = input;
     // Quadrants: (rows, cols, clip).
     let (sr0, sr1) = geo.scroll_rows(sh);
     let (sc0, sc1) = geo.scroll_cols(sh);
@@ -530,6 +546,7 @@ fn paint_panes(input: PanesInput<'_>, cf: &mut CfCache) -> Vec<PaneQuad> {
             cols: *cols,
             cf,
             tokens: t,
+            pivot_buttons,
             active_row,
         });
         paint_selection(SelectionPaintInput { painter: &p, geo, sheet: sh, selection: sel, outline, tokens: t, app, rows: *rows, cols: *cols });

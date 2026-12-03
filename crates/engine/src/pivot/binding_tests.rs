@@ -619,7 +619,7 @@ fn generated_slicer_names_never_displace_a_pivot_source() {
         imported_cache: Default::default(),
         anchor: Anchor { cell: CellRef::parse("M1").unwrap(), dx: 0.0, dy: 0.0, width: 180.0, height: 240.0, mode: AnchorMode::default() },
         source: SlicerSource::Pivot {
-            pivots: vec![SlicerPivot { sheet: "Report".into(), name: "Sliced".into() }],
+            pivots: vec![SlicerPivot { sheet: "Report".into(), name: "Sliced".into(), id: None }],
             field: "K".into(),
             sort: PivotSort::Asc,
             cross_filter: SlicerCrossFilter::ShowItemsWithDataAtTop,

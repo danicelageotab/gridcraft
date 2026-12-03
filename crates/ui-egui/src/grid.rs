@@ -54,6 +54,7 @@ mod geo;
 mod interact;
 mod keyboard;
 mod menus;
+pub(crate) mod pivot_buttons;
 mod quadrant;
 mod selection;
 mod show;
@@ -353,6 +354,7 @@ pub struct GridState {
     pub filter_checks: Option<Vec<gridcraft_engine::cmd::data::FilterChoice>>,
     pub filter_search: String,
     pub filter_buttons: Vec<egui::Id>,
+    pub(crate) pivot_filter: Option<crate::pivot_filter::Picker>,
     pub context_menu: Option<Pos2>,
     /// The frame a right-click opened `context_menu` in: that click's own press doesn't close it.
     pub context_menu_frame: u64,

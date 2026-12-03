@@ -4,6 +4,7 @@ use super::editor::validation_arrow;
 use super::geo::Geo;
 use super::keyboard::keyboard;
 use super::menus::set_fill_tag;
+use super::pivot_buttons::{self, Buttons};
 use super::selection::{add_mode_base, select_ranges};
 use super::tables::{is_filter_button, table_headings};
 use super::{
@@ -19,6 +20,7 @@ struct InteractionInput<'a> {
     geo: &'a Geo,
     sheet: &'a Sheet,
     workbook: &'a Workbook,
+    pivot_buttons: &'a Buttons<'a>,
     context: egui::Context,
     press_origin: Option<Pos2>,
     any_pointer_down: bool,
@@ -49,9 +51,9 @@ impl InteractionInput<'_> {
     }
 }
 
-pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Response, geo: &Geo, sh: &Sheet, wb: &Workbook) {
+pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Response, geo: &Geo, sh: &Sheet, wb: &Workbook, buttons: &Buttons<'_>) {
     // Text selection and editing must not also move the object or edit worksheet cells.
-    if app.text_box_editor.is_some() || app.grid.hf_edit.is_some() {
+    if app.text_box_editor.is_some() || app.grid.hf_edit.is_some() || app.grid.pivot_filter.is_some() {
         return;
     }
     let ctx = ui.ctx().clone();
@@ -94,6 +96,7 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
         geo,
         sheet: sh,
         workbook: wb,
+        pivot_buttons: buttons,
         context: ctx.clone(),
         press_origin: pointer.press_origin(),
         any_pointer_down: pointer.any_down(),
@@ -130,10 +133,10 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
         app.selected_object = Some(ObjRef::new(ObjKind::Slicer, id));
         match act {
             crate::chartview::SlicerAction::Toggle(value) => {
-                let _ = app.run("slicer.toggle", json!({"slicer": id, "value": value, "multi": mods.command || mods.ctrl}));
+                app.run_or_alert("slicer.toggle", json!({"slicer": id, "value": value, "multi": mods.command || mods.ctrl}));
             }
             crate::chartview::SlicerAction::Clear => {
-                let _ = app.run("slicer.clear", json!({"slicer": id}));
+                app.run_or_alert("slicer.clear", json!({"slicer": id}));
             }
         }
         return;
@@ -224,7 +227,7 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
         let last = if src.end.row < cap { sh.last_contiguous_nonempty(neighbour, src.end.row + 1, cap) } else { src.end.row };
         if last > src.end.row {
             let target = RangeRef::new(src.start, CellRef::new(last, src.end.col));
-            let _ = app.run("edit.autoFill", json!({"source": src.a1(), "target": target.a1()}));
+            app.run_or_alert("edit.autoFill", json!({"source": src.a1(), "target": target.a1()}));
         }
         app.grid.drag = Drag::None;
         app.grid.drag_select = false;
@@ -465,6 +468,18 @@ fn handle_press(app: &mut SheetApp, input: &InteractionInput<'_>) {
         return;
     }
     let c = geo.cell_at(sh, p);
+    // A dialog may be picking this cell as a reference, not opening a filter.
+    if app.dialog.is_none()
+        && app.editor.is_none()
+        && let Some(button) = input.pivot_buttons.get(&c)
+        && let Some(rect) = pivot_buttons::rect(geo, sh, c).filter(|r| r.contains(p))
+    {
+        if primary_clicked {
+            app.grid.filter_menu = None;
+            crate::pivot_filter::open(app, button.pivot, button.fields.names().map(str::to_owned).collect(), geo.mirror_rect(rect));
+        }
+        return;
+    }
     // Data validation list arrow next to the active cell.
     if let Some(r) = validation_arrow(sh, geo, sel.active)
         && r.contains(p)
@@ -619,8 +634,8 @@ fn handle_cell_double_click(app: &mut SheetApp, input: &InteractionInput<'_>, c:
         && !mods.shift
     {
         app.grid.last_click = None;
-        // A PivotTable's value cell shows its source records on a new sheet (Excel's Show
-        // Details); its labels and headers still edit.
+        // Show Details drills into value cells only. Other report cells fall through to the
+        // edit entry point, which explains why they can't be edited.
         if sh.pivots.iter().any(|pt| pt.last_range.is_some_and(|r| r.contains(c))) {
             let not_a_value_cell =
                 gridcraft_engine::EngineError::Disabled("pivot.showDetails".into(), gridcraft_engine::pivot::NOT_A_VALUE_CELL.into()).to_string();

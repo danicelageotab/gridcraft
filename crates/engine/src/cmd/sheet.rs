@@ -599,6 +599,7 @@ fn insert_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
+        cx.pivot_write_allowed = true;
         {
             let sh = cx.sheet_mut(sheet)?;
             match axis {
@@ -659,6 +660,7 @@ fn delete_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
+        cx.pivot_write_allowed = true;
         {
             let sh = cx.sheet_mut(sheet)?;
             // Cells move once, past every deleted area above or left of them.
@@ -695,6 +697,12 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
         return Ok(json!({"cols": RangeRef::cols(from, end.saturating_sub(1)).a1()}));
     }
     let sheet = target_sheet(s, p)?;
+    let block = RangeRef::cols(from, end - 1);
+    if let Some(sh) = s.doc()?.wb.sheet(sheet) {
+        // Moving part of a report or inserting columns between its cells would split it. Reports
+        // outside the moved block follow the whole-column shifts of their cells and metadata.
+        super::edit::check_pivot_footprint(sh, |r| r.intersects(&block) || (r.start.col < before && before <= r.end.col))?;
+    }
     if let Some(u) = s.doc()?.wb.sheet(sheet).and_then(|sh| sh.used_range())
         && u.end.col >= before
         && u.end.col as u64 + count as u64 >= MAX_COLS as u64
@@ -718,6 +726,7 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|sh| sh.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
+        cx.pivot_write_allowed = true;
         // The moved columns' rules go with them as a cut's do, so a rule wider than them stays on
         // its other cells and checks what it did. Their parts are taken from the sheet before the
         // columns are made room for: a rule's formulas are written for its top-left cell, and
@@ -726,7 +735,6 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
         let insert = Edit::Insert { axis: Axis::Cols, at: before, count };
         let original = cx.wb.sheets.get(sheet).cloned().ok_or_else(|| bad("sheet.moveColumns", "no such sheet"))?;
         let at = CellRef::new(0, destination);
-        let block = RangeRef::cols(from, end - 1);
         let mut cfs: Vec<gridcraft_model::CondFormat> = crate::cmd::data::moved_rule_parts(&original.cond_formats, block, at);
         let mut dvs: Vec<gridcraft_model::Validation> = crate::cmd::data::moved_rule_parts(&original.validations, block, at);
         // Each part's formulas, written for the moved cells where they stood, follow the insert
@@ -807,6 +815,12 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
     Ok(out)
 }
 
+fn check_pivot_shift(sh: &Sheet, r: RangeRef, horizontal: bool) -> Result<()> {
+    // Partial row/column shifts do not relocate PivotTable metadata, unlike whole-line edits.
+    let end = if horizontal { CellRef::new(r.end.row, MAX_COLS - 1) } else { CellRef::new(MAX_ROWS - 1, r.end.col) };
+    super::edit::check_pivot_writes(Some(sh), [RangeRef::new(r.start, end)])
+}
+
 fn insert_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let shift = str_param(p, "shift").unwrap_or("down");
     let r = target_range(s, p)?;
@@ -818,6 +832,7 @@ fn insert_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let e = Edit::InsertCells { axis: if shift == "right" { Axis::Cols } else { Axis::Rows }, range: r };
     let sheet = target_sheet(s, p)?;
     if let Some(sh) = s.doc()?.wb.sheet(sheet) {
+        check_pivot_shift(sh, r, shift == "right")?;
         check_table_shift(sh, &e)?;
         // Refuse to push data off the sheet: cells in the last `width`/`height` positions would be dropped.
         let doomed = if shift == "right" {
@@ -858,6 +873,7 @@ fn delete_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let e = Edit::DeleteCells { axis: if shift == "left" { Axis::Cols } else { Axis::Rows }, range: r };
     let sheet = target_sheet(s, p)?;
     if let Some(sh) = s.doc()?.wb.sheet(sheet) {
+        check_pivot_shift(sh, r, shift == "left")?;
         check_table_shift(sh, &e)?;
     }
     let left = shift == "left";

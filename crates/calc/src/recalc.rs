@@ -966,6 +966,7 @@ fn spill_is_blocked(
         || end.col >= gridcraft_core::MAX_COLS
         || range.iter().any(|cell| cell != anchor.1 && (sheet.cells.has(cell) || (sheet.spill.contains_key(&cell) && !outranked(cell))))
         || sheet.merges.iter().any(|merge| merge.intersects(&range))
+        || sheet.pivots.iter().filter_map(|pt| pt.last_range).any(|report| report.intersects(&range))
         || (array_len > 1 && sheet.tables.iter().any(|table| table.range.contains(anchor.1)))
 }
 

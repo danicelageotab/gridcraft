@@ -99,6 +99,11 @@ pub enum IoError {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReadReport {
     pub warnings: Vec<String>,
+    /// CSV record count and maximum field count, including blanks in the paste footprint.
+    pub records: u32,
+    pub fields: u32,
+    /// The CSV held records or fields beyond the worksheet bounds that were left out.
+    pub truncated: bool,
 }
 
 impl ReadReport {

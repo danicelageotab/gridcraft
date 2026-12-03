@@ -3327,7 +3327,10 @@ fn slicer_filters_table() {
     // Clear restores everything.
     s.execute("slicer.clear", json!({"slicer": id})).unwrap();
     assert_eq!(hidden(&s), 0);
-    assert!(matches!(&s.doc().unwrap().wb.active().unwrap().slicers[0].source, gridcraft_model::SlicerSource::Table { selected: None, .. }));
+    let d = s.doc().unwrap();
+    let sl = &d.wb.active().unwrap().slicers[0];
+    assert!(matches!(&sl.source, gridcraft_model::SlicerSource::Table { selected: None, .. }));
+    assert!(!crate::cmd::slicer::slicer_is_filtered(&d.wb, sl));
 
     // Deleting the slicer drops it and clears its filter.
     s.execute("slicer.toggle", json!({"slicer": id, "value": "East"})).unwrap();

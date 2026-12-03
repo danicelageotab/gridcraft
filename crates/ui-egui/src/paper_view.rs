@@ -130,10 +130,11 @@ pub(crate) struct PagePaintInput<'a> {
     pub(crate) selection: &'a gridcraft_engine::Selection,
     pub(crate) outline: Rect,
     pub(crate) tokens: &'a Tokens,
+    pub(crate) pivot_buttons: &'a grid::pivot_buttons::Buttons<'a>,
 }
 
 pub(crate) fn paint_pages(input: PagePaintInput<'_>, cf: &mut CfCache) -> Vec<grid::PaneQuad> {
-    let PagePaintInput { app, painter: p, geo, workbook: wb, sheet_index: si, sheet: sh, selection: sel, outline, tokens: t } = input;
+    let PagePaintInput { app, painter: p, geo, workbook: wb, sheet_index: si, sheet: sh, selection: sel, outline, tokens: t, pivot_buttons } = input;
     let mut quads = Vec::new();
     let Some(pg) = geo.paper.clone() else { return quads };
     p.rect_filled(geo.cells, 0.0, t.desk);
@@ -173,6 +174,7 @@ pub(crate) fn paint_pages(input: PagePaintInput<'_>, cf: &mut CfCache) -> Vec<gr
             cols,
             cf,
             tokens: t,
+            pivot_buttons,
             active_row,
         });
         if !pg.is_data_page(i, j) {

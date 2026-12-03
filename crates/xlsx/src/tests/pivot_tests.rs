@@ -421,6 +421,25 @@ fn pivot_xml_details() {
     assert!(c1.contains("<worksheetSource ref=\"A1:F9\" sheet=\"Data\"/>"), "{c1}");
     assert!(c1.contains("refreshOnLoad=\"1\""));
     let c2 = String::from_utf8(parts.get("xl/pivotCache/pivotCacheDefinition2.xml").unwrap().clone()).unwrap();
+    let cache = cache_part(&parts, 2);
+    let fields = &cache.child("cacheFields").unwrap().children;
+    let shared = fields[2].child("sharedItems").unwrap();
+    assert_eq!(shared.attr("containsSemiMixedTypes"), Some("0"));
+    assert_eq!(shared.attr("containsBlank"), None);
+    assert_eq!(shared.children.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["d"; 8]);
+    assert_eq!(shared.attr("containsDate"), Some("1"));
+    assert_eq!(shared.attr("containsNonDate"), Some("0"));
+    for (i, count) in [(2, 14), (6, 4)] {
+        let items = fields[i].path(&["fieldGroup", "groupItems"]).unwrap();
+        assert_eq!(items.attr_u32("count"), Some(count));
+        assert_eq!(items.children[0].attr("v"), Some("<1/5/2024"));
+        assert_eq!(items.children[count as usize - 1].attr("v"), Some(">1/1/2026"));
+    }
+    let records = xml::parse(&parts["xl/pivotCache/pivotCacheRecords2.xml"]).unwrap();
+    for (i, record) in records.kids("r").enumerate() {
+        assert_eq!(record.children[2].name, "x");
+        assert_eq!(record.children[2].attr_u32("v"), Some(i as u32));
+    }
     assert!(c2.contains("<worksheetSource name=\"SalesTbl\"/>"));
     assert!(c2.contains("groupBy=\"years\"") && c2.contains("groupBy=\"months\""));
     let t2 = String::from_utf8(parts.get("xl/pivotTables/pivotTable2.xml").unwrap().clone()).unwrap();
@@ -433,6 +452,254 @@ fn pivot_xml_details() {
     // The custom value format is registered in the styles part.
     let styles = String::from_utf8(parts.get("xl/styles.xml").unwrap().clone()).unwrap();
     assert!(styles.contains("formatCode=\"0.0&quot; u&quot;\""));
+}
+
+fn pivot_part(parts: &HashMap<String, Vec<u8>>, index: usize) -> xml::El {
+    xml::parse(&parts[&format!("xl/pivotTables/pivotTable{index}.xml")]).unwrap()
+}
+
+fn cache_part(parts: &HashMap<String, Vec<u8>>, index: usize) -> xml::El {
+    xml::parse(&parts[&format!("xl/pivotCache/pivotCacheDefinition{index}.xml")]).unwrap()
+}
+
+#[test]
+fn data_field_names_avoid_cache_and_axis_captions() {
+    let mut wb = workbook();
+    wb.sheet_mut(0).unwrap().cells.set(at("G1"), Cell::value(Value::text("SUM OF UNITS")));
+    let p = &mut wb.sheet_mut(1).unwrap().pivots[0];
+    p.source = "Data!$A$1:$G$9".into();
+    p.calculated_fields.push(PivotCalcField { name: "Price".into(), formula: "=Sales/Units".into() });
+    p.rows[0].sort_by = Some("sAlEs".into());
+    p.values = [
+        ("Sales", "sAlEs"),
+        ("Units", "SALES"),
+        ("Units", ""),
+        ("Price", "price"),
+        ("Sales", "area"),
+        ("Sales", "data"),
+        ("Sales", "Sales2"),
+        ("Units", "Sum of Units2"),
+    ]
+    .into_iter()
+    .map(|(source_col, name)| PivotValue { source_col: source_col.into(), name: name.into(), ..PivotValue::default() })
+    .collect();
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let t = pivot_part(&parts, 1);
+    let fields = t.child("dataFields").unwrap();
+    assert_eq!(fields.attr("count"), Some("8"));
+    let expected = [
+        ("sAlEs3", "4"),
+        ("SALES4", "3"),
+        ("Sum of Units3", "3"),
+        ("price2", "7"),
+        ("area2", "4"),
+        ("data2", "4"),
+        ("Sales2", "4"),
+        ("Sum of Units2", "3"),
+    ];
+    assert_eq!(fields.kids("dataField").map(|f| (f.attr("name").unwrap(), f.attr("fld").unwrap())).collect::<Vec<_>>(), expected);
+
+    let (back, report) = read_xlsx(&bytes).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let read = &back.sheet(1).unwrap().pivots[0];
+    let mut expected_pivot = wb.sheet(1).unwrap().pivots[0].clone();
+    for (v, (name, _)) in expected_pivot.values.iter_mut().zip(expected) {
+        v.name = name.into();
+    }
+    expected_pivot.rows[0].sort_by = Some("sAlEs3".into());
+    assert_eq!(read, &expected_pivot);
+}
+
+#[test]
+fn duplicate_axis_fields_keep_first_placement_and_sort_scope() {
+    let mut wb = workbook();
+    let p = &mut wb.sheet_mut(1).unwrap().pivots[0];
+    p.rows.insert(1, field("rEgIoN"));
+    p.rows.push(PivotField { sort: PivotSort::Asc, ..field("Units") });
+    p.columns.insert(0, field("REGION"));
+    p.columns.push(field("pRoDuCt"));
+    p.values_on_rows = true;
+    p.values_position = Some(2);
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let t = pivot_part(&parts, 1);
+    for (tag, expected) in [("rowFields", &["0", "-2", "3"][..]), ("colFields", &["1"][..])] {
+        let axis = t.child(tag).unwrap();
+        assert_eq!(axis.attr_u32("count"), Some(expected.len() as u32));
+        assert_eq!(axis.kids("field").map(|f| f.attr("x").unwrap()).collect::<Vec<_>>(), expected);
+    }
+    assert_eq!(t.path(&["pivotFields", "pivotField"]).unwrap().attr("axis"), Some("axisRow"));
+    assert_pivot_table_fields_match_cache(&t, &cache_part(&parts, 1));
+
+    let (back, report) = read_xlsx(&bytes).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let mut expected = wb.sheet(1).unwrap().pivots[0].clone();
+    expected.rows.remove(1);
+    expected.columns.remove(0);
+    expected.columns.pop();
+    expected.values_position = Some(1);
+    assert_eq!(back.sheet(1).unwrap().pivots[0], expected);
+    // Distinct date groups on the same source column still have their own cache indices.
+    assert_eq!(back.sheet(1).unwrap().pivots[1].rows, wb.sheet(1).unwrap().pivots[1].rows);
+}
+
+#[test]
+fn header_only_pivot_omits_empty_items_without_subtotals() {
+    let mut wb = workbook();
+    let p = &mut wb.sheet_mut(1).unwrap().pivots[0];
+    p.source = "Data!$A$1:$F$1".into();
+    p.rows[0].sort_scope.clear();
+    p.rows[0].collapsed_items.clear();
+    p.rows[0].item_captions.clear();
+    p.columns[0].item_order.clear();
+    p.filters[0].selected = None;
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let t = pivot_part(&parts, 1);
+    let fields = &t.child("pivotFields").unwrap().children;
+    // The row field overrides the table's disabled subtotals. The column and page fields don't.
+    let row_items = fields[0].child("items").unwrap();
+    assert_eq!(row_items.attr("count"), Some("1"));
+    assert_eq!(row_items.children[0].attr("t"), Some("default"));
+    for (i, axis) in [(1, "axisCol"), (5, "axisPage")] {
+        assert_eq!(fields[i].attr("axis"), Some(axis));
+        assert_eq!(fields[i].attr("defaultSubtotal"), Some("0"));
+        assert!(fields[i].child("items").is_none());
+    }
+    let cache = cache_part(&parts, 1);
+    assert_eq!(cache.attr("recordCount"), Some("0"));
+    let (back, report) = read_xlsx(&bytes).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(back.sheet(1).unwrap().pivots[0], wb.sheet(1).unwrap().pivots[0]);
+}
+
+#[test]
+fn pivot_names_are_unique_across_the_workbook() {
+    let mut wb = workbook();
+    let report = wb.sheet_mut(1).unwrap();
+    report.pivots[0].name = "Summary".into();
+    report.pivots[1].name = "summary".into();
+    report.pivots[2].name.clear();
+    let mut other = Sheet::new("Other");
+    other.pivots = ["SUMMARY2", "SUMMARY", "PivotTable1", " "]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| PivotTable {
+            name: name.into(),
+            source: "Data!$A$1:$F$9".into(),
+            anchor: CellRef::new(i as u32 * 5, 0),
+            rows: vec![field("Region")],
+            ..PivotTable::default()
+        })
+        .collect();
+    wb.sheets.push(Arc::new(other));
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let expected = ["Summary", "summary3", "PivotTable2", "SUMMARY2", "SUMMARY4", "PivotTable1", "PivotTable3"];
+    for (i, name) in expected.iter().enumerate() {
+        assert_eq!(pivot_part(&parts, i + 1).attr("name"), Some(*name));
+    }
+    let (back, report) = read_xlsx(&bytes).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    for (si, names) in [(1, &expected[..3]), (2, &expected[3..])] {
+        let pivots = &back.sheet(si).unwrap().pivots;
+        assert_eq!(pivots.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), names);
+        assert!(pivots.iter().zip(&wb.sheet(si).unwrap().pivots).all(|(a, b)| a.source == b.source && a.anchor == b.anchor));
+    }
+}
+
+#[test]
+fn date_source_with_blank_exports_ungrouped_with_missing_item() {
+    let mut wb = workbook();
+    // Keep the record even though its Date is blank; another record repeats a date.
+    wb.sheet_mut(0).unwrap().cells.set(at("C3"), Cell::value(Value::Empty));
+    wb.sheet_mut(0).unwrap().cells.set(at("C4"), Cell::value(Value::number(date(2024, 1, 5))));
+    let p = &mut wb.sheet_mut(1).unwrap().pivots[1];
+    p.rows[0].item_captions.push(("(blank)".into(), "Undated".into()));
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let cache = cache_part(&parts, 2);
+    let fields = &cache.child("cacheFields").unwrap().children;
+    assert_eq!(fields.len(), 6);
+    assert!(fields[2].child("fieldGroup").is_none());
+    let shared = fields[2].child("sharedItems").unwrap();
+    assert_eq!(shared.attr("count"), Some("7"));
+    for flag in ["containsBlank", "containsNumber", "containsInteger"] {
+        assert_eq!(shared.attr(flag), Some("1"), "{flag}");
+    }
+    for flag in ["containsSemiMixedTypes", "containsDate", "containsNonDate", "containsMixedTypes", "minDate", "maxDate"] {
+        assert_eq!(shared.attr(flag), None, "{flag}");
+    }
+    assert_eq!(shared.attr("containsString"), Some("0"));
+    assert_eq!(shared.children.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["n", "m", "n", "n", "n", "n", "n"]);
+
+    let records = xml::parse(&parts["xl/pivotCache/pivotCacheRecords2.xml"]).unwrap();
+    let indices: Vec<u32> = records
+        .kids("r")
+        .map(|row| {
+            assert_eq!(row.children.len(), 6);
+            let d = &row.children[2];
+            assert_eq!(d.name, "x");
+            d.attr_u32("v").unwrap()
+        })
+        .collect();
+    assert_eq!(indices, [0, 1, 0, 2, 3, 4, 5, 6]);
+    let table = pivot_part(&parts, 2);
+    assert_pivot_table_fields_match_cache(&table, &cache);
+    let axis = table.child("rowFields").unwrap();
+    assert_eq!(axis.attr("count"), Some("1"));
+    assert_eq!(axis.children[0].attr("x"), Some("2"));
+    let items = table.child("pivotFields").unwrap().children[2].child("items").unwrap();
+    let blank = items.kids("item").find(|item| item.attr("x") == Some("1")).unwrap();
+    assert_eq!(blank.attr("n"), Some("Undated"));
+    let (back, report) = read_xlsx(&bytes).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(back.sheet(0).unwrap().value(at("C3")), Value::Empty);
+    assert_eq!(back.sheet(0).unwrap().value(at("C4")), Value::number(date(2024, 1, 5)));
+    let p = &back.sheet(1).unwrap().pivots[1];
+    assert_eq!(p.rows.len(), 1);
+    assert_eq!((&*p.rows[0].source_col, p.rows[0].date_group), ("Date", PivotDateGroup::None));
+    assert_eq!(p.rows[0].item_captions, [("(blank)".into(), "Undated".into())]);
+    assert_eq!(p.values, wb.sheet(1).unwrap().pivots[1].values);
+}
+
+#[test]
+fn mixed_date_source_retains_non_date_values_without_grouping() {
+    let mut wb = workbook();
+    let data = wb.sheet_mut(0).unwrap();
+    for (cell, value) in
+        [("C3", Value::Empty), ("C4", Value::text("not a date")), ("C5", Value::Bool(true)), ("C6", Value::Error(gridcraft_core::CellError::Div0))]
+    {
+        data.cells.set(at(cell), Cell::value(value));
+    }
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let cache = cache_part(&parts, 2);
+    let fields = &cache.child("cacheFields").unwrap().children;
+    assert_eq!(fields.len(), 6);
+    assert!(fields[2].child("fieldGroup").is_none());
+    let shared = fields[2].child("sharedItems").unwrap();
+    for attr in ["containsMixedTypes", "containsNumber", "containsBlank", "containsInteger"] {
+        assert_eq!(shared.attr(attr), Some("1"), "{attr}");
+    }
+    for attr in ["containsDate", "containsSemiMixedTypes", "containsNonDate", "containsString", "minDate", "maxDate"] {
+        assert_eq!(shared.attr(attr), None, "{attr}");
+    }
+    assert_eq!(shared.children.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["n", "m", "s", "b", "e", "n", "n", "n"]);
+    let (back, report) = read_xlsx(&bytes).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let p = &back.sheet(1).unwrap().pivots[1];
+    assert_eq!(p.rows.len(), 1);
+    assert_eq!((&*p.rows[0].source_col, p.rows[0].date_group), ("Date", PivotDateGroup::None));
+    for cell in ["C2", "C3", "C4", "C5", "C6"] {
+        assert_eq!(back.sheet(0).unwrap().value(at(cell)), wb.sheet(0).unwrap().value(at(cell)));
+    }
 }
 
 #[test]
@@ -843,7 +1110,7 @@ fn slicer_workbook() -> Workbook {
     report.slicers.push(Slicer {
         id: 1,
         source: SlicerSource::Pivot {
-            pivots: vec![SlicerPivot { sheet: "Report".into(), name: "Sales by Region".into() }],
+            pivots: vec![SlicerPivot { sheet: "Report".into(), name: "Sales by Region".into(), id: None }],
             field: "Product".into(),
             sort: PivotSort::Desc,
             cross_filter: SlicerCrossFilter::ShowItemsWithNoData,
@@ -900,6 +1167,27 @@ fn pivot_slicer_round_trips() {
     assert_eq!(again.sheet(1).unwrap().slicers, b.slicers);
 }
 
+#[test]
+fn pivot_slicer_keeps_its_id_bound_target_after_export_renames_it() {
+    let mut wb = slicer_workbook();
+    let report = wb.sheet_mut(1).unwrap();
+    let mut duplicate = report.pivots[0].clone();
+    duplicate.id = 42;
+    duplicate.anchor = at("AF4");
+    duplicate.last_range = None;
+    report.pivots.push(duplicate);
+    let SlicerSource::Pivot { pivots, .. } = &mut report.slicers[0].source else { panic!("expected pivot slicer") };
+    pivots[0].id = Some(42);
+
+    let (back, warnings) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    assert!(warnings.warnings.iter().all(|w| !w.contains("slicer")), "{:?}", warnings.warnings);
+    let report = back.sheet(1).unwrap();
+    let second = report.pivots.iter().find(|p| p.anchor == at("AF4")).unwrap();
+    let SlicerSource::Pivot { pivots, .. } = &report.slicers[0].source else { panic!("expected pivot slicer") };
+    assert_ne!(second.name, report.pivots[0].name);
+    assert_eq!(pivots, &[SlicerPivot { sheet: "Report".into(), name: second.name.clone(), id: None }]);
+}
+
 /// A slicer grouped with a shape is still read: as before, it is attached on its own (slicers
 /// are not written inside groups), and the rest of the group stays grouped.
 #[test]
@@ -949,7 +1237,7 @@ fn pivot_slicer_keeps_every_connected_pivot_table() {
         ..PivotTable::default()
     });
     if let SlicerSource::Pivot { pivots, .. } = &mut report.slicers[0].source {
-        pivots.push(SlicerPivot { sheet: "Report".into(), name: "Units by Region".into() });
+        pivots.push(SlicerPivot { sheet: "Report".into(), name: "Units by Region".into(), id: None });
     }
     let bytes = write_xlsx(&wb).unwrap();
     let parts = unzip(&bytes);
@@ -1005,7 +1293,7 @@ fn pivot_slicer_shares_no_cache_across_calculated_fields() {
         ..PivotTable::default()
     });
     if let SlicerSource::Pivot { pivots, .. } = &mut report.slicers[0].source {
-        pivots.push(SlicerPivot { sheet: "Report".into(), name: "Units by Region".into() });
+        pivots.push(SlicerPivot { sheet: "Report".into(), name: "Units by Region".into(), id: None });
     }
     let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
     let calc = |name: &str| back.sheet(1).unwrap().pivots.iter().find(|p| p.name == name).unwrap().calculated_fields.clone();
@@ -1038,7 +1326,7 @@ fn pivot_slicer_on_grouped_dates_writes_the_groups() {
     report.slicers.push(Slicer {
         id: 1,
         source: SlicerSource::Pivot {
-            pivots: vec![SlicerPivot { sheet: "Report".into(), name: "By Quarter".into() }],
+            pivots: vec![SlicerPivot { sheet: "Report".into(), name: "By Quarter".into(), id: None }],
             field: "Date".into(),
             sort: PivotSort::Asc,
             cross_filter: SlicerCrossFilter::ShowItemsWithDataAtTop,
@@ -1090,7 +1378,7 @@ fn pivot_slicer_on_a_coarser_date_level_is_skipped_with_a_warning() {
     report.slicers.push(Slicer {
         id: 1,
         source: SlicerSource::Pivot {
-            pivots: vec![SlicerPivot { sheet: "Report".into(), name: "By Year".into() }],
+            pivots: vec![SlicerPivot { sheet: "Report".into(), name: "By Year".into(), id: None }],
             field: "Date".into(),
             sort: PivotSort::Asc,
             cross_filter: SlicerCrossFilter::ShowItemsWithDataAtTop,

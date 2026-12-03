@@ -42,6 +42,49 @@ use paste_special::paste_special;
 pub(crate) use paste_special::{forget_value, place_moved_rules, rewrite_all_formulas_many, rewrite_cell_links, rewrite_python_refs};
 use selection::{select_all, select_col, select_region, select_row, selection_move, selection_next, selection_next_corner, selection_set};
 
+const PIVOT_EDIT_ERROR: &str = "We can't make this change for the selected cells because it will affect a PivotTable.";
+
+/// Why direct content entry in this range is refused, if it touches a PivotTable report.
+pub fn pivot_edit_message(sheet: &gridcraft_model::Sheet, range: RangeRef) -> Option<&'static str> {
+    pivot_report_ranges(sheet).any(|r| r.intersects(&range)).then_some(PIVOT_EDIT_ERROR)
+}
+
+fn pivot_report_ranges(sheet: &gridcraft_model::Sheet) -> impl Iterator<Item = RangeRef> + '_ {
+    sheet.pivots.iter().filter_map(|pt| pt.last_range)
+}
+
+pub(super) fn check_pivot_footprint(sheet: &gridcraft_model::Sheet, hit: impl FnMut(RangeRef) -> bool) -> Result<()> {
+    if pivot_report_ranges(sheet).any(hit) {
+        return Err(EngineError::Other(PIVOT_EDIT_ERROR.into()));
+    }
+    Ok(())
+}
+
+/// Checks a fill whose target skips the rows hidden by an applied filter.
+pub(crate) fn check_pivot_fill(sheet: &gridcraft_model::Sheet, targets: RangeRef, skip: &std::collections::BTreeSet<u32>) -> Result<()> {
+    check_pivot_footprint(sheet, |report| {
+        report.intersection(&targets).is_some_and(|hit| skip.range(hit.start.row..=hit.end.row).count() != hit.height() as usize)
+    })
+}
+
+pub(crate) fn check_pivot_writes(sheet: Option<&gridcraft_model::Sheet>, ranges: impl IntoIterator<Item = RangeRef>) -> Result<()> {
+    if let Some(sh) = sheet.filter(|sh| !sh.pivots.is_empty())
+        && ranges.into_iter().any(|r| pivot_edit_message(sh, r).is_some())
+    {
+        return Err(EngineError::Other(PIVOT_EDIT_ERROR.into()));
+    }
+    Ok(())
+}
+
+/// The footprint of ragged input, clipped at the sheet edges just like the writes themselves.
+fn row_write_ranges(start: CellRef, widths: impl Iterator<Item = usize>) -> impl Iterator<Item = RangeRef> {
+    widths.enumerate().filter_map(move |(row, width)| {
+        let last_col = width.checked_sub(1)?;
+        let first = start.offset(row as i64, 0)?;
+        Some(RangeRef::new(first, first.offset_clamped(0, last_col as i64)))
+    })
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!("cell.set", "Enter Cell", [], None, "{cell?: \"B2\", input: \"text, number or =formula\", sheet?, array?: bool}", has_doc, cell_set),
@@ -258,6 +301,9 @@ fn filtered_rows(sh: &gridcraft_model::Sheet, range: RangeRef) -> std::collectio
 fn clear(s: &mut Session, p: &Json, what: &str) -> Result<Json> {
     let sheet = target_sheet(s, p)?;
     let ranges = target_ranges(s, p)?;
+    if matches!(what, "all" | "contents") {
+        check_pivot_writes(s.doc()?.wb.sheet(sheet), ranges.iter().copied())?;
+    }
     // Delete on checkboxes works in two passes (as in Excel): checked boxes are unchecked first,
     // and only when every box in the selection is unchecked are the boxes removed.
     let uncheck_only = what == "contents" && {
@@ -480,6 +526,12 @@ fn format_painter(s: &mut Session, p: &Json) -> Result<Json> {
 }
 
 fn begin_edit(s: &mut Session, _: &Json) -> Result<Json> {
+    let d = s.doc()?;
+    let at = d.selection.active;
+    if let Some(sh) = d.wb.active() {
+        let at = sh.merge_at(at).map_or(at, |m| m.start);
+        check_pivot_writes(Some(sh), [RangeRef::cell(at)])?;
+    }
     s.ui_requests.push(crate::UiRequest::EditCell(None));
     ok()
 }

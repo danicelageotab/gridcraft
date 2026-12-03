@@ -19,6 +19,16 @@ use gridcraft_engine::model::PageOrder;
 /// The parameters OK sends to the dialog's command: its field values, reshaped per dialog.
 /// Unchanged hyperlink display text is omitted so its number or formula stays intact.
 pub(crate) fn build_params(d: &Dialog) -> Json {
+    if d.name == "fromClipboard" {
+        let delimiter = match d.values.get("separator").and_then(Json::as_str) {
+            Some("semicolon") => ";",
+            Some("tab") => "\t",
+            Some("space") => " ",
+            Some("other") => d.values.get("other").and_then(Json::as_str).unwrap_or_default(),
+            _ => ",",
+        };
+        return json!({"text": d.values.get("text"), "delimiter": delimiter, "at": d.values.get("at")});
+    }
     let mut v = Json::Object(d.values.clone());
     match d.name.as_str() {
         "insertLink" => {
@@ -28,6 +38,8 @@ pub(crate) fn build_params(d: &Dialog) -> Json {
                 m.remove("text");
             }
         }
+        // An empty Change Data Source box is not a request to use the current selection.
+        "pivotChangeSource" if v["source"].as_str().is_some_and(|source| source.trim().is_empty()) => v["source"] = Json::Null,
         "advancedFilter" => {
             if let Some(m) = v.as_object_mut() {
                 m.remove("action");

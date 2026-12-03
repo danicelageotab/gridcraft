@@ -654,6 +654,9 @@ fn merge(s: &mut Session, p: &Json, how: &str) -> Result<Json> {
     if how != "unmerge" && s.doc()?.wb.sheet(sheet).is_some_and(|sh| sh.tables.iter().any(|t| ranges.iter().any(|r| t.range.intersects(r)))) {
         return Err(EngineError::Other("You can't merge cells in a table.".into()));
     }
+    if how != "unmerge" {
+        super::edit::check_pivot_writes(s.doc()?.wb.sheet(sheet), ranges.iter().copied())?;
+    }
     edit(s, |cx| {
         let mut touched = Vec::new();
         // Areas whose merging changes: a merged cell blocks a dynamic array's spill.

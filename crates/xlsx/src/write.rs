@@ -499,8 +499,9 @@ fn write_package(
     };
 
     let mut wb_rels = Rels::default();
-    let (sheets_xml, kept, pivots, sheet_ids) =
+    let (sheets_xml, kept, mut pivots, sheet_ids) =
         write_sheets(wb, (&table_names, catalog.as_ref()), &mut out, active, &mut wb_rels, kind.is_macro_enabled());
+    let chart_renames = pivots.assign_names(wb);
     let names = write_defined_names(wb, &defined_names, &kept, &out.chart_names, &out.slicers);
     let pivots_xml = pivots.workbook_xml(&mut wb_rels);
     let slicer_ext = std::mem::take(&mut out.slicers).finish(wb, &sheet_ids, &pivots, &mut out, &mut wb_rels);
@@ -598,6 +599,18 @@ fn write_package(
         let _ = write!(ct, "<Override PartName=\"{}\" ContentType=\"{}\"/>", esc_attr(part), esc_attr(t));
     }
     ct.push_str("</Types>");
+    // Rebind modeled and kept Chart parts, including those on opaque chart sheets. Only
+    // worksheet XML can have been staged already; drawings and chart children stay intact.
+    if !chart_renames.is_empty() {
+        let chart_parts: std::collections::HashSet<&str> =
+            out.overrides.iter().filter(|(_, ty)| ty == CT_CHART).filter_map(|(part, _)| part.strip_prefix('/')).collect();
+        for (name, data) in &mut out.parts {
+            if chart_parts.contains(name.as_str()) {
+                let rename = |sheet: &str, pivot: &str| chart_renames.get(&(wb.sheet_index(sheet)?, pivot.to_lowercase())).map(String::as_str);
+                let _ = crate::chart::rebind_pivot_source(data, &out.book_name, rename);
+            }
+        }
+    }
     let warnings = std::mem::take(&mut out.warnings);
     finish_zip_parts(ct.as_bytes(), std::mem::take(&mut out.parts), out.staged_sheets.take())
         .map(|bytes| Some((bytes, crate::WriteReport { warnings })))

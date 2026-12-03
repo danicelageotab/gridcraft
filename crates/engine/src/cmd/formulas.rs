@@ -208,6 +208,7 @@ fn auto_sum(s: &mut Session, p: &Json) -> Result<Json> {
         let Some(writes) = selection_totals(sh, sel, &func)? else { return ok() };
         let sheet = d.wb.active_sheet();
         edit(s, |cx| {
+            super::edit::check_pivot_writes(cx.wb.sheet(sheet), writes.iter().map(|(c, _)| RangeRef::cell(*c)))?;
             for (c, f) in &writes {
                 let cell = super::edit::typed_input_to_cell(f, sheet, *c, &mut cx.wb)?.unwrap_or_default();
                 cx.sheet_mut(sheet)?.set_cell(*c, cell);
@@ -766,6 +767,7 @@ fn paste_name(s: &mut Session, p: &Json) -> Result<Json> {
     let sheet = d.wb.active_sheet();
     let range = RangeRef::new(at, CellRef::new(at.row + rows - 1, at.col + 1));
     edit(s, |cx| {
+        super::edit::check_pivot_writes(cx.wb.sheet(sheet), [range])?;
         for (row, (name, refers)) in (at.row..).zip(&names) {
             for (col, text) in [(at.col, name), (at.col + 1, refers)] {
                 let c = CellRef::new(row, col);

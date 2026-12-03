@@ -382,6 +382,8 @@ pub struct Ctx<'a> {
     /// The command applied sheet protection itself (row/column inserts and deletes the
     /// protection allows), so cells it shifts aren't refused as edits of locked cells.
     pub protection_checked: bool,
+    /// This command renders or clears a PivotTable, or shifts whole lines and their report metadata.
+    pivot_write_allowed: bool,
     /// Names (lowercase) whose references a structural edit only moved, so they read what they
     /// did (see `edit::rewrite_all_formulas`).
     pub moved_names: Vec<String>,
@@ -474,6 +476,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         fit_rows: Vec::new(),
         explicit_fit_rows: false,
         protection_checked: false,
+        pivot_write_allowed: false,
         moved_names: Vec::new(),
         changed_names: Vec::new(),
         edits: Vec::new(),
@@ -488,6 +491,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         mut fit_rows,
         explicit_fit_rows,
         protection_checked,
+        pivot_write_allowed,
         moved_names,
         changed_names: rewrite_changed_names,
         edits,
@@ -517,6 +521,9 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     }
     if wb.calc.precision_as_displayed {
         round_edited_as_displayed(&d.wb, &mut wb, &mut changed, structural);
+    }
+    if !pivot_write_allowed {
+        check_pivot_content(&d.wb, &wb)?;
     }
     if let Some(log) = d.touched.as_mut() {
         for (si, c) in changed.iter().take(TOUCH_LOG_LIMIT.saturating_sub(log.len())) {
@@ -705,8 +712,7 @@ pub(crate) fn round_all_constants_as_displayed(wb: &mut Workbook) {
 }
 
 /// The constants among `cells` on sheet `si` whose value the option changes, with their rounded
-/// values. A locked constant on a protected sheet keeps its value: protection keeps its content,
-/// and rounding it by its format would change the content that the sheet protects.
+/// values. Locked constants on a protected sheet and PivotTable results keep their stored values.
 fn displayed_updates(
     prec: &mut gridcraft_calc::DisplayedPrecision,
     wb: &Workbook,
@@ -719,7 +725,7 @@ fn displayed_updates(
         .filter_map(|c| {
             let cell = sh.cell(c)?;
             match cell.value {
-                gridcraft_core::Value::Number(n) if cell.formula.is_none() => {
+                gridcraft_core::Value::Number(n) if cell.formula.is_none() && edit::pivot_edit_message(sh, RangeRef::cell(c)).is_none() => {
                     let r = prec.round(wb, si, c, n);
                     (r.to_bits() != n.to_bits()).then_some((c, r))
                 }
@@ -764,6 +770,22 @@ fn check_protection(old: &Workbook, new: &Workbook, unlocked: &[(String, String)
 }
 
 pub(crate) const PROTECTION_FLAGS: &str = "You can't change cell protection on a protected sheet. Unprotect it first.";
+
+/// Refuses changes to the stored content of an existing PivotTable report, regardless of which
+/// command wrote the cells or whether it recorded them in `changed`. Match sheet identities so
+/// renaming, moving, copying or removing a sheet isn't itself an edit of its report cells.
+fn check_pivot_content(old: &Workbook, new: &Workbook) -> Result<()> {
+    for (si, sh) in old.sheets.iter().enumerate().filter(|(_, sh)| !sh.pivots.is_empty()) {
+        let same_sheet = |other: &&std::sync::Arc<gridcraft_model::Sheet>| other.uid.get() == sh.uid.get();
+        let Some(after) = new.sheets.get(si).filter(same_sheet).or_else(|| new.sheets.iter().find(same_sheet)) else { continue };
+        if std::sync::Arc::ptr_eq(sh, after) {
+            continue;
+        }
+        let changed = sh.cells.diff(&after.cells).into_iter().filter(|&c| !same_content(sh.cell(c), after.cell(c))).map(RangeRef::cell);
+        edit::check_pivot_writes(Some(sh), changed)?;
+    }
+    Ok(())
+}
 
 /// Refuses an action a protected sheet does not allow, by the tick box for it in Review ▸ Protect
 /// Sheet. `what` names the action in the message. An unprotected sheet allows everything.
@@ -1156,6 +1178,14 @@ impl Ctx<'_> {
     }
     pub fn touch(&mut self, sheet: usize, c: CellRef) {
         self.changed.push((sheet, c));
+    }
+
+    /// Render a PivotTable before authorizing its report writes at commit time.
+    fn refresh_pivot_report(&mut self, sheet: usize, pivot: usize, replace: bool) -> std::result::Result<RangeRef, String> {
+        let area = crate::pivot::refresh(&mut self.wb, sheet, pivot, replace)?;
+        self.pivot_write_allowed = true;
+        self.structural = true;
+        Ok(area)
     }
 }
 

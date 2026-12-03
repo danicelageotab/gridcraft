@@ -1,5 +1,5 @@
 use super::{CellRef, EngineError, Json, RangeRef, Result, Session, TableColumn, TotalsFn, Value, bad, edit, json, ok, str_param, target_range};
-use gridcraft_model::Cell;
+use gridcraft_model::{Cell, Workbook};
 
 pub(super) fn table_resize(s: &mut Session, p: &Json) -> Result<Json> {
     let r = str_param(p, "range").and_then(RangeRef::parse).ok_or_else(|| bad("table.resize", "missing `range`"))?;
@@ -166,6 +166,30 @@ pub(super) fn from_csv(s: &mut Session, p: &Json) -> Result<Json> {
         s.ui_requests.push(crate::UiRequest::Dialog("open".into(), json!({})));
         return ok();
     };
+    if let Some((sheet, cell)) = paste_target(s, p)? {
+        let opts = gridcraft_xlsx::CsvOptions {
+            delimiter: delimiter_param(p)?.unwrap_or(0),
+            date_system: s.doc()?.wb.date_system,
+            max_used_cells: Some(MAX_IMPORT_CELLS),
+            ..Default::default()
+        };
+        let (read, report) = gridcraft_xlsx::read_csv_with_report(&bytes, &opts).map_err(|e| match e {
+            gridcraft_xlsx::IoError::TooLarge(_) => too_many_cells(),
+            e => EngineError::Other(e.to_string()),
+        })?;
+        if report.truncated {
+            return Err(EngineError::Other("The text has more rows or columns than a sheet has.".into()));
+        }
+        if report.records == 0 || report.fields == 0 {
+            return Err(EngineError::Other("The file is empty.".into()));
+        }
+        let src = RangeRef::new(CellRef::new(0, 0), CellRef::new(report.records - 1, report.fields - 1));
+        if src.count() > MAX_IMPORT_CELLS {
+            return Err(too_many_cells());
+        }
+        let range = write_parsed(s, sheet, cell, &read, src)?;
+        return pasted(s, sheet, range);
+    }
     let text = String::from_utf8_lossy(&bytes);
     // JSON array of objects → rows.
     let rows: Vec<Vec<Json>> =
@@ -239,6 +263,85 @@ pub(super) fn from_csv(s: &mut Session, p: &Json) -> Result<Json> {
     let _ = s.execute("insert.table", json!({"range": range.a1(), "header": true}));
     let _ = s.execute("home.autofitColumnWidth", json!({"cols": RangeRef::cols(0, w as u32 - 1).a1()}));
     Ok(json!({"sheet": r["name"], "rows": rows.len(), "cols": w}))
+}
+
+/// The `delimiter` parameter as the byte the CSV reader splits at: one character other than a
+/// quote or line break. The reader reads the byte back as a character, so U+0001–U+00FF all work.
+/// `None` without one.
+fn delimiter_param(p: &Json) -> Result<Option<u8>> {
+    let Some(d) = str_param(p, "delimiter") else { return Ok(None) };
+    let mut chars = d.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if !matches!(c, '\0' | '"' | '\r' | '\n') => match u8::try_from(u32::from(c)) {
+            Ok(byte) => Ok(Some(byte)),
+            Err(_) => Err(EngineError::Other(format!("The separator can't be `{c}`: use a character such as , ; or |."))),
+        },
+        _ => Err(EngineError::Other("The separator must be one character, such as , ; or |, and not a quote or line break.".into())),
+    }
+}
+
+/// Paste Data's `at`: a cell (or a range's top-left cell, as Paste takes a selection) on the sheet
+/// it names (`'My Sheet'!C5`), else on the active sheet.
+fn paste_target(s: &Session, p: &Json) -> Result<Option<(usize, CellRef)>> {
+    let t = match p.get("at") {
+        None | Some(Json::Null) => return Ok(None),
+        Some(Json::String(t)) => t,
+        Some(v) => return Err(bad("at", format!("invalid cell reference `{v}`"))),
+    };
+    let wb = &s.doc()?.wb;
+    let (name, body) = crate::cmd::split_sheet(t);
+    let sheet = match name {
+        Some(n) => wb.sheet_index(&n).ok_or_else(|| bad("at", format!("no sheet named `{n}`")))?,
+        None => wb.active_sheet(),
+    };
+    let cell =
+        CellRef::parse(body).or_else(|| RangeRef::parse(body).map(|r| r.start)).ok_or_else(|| bad("at", format!("invalid cell reference `{t}`")))?;
+    Ok(Some((sheet, cell)))
+}
+
+fn doesnt_fit() -> EngineError {
+    EngineError::Other("The data doesn't fit on the sheet from that cell.".into())
+}
+
+/// Writes the CSV reader's cells in `src` to `sheet` from `at`, as a paste replaces cells: each
+/// value as the reader typed it, with the number format it gave (a date stays a date, text it
+/// kept as text stays text), and a blank field clearing its cell. Returns the range written.
+fn write_parsed(s: &mut Session, sheet: usize, at: CellRef, read: &Workbook, src: RangeRef) -> Result<RangeRef> {
+    let end = at.offset(i64::from(src.height()) - 1, i64::from(src.width()) - 1).ok_or_else(doesnt_fit)?;
+    let from = read.sheet(0).ok_or(EngineError::NoDocument)?;
+    let dest_range = RangeRef::new(at, end);
+    crate::cmd::edit::check_pivot_writes(s.doc()?.wb.sheet(sheet), [dest_range])?;
+    edit(s, |cx| {
+        for c in src.iter() {
+            let dest = CellRef::new(at.row + (c.row - src.start.row), at.col + (c.col - src.start.col));
+            match from.cell(c).filter(|cell| cell.value != Value::Empty) {
+                Some(cell) => {
+                    let format = &read.styles.get(cell.style).num_fmt;
+                    let mut style = cx.wb.sheet(sheet).map(|sh| sh.style_id(dest)).unwrap_or_default();
+                    if format.as_str() != "General" {
+                        style = cx.wb.styles.derive(style, |st| st.num_fmt = format.clone());
+                    }
+                    cx.sheet_mut(sheet)?.set_cell(dest, Cell::styled(cell.value.clone(), style));
+                }
+                None => {
+                    cx.sheet_mut(sheet)?.remove_cell(dest);
+                }
+            }
+            cx.changed.push((sheet, dest));
+        }
+        Ok(())
+    })?;
+    Ok(dest_range)
+}
+
+/// After a paste at a cell: its sheet active and the pasted range selected, as Paste leaves them.
+fn pasted(s: &mut Session, sheet: usize, range: RangeRef) -> Result<Json> {
+    if s.doc()?.wb.active_sheet() != sheet {
+        s.execute("sheet.activate", json!({"sheet": sheet}))?;
+    }
+    s.execute("selection.set", json!({"range": range.a1()}))?;
+    let name = s.doc()?.wb.sheet(sheet).map(|sh| sh.name.clone());
+    Ok(json!({"sheet": name, "range": range.a1(), "rows": range.height(), "cols": range.width()}))
 }
 
 pub(super) fn from_table_range(s: &mut Session, p: &Json) -> Result<Json> {

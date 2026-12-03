@@ -207,7 +207,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "From Text/CSV",
             ["Data", "Get & Transform Data"],
             None,
-            "{path | text, delimiter?: \",\", sheet?: new sheet name} → imports into a new sheet as a table",
+            "{path | text, delimiter?: one character, sheet?: new sheet name, at?: sheet-qualified or active-sheet cell} → imports as a table or pastes delimited text at `at` without creating a table",
             has_doc,
             from_csv
         ),

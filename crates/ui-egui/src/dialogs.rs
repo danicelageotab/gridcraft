@@ -32,7 +32,7 @@ mod zoom;
 
 use analysis::toolpak_defaults;
 use charts::select_chart;
-use data::{abs, data_validation_fields, remove_duplicates_range, validation_defaults};
+use data::{abs, data_validation_fields, from_clipboard_form, remove_duplicates_range, validation_defaults};
 use find::go_to_entries;
 pub(crate) use names::insert_name;
 use names::pasteable_names;
@@ -137,6 +137,10 @@ impl Dialog {
                 }
                 _ => {}
             }
+        }
+        // Typing a separator in From Clipboard's Other box chooses Other.
+        if self.name == "fromClipboard" && key == "other" && value.as_str().is_some_and(|s| !s.is_empty()) {
+            self.values.insert("separator".into(), json!("other"));
         }
         self.values.insert(key.into(), value);
     }
@@ -276,6 +280,27 @@ impl Dialog {
             original_link_text: None,
             refs: ref_edit::RefBoxes::default(),
         }
+    }
+
+    fn pivot_form(app: &SheetApp, change_source: bool) -> Option<Self> {
+        let pivot = crate::ribbon::selected_pivot(app)?;
+        Some(if change_source {
+            Self::form(
+                "pivotChangeSource",
+                "Change Data Source",
+                "pivot.changeSource",
+                vec![Field::Ref { key: "source", label: "Table or range:" }],
+                json!({"pivot": pivot.id, "source": pivot.source}),
+            )
+        } else {
+            Self::form(
+                "pivotOptions",
+                "PivotTable Options",
+                "pivot.options",
+                vec![Field::Check { key: "enableShowDetails", label: "Enable show details" }],
+                json!({"pivot": pivot.id, "enableShowDetails": pivot.enable_show_details}),
+            )
+        })
     }
 
     /// Opens the named dialog with defaults from the active workbook, including a cell's stored hyperlink.
@@ -687,6 +712,7 @@ impl Dialog {
                 ],
                 json!({"tab": true, "comma": true, "destination": active}),
             ),
+            "fromClipboard" => from_clipboard_form(app, p("at").as_str())?,
             "removeDuplicates" => Dialog::form(
                 "removeDuplicates",
                 "Remove Duplicates",
@@ -993,6 +1019,7 @@ impl Dialog {
                 vec![Text { key: "name", label: "Name:" }, Text { key: "formula", label: "Formula:" }],
                 json!({"pivot": p("pivot"), "name": p("name"), "formula": p("formula")}),
             ),
+            "pivotOptions" | "pivotChangeSource" => Self::pivot_form(app, name == "pivotChangeSource")?,
             "goToSpecial" => Dialog::form(
                 "goToSpecial",
                 "Go To Special",

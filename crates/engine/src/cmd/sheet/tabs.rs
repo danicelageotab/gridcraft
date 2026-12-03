@@ -161,6 +161,11 @@ pub(super) fn rename_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                 cx.moved_names.push(n.name.to_lowercase());
             }
         }
+        for sh in &mut cx.wb.sheets {
+            if sh.slicers.iter().any(|sl| crate::cmd::slicer::follows_report_sheet(sl, &old)) {
+                crate::cmd::slicer::rename_report_sheet(&mut Arc::make_mut(sh).slicers, &old, &name);
+            }
+        }
         crate::cmd::edit::rewrite_python_refs(&mut cx.wb, &|_, e| gridcraft_formula::adjust::rename_sheet(e, &old, &name))?;
         cx.structural = true;
         Ok(Json::Null)
@@ -212,6 +217,7 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
             // A copied sheet's charts plot the copy's own data, as Excel's do (its formulas keep
             // what they name).
             let copy_name = sh.name.clone();
+            crate::cmd::slicer::rename_report_sheet(&mut sh.slicers, &base, &copy_name);
             retarget_copied_charts(&mut sh, &base, &copy_name);
             // The tables come along under names of their own (table names are unique).
             let renames = copied_table_names(&cx.wb, &sh.tables);

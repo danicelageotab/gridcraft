@@ -53,6 +53,7 @@ pub mod objects;
 pub mod outline;
 pub mod panes;
 pub mod paper_view;
+mod pivot_filter;
 pub mod pivot_pane;
 pub mod printing;
 pub mod quick_analysis;

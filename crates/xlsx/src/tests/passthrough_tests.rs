@@ -843,7 +843,7 @@ fn a_slicer_cache_names_its_pivot_sheet_by_the_written_sheet_id() {
     more.slicers.push(Slicer {
         id: 1,
         source: SlicerSource::Pivot {
-            pivots: vec![SlicerPivot { sheet: "More".into(), name: "P1".into() }],
+            pivots: vec![SlicerPivot { sheet: "More".into(), name: "P1".into(), id: None }],
             field: "Region".into(),
             sort: Default::default(),
             cross_filter: SlicerCrossFilter::default(),
@@ -1346,7 +1346,7 @@ fn pivot_tables_sharing_a_cache_on_another_workbook_keep_one_cache() {
 }
 
 #[test]
-fn written_pivot_caches_do_not_reuse_kept_cache_ids() {
+fn written_pivots_do_not_reuse_kept_cache_ids_or_names() {
     use gridcraft_core::{CellRef, Value};
     use gridcraft_model::{Cell, PivotField, PivotTable, PivotValue};
     let (mut wb, _) = read_xlsx(&ext_pivot_package(false, false, "externalLinkPath")).unwrap();
@@ -1357,7 +1357,7 @@ fn written_pivot_caches_do_not_reuse_kept_cache_ids() {
             more.cells.set(CellRef::parse(a).unwrap(), Cell::value(v));
         }
         more.pivots.push(PivotTable {
-            name: "Ours".into(),
+            name: "eXt1".into(),
             source: "More!$D$1:$E$2".into(),
             anchor: CellRef::parse("H3").unwrap(),
             rows: vec![PivotField { source_col: "K".into(), ..Default::default() }],
@@ -1373,11 +1373,15 @@ fn written_pivot_caches_do_not_reuse_kept_cache_ids() {
     assert_ne!(caches[0].0, caches[1].0, "{caches:?}");
     let ours = written_pivot_tables(&u, "More");
     assert_eq!(ours.len(), 1);
+    assert_eq!(attr_of(&u.text(&ours[0]), "pivotTableDefinition", "name"), "eXt12");
     let id = attr_of(&u.text(&ours[0]), "pivotTableDefinition", "cacheId");
     assert_ne!(id, "1");
     assert!(caches.iter().any(|(i, part)| *i == id && *part == u.rels(&ours[0])[0].2), "{caches:?}");
     let (back, _) = read_xlsx(&saved).unwrap();
-    assert_eq!(back.sheet(1).unwrap().pivots.len(), 1);
+    assert_eq!(back.sheet(1).unwrap().pivots[0].name, "eXt12");
+    let kept = written_pivot_tables(&u, "Report");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(attr_of(&u.text(&kept[0]), "pivotTableDefinition", "name"), "Ext1");
     assert_eq!(written_pivot_tables(&Unpacked::new(&write_xlsx(&back).unwrap()), "Report").len(), 1);
 }
 
@@ -2186,7 +2190,7 @@ fn formatted_chart_xml() -> String {
 
 /// Sheets "Data" (with the chart in its drawing) and "Notes" (the cell the chart's title shows).
 /// `chart_rels` are the chart part's relationships.
-fn embedded_chart_package(chart: &str, chart_rels: &[(&str, &str, &str)]) -> Vec<u8> {
+fn embedded_chart_package(chart: impl AsRef<[u8]>, chart_rels: &[(&str, &str, &str)]) -> Vec<u8> {
     let workbook = format!(
         r#"<?xml version="1.0"?><workbook xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/><sheet name="Notes" sheetId="2" r:id="rId2"/></sheets></workbook>"#
     );
@@ -2214,7 +2218,7 @@ fn embedded_chart_package(chart: &str, chart_rels: &[(&str, &str, &str)]) -> Vec
         ("xl/worksheets/_rels/sheet1.xml.rels", rels(&[("rId1", "drawing", "../drawings/drawing1.xml")]).as_bytes()),
         ("xl/drawings/drawing1.xml", drawing.as_bytes()),
         ("xl/drawings/_rels/drawing1.xml.rels", rels(&[("rId1", "chart", "../charts/chart1.xml")]).as_bytes()),
-        ("xl/charts/chart1.xml", chart.as_bytes()),
+        ("xl/charts/chart1.xml", chart.as_ref()),
         ("xl/charts/_rels/chart1.xml.rels", rels(chart_rels).as_bytes()),
         ("xl/charts/style1.xml", CHART_STYLE.as_bytes()),
         ("xl/charts/colors1.xml", CHART_COLORS.as_bytes()),
@@ -2262,6 +2266,58 @@ fn an_unedited_embedded_chart_keeps_its_xml_and_parts_on_save() {
     let again = Unpacked::new(&write_xlsx(&wb2).unwrap());
     again.assert_valid();
     assert_eq!(again.text(&written_chart(&again)), chart);
+}
+
+#[test]
+fn pivot_chart_keeps_its_cross_sheet_binding_when_the_table_is_renamed() {
+    use gridcraft_core::CellRef;
+    use gridcraft_model::PivotTable;
+
+    let old_link = "[Source.xlsx]'nOtEs'!sUmMaRy";
+    let new_link = "[Workbook.xlsx]'nOtEs'!summary2";
+    let source = format!("<c:pivotSource><c:name>{old_link}</c:name><c:fmtId val=\"0\"/></c:pivotSource><c:chart>");
+    let chart = formatted_chart_xml().replacen("<c:chart>", &source, 1);
+    let encoded = |chart: &str, utf16| {
+        if utf16 {
+            let xml = chart.replacen("UTF-8", "UTF-16", 1);
+            [0xFF, 0xFE].into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect::<Vec<_>>()
+        } else {
+            chart.as_bytes().to_vec()
+        }
+    };
+    for (utf16, edited) in [(false, false), (false, true), (true, false)] {
+        let input = embedded_chart_package(encoded(&chart, utf16), CHART_RELS);
+        let (mut wb, _) = read_xlsx(&input).unwrap();
+        for (si, name) in [(0, "Summary"), (1, "summary")] {
+            wb.sheet_mut(si).unwrap().pivots.push(PivotTable {
+                name: name.into(),
+                source: "Data!$A$1:$B$4".into(),
+                anchor: CellRef::parse("K3").unwrap(),
+                ..PivotTable::default()
+            });
+        }
+        if edited {
+            // Editing the chart sends it through the model writer instead of copying its XML.
+            wb.sheet_mut(0).unwrap().charts[0].title = Some("Edited chart".into());
+        }
+        let bytes = write_xlsx(&wb).unwrap();
+        let u = Unpacked::new(&bytes);
+        let part = written_chart(&u);
+        let raw = &u.parts[&part];
+        let xml = crate::xml::parse(raw).unwrap();
+        assert_eq!(xml.path(&["pivotSource", "name"]).unwrap().text, new_link);
+        if !edited {
+            assert_eq!(raw, &encoded(&chart.replacen(old_link, new_link, 1), utf16));
+            assert!(u.rels(&part).iter().any(|(id, _, target, _)| id == "rId1" && u.text(target) == CHART_STYLE));
+        }
+        let (back, report) = read_xlsx(&bytes).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let data = back.sheet(0).unwrap();
+        let notes = back.sheet(1).unwrap();
+        assert_eq!(data.pivots[0].name, "Summary");
+        assert_eq!(notes.pivots[0].name, "summary2");
+        assert_eq!(data.charts[0].pivot.as_deref(), Some("'nOtEs'!summary2"));
+    }
 }
 
 #[test]

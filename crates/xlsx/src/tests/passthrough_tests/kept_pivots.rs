@@ -361,7 +361,7 @@ fn kept_rebuilt_and_slicer_caches_have_distinct_ids() {
     sheet.slicers.push(Slicer {
         id: 1,
         source: SlicerSource::Pivot {
-            pivots: vec![SlicerPivot { sheet: "Data".into(), name: "Sliced".into() }],
+            pivots: vec![SlicerPivot { sheet: "Data".into(), name: "Sliced".into(), id: None }],
             field: "K".into(),
             sort: PivotSort::Asc,
             cross_filter: SlicerCrossFilter::ShowItemsWithDataAtTop,
