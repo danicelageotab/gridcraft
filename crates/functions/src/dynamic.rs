@@ -131,11 +131,17 @@ fn filter(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     from_rows(out, &Value::Empty)
 }
 
-/// Compares two key vectors with per-key orders (1 ascending, -1 descending).
+/// Compares two key vectors with per-key orders (1 ascending, -1 descending). Error values sort
+/// by their ERROR.TYPE number, reversed descending: Excel's cached results in a public test
+/// workbook sort a column holding `#NAME?`, `#DIV/0!` and `#N/A` in that order to `#DIV/0!`,
+/// `#NAME?`, `#N/A` ascending and `#N/A`, `#NAME?`, `#DIV/0!` descending.
 fn cmp_keys(a: &[Value], b: &[Value], orders: &[i64]) -> Ordering {
     for (i, ord) in orders.iter().enumerate() {
         let (Some(x), Some(y)) = (a.get(i), b.get(i)) else { continue };
-        let o = sort_compare(x, y);
+        let o = match (x, y) {
+            (Value::Error(p), Value::Error(q)) => p.code().cmp(&q.code()),
+            _ => sort_compare(x, y),
+        };
         let o = if *ord < 0 {
             // Blanks stay last even when descending.
             match (x, y) {
@@ -1204,6 +1210,12 @@ mod tests {
         is_err(ev("SORT", vec![rf(grid()), n(1.0), n(2.0)]), CellError::Value);
         let mixed = arr(vec![vec![tv("x")], vec![nv(5.0)], vec![Value::Bool(true)], vec![nv(-1.0)]]);
         assert_eq!(rows_of(&ev("SORT", vec![av(mixed)])), vec![vec![nv(-1.0)], vec![nv(5.0)], vec![tv("x")], vec![Value::Bool(true)]]);
+        // Errors sort by error number (Excel's cached results in a public test workbook).
+        let errs = || arr([CellError::Name, CellError::Div0, CellError::NA].iter().map(|e| vec![Value::Error(*e)]).collect());
+        let col0 = |v: Value| rows_of(&v).into_iter().map(|l| l[0].clone()).collect::<Vec<_>>();
+        let codes = |es: [CellError; 3]| es.iter().map(|e| Value::Error(*e)).collect::<Vec<_>>();
+        assert_eq!(col0(ev("SORT", vec![rf(errs())])), codes([CellError::Div0, CellError::Name, CellError::NA]));
+        assert_eq!(col0(ev("SORT", vec![rf(errs()), n(1.0), n(-1.0)])), codes([CellError::NA, CellError::Name, CellError::Div0]));
         // Multiple keys.
         let m = arr(vec![vec![nv(1.0), nv(2.0)], vec![nv(1.0), nv(1.0)], vec![nv(0.0), nv(5.0)]]);
         let r = ev("SORT", vec![av(m), av(row(&[1.0, 2.0])), av(row(&[1.0, -1.0]))]);

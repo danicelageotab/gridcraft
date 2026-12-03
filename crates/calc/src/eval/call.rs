@@ -22,6 +22,14 @@ impl<'h> Evaluator<'h> {
         // `LET(vstack,LAMBDA(x,5),_xlfn.VSTACK(1))` (Excel for Mac 16.115.2, object-model
         // measurement of a synthetic workbook).
         let qualified = gridcraft_formula::qualified_builtin(name);
+        // `#` after anything but a cell (`OFFSET(A1,1,1)#`) stays a call in the tree, as files
+        // spell it: the spill range of the cell the operand refers to (Excel's cached result in a
+        // public test workbook: `SUM(_xlfn.ANCHORARRAY(OFFSET(A1,1,1)))` sums the spill at B2).
+        if qualified.unwrap_or(name).eq_ignore_ascii_case("ANCHORARRAY")
+            && let [anchor] = args
+        {
+            return self.unary(gridcraft_formula::UnOp::Spill, anchor);
+        }
         if qualified.is_some_and(|bare| !gridcraft_functions::is_known_function(bare)) {
             return err(CellError::Name);
         }
@@ -141,15 +149,21 @@ impl<'h> Evaluator<'h> {
                 if args.is_empty() {
                     return err(CellError::Value);
                 }
+                // A file spells an optional parameter `_xlop.b` (`[b]` in the formula bar). Every
+                // parameter after the first optional one is optional too.
                 let mut params = Vec::new();
+                let mut required = None;
                 for p in &args[..args.len() - 1] {
-                    match p {
-                        Expr::Name(n) => params.push(n.trim_start_matches('[').trim_end_matches(']').to_string()),
-                        _ => return err(CellError::Value),
+                    let Expr::Name(n) = p else { return err(CellError::Value) };
+                    let optional = n.get(..6).filter(|s| s.eq_ignore_ascii_case("_xlop.")).and_then(|_| n.get(6..));
+                    if optional.is_some() && required.is_none() {
+                        required = Some(params.len());
                     }
+                    params.push(optional.unwrap_or(n.as_str()).trim_start_matches('[').trim_end_matches(']').to_string());
                 }
                 let Some(body) = args.last() else { return err(CellError::Value) };
-                Ev::L(Arc::new(Lambda { params, body: body.clone(), env: self.env.clone(), shift: self.shift }))
+                let required = required.unwrap_or(params.len());
+                Ev::L(Arc::new(Lambda { params, required, body: body.clone(), env: self.env.clone(), shift: self.shift }))
             }
             "ISOMITTED" => {
                 let r = matches!(args.first(), Some(Expr::Name(n)) if self.env.iter().rev().find(|(k, _)| gridcraft_formula::same_name(k, n)).is_some_and(|(_, v)| matches!(v, Ev::V(Value::Empty))));
@@ -330,6 +344,9 @@ impl<'h> Evaluator<'h> {
             Ev::V(Value::Text(name)) if is_sheet => {
                 self.host.workbook().sheet_index(&name).map_or(err(CellError::NA), |index| Ev::V(Value::number(index as f64 + 1.0)))
             }
+            // An error argument is returned as it is (Excel's cached result in a public test
+            // workbook: `SHEET(1/0)` is #DIV/0!).
+            Ev::V(Value::Error(e)) => err(e),
             _ => err(CellError::NA),
         }
     }

@@ -1391,3 +1391,22 @@ Typeface discovery includes names stated only by rich runs, so those faces can b
 **Corpus.** 6,539 of 33,341 public `.xlsx`/`.xlsm` files have `<r>` runs: 137,442 cells name a rich shared string and 85 hold a rich inline string. Over those files plus the 3,000 guard files (9,041 in all), every result was unchanged: WORSE 0, BETTER 0, SAME 9,041, guard regressions 0. On the 6,539 files, 12 differ in a round-trip category before and after (11 `package`, 1 `condFormats`); that check doesn't compare runs. A separate open-save-reopen comparison of each cell's runs covered 215 of the files before the machine's memory limit stopped it: 3,837 cells with runs before and after, none lost, changed or gained. Before the table-header rule, five header cells in one file lost their runs.
 
 **Visual.** On the 120-file visual set, 16 files have runs and 9 were compared; the comparison doesn't read runs, and no row changed against the previous build. Every cell where Excel reports a mixed font has runs that differ in that property: 8 bold or italic, 14 underline, 2 name. Excel also reports strikethrough as unknown on any mixed cell (22 cells). No row in the set has a run taller than its cell's font; the one rich row Excel sizes differently is the superscript case in the X68 notes.
+
+## Text, lookup and reference results (X89)
+
+Behaviour reference: Excel's cached results in public function test workbooks, and Microsoft's function documentation.
+
+- **XLOOKUP / XMATCH.** A blank needle looks for a blank entry, not 0. The linear next smaller / next larger compares across types in sort order (numbers < text < logicals). Binary search returns the first equal key over ascending data and the last over descending data; the next smaller / larger is the neighbour of that boundary. Wildcard mode with binary search is `#VALUE!`. Regex mode 3 finds the pattern anywhere in text entries, case-sensitively. [inference] Regex mode with binary search being `#VALUE!`, and regex mode skipping number entries, are unmeasured.
+- **TEXTBEFORE / TEXTAFTER.** `instance_num` rounds down; an empty delimiter matches at the start (or the end, from the end) for every instance; a given instance with every delimiter longer than the text is `#VALUE!`; `match_end` other than 0 or 1 is `#VALUE!`; `if_not_found` from a blank cell gives "".
+- **SEARCH.** A leading `*` matches from the start position; a lone trailing `~` is dropped.
+- **NUMBERVALUE.** Tab and line feed are ignored like spaces, a no-break space is not; text of percent signs alone is 0. [inference] Carriage return, vertical tab and form feed are ignored with them (unmeasured).
+- **ENCODEURL.** Empirical: the longest result is 32,766 characters; 32,767 out is `#VALUE!`.
+- **SMALL / LARGE.** A one-cell reference to a logical or text is no data (`#NUM!`).
+- **SUBTOTAL / AGGREGATE 2, 3, 102, 103.** COUNT skips errors and COUNTA counts them; other codes still return the first error.
+- **MAX / MIN.** An omitted argument counts as 0.
+- **SORT / SORTBY.** Errors sort by ERROR.TYPE number, reversed when descending.
+- **SHEET.** An error argument is returned as is.
+- **ROW / COLUMN.** `COLUMN` of one whole row runs to column 16,384; larger whole-line references stay trimmed to the used range, so `MAX(ROW(B:B))` remains the used range's last row (a residual: Excel gives 1,048,576).
+- **LAMBDA.** Optional parameters (`_xlop.b`) may be left out at the end of a call and are then omitted (shared code under `crates/calc`).
+- **ANCHORARRAY.** `_xlfn.ANCHORARRAY(<expression>)` is the spill of the one cell the expression refers to, as `#` after a cell is (shared code under `crates/calc`).
+- **TEXT.** Time rounding that carries past 31 December 9999 is out of range (`#VALUE!`; `########` in a cell), even when only the time shows. [inference] Elapsed codes (`[h]:mm`, `[s]`) follow the same bound, as they do below day 0; unmeasured.

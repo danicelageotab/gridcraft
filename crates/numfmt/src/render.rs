@@ -116,6 +116,12 @@ pub(crate) fn render_date(sec: &Section, v: f64, sys: DateSystem) -> Option<Out>
         ms -= 86_400_000;
         day += 1;
     }
+    // Rounding to the shown precision can carry past the last day, which is out of range even
+    // when only the time shows (Excel's cached result in a public test workbook:
+    // `TEXT(2958465+86399.6/86400,"h:mm:ss")` is #VALUE!, as it is for `yyyy-mm-dd hh:mm:ss`).
+    if day > max_serial(sys) {
+        return None;
+    }
     let total_ms = day.saturating_mul(86_400_000).saturating_add(ms);
     // Under `B2`, Excel shows the 1900 system's fictitious 29 February (serial 60) as `#VALUE!`
     // whenever a clock or calendar part is shown, even for `hh:mm` (`[h]` alone still works).

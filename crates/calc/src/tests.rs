@@ -469,6 +469,34 @@ fn spill_range_operator() {
     assert_eq!(t.num("E1"), 100.0);
 }
 
+/// `#` after a function returning a reference is the spill of the cell it refers to; files spell
+/// it `_xlfn.ANCHORARRAY(OFFSET(…))`. Excel's cached results in a public test workbook.
+#[test]
+fn spill_of_a_returned_reference() {
+    let mut t = T::new();
+    t.set("A1", "3");
+    t.set("B1", "=SEQUENCE(A1)");
+    t.set("C1", "=SUM(_xlfn.ANCHORARRAY(OFFSET(A1,0,1)))");
+    t.set("C2", "=SUM(_xlfn.ANCHORARRAY(OFFSET(A1,0,0)))");
+    assert_eq!(t.num("C1"), 6.0);
+    assert_eq!(t.get("C2"), Value::Error(CellError::Ref));
+}
+
+/// Excel's cached results in a public test workbook: `SHEET` returns an error argument, and
+/// `COLUMN` of one whole row runs to the sheet's edge, while reading the row's values trims it,
+/// so that both sides of `(7:7<>"")*COLUMN(7:7)` line up.
+#[test]
+fn sheet_error_and_whole_row_columns() {
+    let mut t = T::new();
+    t.set("B7", "x");
+    t.set("A1", "=SHEET(1/0)");
+    t.set("A2", "=MAX(COLUMN(7:7))");
+    t.set("A4", "=MAX((7:7<>\"\")*COLUMN(7:7))");
+    assert_eq!(t.get("A1"), Value::Error(CellError::Div0));
+    assert_eq!(t.num("A2"), 16384.0);
+    assert_eq!(t.num("A4"), 2.0);
+}
+
 #[test]
 fn arrays_that_spill_as_before_do_not_requeue_their_dependents() {
     // Two arrays that each read the other's spill area, and a formula reading both spills.
@@ -2855,6 +2883,20 @@ fn lambda_argument_count() {
     assert_eq!(t.num("A8"), 5.0);
     t.set("A9", "=LAMBDA(x,ISOMITTED(x))()");
     assert_eq!(t.get("A9"), Value::Bool(true));
+}
+
+/// Optional parameters (`[b]`, `_xlop.b` in a file) may be left out at the end of a call, and are
+/// then omitted. Excel's cached results in a public test workbook.
+#[test]
+fn lambda_optional_parameters() {
+    let mut t = T::new();
+    let f = "LAMBDA(a,_xlop.b,IF(ISOMITTED(b),a/2,a*b))";
+    t.set("A1", &format!("={f}(12)"));
+    t.set("A2", &format!("={f}(12,3)"));
+    t.set("A3", &format!("={f}(12,3,4)"));
+    assert_eq!(t.num("A1"), 6.0);
+    assert_eq!(t.num("A2"), 36.0);
+    assert_eq!(t.get("A3"), Value::Error(CellError::Value));
 }
 
 #[test]

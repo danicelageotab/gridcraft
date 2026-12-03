@@ -390,6 +390,17 @@ fn elapsed_time_codes_match_the_excel_fixture() {
     }
 }
 
+/// Rounding the time to the shown precision can carry past 31 December 9999: out of range, even
+/// when only the time shows. Excel's cached results in a public test workbook.
+#[test]
+fn time_rounding_past_the_last_date_is_out_of_range() {
+    let last = 2_958_465.0;
+    for code in ["yyyy-mm-dd hh:mm:ss", "h:mm:ss"] {
+        assert_eq!(text_function(&Value::Number(last + 86399.6 / 86400.0), code, S), Err(CellError::Value), "{code}");
+    }
+    assert_eq!(text_function(&Value::Number(last + 86399.4 / 86400.0), "yyyy-mm-dd hh:mm:ss", S), Ok("9999-12-31 23:59:59".into()));
+}
+
 #[test]
 fn minutes_after_seconds_and_negative_times() {
     // `m` right after `s` is minutes, as it is after `h` and before `s`.

@@ -133,28 +133,48 @@ fn bsearch_last_within(x: &Value, hay: &[Value], desc: bool, len: usize) -> Opti
 
 /// Order of an entry relative to the needle for XLOOKUP / XMATCH binary search (search mode ±2):
 /// Excel's sort order over all types (numbers < text < logicals < errors), reversed for
-/// descending data, with blanks always last like a sort leaves them. Unlike the legacy
-/// approximate match no entry is skipped (observed: `XLOOKUP(46523, {9700;"xyz";"xyz";160726;
-/// 204100;510300}, …, 0, 1, 2)` returns the row of the first "xyz").
+/// descending data, with blanks always last like a sort leaves them; a blank needle is a blank
+/// (see [`xneedle`]). Unlike the legacy approximate match no entry is skipped (observed:
+/// `XLOOKUP(46523, {9700;"xyz";"xyz";160726; 204100;510300}, …, 0, 1, 2)` returns the row of the
+/// first "xyz").
 fn binary_order(v: &Value, x: &Value, desc: bool) -> Ordering {
-    match v {
-        Value::Empty => Ordering::Greater,
+    match (v, x) {
+        (Value::Empty, Value::Empty) => Ordering::Equal,
+        (Value::Empty, _) => Ordering::Greater,
+        (_, Value::Empty) => Ordering::Less,
         _ if desc => lookup_order(v, x).reverse(),
         _ => lookup_order(v, x),
     }
 }
 
-/// Binary search for the first entry not ordered before the needle (`>= x` ascending, `<= x`
-/// descending).
-fn bsearch_first(x: &Value, hay: &[Value], desc: bool) -> Option<usize> {
-    let p = hay.partition_point(|v| binary_order(v, x, desc) == Ordering::Less);
-    (p < hay.len()).then_some(p)
-}
-
-/// Binary search for the last entry not ordered after the needle (`<= x` ascending, `>= x`
-/// descending).
-fn bsearch_upto(x: &Value, hay: &[Value], desc: bool) -> Option<usize> {
-    hay.partition_point(|v| binary_order(v, x, desc) != Ordering::Greater).checked_sub(1)
+/// Binary search for XLOOKUP / XMATCH (search mode 2, or -2 for descending data): the position of
+/// the needle (`Equal`), else of the entry just below it (`Less`, next smaller) or just above it
+/// (`Greater`, next larger). Descending data is searched as if reversed: Excel's cached results in
+/// a public test workbook over 1,2,3,4,5,5,5,6,7,7,7,8,9 give the first 5 or 7 when the needle is
+/// found and the last 7 as the next smaller of 7.1, while the same keys in descending order give
+/// the last 5 or 7 found and the first 7 as the next smaller of 7.1.
+fn bsearch_x(x: &Value, hay: &[Value], desc: bool, want: Ordering) -> Option<usize> {
+    if desc {
+        // Entries up to `end` are at or above the needle; the last of them is the match.
+        let end = hay.partition_point(|v| binary_order(v, x, true) != Ordering::Greater);
+        let at = end.checked_sub(1);
+        let found = at.and_then(|i| hay.get(i)).is_some_and(|v| binary_order(v, x, true) == Ordering::Equal);
+        match want {
+            _ if found => at,
+            Ordering::Equal => None,
+            Ordering::Greater => at,
+            Ordering::Less => (end < hay.len()).then_some(end),
+        }
+    } else {
+        let p = hay.partition_point(|v| binary_order(v, x, false) == Ordering::Less);
+        let found = hay.get(p).is_some_and(|v| binary_order(v, x, false) == Ordering::Equal);
+        match want {
+            _ if found => Some(p),
+            Ordering::Equal => None,
+            Ordering::Greater => (p < hay.len()).then_some(p),
+            Ordering::Less => p.checked_sub(1),
+        }
+    }
 }
 
 /// A 1-D view of an array (row or column), `None` when it is 2-D.
@@ -429,50 +449,63 @@ fn match_fn(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
 // ---------------------------------------------------------------------------------------------
 // XLOOKUP / XMATCH
 
+/// XLOOKUP / XMATCH needle. Unlike the older lookups, a blank needle looks for a blank entry, not
+/// 0: Excel's cached results in a public test workbook give the return value next to the first
+/// blank key for `XLOOKUP(T12,R:R,S:S)` with T12 empty and for `XLOOKUP(,L:L,M:M,,1,2)`.
+fn xneedle(args: &[Arg], i: usize) -> R<Value> {
+    match arg(args, i)?.value.scalar() {
+        Value::Error(e) => Err(e),
+        v => Ok(v),
+    }
+}
+
 /// Core XMATCH search: 0-based position in `hay`.
 fn xsearch(x: &Value, arr: &Array, hay: &[Value], match_mode: i64, search_mode: i64) -> R<Option<usize>> {
-    if !matches!(match_mode, -1..=2) || !matches!(search_mode, -2 | -1 | 1 | 2) {
+    if !matches!(match_mode, -1..=3) || !matches!(search_mode, -2 | -1 | 1 | 2) {
         return Err(CellError::Value);
     }
-    if search_mode.abs() == 2 {
-        let desc = search_mode == -2;
-        if match_mode == 2 {
-            // Wildcards are not supported with binary search: Excel falls back to exact.
-            return Ok(bsearch_exact(x, hay, desc));
-        }
-        return Ok(match match_mode {
-            0 => bsearch_exact(x, hay, desc),
-            // Next smaller: last <= x (ascending) / first <= x (descending).
-            -1 => {
-                if desc {
-                    bsearch_first(x, hay, true)
-                } else {
-                    bsearch_upto(x, hay, false)
-                }
-            }
-            // Next larger: first >= x (ascending) / last >= x (descending).
-            _ => {
-                if desc {
-                    bsearch_upto(x, hay, true)
-                } else {
-                    bsearch_first(x, hay, false)
-                }
-            }
-        });
-    }
     let reverse = search_mode == -1;
+    if search_mode.abs() == 2 {
+        // Pattern matches can't use a binary search: Excel's cached results in a public test
+        // workbook give `#VALUE!` for wildcard mode 2 with search mode 2 or -2. Regex mode 3 is
+        // taken to be the same (not measured).
+        if match_mode >= 2 {
+            return Err(CellError::Value);
+        }
+        let want = match match_mode {
+            0 => Ordering::Equal,
+            -1 => Ordering::Less,
+            _ => Ordering::Greater,
+        };
+        return Ok(bsearch_x(x, hay, search_mode == -2, want));
+    }
+    if match_mode == 3 {
+        // Regex mode matches a pattern anywhere in an entry's text, case-sensitively like
+        // REGEXTEST (Microsoft's announcement: "match against parts of text in a cell"). Only text
+        // entries are tried, as for wildcards (`XMATCH(42,{"apple";"bannana"},3)` is #N/A).
+        let re = crate::text::build_regex(&x.to_text()?, false)?;
+        let hit = |v: &Value| matches!(v, Value::Text(t) if re.is_match(t));
+        return Ok(if reverse { hay.iter().rposition(hit) } else { hay.iter().position(hit) });
+    }
+    if matches!(x, Value::Empty) {
+        let blank = |v: &Value| matches!(v, Value::Empty);
+        return Ok(if reverse { hay.iter().rposition(blank) } else { hay.iter().position(blank) });
+    }
     if let Some(p) = find_exact_in_array(x, arr, match_mode == 2, reverse) {
         return Ok(Some(p));
     }
     if match_mode == 0 || match_mode == 2 {
         return Ok(None);
     }
-    // Best candidate: the largest value below (mode -1) or smallest above (mode 1).
+    // Best candidate: the largest value below (mode -1) or smallest above (mode 1), across types
+    // in Excel's sort order (numbers < text < logicals). Excel's cached results in a public test
+    // workbook over keys {2;5;4;5;3;TRUE;"ala"}: the next smaller of FALSE is "ala", the next
+    // larger of 10 is "ala" and the next larger of "qwerty" is TRUE. Blanks and errors are skipped.
     let order: Box<dyn Iterator<Item = usize>> = if reverse { Box::new((0..hay.len()).rev()) } else { Box::new(0..hay.len()) };
     let mut best: Option<usize> = None;
     for i in order {
         let Some(v) = hay.get(i) else { continue };
-        if !same_type(x, v) {
+        if matches!(v, Value::Empty | Value::Error(_)) {
             continue;
         }
         let o = lookup_order(v, x);
@@ -494,14 +527,8 @@ fn xsearch(x: &Value, arr: &Array, hay: &[Value], match_mode: i64, search_mode: 
     Ok(best)
 }
 
-fn bsearch_exact(x: &Value, hay: &[Value], desc: bool) -> Option<usize> {
-    let p = bsearch_first(x, hay, desc)?;
-    let v = hay.get(p)?;
-    if binary_order(v, x, desc) == Ordering::Equal { Some(p) } else { None }
-}
-
 fn xlookup(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let x = needle(args, 0)?;
+    let x = xneedle(args, 0)?;
     let lv = &arg(args, 1)?.value;
     if let Value::Error(e) = lv {
         return Err(*e);
@@ -547,7 +574,7 @@ fn xlookup(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
 }
 
 fn xmatch(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let x = needle(args, 0)?;
+    let x = xneedle(args, 0)?;
     let lv = &arg(args, 1)?.value;
     if let Value::Error(e) = lv {
         return Err(*e);
@@ -1036,7 +1063,7 @@ mod tests {
         let hv = arr(vec![vec![tv("a"), tv("b")], vec![tv("c"), tv("d")]]);
         assert_eq!(rows_of(&ev("XLOOKUP", vec![n(2.0), av(hk.clone()), av(hv)])), vec![vec![tv("b")], vec![tv("d")]]);
         is_err(ev("XLOOKUP", vec![n(2.0), av(hk), av(col(&[1.0, 2.0, 3.0]))]), CellError::Value);
-        is_err(ev("XLOOKUP", vec![n(2.0), rf(keys.clone()), rf(vals.clone()), empty(), n(3.0)]), CellError::Value);
+        is_err(ev("XLOOKUP", vec![n(2.0), rf(keys.clone()), rf(vals.clone()), empty(), n(4.0)]), CellError::Value);
         is_err(ev("XLOOKUP", vec![n(2.0), rf(table()), rf(vals)]), CellError::Value);
     }
 
@@ -1059,6 +1086,59 @@ mod tests {
 
     fn table_rows3() -> Value {
         arr(vec![vec![nv(1.0), tv("one"), nv(10.0)], vec![nv(2.0), tv("two"), nv(20.0)], vec![nv(3.0), tv("three"), nv(30.0)]])
+    }
+
+    /// Excel's cached results in a public test workbook: binary search over repeated keys returns
+    /// the first found key ascending and the last descending; the next smaller of 7.1 is the last
+    /// 7 ascending and the first 7 descending.
+    #[test]
+    fn xlookup_binary_search_repeated_keys() {
+        let asc = [1.0, 2.0, 3.0, 4.0, 5.0, 5.0, 5.0, 6.0, 7.0, 7.0, 7.0, 8.0, 9.0];
+        let pos = |x: f64, keys: &[f64], mm: f64, sm: f64| ev("XMATCH", vec![n(x), rf(col(keys)), n(mm), n(sm)]);
+        close(pos(5.0, &asc, -1.0, 2.0), 5.0);
+        close(pos(7.0, &asc, -1.0, 2.0), 9.0);
+        close(pos(7.1, &asc, -1.0, 2.0), 11.0);
+        close(pos(4.8, &asc, 1.0, 2.0), 5.0);
+        close(pos(5.0, &asc, 0.0, 2.0), 5.0);
+        let desc: Vec<f64> = asc.iter().rev().copied().collect();
+        close(pos(5.0, &desc, -1.0, -2.0), 9.0);
+        close(pos(7.0, &desc, -1.0, -2.0), 5.0);
+        close(pos(7.1, &desc, -1.0, -2.0), 3.0);
+        close(pos(7.1, &desc, 1.0, -2.0), 2.0);
+        is_err(pos(7.1, &desc, 0.0, -2.0), CellError::NA);
+        // Wildcard (and regex) matching has no binary search.
+        is_err(ev("XMATCH", vec![t("a*"), rf(arr(vec![vec![tv("ab")]])), n(2.0), n(2.0)]), CellError::Value);
+        is_err(ev("XMATCH", vec![t("a*"), rf(arr(vec![vec![tv("ab")]])), n(2.0), n(-2.0)]), CellError::Value);
+    }
+
+    /// Excel's cached results in a public test workbook: the linear next smaller / next larger
+    /// compares across types in sort order, and a blank needle finds the first (or last) blank.
+    #[test]
+    fn xlookup_cross_type_and_blank_needle() {
+        let keys = arr(vec![vec![nv(2.0)], vec![nv(5.0)], vec![nv(4.0)], vec![nv(5.0)], vec![nv(3.0)], vec![Value::Bool(true)], vec![tv("ala")]]);
+        let vals = arr(["a", "b", "c", "d", "e", "f", "g"].iter().map(|s| vec![tv(s)]).collect());
+        let look = |x: crate::Arg, mm: f64| ev("XLOOKUP", vec![x, rf(keys.clone()), rf(vals.clone()), empty(), n(mm)]);
+        is_text(look(b(false), -1.0), "g");
+        is_text(look(n(10.0), 1.0), "g");
+        is_text(look(t("qwerty"), 1.0), "f");
+        is_text(look(b(false), 1.0), "f");
+        is_err(look(n(1.0), -1.0), CellError::NA);
+        let gappy = arr(vec![vec![nv(2.0)], vec![Value::Empty], vec![nv(3.0)], vec![Value::Empty]]);
+        close(ev("XMATCH", vec![empty(), rf(gappy.clone())]), 2.0);
+        close(ev("XMATCH", vec![empty(), rf(gappy), n(0.0), n(-1.0)]), 4.0);
+        let letters = arr(vec![vec![tv("a")], vec![tv("b")], vec![Value::Empty]]);
+        close(ev("XMATCH", vec![empty(), rf(letters), n(1.0), n(2.0)]), 3.0);
+    }
+
+    /// Regex mode 3 matches a pattern anywhere in text entries. Excel's cached results in a public
+    /// test workbook.
+    #[test]
+    fn xmatch_regex_mode() {
+        let names =
+            arr(["Albania", "Indonesia", "India", "Germany", "Spain", "Venezuela", "Italy", "Francialy"].iter().map(|s| vec![tv(s)]).collect());
+        close(ev("XMATCH", vec![t("[A-Z][a-z]+y"), rf(names.clone()), n(3.0), n(1.0)]), 4.0);
+        close(ev("XMATCH", vec![t("[A-Z][a-z]+y"), rf(names), n(3.0), n(-1.0)]), 8.0);
+        is_err(ev("XMATCH", vec![n(42.0), rf(arr(vec![vec![tv("apple")], vec![tv("bannana")]])), n(3.0)]), CellError::NA);
     }
 
     #[test]

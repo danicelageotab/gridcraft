@@ -43,6 +43,14 @@ const S_FORECAST: &[bool] = &[true, false, false];
 const S_PROB: &[bool] = &[false, false, true, true];
 const S_TTEST: &[bool] = &[false, false, true, true];
 
+/// The numbers of MAX / MIN, where an omitted argument counts as 0 (Excel's cached results in a
+/// public test workbook: `MAX(,-1)` and `MIN(5,)` are 0).
+fn extremum_numbers(a: &[Arg]) -> R<Vec<f64>> {
+    let mut v = numbers(a)?;
+    v.extend(a.iter().filter(|x| matches!(x.value, Value::Empty) && !x.from_ref && !x.blank_value).map(|_| 0.0));
+    Ok(v)
+}
+
 pub(crate) fn specs() -> Vec<FnSpec> {
     vec![
         f!("AVERAGE", 1, VAR, Statistical, A, "AVERAGE(number1, [number2], ...)", "Arithmetic mean of the numbers.", |a: &[Arg], _c: C| num_val(
@@ -129,7 +137,7 @@ pub(crate) fn specs() -> Vec<FnSpec> {
             |a: &[Arg], _c: C| num_val(var_p(&numbers_a(a)?)?)
         ),
         f!("MIN", 0, VAR, Statistical, A, "MIN(number1, [number2], ...)", "Smallest number (0 when there are none).", |a: &[Arg], _c: C| num_val(
-            min_of(&numbers(a)?)
+            min_of(&extremum_numbers(a)?)
         )),
         f!(
             "MINA",
@@ -142,7 +150,7 @@ pub(crate) fn specs() -> Vec<FnSpec> {
             |a: &[Arg], _c: C| num_val(min_of(&numbers_a(a)?))
         ),
         f!("MAX", 1, VAR, Statistical, A, "MAX(number1, [number2], ...)", "Largest number (0 when there are none).", |a: &[Arg], _c: C| num_val(
-            max_of(&numbers(a)?)
+            max_of(&extremum_numbers(a)?)
         )),
         f!(
             "MAXA",
