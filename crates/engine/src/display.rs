@@ -175,18 +175,18 @@ pub fn value_text(wb: &Workbook, sheet: &Sheet, c: CellRef) -> String {
     with_fill_space(format_value_full(&sheet.value(c), &parsed(&code), wb.date_system))
 }
 
-/// Like [`value_text`], reusing a caller-owned [`crate::cf::CfCache`] across a range so conditional
-/// formatting `<dxf><numFmt>` overrides are evaluated efficiently.
-pub fn value_text_with_cf(wb: &Workbook, sheet: usize, sh: &Sheet, c: CellRef, cf: &mut crate::cf::CfCache) -> String {
-    let code = cf.effective_num_fmt(wb, sheet, sh, c);
-    with_fill_space(format_value_full(&sh.value(c), &parsed(&code), wb.date_system))
-}
-
 /// Formats a value given apart from the cell (such as a formula's result not yet stored) at full
 /// width, through the cell's base number format. Conditional rules still see the stored value.
 pub(crate) fn value_text_of(wb: &Workbook, sheet: &Sheet, c: CellRef, v: &Value) -> String {
     let style = wb.styles.get(sheet.style_id(c));
     with_fill_space(format_value_full(v, &parsed(style.num_fmt.as_str()), wb.date_system))
+}
+
+/// Like [`value_text`], reusing a caller-owned [`crate::cf::CfCache`] across a range so conditional
+/// formatting `<dxf><numFmt>` overrides are evaluated efficiently.
+pub fn value_text_with_cf(wb: &Workbook, sheet: usize, sh: &Sheet, c: CellRef, cf: &mut crate::cf::CfCache) -> String {
+    let code = cf.effective_num_fmt(wb, sheet, sh, c);
+    with_fill_space(format_value_full(&sh.value(c), &parsed(&code), wb.date_system))
 }
 
 /// A cell's value through its number format, General at the 11-character cell width.
