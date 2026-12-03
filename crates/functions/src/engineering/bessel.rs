@@ -1,214 +1,244 @@
-use super::{Arg, CellError, Ctx, PI, R, Value, num, num_val};
+use super::{Arg, CellError, Ctx, R, Value, num_val, num_without_bool};
 
-// ---------------------------------------------------------------------------------------------
-// Bessel functions
-
-const MAX_BESSEL_POINTS: f64 = 4_000_000.0;
-
-/// J_n(x) for integer n ≥ 0 via Bessel's integral, J_n(x) = (1/2π)∫₀^{2π} cos(nτ − x sin τ) dτ,
-/// evaluated with the trapezoid rule, which converges exponentially for periodic integrands.
-fn bessel_j(n: u32, x: f64) -> Option<f64> {
-    let pts = (2.0 * (x.abs() + n as f64) + 64.0).ceil();
-    if pts > MAX_BESSEL_POINTS {
-        return if x.abs() > 1e6 { hankel(n, x.abs()).map(|(j, _)| if x < 0.0 && n % 2 == 1 { -j } else { j }) } else { None };
-    }
-    let m = pts as usize;
-    let h = 2.0 * PI / m as f64;
-    let nf = n as f64;
-    let mut sum = 0.0;
-    for k in 0..m {
-        let t = k as f64 * h;
-        sum += (nf * t - x * t.sin()).cos();
-    }
-    Some(sum / m as f64)
+fn poly(x: f64, coefficients: &[f64]) -> f64 {
+    coefficients.iter().rev().fold(0.0, |p, &c| p * x + c)
 }
 
-/// Hankel asymptotic expansion: (J_n(x), Y_n(x)) for large x.
-fn hankel(n: u32, x: f64) -> Option<(f64, f64)> {
-    let mu = 4.0 * (n as f64) * (n as f64);
-    let mut p = 0.0;
-    let mut q = 0.0;
-    let mut term: f64 = 1.0;
-    let mut last = f64::INFINITY;
-    for k in 0..200 {
-        if term.abs() > last {
-            break;
-        }
-        let t = if k % 4 < 2 { term } else { -term };
-        if k % 2 == 0 {
-            p += t;
+// Hart et al., Computer Approximations, §6.8: rational fits for J and the regular
+// part of Y below 8, and amplitude/phase fits above it (Numerical Recipes §6.5).
+const TWO_OVER_PI: f64 = 636_619_772.0 / 1e9;
+
+fn ordinary_seed(x: f64, order_one: bool, second_kind: bool) -> f64 {
+    if x >= 8.0 {
+        let z = 8.0 / x;
+        let t = z * z;
+        let (phase, p, q) = if order_one {
+            (
+                x - 2.356_194_491,
+                poly(t, &[1.0, 0.001_831_05, -0.000_035_163_964_96, 0.000_002_457_520_174, -0.000_000_240_337_019]),
+                poly(t, &[0.046_874_999_95, -0.000_200_269_087_3, 0.000_008_449_199_096, -0.000_000_882_289_87, 0.000_000_105_787_412]),
+            )
         } else {
-            q += t;
-        }
-        last = term.abs();
-        if last < 1e-17 {
-            break;
-        }
-        let kk = (k + 1) as f64;
-        let odd = 2.0 * kk - 1.0;
-        term *= (mu - odd * odd) / (kk * 8.0 * x);
+            (
+                x - 785_398_164.0 / 1e9,
+                poly(t, &[1.0, -0.001_098_628_627, 0.000_027_345_104_07, -0.000_002_073_370_639, 0.000_000_209_388_721_1]),
+                poly(t, &[-0.015_624_999_95, 0.000_143_048_876_5, -0.000_006_911_147_651, 0.000_000_762_109_516_1, -0.000_000_093_494_515_2]),
+            )
+        };
+        let (sin, cos) = phase.sin_cos();
+        return (TWO_OVER_PI / x).sqrt() * if second_kind { p * sin + z * q * cos } else { p * cos - z * q * sin };
     }
-    let chi = x - (n as f64 / 2.0 + 0.25) * PI;
-    let f = (2.0 / (PI * x)).sqrt();
-    let j = f * (p * chi.cos() - q * chi.sin());
-    let y = f * (p * chi.sin() + q * chi.cos());
-    if j.is_finite() && y.is_finite() { Some((j, y)) } else { None }
+    let t = x * x;
+    if order_one {
+        let j = x * poly(t, &[72_362_614_232.0, -7_895_059_235.0, 242_396_853.1, -2_972_611.439, 15_704.482_60, -30.160_366_06])
+            / poly(t, &[144_725_228_442.0, 2_300_535_178.0, 18_583_304.74, 99_447.433_94, 376.999_139_7, 1.0]);
+        if !second_kind {
+            return j;
+        }
+        let regular = x * poly(t, &[-4_900_604_943_000.0, 1_275_274_390_000.0, -51_534_381_390.0, 734_926_455.1, -4_237_922.726, 8_511.937_935])
+            / poly(t, &[24_995_805_700_000.0, 424_441_966_400.0, 3_733_650_367.0, 22_459_040.02, 102_042.605_0, 354.963_288_5, 1.0]);
+        regular + TWO_OVER_PI * (j * x.ln() - x.recip())
+    } else {
+        let j = poly(t, &[57_568_490_574.0, -13_362_590_354.0, 651_619_640.7, -11_214_424.18, 77_392.330_17, -184.905_245_6])
+            / poly(t, &[57_568_490_411.0, 1_029_532_985.0, 9_494_680.718, 59_272.648_53, 267.853_271_2, 1.0]);
+        if !second_kind {
+            return j;
+        }
+        let regular = poly(t, &[-2_957_821_389.0, 7_062_834_065.0, -512_359_803.6, 10_879_881.29, -86_327.927_57, 228.462_273_3])
+            / poly(t, &[40_076_544_269.0, 745_249_964.8, 7_189_466.438, 47_447.264_70, 226.103_024_4, 1.0]);
+        regular + TWO_OVER_PI * j * x.ln()
+    }
 }
 
-const EULER: f64 = std::f64::consts::EULER_GAMMA;
-
-/// J_0..J_m(x) for 0 < x ≤ ~100 by Miller's backward recurrence, normalised with
-/// J_0 + 2ΣJ_{2k} = 1.
-fn bessel_j_all(x: f64) -> Vec<f64> {
-    let top = x.ceil() as usize + 30 + (40.0 * x.max(1.0)).sqrt() as usize;
-    let m = top + top % 2;
-    let mut j = vec![0.0f64; m + 2];
-    if let Some(v) = j.get_mut(m) {
-        *v = 1e-30;
-    }
-    for k in (1..=m).rev() {
-        let jk = j.get(k).copied().unwrap_or(0.0);
-        let jk1 = j.get(k + 1).copied().unwrap_or(0.0);
-        let mut prev = 2.0 * k as f64 / x * jk - jk1;
-        if prev.abs() > 1e250 {
-            for v in j.iter_mut() {
-                *v *= 1e-250;
-            }
-            prev *= 1e-250;
-        }
-        if let Some(v) = j.get_mut(k - 1) {
-            *v = prev;
-        }
-    }
-    let norm: f64 = j.first().copied().unwrap_or(0.0) + 2.0 * j.iter().skip(2).step_by(2).sum::<f64>();
-    if norm != 0.0 {
-        for v in j.iter_mut() {
-            *v /= norm;
-        }
-    }
-    j
-}
-
-/// Y_0 and Y_1 by Neumann series over J_k (x ≤ 25) or the asymptotic expansion.
-fn bessel_y01(x: f64) -> Option<(f64, f64)> {
-    if x > 25.0 {
-        let (_, y0) = hankel(0, x)?;
-        let (_, y1) = hankel(1, x)?;
-        return Some((y0, y1));
-    }
-    let j = bessel_j_all(x);
-    let jj = |k: usize| j.get(k).copied().unwrap_or(0.0);
-    let l = (x / 2.0).ln() + EULER;
-    // Y0 = (2/π)(L J0) − (4/π) Σ (−1)^k J_{2k}/k
-    // Y1 = −Y0' = −(2/π)(J0/x − L J1) + (2/π) Σ (−1)^k (J_{2k−1} − J_{2k+1})/k
-    let mut s0 = 0.0;
-    let mut s1 = 0.0;
-    let mut k = 1usize;
-    while 2 * k + 1 < j.len() {
-        let sign = if k.is_multiple_of(2) { 1.0 } else { -1.0 };
-        s0 += sign * jj(2 * k) / k as f64;
-        s1 += sign * (jj(2 * k - 1) - jj(2 * k + 1)) / k as f64;
-        k += 1;
-    }
-    let y0 = (2.0 / PI) * l * jj(0) - (4.0 / PI) * s0;
-    let y1 = -(2.0 / PI) * (jj(0) / x - l * jj(1)) + (2.0 / PI) * s1;
-    if y0.is_finite() && y1.is_finite() { Some((y0, y1)) } else { None }
-}
-
-fn bessel_y(n: u32, x: f64) -> Option<f64> {
-    let (y0, y1) = bessel_y01(x)?;
-    if n == 0 {
-        return Some(y0);
-    }
-    let (mut a, mut b) = (y0, y1);
-    for k in 1..n {
-        let c = 2.0 * k as f64 / x * b - a;
-        a = b;
-        b = c;
-        if !b.is_finite() {
-            return None;
-        }
-    }
-    Some(b)
-}
-
-/// I_n(x) by its power series (all terms positive), computed with a log-scaled first term.
-fn bessel_i(n: u32, x: f64) -> Option<f64> {
-    if x == 0.0 {
-        return Some(if n == 0 { 1.0 } else { 0.0 });
-    }
+fn bessel_j(n: u32, x: f64) -> f64 {
     let ax = x.abs();
-    let nf = n as f64;
-    let ln_t0 = nf * (ax / 2.0).ln() - crate::special::ln_gamma(nf + 1.0);
-    let q = ax * ax / 4.0;
-    let mut term = 1.0;
-    let mut sum = 1.0;
-    let mut k = 0.0;
-    while k < 1e6 {
-        k += 1.0;
-        term *= q / (k * (k + nf));
-        sum += term;
-        if term < 1e-17 * sum {
+    let j = if n == 0 {
+        ordinary_seed(ax, false, false)
+    } else if n == 1 {
+        ordinary_seed(ax, true, false)
+    } else if ax > f64::from(n) {
+        ordinary_upward(n, ax, false)
+    } else if ax == 0.0 {
+        0.0
+    } else if ax < 1e-4 {
+        let leading = small_bessel_leading(n, ax);
+        leading * (1.0 - ax * ax / (4.0 * (f64::from(n) + 1.0)))
+    } else {
+        // In the region |x| ≤ n, upward recurrence amplifies errors. Miller's backward
+        // recurrence uses J0 + 2 J2 + 2 J4 + ... = 1 to normalize without a seed fit.
+        let top = (n + (40.0 * f64::from(n)).sqrt() as u32) & !1;
+        let (mut next, mut curr, mut selected, mut even_sum) = (0.0, 1.0, 0.0, 1.0);
+        for k in (1..=top).rev() {
+            let prev = (2.0 * f64::from(k) / ax) * curr - next;
+            (next, curr) = (curr, prev);
+            if curr.abs() > 1e100 {
+                curr *= 1e-100;
+                next *= 1e-100;
+                even_sum *= 1e-100;
+                selected *= 1e-100;
+            }
+            if k == n {
+                selected = next;
+            }
+            if k % 2 == 1 && k != 1 {
+                even_sum += curr;
+            }
+        }
+        selected / (curr + 2.0 * even_sum)
+    };
+    if x < 0.0 && n % 2 == 1 { -j } else { j }
+}
+
+// First term of the defining series; at small x this also avoids overflow in 2k/x.
+fn small_bessel_leading(n: u32, x: f64) -> f64 {
+    let order = f64::from(n);
+    (order * (x.ln() - std::f64::consts::LN_2) - crate::special::ln_gamma(order + 1.0)).exp()
+}
+
+fn ordinary_upward(n: u32, x: f64, second_kind: bool) -> f64 {
+    let mut lo = ordinary_seed(x, false, second_kind);
+    if n == 0 {
+        return lo;
+    }
+    let mut hi = ordinary_seed(x, true, second_kind);
+    for k in 1..n {
+        (lo, hi) = (hi, (2.0 * f64::from(k) / x) * hi - lo);
+        if !hi.is_finite() {
             break;
         }
-        if !sum.is_finite() {
-            return None;
-        }
     }
-    let r = (ln_t0 + sum.ln()).exp();
-    let r = if x < 0.0 && n % 2 == 1 { -r } else { r };
-    if r.is_finite() { Some(r) } else { None }
+    hi
 }
 
-/// K_n(x) for x > 0: K_0 and K_1 from ∫₀^∞ e^{−x cosh t} cosh(νt) dt (trapezoid rule), then
-/// upward recurrence.
-fn bessel_k(n: u32, x: f64) -> Option<f64> {
-    let k_int = |nu: f64| -> f64 {
-        let h: f64 = 0.02;
-        let mut sum = 0.5 * (-x).exp();
-        let mut t: f64 = h;
-        while t < 800.0 {
-            let v = (-x * t.cosh() + (nu * t).ln_cosh_safe()).exp();
-            sum += v;
-            if v < 1e-18 * sum && x * t.cosh() > 50.0 {
-                break;
+// Abramowitz & Stegun, Handbook of Mathematical Functions, 9.8.1–9.8.4.
+fn modified_i_seed(x: f64, order_one: bool) -> f64 {
+    if x < 3.75 {
+        let t = (x / 3.75).powi(2);
+        if order_one {
+            x * poly(t, &[0.5, 0.878_905_94, 0.514_988_69, 0.150_849_34, 0.026_587_33, 0.003_015_32, 0.000_324_11])
+        } else {
+            poly(t, &[1.0, 3.515_622_9, 3.089_942_4, 1.206_749_2, 0.265_973_2, 0.036_076_8, 0.004_581_3])
+        }
+    } else {
+        let t = 3.75 / x;
+        let coefficients: &[f64] = if order_one {
+            &[0.398_942_28, -0.039_880_24, -0.003_620_18, 0.001_638_01, -0.010_315_55, 0.022_829_67, -0.028_953_12, 0.017_876_54, -0.004_200_59]
+        } else {
+            &[0.398_942_28, 0.013_285_92, 0.002_253_19, -0.001_575_65, 0.009_162_81, -0.020_577_06, 0.026_355_37, -0.016_476_33, 0.003_923_77]
+        };
+        let exp_half = (0.5 * x).exp();
+        (poly(t, coefficients) / x.sqrt() * exp_half) * exp_half
+    }
+}
+
+fn bessel_i(n: u32, x: f64) -> f64 {
+    let ax = x.abs();
+    let result = if n <= 1 {
+        modified_i_seed(ax, n == 1)
+    } else if ax == 0.0 {
+        0.0
+    } else if ax < 1e-4 {
+        let leading = small_bessel_leading(n, ax);
+        leading * (1.0 + ax * ax / (4.0 * (f64::from(n) + 1.0)))
+    } else if ax > 716.0 {
+        // Preserve the log-scaled defining series for large x, where I₀ can overflow
+        // even though Iₙ is finite and its ratio to I₀ underflows.
+        modified_i_series(n, ax)
+    } else {
+        // Evaluate I_n/I_0 by backward recurrence, then normalize with the fitted I_0.
+        // Extending past both x and n gives the decreasing solution time to dominate.
+        let top = (ax as u32).max(n) + 32 + (40.0 * (ax + f64::from(n))).sqrt() as u32;
+        let (mut next, mut curr, mut selected) = (0.0, 1.0, 0.0);
+        for k in (1..=top).rev() {
+            let prev = (2.0 * f64::from(k) / ax) * curr + next;
+            (next, curr) = (curr, prev);
+            if curr > 1e100 {
+                curr *= 1e-100;
+                next *= 1e-100;
+                selected *= 1e-100;
             }
-            t += h;
+            if k == n {
+                selected = next;
+            }
         }
-        sum * h
+        selected / curr * modified_i_seed(ax, false)
     };
-    let k0 = k_int(0.0);
-    if n == 0 {
-        return Some(k0);
+    if x < 0.0 && n % 2 == 1 { -result } else { result }
+}
+
+fn modified_i_series(n: u32, x: f64) -> f64 {
+    let order = f64::from(n);
+    let half_x = x * 0.5;
+    let log_half_x = half_x.ln();
+    // The existing series bound limits work on unrepresentably large results.
+    if half_x > 1e6 {
+        return f64::INFINITY;
     }
-    let k1 = k_int(1.0);
-    let (mut a, mut b) = (k0, k1);
+    let peak = (2.0 * half_x * half_x / (order.hypot(2.0 * half_x) + order)).floor();
+    let peak_log = (2.0 * peak + order) * log_half_x - crate::special::ln_gamma(peak + 1.0) - crate::special::ln_gamma(peak + order + 1.0);
+    let square = half_x * half_x;
+    let (mut term, mut sum) = (1.0, 1.0);
+    let mut k = peak;
+    while k > 0.0 {
+        term *= k * (k + order) / square;
+        sum += term;
+        if term <= f64::EPSILON * sum {
+            break;
+        }
+        k -= 1.0;
+    }
+    (term, k) = (1.0, peak + 1.0);
+    loop {
+        term *= square / (k * (k + order));
+        sum += term;
+        if term <= f64::EPSILON * sum {
+            break;
+        }
+        k += 1.0;
+    }
+    (peak_log + sum.ln()).exp()
+}
+
+// Abramowitz & Stegun 9.8.5–9.8.8. The upward recurrence for K is stable.
+fn modified_k_seed(x: f64, order_one: bool) -> f64 {
+    if x <= 2.0 {
+        let t = (x / 2.0).powi(2);
+        let l = x.ln() - std::f64::consts::LN_2;
+        if order_one {
+            l * modified_i_seed(x, true)
+                + poly(t, &[1.0, 0.154_431_44, -0.672_785_79, -0.181_568_97, -0.019_194_02, -0.001_104_04, -0.000_046_86]) / x
+        } else {
+            poly(t, &[-0.577_215_66, 0.422_784_20, 0.230_697_56, 0.034_885_90, 0.002_626_98, 0.000_107_50, 0.000_007_40])
+                - l * modified_i_seed(x, false)
+        }
+    } else {
+        let coefficients: &[f64] = if order_one {
+            &[1.253_314_14, 0.234_986_19, -0.036_556_20, 0.015_042_68, -0.007_803_53, 0.003_256_14, -0.000_682_45]
+        } else {
+            &[1.253_314_14, -0.078_323_58, 0.021_895_68, -0.010_624_46, 0.005_878_72, -0.002_515_40, 0.000_532_08]
+        };
+        (-x).exp() / x.sqrt() * poly(2.0 / x, coefficients)
+    }
+}
+
+fn bessel_k(n: u32, x: f64) -> f64 {
+    let mut lo = modified_k_seed(x, false);
+    if n == 0 {
+        return lo;
+    }
+    let mut hi = modified_k_seed(x, true);
     for k in 1..n {
-        let c = a + 2.0 * k as f64 / x * b;
-        a = b;
-        b = c;
-        if !b.is_finite() {
-            return None;
+        (lo, hi) = (hi, lo + (2.0 * f64::from(k) / x) * hi);
+        if !hi.is_finite() {
+            break;
         }
     }
-    if b.is_finite() { Some(b) } else { None }
-}
-
-trait LnCosh {
-    fn ln_cosh_safe(self) -> f64;
-}
-
-impl LnCosh for f64 {
-    /// ln(cosh(x)) without overflow.
-    fn ln_cosh_safe(self) -> f64 {
-        let a = self.abs();
-        a + (-2.0 * a).exp().ln_1p() - std::f64::consts::LN_2
-    }
+    hi
 }
 
 fn bessel_args(a: &[Arg]) -> R<(f64, u32)> {
-    let x = num(a, 0)?;
-    let n = num(a, 1)?.trunc();
+    let x = num_without_bool(a, 0)?;
+    let n = num_without_bool(a, 1)?.trunc();
     if n < 0.0 {
         return Err(CellError::Num);
     }
@@ -220,7 +250,7 @@ fn bessel_args(a: &[Arg]) -> R<(f64, u32)> {
 
 pub(super) fn besselj(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     let (x, n) = bessel_args(a)?;
-    num_val(bessel_j(n, x).ok_or(CellError::Num)?)
+    num_val(bessel_j(n, x))
 }
 
 pub(super) fn bessely(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
@@ -228,12 +258,12 @@ pub(super) fn bessely(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     if x <= 0.0 {
         return Err(CellError::Num);
     }
-    num_val(bessel_y(n, x).ok_or(CellError::Num)?)
+    num_val(ordinary_upward(n, x, true))
 }
 
 pub(super) fn besseli(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     let (x, n) = bessel_args(a)?;
-    num_val(bessel_i(n, x).ok_or(CellError::Num)?)
+    num_val(bessel_i(n, x))
 }
 
 pub(super) fn besselk(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
@@ -241,5 +271,5 @@ pub(super) fn besselk(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     if x <= 0.0 {
         return Err(CellError::Num);
     }
-    num_val(bessel_k(n, x).ok_or(CellError::Num)?)
+    num_val(bessel_k(n, x))
 }

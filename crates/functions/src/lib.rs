@@ -80,6 +80,7 @@ pub(crate) mod util;
 
 pub use ets::Timeline;
 pub use lookup::{lookup_vec_pos, vh_lookup_pos};
+pub use math::pow;
 pub use stat::{aggregate_values, aggregate_values_k};
 
 /// An evaluated argument. Ranges arrive as `Value::Array` (blank cells = `Value::Empty`) with

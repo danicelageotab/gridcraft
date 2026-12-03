@@ -37,6 +37,12 @@ fn t_inv_upper(q: f64, v: f64) -> f64 {
     if q >= 0.5 {
         return 0.0;
     }
+    // In the centre the beta argument rounds to 1, losing the t² displacement.
+    // Invert the linear CDF there: the first omitted term is cubic in t.
+    let delta = 0.5 - q;
+    if delta < 1e-7 {
+        return delta / t_pdf(0.0, v);
+    }
     invert(|t| t_upper(t, v), q, 0.0, 1.0, 1e60)
 }
 
@@ -400,9 +406,6 @@ pub(super) fn tdist_legacy(a: &[Arg], _: C) -> R<Value> {
 pub(super) fn t_inv(a: &[Arg], _: C) -> R<Value> {
     let p = num(a, 0)?;
     let v = df_arg(a, 1)?;
-    if p == 0.0 {
-        return Err(CellError::Div0);
-    }
     if !(p > 0.0 && p < 1.0) {
         return Err(CellError::Num);
     }
@@ -635,7 +638,7 @@ pub(super) fn binom_inv(a: &[Arg], _: C) -> R<Value> {
     let n = num(a, 0)?.trunc();
     let p = num(a, 1)?;
     let alpha = num(a, 2)?;
-    if n < 0.0 || !(0.0..=1.0).contains(&p) || !(0.0..=1.0).contains(&alpha) {
+    if n < 0.0 || !(p > 0.0 && p < 1.0 && alpha > 0.0 && alpha < 1.0) {
         return Err(CellError::Num);
     }
     // Smallest k with cdf(k) ≥ alpha, by bisection on the integer k.
@@ -659,12 +662,13 @@ pub(super) fn binom_inv(a: &[Arg], _: C) -> R<Value> {
 }
 
 pub(super) fn poisson_dist(a: &[Arg], _: C) -> R<Value> {
-    let x = num(a, 0)?.trunc();
+    let x = num(a, 0)?;
     let m = num(a, 1)?;
     let cum = boolean(a, 2)?;
     if x < 0.0 || m < 0.0 {
         return Err(CellError::Num);
     }
+    let x = x.trunc();
     num_val(if cum { poisson_cdf(x, m) } else { poisson_pmf(x, m) })
 }
 
@@ -761,17 +765,17 @@ pub(super) fn betadist_legacy(a: &[Arg], _: C) -> R<Value> {
 pub(super) fn beta_inv(a: &[Arg], _: C) -> R<Value> {
     let (p, al, be) = (num(a, 0)?, num(a, 1)?, num(a, 2)?);
     let (lo, hi) = beta_bounds(a, 3)?;
-    if al <= 0.0 || be <= 0.0 || !(0.0..=1.0).contains(&p) {
+    if al <= 0.0 || be <= 0.0 || !(p > 0.0 && p < 1.0) {
         return Err(CellError::Num);
     }
-    let z = if p == 0.0 {
-        0.0
-    } else if p == 1.0 {
-        1.0
+    if p > 0.5 {
+        // Invert the complementary tail directly rather than root-find on a CDF rounded near 1.
+        let z = invert(|x| reg_inc_beta(x, be, al), 1.0 - p, 0.0, 1.0, 1.0);
+        num_val(hi - z * (hi - lo))
     } else {
-        invert(|x| reg_inc_beta(x, al, be), p, 0.0, 1.0, 1.0)
-    };
-    num_val(lo + z * (hi - lo))
+        let z = invert(|x| reg_inc_beta(x, al, be), p, 0.0, 1.0, 1.0);
+        num_val(lo + z * (hi - lo))
+    }
 }
 
 pub(super) fn lognorm_dist(a: &[Arg], _: C) -> R<Value> {
@@ -789,7 +793,11 @@ pub(super) fn lognorm_inv(a: &[Arg], _: C) -> R<Value> {
     if !(p > 0.0 && p < 1.0) || sd <= 0.0 {
         return Err(CellError::Num);
     }
-    num_val((m + sd * norm_inv(p)).exp())
+    // Φ⁻¹(1/2 + d) = √(2π) d + O(d³). At this scale the nonlinear term rounds away;
+    // forming Φ(x) during refinement would discard bits of d before scaling by sd.
+    let d = p - 0.5;
+    let z = if d.abs() < 1e-9 { d * (2.0 * std::f64::consts::PI).sqrt() } else { norm_inv(p) };
+    num_val((m + sd * z).exp())
 }
 
 pub(super) fn weibull_dist(a: &[Arg], _: C) -> R<Value> {
@@ -838,8 +846,9 @@ pub(super) fn negbinom_dist(a: &[Arg], _: C) -> R<Value> {
         return Err(CellError::Num);
     }
     if cum {
-        if p == 0.0 {
-            return num_val(0.0);
+        // The cumulative path rejects the degenerate probabilities in Excel's cached results.
+        if !(p > 0.0 && p < 1.0) {
+            return Err(CellError::Num);
         }
         return num_val(reg_inc_beta(p, s, f + 1.0));
     }

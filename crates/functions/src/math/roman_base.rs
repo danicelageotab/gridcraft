@@ -79,43 +79,41 @@ pub(super) fn arabic(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
 }
 
 pub(super) fn base(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let n = num(a, 0)?.trunc();
+    let n = num(a, 0)?;
     let radix = num(a, 1)?.trunc();
-    let min_len = opt_num(a, 2, 0.0)?.trunc();
-    if !(0.0..9.007_199_254_740_992e15).contains(&n) || !(2.0..=36.0).contains(&radix) || !(0.0..=255.0).contains(&min_len) {
+    let min_len = opt_num(a, 2, 0.0)?;
+    if !(0.0..9.007_199_254_740_992e15).contains(&n) || !(2.0..=36.0).contains(&radix) || !(0.0..256.0).contains(&min_len) {
         return Err(CellError::Num);
     }
     let radix = radix as u64;
     let mut v = n as u64;
-    let mut digits = Vec::new();
-    loop {
-        let d = (v % radix) as u32;
-        digits.push(char::from_digit(d, radix as u32).unwrap_or('0').to_ascii_uppercase());
+    // Omitting min_length defaults to one digit; specifying zero permits no digits for zero.
+    let mut digits = [b'0'; 255];
+    let mut start = digits.len();
+    const ALPHABET: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    while v != 0 {
+        start -= 1;
+        digits[start] = ALPHABET[(v % radix) as usize];
         v /= radix;
-        if v == 0 {
-            break;
-        }
     }
-    while digits.len() < min_len as usize {
-        digits.push('0');
-    }
-    text_val(digits.iter().rev().collect::<String>())
+    start = start.min(digits.len() - if a.len() == 2 { 1 } else { min_len as usize });
+    text_val(std::str::from_utf8(&digits[start..]).map_err(|_| CellError::Value)?)
 }
 
 pub(super) fn decimal(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     let s = text(a, 0)?;
     let radix = num(a, 1)?.trunc();
-    if !(2.0..=36.0).contains(&radix) || s.chars().count() > 255 {
+    if s.len() > 255 && s.encode_utf16().count() > 255 {
+        return Err(CellError::Value);
+    }
+    if !(2.0..=36.0).contains(&radix) {
         return Err(CellError::Num);
     }
     let radix = radix as u32;
     let mut total = 0f64;
-    for ch in s.trim().chars() {
+    for ch in s.chars() {
         let Some(d) = ch.to_digit(radix) else { return Err(CellError::Num) };
         total = total * radix as f64 + d as f64;
-    }
-    if total >= 9.007_199_254_740_992e15 {
-        return Err(CellError::Num);
     }
     num_val(total)
 }

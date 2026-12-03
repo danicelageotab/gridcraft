@@ -365,6 +365,39 @@ fn number_systems() {
     is_err(ev("DECIMAL", vec![t("12"), n(2.0)]), Num);
 }
 
+#[test]
+fn math_cached_argument_rules() {
+    // Excel's cached results in public test workbooks distinguish blanks, logicals and omissions.
+    is_text(ev("BASE", vec![n(0.0), n(2.0), n(0.0)]), "");
+    is_err(ev2("BASE", -0.5, 2.0), Num);
+    is_err(ev("BASE", vec![n(5.0), n(2.0), n(-0.5)]), Num);
+    close(ev("DECIMAL", vec![t("20000000000000"), n(16.0)]), 9_007_199_254_740_992.0);
+    is_err(ev("DECIMAL", vec![t(" 10  "), n(2.0)]), Num);
+    is_err(ev("DECIMAL", vec![t(&"1".repeat(256)), n(2.0)]), CellError::Value);
+    is_err(ev("MROUND", vec![Arg::val(Value::Empty), n(5.0)]), NA);
+    close(ev("MROUND", vec![rf(Value::Empty), n(5.0)]), 0.0);
+    is_err(ev("MROUND", vec![b(true), n(2.0)]), CellError::Value);
+    is_err(ev("QUOTIENT", vec![b(false), b(true)]), CellError::Value);
+    is_err(ev("SERIESSUM", vec![b(true), n(0.0), n(1.0), n(2.0)]), CellError::Value);
+    is_err(ev("MULTINOMIAL", vec![b(true), n(1.0), n(2.0)]), CellError::Value);
+    is_err(ev("MULTINOMIAL", vec![av(arr(vec![vec![Value::Bool(true), nv(2.0)]]))]), CellError::Value);
+}
+
+#[test]
+fn trig_poles_and_hyperbolic_limits() {
+    // Excel's cached results in a public test workbook on either side of a pole.
+    let half_pi = PI / 2.0;
+    for name in ["TAN", "SEC"] {
+        close_tol(ev1(name, half_pi - 1e-12), 999_849_864_538.954_8, 1e-12);
+        close_tol(ev1(name, half_pi + 1e-12), -999_972_357_604.527_6, 1e-12);
+    }
+    close_tol(ev1("COT", PI - 1e-12), -999_788_629_259.203_7, 1e-12);
+    close_tol(ev1("CSC", PI - 1e-12), 999_788_629_259.203_7, 1e-12);
+    for (name, expected) in [("COTH", 1.0), ("CSCH", 0.0), ("SECH", 0.0)] {
+        close(ev1(name, 9_999_999_999_999.0), expected);
+    }
+}
+
 /// Every number where Excel's forms 2 and 3 differ from a plain ratio limit (issue #733):
 /// form 2 subtracts I from C and X from M, form 3 also V from M.
 #[test]

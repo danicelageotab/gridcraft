@@ -232,15 +232,7 @@ pub(super) fn binary_scalar(op: BinOp, a: &Value, b: &Value, sys: gridcraft_core
         BinOp::Sub => num(|x, y| Value::number(x - y)),
         BinOp::Mul => num(|x, y| Value::number(x * y)),
         BinOp::Div => num(|x, y| if y == 0.0 { Value::Error(CellError::Div0) } else { Value::number(x / y) }),
-        BinOp::Pow => num(|x, y| {
-            if x == 0.0 && y == 0.0 {
-                Value::Error(CellError::Num)
-            } else if x == 0.0 && y < 0.0 {
-                Value::Error(CellError::Div0)
-            } else {
-                Value::number(x.powf(y))
-            }
-        }),
+        BinOp::Pow => num(gridcraft_functions::pow),
         BinOp::Concat => match a.to_text() {
             Err(e) => Value::Error(e),
             Ok(x) => match b.to_text() {

@@ -764,14 +764,38 @@ fn t_density_is_stable_for_large_degrees() {
 }
 
 #[test]
-fn t_inv_zero_probability_returns_div0() {
+fn t_inv_zero_probability_returns_num() {
     is_err(ev("T.INV", vec![n(-0.1), n(1.0)]), CellError::Num);
-    is_err(ev("T.INV", vec![n(0.0), n(1.0)]), CellError::Div0);
+    is_err(ev("T.INV", vec![n(0.0), n(1.0)]), CellError::Num);
     close_tol(ev("T.INV", vec![n(0.75), n(2.0)]), 0.8164966, D7);
     is_err(ev("T.INV", vec![n(1.0), n(1.0)]), CellError::Num);
     is_err(ev("T.INV", vec![n(1.1), n(1.0)]), CellError::Num);
     is_err(ev("T.INV", vec![n(0.0), n(0.0)]), CellError::Num);
     is_err(ev("T.INV.2T", vec![n(0.0), n(1.0)]), CellError::Num);
+}
+
+#[test]
+fn statistical_cached_boundaries_and_tails() {
+    // Excel's cached results in public test workbooks.
+    for name in ["BINOM.INV", "CRITBINOM"] {
+        is_err(ev(name, vec![n(10.0), n(0.0), n(0.8)]), CellError::Num);
+        is_err(ev(name, vec![n(10.0), n(1.0), n(0.8)]), CellError::Num);
+        is_err(ev(name, vec![n(10.0), n(0.7), Arg::val(Value::Empty)]), CellError::Num);
+        is_err(ev(name, vec![n(10.0), n(0.7), n(1.0)]), CellError::Num);
+    }
+    for p in [0.0, 1.0] {
+        is_err(ev("NEGBINOM.DIST", vec![n(2.0), n(10.0), n(p), b(true)]), CellError::Num);
+        is_err(ev("BETA.INV", vec![n(p), n(2.0), n(2.5), n(0.234), n(1.2)]), CellError::Num);
+    }
+    close_tol(ev("BETA.INV", vec![n(0.999_999_999_999_996_2), n(2.0), n(2.5), n(0.234), n(1.2)]), 1.199_999_004_352_299, 1e-12);
+    close_tol(ev("T.INV.2T", vec![n(0.999_999_9), n(10.0)]), 1.284_989_016_788_888_4e-7, 1e-15);
+    close_tol(ev("LOGNORM.INV", vec![n(0.499_999_999_999_156_73), n(3.5), n(1e12)]), 3.999_765_880_934_408, 1e-12);
+    is_err(ev("POISSON.DIST", vec![n(-1e-6), n(5.0), b(true)]), CellError::Num);
+    is_err(ev("SKEW.P", vec![n(1.0), n(2.0)]), CellError::Div0);
+    is_err(ev("PROB", vec![rf(arr(vec![vec![tv("Hi"), tv("ho")]])), rf(arr(vec![vec![tv("hi"), tv("ho")]])), n(1.0)]), CellError::Div0);
+    for (name, rank) in [("PERCENTRANK.INC", 0.939), ("PERCENTRANK.EXC", 0.829)] {
+        close(ev(name, vec![c(&[12.0, -1.0, 7.5, 56.0, 12.0, -4.0, 3.0]), n(40.0)]), rank);
+    }
 }
 
 #[test]
