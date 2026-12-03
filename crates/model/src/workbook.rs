@@ -7,7 +7,6 @@ use gridcraft_core::{CellRef, DateSystem, RangeRef, Value};
 use gridcraft_formula::Expr;
 use serde::{Deserialize, Serialize};
 
-use crate::cell::Formula;
 use crate::sheet::Sheet;
 use crate::style::{StyleTable, Theme};
 
@@ -576,7 +575,7 @@ impl Workbook {
             let host = RefHost { sheet: Some(si), name: &sh.name };
             let f = |e: Expr| f(host, e);
             let changes = |t: &str| rewrite_with(&mut t.to_string(), &f, gridcraft_formula::parse);
-            let cells: Vec<(gridcraft_core::CellRef, Formula)> = sh
+            let cells: Vec<(gridcraft_core::CellRef, crate::cell::Formula)> = sh
                 .cells
                 .iter()
                 .filter_map(|(c, cell)| {
@@ -584,9 +583,7 @@ impl Workbook {
                     // its stored text, even text that isn't canonical, and isn't printed.
                     let old = cell.formula.as_ref()?;
                     let new = old.with_expr(|e| Some(f(e.clone())).filter(|n| n != e))??;
-                    let mut rewritten = old.rewritten(new);
-                    rewritten.array = old.array;
-                    Some((c, rewritten))
+                    Some((c, old.rewritten(new).with_array(old.array)))
                 })
                 .collect();
             let cond_formats = sh.cond_formats.iter().any(|cf| cf.rule.formulas().into_iter().any(|t| changes(t))).then(|| {
@@ -980,10 +977,10 @@ mod tests {
     fn rewrite_references_leaves_untouched_sheets_shared() -> Result<(), Box<dyn std::error::Error>> {
         let mut wb = Workbook::new();
         let mut other = Sheet::new("Other");
-        other.set_cell(gridcraft_core::CellRef::new(0, 0), crate::Cell::formula(Formula::new("Sheet1!A1+1")));
+        other.set_cell(gridcraft_core::CellRef::new(0, 0), crate::Cell::formula(crate::Formula::new("Sheet1!A1+1")));
         wb.sheets.push(Arc::new(other));
         let mut third = Sheet::new("Third");
-        third.set_cell(gridcraft_core::CellRef::new(0, 0), crate::Cell::formula(Formula::new("A1+1")));
+        third.set_cell(gridcraft_core::CellRef::new(0, 0), crate::Cell::formula(crate::Formula::new("A1+1")));
         // A rule that doesn't name the sheet leaves its sheet shared; one that does is rewritten.
         third.validations.push(crate::Validation { f1: "=A1>0".into(), ..Default::default() });
         wb.sheets.push(Arc::new(third));

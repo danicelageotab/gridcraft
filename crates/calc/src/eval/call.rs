@@ -358,10 +358,8 @@ impl<'h> Evaluator<'h> {
             {
                 criteria = Some(*area);
             }
-            // Range parameters of the *IF(S) family take only references, and not references into
-            // a linked workbook: Excel answers `#VALUE!` (or the cell's error) while the source
-            // workbook is closed. A written error (`#REF!` left by a deleted range, here or in a
-            // linked workbook: `[1]Data!#REF!`) is that error.
+            // The *IF(S) range parameters reject links to closed workbooks. They propagate
+            // argument errors, including #REF! from a deleted or off-grid shared reference.
             let linked = matches!(&ev, Ev::R(areas) if areas.iter().any(|x| linked_parts(x.sheet).is_some()));
             if takes_reference(spec.name, i)
                 && (linked || matches!(ev, Ev::V(Value::Error(_))) || matches!(a, Expr::Error(_) | Expr::LinkedRefError(_)))

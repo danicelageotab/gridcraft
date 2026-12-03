@@ -247,7 +247,7 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
                         } else {
                             gridcraft_formula::adjust::shift_relative(e, dest.row as i64 - sc.row as i64, dest.col as i64 - sc.col as i64)
                         };
-                        Some(std::sync::Arc::new(f.rewritten(moved).with_dynamic(f.dynamic)))
+                        Some(std::sync::Arc::new(f.rewritten(moved)))
                     };
                     let moved_py = |cell: &Cell| -> Result<Option<std::sync::Arc<gridcraft_model::PyCode>>> {
                         let Some(py) = cell.py.clone() else { return Ok(None) };
@@ -784,9 +784,7 @@ pub(crate) fn rewrite_all_formulas_many(
             if array != f.array
                 && let Some(cell) = sheet.cells.get_mut(c)
             {
-                let mut updated = (*f).clone();
-                updated.array = array;
-                cell.formula = Some(std::sync::Arc::new(updated));
+                cell.formula = Some(std::sync::Arc::new((*f).clone().with_array(array)));
             }
         }
     }

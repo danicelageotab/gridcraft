@@ -270,7 +270,7 @@ pub(crate) fn apply_legacy(wb: &mut Workbook, cells: Vec<(usize, Vec<CellRef>)>,
                 match entry {
                     SharedLegacyEntry::Unchanged => continue,
                     SharedLegacyEntry::Replace(new_base) => {
-                        // Preserve legacy/dynamic/array/shift while replacing the shared base AST.
+                        // Keep the shared shift while replacing the template and clearing the import flags.
                         if let Some(f) = formula.with_shared_base(Arc::clone(new_base)) {
                             changed.push((at, f.with_legacy(false).with_dynamic(false)));
                         }

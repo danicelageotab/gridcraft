@@ -343,17 +343,6 @@ fn cell_shown_text(wb: &Workbook, sheet: Option<usize>, sh: &Sheet, c: CellRef, 
     }
 }
 
-/// Mode-independent formatted display of `c`, honouring conditional formatting `<dxf><numFmt>` overrides.
-fn cell_shown_text(wb: &Workbook, sheet: Option<usize>, sh: &Sheet, c: CellRef, v: &Value, cf: &mut crate::cf::CfCache) -> String {
-    match sheet {
-        Some(si) => {
-            let eff_code = cf.effective_num_fmt(wb, si, sh, c);
-            crate::display::value_text_as(wb, v, &eff_code)
-        }
-        None => crate::display::value_text_as(wb, v, wb.styles.get(sh.style_id(c)).num_fmt.as_str()),
-    }
-}
-
 /// Mode-independent `<kind>:<val>:<eff_disp>` base key of a non-blank cell.
 ///
 /// Cells with distinct non-empty formatted displays (`42` vs `42.00`) stay distinct, whereas a cell
