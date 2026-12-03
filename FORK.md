@@ -179,16 +179,20 @@ at `b076417b5880bd4154bd22f00695b1d28c6bea83`, the same ref as upstream's native
 The fork adds `packaging/web/package.sh --reproducible` and `cargo xtask web-zip`.
 The flag rebuilds with the locked Cargo dependencies, builds in `target/` under the checkout
 (ignoring `CARGO_TARGET_DIR`), remaps the checkout, home, Cargo and rustup paths, and pins
-Trunk's `wasm-opt` to `version_131` so a `wasm-opt` on `PATH` is not used. It replaces custom
-Rust flags for the build. The `web-zip <site-directory> <out.zip>` command writes sorted entries,
-fixed timestamps and permissions, and Deflate level 9 from the locked `zip` crate (its
-`zlib-rs` backend). The default package command still calls the `zip` CLI. Neither Python nor
-the `zip` CLI is needed to produce a reproducible ZIP.
+Trunk's `wasm-opt` to `version_131`, the default for Trunk 0.22.2. Trunk can still use a binary
+on `PATH` if it reports the pinned version; otherwise it resolves the pinned release. When
+upgrading Trunk, check the new version's default `wasm-opt` and update the pin in
+`packaging/web/package.sh` together with the Trunk version. Reproducible mode replaces custom
+Rust flags. The `web-zip <site-directory> <out.zip>` command writes sorted entries, fixed
+timestamps and permissions, and Deflate level 9 from the locked `zip` crate (its `zlib-rs`
+backend). The default package command still calls the `zip` CLI. Neither Python nor the `zip`
+CLI is needed to produce a reproducible ZIP.
 
 The hash still depends on the Rust toolchain (this hand-off: 1.100.0), the Trunk version
-(0.22.2), the `wasm-bindgen` version Trunk takes from `Cargo.lock`, and the build inputs
-(version, no `CRAFT_FONTS_DIR`). Neither Rust nor Trunk is pinned by this repository. Matching
-hashes have been checked across checkout paths on macOS arm64, not across operating systems.
+(0.22.2), the `wasm-bindgen` version (selected from `Cargo.lock` unless overridden in Trunk's
+configuration), and the build inputs (version, no `CRAFT_FONTS_DIR`). Neither Rust nor Trunk
+is pinned by this repository. Matching hashes have been checked across checkout paths on
+macOS arm64, not across operating systems.
 
 From the repository root:
 
