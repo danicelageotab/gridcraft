@@ -19,11 +19,14 @@ if [[ "${1:-}" == "--reproducible" ]]; then
   ROOT=$(cd "$ROOT" && pwd -P)
   DIST=$(cd "$DIST" && pwd -P)
   # Drop ambient build overrides, leaving toolchain, Cargo home and network settings alone.
+  # CARGO_BUILD_JOBS survives: it only sets parallelism, which doesn't change the output.
+  jobs=${CARGO_BUILD_JOBS-}
   for name in ${!TRUNK_@} ${!CARGO_PROFILE_@} ${!CARGO_BUILD_@} \
     ${!CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_@} CARGO_INCREMENTAL \
     ${!WASM_BINDGEN_@} ${!BINARYEN_@}; do
     unset "$name"
   done
+  if [[ -n "$jobs" ]]; then export CARGO_BUILD_JOBS=$jobs; fi
   # Keep build-script output paths under the remapped checkout.
   export CARGO_TARGET_DIR="$ROOT/target"
   # Use the Trunk 0.22.2 default. A PATH binary must report this version;
