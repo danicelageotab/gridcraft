@@ -68,7 +68,8 @@ fn date(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     // Excel caps a positive day before applying month/day overflow.
     let day = num(a, 2)?;
     let d = to_int(if day.is_finite() { day.min(f64::from(i16::MAX)) } else { day })?;
-    if !(0..10000).contains(&y) || m.abs() > 1_000_000 || d.abs() > 100_000_000 {
+    // Unlike the day, an excessive month is rejected instead of capped.
+    if !(0..10000).contains(&y) || !(-1_000_000..i64::from(i16::MAX)).contains(&m) || d.abs() > 100_000_000 {
         return Err(CellError::Num);
     }
     num_val(ymd_serial(c.date_system(), y, m, d)? as f64)
