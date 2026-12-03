@@ -183,8 +183,9 @@ Trunk's `wasm-opt` to `version_131`, the default for Trunk 0.22.2. Trunk can sti
 on `PATH` if it reports the pinned version; otherwise it resolves the pinned release. When
 upgrading Trunk, check the new version's default `wasm-opt` and update the pin in
 `packaging/web/package.sh` together with the Trunk version. Reproducible mode clears inherited
-`TRUNK_*` environment settings before setting its own `TRUNK_TOOLS_WASM_OPT` pin, and replaces
-custom Rust flags. The `web-zip <site-directory> <out.zip>` command writes sorted entries, fixed
+`TRUNK_*`, `CARGO_PROFILE_*` and `CARGO_INCREMENTAL` environment settings
+before setting its own `TRUNK_TOOLS_WASM_OPT` pin, and replaces custom Rust flags. The
+`web-zip <site-directory> <out.zip>` command writes sorted entries, fixed
 timestamps and permissions, and Deflate level 9 from the locked `zip` crate (its `zlib-rs`
 backend). The default package command still calls the `zip` CLI. Neither Python nor the `zip`
 CLI is needed to produce a reproducible ZIP.
