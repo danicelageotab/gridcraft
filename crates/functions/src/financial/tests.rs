@@ -805,6 +805,14 @@ fn single_coupon_price_uses_documented_dsr() {
     for basis in [2.0, 3.0] {
         close(ev("PRICE", vec![d(2020, 1, 1), d(2021, 1, 1), n(0.0), n(0.05), n(100.0), n(1.0), n(basis)]), 100.0 / 1.05);
     }
+    // Mid-period, every term of the published equation: T1 = 100·rate/f + redemption,
+    // T2 = yld/f·DSR/E + 1, T3 = 100·rate/f·A/E. Settlement is 9 actual days after the 2020-03-01
+    // coupon; the 175 actual days to the 2020-09-01 redemption differ from DSR = E - A.
+    for (basis, e) in [(2.0, 180.0), (3.0, 182.5)] {
+        let (a, rate, yld, red, f) = (9.0, 0.04, 0.07, 100.0, 2.0);
+        let (t1, t2, t3) = (100.0 * rate / f + red, yld / f * (e - a) / e + 1.0, 100.0 * rate / f * a / e);
+        close(ev("PRICE", vec![d(2020, 3, 10), d(2020, 9, 1), n(rate), n(yld), n(red), n(f), n(basis)]), t1 / t2 - t3);
+    }
 }
 
 /// Excel's cached COUPDAYS results in public test workbooks: under Actual/actual the period runs
