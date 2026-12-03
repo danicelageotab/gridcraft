@@ -290,14 +290,17 @@ version and asset filename can repeat across commits; use the release tag or ful
 
 Both assets are uploaded to a draft before it becomes a published, non-prerelease GitHub
 release marked latest. The body also names the runner image version, because the `ubuntu-24.04`
-label moves to newer images. After publishing, the workflow checks that the tag points to the
-commit and that the release is the latest. A rerun leaves an already-published release
-untouched; an interrupted draft for the same commit can be completed on retry. A commit that was
-superseded mid-run can be left as a draft, which only maintainers see.
+label moves to newer images. After publishing, the workflow briefly retries verification that
+the tag points to the commit and the release is latest. If the branch tip advances after
+publication, it still verifies the tag but no longer requires that release to be latest.
+A rerun leaves an already-published release untouched; if verification failed after publication,
+inspect the tag and latest status on GitHub rather than expecting a rerun to repair them.
+An interrupted draft for the same commit can be completed on retry. A commit that was
+superseded mid-run can be left as a draft, which only users with push access see.
 
-Rerunning an older run also cancels any run in progress for the current tip, and the older run
-then declines to publish. If the tip has no published release, dispatch the workflow on
-`integrated` (or rerun the tip's own run).
+Rerunning an older run can cancel the current tip's in-progress run. The older run does not
+publish when it sees a newer tip. If the tip has no published release, dispatch the workflow
+on `integrated` (or rerun the tip's own run).
 
 To pick up a build, query the fork's GitHub Releases API and select a published `web-*` release
 (`GET /repos/neilcawse/gridcraft/releases/latest` when the latest release is a web release).

@@ -48,7 +48,12 @@ jobs:
         with:
           trunk-version: ${{ env.TRUNK_VERSION }}
       - name: Check the installed Trunk binary against its pin
-        run: echo "$TRUNK_SHA256  $(command -v trunk)" | sha256sum -c -
+        run: |
+          trunk_bin=$(command -v trunk)
+          if ! printf '%s  %s\n' "$TRUNK_SHA256" "$trunk_bin" | sha256sum -c -; then
+            echo "::error::Trunk $TRUNK_VERSION binary does not match TRUNK_SHA256. When upgrading TRUNK_VERSION, update TRUNK_SHA256 to the independently verified Linux x86_64 binary hash."
+            exit 1
+          fi
       - name: Build reproducible web ZIP and checksum
         run: |
           env -u CRAFT_FONTS_DIR -u CRAFT_FONTS_REQUIRED -u GRIDCRAFT_VERSION -u DIST \
@@ -56,7 +61,10 @@ jobs:
           wasm_bindgen=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)
           [[ "$wasm_bindgen" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           wasm_opt=$(sed -n 's/^ *export TRUNK_TOOLS_WASM_OPT=//p' packaging/web/package.sh)
-          [[ "$wasm_opt" =~ ^version_[0-9]+$ ]]
+          if [[ ! "$wasm_opt" =~ ^version_[0-9]+$ ]]; then
+            echo '::error::Expected one literal TRUNK_TOOLS_WASM_OPT version in packaging/web/package.sh; update the release-notes version extraction if the pin format changed.'
+            exit 1
+          fi
           cd dist/release
           shopt -s nullglob
           zips=(gridcraft-web-*.zip)
@@ -179,13 +187,24 @@ jobs:
           fi
           release_or_explain edit "$tag" --draft=false --latest
 
-          tag_sha=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)
-          if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
-            echo "::error::Published tag $tag points to $tag_sha, not $GITHUB_SHA."
-            exit 1
-          fi
-          latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
-          if [[ "$latest" != "$tag" ]]; then
-            echo "::error::The latest release is $latest, not $tag."
-            exit 1
-          fi
+          # The tag and latest endpoints can briefly lag the successful publish response.
+          for delay in 1 2 0; do
+            if tag_sha=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha); then
+              if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
+                echo "::error::Published tag $tag points to $tag_sha, not $GITHUB_SHA."
+                exit 1
+              fi
+              if latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name) && [[ "$latest" == "$tag" ]]; then
+                echo "Verified published tag $tag at $GITHUB_SHA and marked latest."
+                exit 0
+              fi
+              tip=$(current_tip)
+              if [[ "$tip" != "$GITHUB_SHA" ]]; then
+                echo "Verified published tag $tag at $GITHUB_SHA; $tip is now the branch tip, skipping the latest check."
+                exit 0
+              fi
+            fi
+            if [[ "$delay" != 0 ]]; then sleep "$delay"; fi
+          done
+          echo "::error::Published $tag but could not verify both its tag and latest status. Check the release before taking corrective action."
+          exit 1
