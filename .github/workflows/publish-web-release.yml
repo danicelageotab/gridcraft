@@ -24,7 +24,7 @@ jobs:
   build:
     if: github.ref == 'refs/heads/integrated'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
