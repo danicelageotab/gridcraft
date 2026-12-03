@@ -144,14 +144,16 @@ fn dump_sheet(
     context: &mut TextContext,
 ) -> io::Result<()> {
     let selected = selection.unwrap_or_else(|| RangeRef::new(CellRef::new(0, 0), CellRef::new(MAX_ROWS - 1, MAX_COLS - 1)));
-    // Cells, styled blanks, spills, merges and rows stop at the cut; columns and drawings don't, as in
-    // the Excel dump, which reads every column of its used range and the whole shape collection.
-    // Discover the full extent once. Both coordinate passes reuse the intersection instead of
-    // inspecting stored cells below the cut again to recover the same styled-blank bounds.
+    // Cells, styled blanks, spills, merges and rows below the cut are omitted; columns and drawings
+    // aren't cut, as in the Excel dump, which reads every column of its used range and the whole shape
+    // collection. Metadata above the cut stays exactly as without it. Discover the full extent once.
     let covered = sh.used_range().and_then(|u| u.intersection(&selected));
     let cut = covered.zip(max_cells).and_then(|(b, n)| row_cut(b, n));
     let styled_extent = cut.map(|(r, _)| r).or(covered);
+    // Positions are enumerated only inside the kept rectangle; row and merge metadata over the
+    // selection down to the last kept row.
     let r = cut.map_or(selected, |(r, _)| r);
+    let kept = cut.map_or(selected, |(r, _)| RangeRef::new(selected.start, CellRef::new(r.end.row, selected.end.col)));
     let (fr, fc) = sh.freeze.unwrap_or_default();
     write!(out, "{{\"name\":")?;
     serde_json::to_writer(&mut *out, &sh.name)?;
@@ -177,7 +179,7 @@ fn dump_sheet(
             "geometry_profile": if sh.geometry == gridcraft_engine::model::Geometry::Legacy { "legacy" } else { "excel-mac" },
         }),
     )?;
-    let merges = sh.merges.iter().filter(|m| m.intersects(&r));
+    let merges = sh.merges.iter().filter(|m| m.intersects(&kept));
     write!(out, ",\"merges\":")?;
     array(out, merges.map(RangeRef::a1))?;
     write!(out, ",\"drawings\":")?;
@@ -231,7 +233,7 @@ fn dump_sheet(
     write!(out, ",\"rows\":")?;
     let mut previous_row = None;
     let used_rows = coordinates(sh, r, styled_extent).filter_map(|c| (previous_row.replace(c.row) != Some(c.row)).then_some(c.row));
-    let rows = union(used_rows, sh.rows.range(r.start.row..=r.end.row).map(|(&row, _)| row));
+    let rows = union(used_rows, sh.rows.range(kept.start.row..=kept.end.row).map(|(&row, _)| row));
     array(
         out,
         rows.map(|row| {
@@ -1259,6 +1261,8 @@ mod tests {
         assert_eq!(render_bounded(&wb, None, Some(5))["sheets"][0]["limits"], json!({"max_cells": {"first_row": 2, "used_rows": 3, "read_rows": 2}}));
     }
 
+    // The first row of the selection's stored extent has no selected cell; metadata above the cut
+    // stays as without the bound, and nothing below it is emitted.
     #[test]
     fn display_max_cells_uses_the_rectangle_start_even_without_a_cell_on_that_row() {
         let mut wb = Workbook::new();
@@ -1267,16 +1271,19 @@ mod tests {
         sh.set_cell(address("D8"), Cell::value(Value::Number(2.0)));
         sh.rows.insert(0, LineInfo { hidden: true, ..LineInfo::default() });
         sh.rows.insert(2, LineInfo { size: Some(30.0), custom: true, ..LineInfo::default() });
-        sh.merges.push(range("B1:C2"));
-        sh.merges.push(range("B3:C4"));
+        sh.rows.insert(4, LineInfo { size: Some(30.0), custom: true, ..LineInfo::default() });
+        for m in ["B1:C2", "B3:C4", "B5:C6"] {
+            sh.merges.push(range(m));
+        }
+        let full = render(&wb, Some("B1:D8"));
         let result = render_bounded(&wb, Some("B1:D8"), Some(2));
         let sheet = &result["sheets"][0];
         assert_eq!(sheet["limits"], json!({"max_cells": {"first_row": 3, "used_rows": 6, "read_rows": 1}}));
         assert_eq!(sheet["cells"], json!([]));
-        assert_eq!(sheet["merges"], json!(["B3:C4"]));
-        let rows = sheet["rows"].as_array().unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["row"], 3);
+        assert_eq!(sheet["merges"], json!(["B1:C2", "B3:C4"]), "a merge starting below the cut row is dropped");
+        let rows = |s: &Json| s["rows"].as_array().unwrap().iter().map(|r| r["row"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(rows(sheet), [1, 3]);
+        assert_eq!(rows(&full["sheets"][0]), [1, 3, 5, 8], "rows above and at the cut match the unbounded dump");
     }
 
     #[test]
