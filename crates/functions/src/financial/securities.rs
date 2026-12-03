@@ -312,7 +312,11 @@ fn duration_calc(a: &[Arg], sys: DateSystem) -> R<(f64, f64, f64)> {
     let b = bond(sys, s, m, f, basis)?;
     let c = coupon * 100.0 / f;
     let y = 1.0 + yld / f;
-    let frac = b.dsc / b.e;
+    // More than one coupon: the same DSC = E - A as multi-coupon PRICE and YIELD. Excel 2000's
+    // cached `MDURATION(DATE(1999,1,1),DATE(2007,1,1),0.18,0.09,2,2)` = 4.94749398222136 in a
+    // public workbook needs it (actual days give 4.950152...); basis 3 shares the rule by
+    // inference. One coupon keeps the days to redemption: no cache covers it.
+    let frac = if b.n == 1.0 { b.dsc / b.e } else { (b.e - b.a) / b.e };
     let (mut wsum, mut psum) = (0.0, 0.0);
     let mut k = 1.0;
     while k <= b.n {

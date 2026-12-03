@@ -798,6 +798,19 @@ fn price_takes_dsc_as_e_minus_a() {
     close(ev("YIELD", vec![d(2020, 1, 1), d(2021, 1, 1), n(0.0), n(95.0), n(100.0), n(1.0), n(2.0)]), (1.0 - 0.95) / 0.95 * 360.0 / 366.0);
 }
 
+/// Public Excel 2000 workbook, cached value: multi-coupon MDURATION under Actual/360 times the
+/// first coupon as (E - A)/E, like multi-coupon PRICE. The actual 181 days to the next coupon
+/// would give 4.950152142774259.
+#[test]
+fn multi_coupon_duration_uses_e_minus_a() {
+    let args = |basis: f64| vec![d(1999, 1, 1), d(2007, 1, 1), n(0.18), n(0.09), n(2.0), n(basis)];
+    close(ev("MDURATION", args(2.0)), 4.94749398222136);
+    // Inferred for Actual/365: A = 0 on a coupon date, so E - A = E and basis 3 gives the same.
+    close(ev("MDURATION", args(3.0)), 4.94749398222136);
+    let Value::Number(dur) = ev("DURATION", args(2.0)) else { panic!("DURATION") };
+    close(Value::Number(dur / 1.045), 4.94749398222136);
+}
+
 #[test]
 fn single_coupon_price_uses_documented_dsr() {
     // Microsoft's single-coupon PRICE equation defines DSR = E - A. On the previous coupon
