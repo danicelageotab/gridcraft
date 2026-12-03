@@ -291,8 +291,8 @@ version and asset filename can repeat across commits; use the release tag or ful
 Both assets are uploaded to a draft before it becomes a published, non-prerelease GitHub
 release marked latest. The body also names the runner image version, because the `ubuntu-24.04`
 label moves to newer images. After publishing, the workflow briefly retries verification that
-the tag points to the commit and the release is latest. If the branch tip advances after
-publication, it still verifies the tag but no longer requires that release to be latest.
+the tag points to the commit and the release is latest. It accepts a different latest release
+only when that release belongs to a newer branch tip (`web-<first 12 hex of the tip>`).
 A rerun leaves an already-published release untouched; if verification failed after publication,
 inspect the tag and latest status on GitHub rather than expecting a rerun to repair them.
 An interrupted draft for the same commit can be completed on retry. A commit that was

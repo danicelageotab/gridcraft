@@ -194,14 +194,17 @@ jobs:
                 echo "::error::Published tag $tag points to $tag_sha, not $GITHUB_SHA."
                 exit 1
               fi
-              if latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name) && [[ "$latest" == "$tag" ]]; then
-                echo "Verified published tag $tag at $GITHUB_SHA and marked latest."
-                exit 0
-              fi
-              tip=$(current_tip)
-              if [[ "$tip" != "$GITHUB_SHA" ]]; then
-                echo "Verified published tag $tag at $GITHUB_SHA; $tip is now the branch tip, skipping the latest check."
-                exit 0
+              if latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name); then
+                if [[ "$latest" == "$tag" ]]; then
+                  echo "Verified published tag $tag at $GITHUB_SHA and marked latest."
+                  exit 0
+                fi
+                # Only the release of a newer branch tip may have taken latest from this one.
+                if tip=$(current_tip) && [[ "$tip" =~ ^[0-9a-f]{40}$ && "$tip" != "$GITHUB_SHA" \
+                  && "$latest" == "web-${tip:0:12}" ]]; then
+                  echo "Verified published tag $tag at $GITHUB_SHA; newer tip $tip has the latest release, $latest."
+                  exit 0
+                fi
               fi
             fi
             if [[ "$delay" != 0 ]]; then sleep "$delay"; fi
