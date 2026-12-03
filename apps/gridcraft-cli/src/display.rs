@@ -97,8 +97,8 @@ fn styled_blanks(sh: &Sheet, b: Option<RangeRef>) -> impl Iterator<Item = CellRe
     })
 }
 
-/// The rows `--max-cells` keeps, by the Excel oracle's rule (gridcraft-stress `excel_dump.py`
-/// `capture_sheet`): when the rectangle the dump covers (`r` within the extent [`styled_blanks`]
+/// The rows `--max-cells` keeps, by the same rule as the Excel comparison dump: when the
+/// rectangle the dump covers (`r` within the extent [`styled_blanks`]
 /// uses) has more than `max_cells` positions, only its first `max(1, max_cells / columns)` rows.
 #[derive(Clone, Copy, Serialize)]
 struct RowCut {
