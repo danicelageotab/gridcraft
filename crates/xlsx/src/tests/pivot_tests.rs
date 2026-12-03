@@ -1168,6 +1168,20 @@ fn pivot_slicer_round_trips() {
 }
 
 #[test]
+fn pivot_slicer_cache_keeps_a_unicode_case_variant_selected() {
+    let mut wb = slicer_workbook();
+    wb.sheet_mut(0).unwrap().cells.set(at("B2"), Cell::value(Value::text("Éclair")));
+    wb.sheet_mut(1).unwrap().pivots[0].filters.iter_mut().find(|f| f.source_col == "Product").unwrap().selected = Some(vec!["éCLAIR".into()]);
+    let parts = unzip(&write_xlsx(&wb).unwrap());
+    let cache = xml::parse(&parts["xl/slicerCaches/slicerCache1.xml"]).unwrap();
+    let data = cache.kids("data").next().unwrap();
+    let tabular = data.kids("tabular").next().unwrap();
+    let items = tabular.kids("items").next().unwrap();
+    let selected: Vec<_> = items.kids("i").filter(|i| i.attr("s") == Some("1")).map(|i| i.attr("x").unwrap()).collect();
+    assert_eq!(selected, ["0"], "the first cache item is the only selected product");
+}
+
+#[test]
 fn pivot_slicer_keeps_its_id_bound_target_after_export_renames_it() {
     let mut wb = slicer_workbook();
     let report = wb.sheet_mut(1).unwrap();
@@ -2343,6 +2357,17 @@ fn external_and_unresolved_worksheet_source_pivots_are_preserved_on_round_trip()
             "pass {pass}: unresolved worksheetSource cache missing: {cache_parts:?}"
         );
     }
+
+    let (mut repaired, _) = read_xlsx(&bytes).unwrap();
+    let pivot = repaired.sheet_mut(1).unwrap().pivots.iter_mut().find(|p| p.name == "MissingNamePivot").unwrap();
+    pivot.source = "Data!$A$1:$B$9".into();
+    let parts = unzip(&write_xlsx(&repaired).unwrap());
+    assert!(
+        parts.iter().any(|(name, part)| {
+            name.starts_with("xl/pivotTables/pivotTable") && xml::parse(part).is_ok_and(|table| table.attr("name") == Some("MissingNamePivot"))
+        }),
+        "the repaired pivot must retain its name, not collide with its old snapshot"
+    );
 }
 
 #[test]

@@ -177,9 +177,12 @@ pub fn distinct_labels(wb: &Workbook, src: &Source, col: usize, group: PivotDate
 pub(super) fn selects(sel: &HashSet<String>, wb: &Workbook, v: &Value, group: PivotDateGroup, fmt: &str) -> bool {
     if group == PivotDateGroup::None
         && let Value::Number(n) = v.scalar()
-        && sel.contains(&number_to_text(n))
     {
-        return true;
+        let mut key = number_to_text(n);
+        key.make_ascii_lowercase();
+        if sel.contains(&key) {
+            return true;
+        }
     }
     sel.contains(&item_label_key(wb, v, group, fmt))
 }
@@ -252,7 +255,10 @@ pub fn slicer_tiles(wb: &Workbook, pt: &PivotTable, sheet: usize, field: &str, s
                 Value::Number(n) => gridcraft_core::number_to_text(*n),
                 _ => it.label.clone(),
             };
-            let selected = own.as_ref().is_none_or(|sel| sel.contains(&it.text) || sel.contains(&key.to_lowercase()));
+            let selected = own.as_ref().is_none_or(|sel| {
+                sel.contains(&it.text)
+                    || matches!(it.value, Value::Number(_)) && (sel.contains(&key) || key.contains('E') && sel.contains(&key.to_ascii_lowercase()))
+            });
             SlicerTile { label: it.label, key, selected, has_data: has_data || cross == SlicerCrossFilter::None }
         })
         .collect()

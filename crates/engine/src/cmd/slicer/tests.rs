@@ -135,17 +135,44 @@ fn unicode_case_variants_share_one_tile_and_all_matching_source_rows() {
     s.execute("range.setValues", json!({"range": "A2", "values": [["Éclair"], ["éclair"], ["ÉCLAIR "], ["West"]]})).unwrap();
     pivot(&mut s, json!(["Region"]), json!([]));
     let id = insert(&mut s, json!({}));
-    assert_eq!(tiles(&s, id), [("Éclair".into(), true), ("ÉCLAIR ".into(), true), ("West".into(), true)]);
+    assert_eq!(tiles(&s, id), [("West".into(), true), ("Éclair".into(), true), ("ÉCLAIR ".into(), true)]);
 
     toggle(&mut s, id, "éCLAIR");
     assert_eq!(total(&s), Value::Number(17.0));
-    assert_eq!(tiles(&s, id), [("Éclair".into(), true), ("ÉCLAIR ".into(), false), ("West".into(), false)]);
+    assert_eq!(tiles(&s, id), [("West".into(), false), ("Éclair".into(), true), ("ÉCLAIR ".into(), false)]);
 
     s.execute("slicer.toggle", json!({"slicer": id, "value": "ÉCLAIR ", "multi": true})).unwrap();
     assert_eq!(total(&s), Value::Number(22.0));
     s.execute("slicer.toggle", json!({"slicer": id, "value": "Éclair", "multi": true})).unwrap();
     assert_eq!(total(&s), Value::Number(5.0));
-    assert_eq!(tiles(&s, id), [("Éclair".into(), false), ("ÉCLAIR ".into(), true), ("West".into(), false)]);
+    assert_eq!(tiles(&s, id), [("West".into(), false), ("Éclair".into(), false), ("ÉCLAIR ".into(), true)]);
+}
+
+#[test]
+fn scientific_slicer_key_filters_formatted_source_values() {
+    let mut s = sales();
+    s.execute("range.setValues", json!({"range": "A2", "values": [[1e15], [2e15], [1e15], [2e15]]})).unwrap();
+    s.execute("home.numberFormat", json!({"range": "A2:A5", "code": "#,##0"})).unwrap();
+    pivot(&mut s, json!(["Region"]), json!([]));
+    let id = insert(&mut s, json!({}));
+    toggle(&mut s, id, "1E+15");
+    assert_eq!(total(&s), Value::Number(15.0));
+    assert_eq!(tiles(&s, id).into_iter().map(|(_, selected)| selected).collect::<Vec<_>>(), [true, false]);
+}
+
+#[test]
+fn inserted_slicer_keeps_tile_order_through_xlsx() {
+    let mut s = sales();
+    s.execute("range.setValues", json!({"range": "A2", "values": [["Zulu"], ["Alpha"], ["Zulu"], ["Alpha"]]})).unwrap();
+    pivot(&mut s, json!(["Region"]), json!([]));
+    let id = insert(&mut s, json!({}));
+    let before = tiles(&s, id);
+    let path = "report.xlsx";
+    let bytes = save_bytes(&s.doc().unwrap().wb, path).unwrap();
+    let mut reopened = Session::new();
+    reopened.execute("file.open", json!({"name": path, "base64": base64_encode(&bytes)})).unwrap();
+    let reopened_id = reopened.doc().unwrap().wb.active().unwrap().slicers[0].id;
+    assert_eq!(tiles(&reopened, u64::from(reopened_id)), before);
 }
 
 #[test]

@@ -294,7 +294,7 @@ fn insert_slicer(s: &mut Session, p: &Json) -> Result<Json> {
     let field = src.headers.get(col).cloned().ok_or_else(|| bad("insert.slicer", "the PivotTable has no source fields"))?;
     let pivots = vec![SlicerPivot { sheet: sh.name.clone(), name: pt.name.clone(), id: Some(pt.id) }];
     let range = pt.last_range.unwrap_or_else(|| RangeRef::new(pt.anchor, pt.anchor));
-    let source = SlicerSource::Pivot { pivots, field: field.clone(), sort: PivotSort::None, cross_filter: Default::default(), show_missing: true };
+    let source = SlicerSource::Pivot { pivots, field: field.clone(), sort: PivotSort::Asc, cross_filter: Default::default(), show_missing: true };
     add_slicer(s, p, sheet, range, source, field)
 }
 
@@ -491,6 +491,21 @@ pub(crate) fn drop_pivot(wb: &mut Workbook, sheet: &str, name: &str) {
         }
         sh.slicers.retain(|sl| !matches!(&sl.source, SlicerSource::Pivot { pivots, .. } if pivots.is_empty()));
     }
+}
+
+/// Retarget only slicers that named the renamed report sheet. Also used for a copy's own links.
+pub(super) fn rename_report_sheet(slicers: &mut [Slicer], old: &str, name: &str) {
+    for sl in slicers {
+        if let SlicerSource::Pivot { pivots, .. } = &mut sl.source {
+            for link in pivots.iter_mut().filter(|link| link.sheet.eq_ignore_ascii_case(old)) {
+                link.sheet = name.into();
+            }
+        }
+    }
+}
+
+pub(super) fn follows_report_sheet(sl: &Slicer, sheet: &str) -> bool {
+    matches!(&sl.source, SlicerSource::Pivot { pivots, .. } if pivots.iter().any(|link| link.sheet.eq_ignore_ascii_case(sheet)))
 }
 
 #[cfg(test)]
@@ -709,20 +724,6 @@ mod parity_tests {
         s.execute("range.setValues", json!({"sheet": "Sheet1", "range": "A1", "values": [["Area"]]})).unwrap();
         assert!(matches!(&s.doc().unwrap().wb.sheets[1].slicers[0].source, SlicerSource::Table { column, .. } if column == "Area"));
     }
-}
-/// Retarget only slicers that named the renamed report sheet. Also used for a copy's own links.
-pub(super) fn rename_report_sheet(slicers: &mut [Slicer], old: &str, name: &str) {
-    for sl in slicers {
-        if let SlicerSource::Pivot { pivots, .. } = &mut sl.source {
-            for link in pivots.iter_mut().filter(|link| link.sheet.eq_ignore_ascii_case(old)) {
-                link.sheet = name.into();
-            }
-        }
-    }
-}
-
-pub(super) fn follows_report_sheet(sl: &Slicer, sheet: &str) -> bool {
-    matches!(&sl.source, SlicerSource::Pivot { pivots, .. } if pivots.iter().any(|link| link.sheet.eq_ignore_ascii_case(sheet)))
 }
 
 #[cfg(test)]

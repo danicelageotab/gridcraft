@@ -133,14 +133,6 @@ pub(super) fn rename_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                     ch.pivot = Some(crate::pivot::chart_link(&name, &pivot));
                 }
             }
-            // So does a slicer.
-            for sl in sh.slicers.iter_mut() {
-                if let gridcraft_model::SlicerSource::Pivot { pivots, .. } = &mut sl.source {
-                    for p in pivots.iter_mut().filter(|p| p.sheet.eq_ignore_ascii_case(&old)) {
-                        p.sheet = name.clone();
-                    }
-                }
-            }
             // A PivotTable's source names the sheet (`Data!$A$1:$C$9`, `Data!rData`): it follows,
             // still bound to what it was.
             for pt in sh.pivots.iter_mut() {

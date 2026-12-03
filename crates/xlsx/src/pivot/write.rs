@@ -672,7 +672,20 @@ impl PivotWriter {
         };
         for (si, sheet) in wb.sheets.iter().enumerate() {
             let Some(kept) = &sheet.preserved else { continue };
-            for part in kept.parts.iter().filter(|p| p.content_type == CT_PIVOT_TABLE) {
+            // Raw snapshots of modeled tables are written only through the pivot writer;
+            // the preserved names it emitted are already recorded below.
+            let snapshots: HashSet<_> = kept
+                .elements
+                .iter()
+                .filter(|e| e.slot == crate::passthrough::SLOT_PIVOT_PASSTHROUGH)
+                .filter_map(|e| parse_passthrough_meta(&e.xml))
+                .map(|m| crate::package::normalize(m.table_part))
+                .collect();
+            for part in kept
+                .parts
+                .iter()
+                .filter(|p| p.content_type == CT_PIVOT_TABLE && (snapshots.is_empty() || !snapshots.contains(&crate::package::normalize(&p.name))))
+            {
                 if let Some(name) = pivot_part_name(&part.data) {
                     block(si, &name);
                 }

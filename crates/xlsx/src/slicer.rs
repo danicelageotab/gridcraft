@@ -923,9 +923,13 @@ fn pivot_cache_xml(
     let labels: &[String] = field.map(|f| f.labels.as_slice()).unwrap_or(&[]);
     // The selection at the base cache field's level (the items written below).
     let level = pt.field_group(&p.field);
-    let sel =
-        pt.filters.iter().find(|f| f.source_col.eq_ignore_ascii_case(&p.field) && pt.filter_group(f) == level).and_then(|f| f.selected.as_deref());
-    let mut on: Vec<bool> = labels.iter().map(|l| sel.is_none_or(|s| s.iter().any(|x| x.eq_ignore_ascii_case(l)))).collect();
+    let sel = pt
+        .filters
+        .iter()
+        .find(|f| f.source_col.eq_ignore_ascii_case(&p.field) && pt.filter_group(f) == level)
+        .and_then(|f| f.selected.as_ref())
+        .map(|items| items.iter().map(|item| item.to_lowercase()).collect::<HashSet<_>>());
+    let mut on: Vec<bool> = labels.iter().map(|l| sel.as_ref().is_none_or(|s| s.contains(&l.to_lowercase()))).collect();
     if !on.contains(&true) {
         on.iter_mut().for_each(|o| *o = true);
     }

@@ -26,7 +26,7 @@ fn quoting_and_newlines() {
 #[test]
 fn paste_extent_excludes_sep_line_but_includes_trailing_blanks() {
     let csv = b"sep=;\nname;amount;\nAda;12\n\n";
-    let (wb, report) = read_csv_with_report(csv, &CsvOptions::default()).unwrap();
+    let (wb, report) = read_csv_with_report(csv, &CsvOptions { delimiter: 0, ..Default::default() }).unwrap();
     assert_eq!((report.records, report.fields, report.truncated), (3, 3, false));
     assert_eq!(v(&wb, 0, 0), Value::text("name"));
     assert_eq!(v(&wb, 1, 1), Value::Number(12.0));
