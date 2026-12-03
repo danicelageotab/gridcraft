@@ -1401,4 +1401,3 @@ Typeface discovery includes names stated only by rich runs, so those faces can b
 - Excel's cached results for `T.INV.2T(0.9999999,10)` and `LOGNORM.INV(0.49999999999915673,3.5,10^12)` preserve the small displacement from probability 1/2. The implementations evaluate the first-order inverse-CDF expansion at the centre, with cutoffs chosen from its cubic error, not fitted to Excel. `BETA.INV` inverts the complementary beta tail directly above 1/2 instead of solving against a CDF that has rounded near 1.
 - Probability endpoints are empirical where the caches and documentation differ: `BETA.INV(1,1,2,0,1)` and `NEGBINOM.DIST(2,10,0,TRUE)` / `NEGBINOM.DIST(2,10,1,TRUE)` all cache `#NUM!`. Negative fractional Poisson counts are rejected before truncation; `POISSON.DIST(-1e-6,5,TRUE)` also caches `#NUM!`.
 - No visual gate: these are formula-value changes, with no change to display presentation or the `display` interface.
-
