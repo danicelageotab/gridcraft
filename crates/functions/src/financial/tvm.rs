@@ -108,7 +108,7 @@ fn ipmt_calc(rate: f64, per: f64, nper: f64, pv: f64, fv: f64, typ: f64) -> f64 
 /// of period 3.9 of a 3-period loan in a public test workbook; period 4 is #NUM!), although
 /// Microsoft's documentation asks for 1 to nper.
 fn period_arg(per: f64, np: f64) -> R<()> {
-    if per < 1.0 || per >= np + 1.0 || np == 0.0 {
+    if per < 1.0 || per - np >= 1.0 || np == 0.0 {
         return Err(CellError::Num);
     }
     Ok(())
@@ -141,7 +141,8 @@ pub(crate) fn cumulative_args(a: &[Arg]) -> R<(f64, f64, f64, f64, f64, f64)> {
     if rate <= 0.0 || np <= 0.0 || pv <= 0.0 || start < 1.0 || end < start || end > np || (typ != 0.0 && typ != 1.0) {
         return Err(CellError::Num);
     }
-    if end - start > 1e7 || np > 1e15 {
+    // Reject unordered bounds too: NaN nper could otherwise let a huge period fail to advance.
+    if !(np <= 1e15 && end - start <= 1e7) {
         return Err(CellError::Num);
     }
     Ok((rate, np, pv, start.ceil(), end.floor(), typ))

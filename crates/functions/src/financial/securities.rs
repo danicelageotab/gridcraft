@@ -1,4 +1,6 @@
-use super::day_count::{basis_arg, coup_daybs, coup_days, coupons, date, date_no_logical, day_count, freq_arg, shift_months, year_frac, ymd};
+use super::day_count::{
+    basis_arg, coup_daybs, coup_days, coup_daysnc, coupons, date, date_no_logical, day_count, freq_arg, shift_months, year_frac, ymd,
+};
 use super::{Arg, CellError, Ctx, DateSystem, R, Value, days_in_month, has, num, num_no_logical, num_val, opt_bool};
 
 // ---------------------------------------------------------------------------------------------
@@ -6,11 +8,12 @@ use super::{Arg, CellError, Ctx, DateSystem, R, Value, days_in_month, has, num, 
 // ---------------------------------------------------------------------------------------------
 
 /// ACCRINT. Microsoft documents `par × rate / frequency × Σ Ai / NLi` over the quasi-coupon
-/// periods of the odd period, and calc_method TRUE as interest from issue, FALSE as interest
-/// "from first_interest". Excel's cached results in public test workbooks (400 rows covering
-/// every basis, frequencies 1/2/4, issue on and off a coupon date, settlement before, on and after
-/// first_interest) follow this instead, measured in coupon periods; `q1` is the coupon date one
-/// period before first_interest and `nl1` the normal length of `[q1, first_interest]`:
+/// periods of the odd period. It describes calc_method only for settlement after first_interest:
+/// TRUE accrues from issue, FALSE from first_interest. Excel's cached results in a public test
+/// workbook (400 rows covering every basis, frequencies 1/2/4, month ends, on- and off-coupon
+/// issue, and settlement before, on and after first_interest) follow this instead, in coupon
+/// periods. Here `q1` is the coupon date one period before first_interest and `nl1` is the
+/// normal length of `[q1, first_interest]`:
 ///
 /// - issue side: when issue is on or before `q1`, each whole quasi-coupon period between issue and
 ///   `q1` counts 1 (whatever its day count), and the partial period holding issue counts its days
@@ -223,12 +226,6 @@ struct Bond {
     freq: f64,
 }
 
-/// Microsoft's PRICE formula takes DSC as the days from settlement to the next coupon, but Excel
-/// uses E - A: its cached PRICE results in a public test workbook under Actual/360 and Actual/365
-/// (where COUPDAYSNC counts actual days and COUPDAYS does not) match E - A exactly, e.g.
-/// `PRICE(2020-03-01, 2030-03-01, 4%, 5%, 155, 1, 2)` = 126.04349401555694 with DSC/E = 1 at a
-/// coupon date, and `PRICE(2025-04-01, 2028-03-13, 22%, 12%, 15, 1, 2)` = 62.736929069290866. Under
-/// the other bases E - A is DSC.
 fn bond(sys: DateSystem, settle: f64, mat: f64, freq: f64, basis: u32) -> R<Bond> {
     let c = coupons(sys, settle, mat, freq)?;
     let e = coup_days(&c, freq, basis);
@@ -236,18 +233,22 @@ fn bond(sys: DateSystem, settle: f64, mat: f64, freq: f64, basis: u32) -> R<Bond
     if e <= 0.0 {
         return Err(CellError::Num);
     }
-    Ok(Bond { n: c.num, e, a, dsc: e - a, freq })
+    let dsc = if matches!(basis, 2 | 3) { coup_daysnc(sys, &c, settle, freq, basis)? } else { e - a };
+    Ok(Bond { n: c.num, e, a, dsc, freq })
 }
 
 fn bond_price(b: &Bond, rate: f64, yld: f64, red: f64) -> f64 {
     let f = b.freq;
+    // Microsoft documents DSR = E - A for single-coupon PRICE. Excel's cached multi-coupon
+    // PRICE and YIELD results under Actual/360 and Actual/365 also use E - A, although
+    // COUPDAYSNC counts actual days and E is a fixed basis length.
+    let frac = (b.e - b.a) / b.e;
     let coupon = 100.0 * rate / f;
     let accrued = coupon * b.a / b.e;
     if b.n == 1.0 {
-        return (red + coupon) / (1.0 + b.dsc / b.e * yld / f) - accrued;
+        return (red + coupon) / (1.0 + frac * yld / f) - accrued;
     }
     let base = 1.0 + yld / f;
-    let frac = b.dsc / b.e;
     let mut sum = red / base.powf(b.n - 1.0 + frac);
     let mut k = 1.0;
     while k <= b.n {
@@ -398,9 +399,9 @@ fn odd_first(sys: DateSystem, settle: f64, mat: f64, issue: f64, first: f64, fre
             return Err(CellError::Num);
         }
         let from = start.max(issue);
-        // A whole quasi-coupon period inside the odd period counts 1, not its days over NL: for
-        // Actual/360 a 365-day period would count 365/360. Excel's cached ODDFPRICE results in a
-        // public test workbook (basis 2, frequencies 1 and 2, first period over a year long).
+        // Excel's cached ODDFPRICE results (basis 2, frequencies 1 and 2, first period over a
+        // year long) are consistent with counting a whole quasi-period as 1. The normalization
+        // can also differ from a days/NL ratio under other fixed-denominator bases.
         dc += if from == start { 1.0 } else { span(sys, from, end, basis)? / nl };
         acc += span(sys, from, settle.min(end), basis)? / nl;
         if start <= settle && settle < end {

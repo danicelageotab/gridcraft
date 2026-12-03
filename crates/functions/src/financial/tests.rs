@@ -788,6 +788,14 @@ fn price_takes_dsc_as_e_minus_a() {
     close(price(d(2025, 4, 1), d(2028, 3, 13), 0.22, 0.12, 15.0, 1.0, 2.0), 62.736929069290866);
     // Actual/actual keeps the actual coupon period, 182 days here (not COUPDAYS's 184).
     close(price(d(2024, 1, 15), d(2026, 8, 31), 0.05, 0.06, 100.0, 2.0, 1.0), 97.59856272392635);
+    // Multi-coupon YIELD inverts the empirically observed PRICE terms.
+    close(ev("YIELD", vec![d(2025, 4, 1), d(2028, 3, 13), n(0.22), n(62.736929069290866), n(15.0), n(1.0), n(2.0)]), 0.12);
+    // Preserve the separate timing conventions where the PRICE caches do not constrain them.
+    // The single payment is 366 actual days away; E = 360. With coupon = 0, DURATION is its time.
+    let bond = || vec![d(2020, 1, 1), d(2021, 1, 1), n(0.0), n(0.05), n(1.0), n(2.0)];
+    close(ev("DURATION", bond()), 366.0 / 360.0);
+    close(ev("MDURATION", bond()), 366.0 / 360.0 / 1.05);
+    close(ev("YIELD", vec![d(2020, 1, 1), d(2021, 1, 1), n(0.0), n(95.0), n(100.0), n(1.0), n(2.0)]), (1.0 - 0.95) / 0.95 * 360.0 / 366.0);
 }
 
 /// Excel's cached COUPDAYS results in public test workbooks: under Actual/actual the period runs
@@ -823,6 +831,9 @@ fn cash_flow_functions_follow_excels_cached_results() {
     close(per("PPMT", 3.9), -2900.351432640776);
     is_err(per("IPMT", 4.0), CellError::Num);
     is_err(per("PPMT", 4.0), CellError::Num);
+    // At 2^53, adding one to nper rounds back to nper, but per == nper is still valid.
+    let huge = 2.0_f64.powi(53);
+    close(ev("IPMT", vec![n(0.0), n(huge), n(huge), n(100.0)]), 0.0);
     // (1 + rate)^nper divides by zero at -100% over negative periods.
     is_err(ev("FV", vec![n(-1.0), n(-2.0), n(1.0)]), CellError::Div0);
     is_err(ev("FV", vec![n(-3.0), n(-3.5), n(1.0)]), CellError::Num);
@@ -831,6 +842,18 @@ fn cash_flow_functions_follow_excels_cached_results() {
     let dates = rf(col(&[44958.0, 44986.0, 45017.0, 45078.0, 45108.0, 45139.0]));
     is_err(ev("XNPV", vec![n(-0.3), flows.clone(), dates.clone()]), CellError::Num);
     assert!(matches!(ev("XNPV", vec![n(0.1), flows, dates]), Value::Number(_)));
+}
+
+#[test]
+fn cumulative_period_bounds_reject_nan_nper() {
+    // Construct a raw Number to bypass Value::number's normal conversion to #NUM!.
+    let args = |np, start, end| vec![n(0.01), Arg::val(Value::Number(np)), n(8000.0), n(start), n(end), n(1.0)];
+    // Reject enormous period numbers before a loop can get stuck at IEEE-754's 2^53.
+    let huge = 2.0_f64.powi(53);
+    assert_eq!(crate::financial::cumulative_args(&args(f64::NAN, huge, huge)), Err(CellError::Num));
+    is_err(ev("CUMIPMT", args(f64::NAN, 1.0, 1.0)), CellError::Num);
+    // An empty integer interval has no loop and no work to charge for it.
+    close(ev("CUMIPMT", args(36.0, 1.1, 1.9)), 0.0);
 }
 
 /// Excel's cached results in public test workbooks: a TRUE or FALSE argument cell is #VALUE! for
