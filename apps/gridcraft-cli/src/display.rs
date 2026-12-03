@@ -46,7 +46,7 @@ fn union<T: Ord + Copy>(a: impl Iterator<Item = T>, b: impl Iterator<Item = T>) 
     })
 }
 
-fn coordinates(sh: &Sheet, r: RangeRef) -> impl Iterator<Item = CellRef> + '_ {
+fn coordinates(sh: &Sheet, r: RangeRef, styled_extent: Option<RangeRef>) -> impl Iterator<Item = CellRef> + '_ {
     let stored = sh.cells.iter_range(r).map(|(c, _)| c);
     // Jump over unrelated spills on the same row, rather than scanning the entire span of keys
     // between the range's corners when only a narrow column selection was requested.
@@ -67,14 +67,13 @@ fn coordinates(sh: &Sheet, r: RangeRef) -> impl Iterator<Item = CellRef> + '_ {
             }
         }
     });
-    union(union(stored, spills), styled_blanks(sh, r))
+    union(union(stored, spills), styled_blanks(sh, styled_extent))
 }
 
-/// Positions inside both `r` and the stored extent whose only style is a row style (`customFormat`)
-/// or a column style other than the default, in row-major order. Stored positions may repeat;
+/// Positions within the covered extent whose only style is a row style (`customFormat`) or a
+/// column style other than the default, in row-major order. Stored positions may repeat;
 /// [`union`] coalesces them. Bounded by the extent, even under a whole-width column style.
-fn styled_blanks(sh: &Sheet, r: RangeRef) -> impl Iterator<Item = CellRef> + '_ {
-    let b = sh.used_range().and_then(|u| u.intersection(&r));
+fn styled_blanks(sh: &Sheet, b: Option<RangeRef>) -> impl Iterator<Item = CellRef> + '_ {
     let styled = |l: &LineInfo| l.style.is_some_and(|s| s != StyleId::DEFAULT);
     let cols: std::rc::Rc<[u32]> = match b {
         Some(b) => sh.cols.range(b.start.col..=b.end.col).filter(|(_, l)| styled(l)).map(|(&c, _)| c).collect(),
@@ -86,8 +85,7 @@ fn styled_blanks(sh: &Sheet, r: RangeRef) -> impl Iterator<Item = CellRef> + '_ 
         Some(b) => (None, Some(sh.rows.range(b.start.row..=b.end.row).filter(|(_, l)| l.style.is_some()).map(|(&row, _)| row))),
         None => (None, None),
     };
-    every_row.into_iter().flatten().chain(styled_rows.into_iter().flatten()).flat_map(move |row| {
-        let b = b.unwrap_or(r);
+    every_row.into_iter().flatten().chain(styled_rows.into_iter().flatten()).filter_map(move |row| b.map(|b| (b, row))).flat_map(move |(b, row)| {
         let cols = std::rc::Rc::clone(&cols);
         // A row style replaces the column styles across the row, the default style included.
         let (whole, own) = match sh.rows.get(&row).and_then(|l| l.style) {
@@ -110,8 +108,7 @@ struct RowCut {
 }
 
 /// The kept portion of the covered rectangle and the cut, or `None` when the rectangle fits.
-fn row_cut(sh: &Sheet, r: RangeRef, max_cells: u64) -> Option<(RangeRef, RowCut)> {
-    let b = sh.used_range()?.intersection(&r)?;
+fn row_cut(b: RangeRef, max_cells: u64) -> Option<(RangeRef, RowCut)> {
     let used_rows = b.end.row - b.start.row + 1;
     let cols = u64::from(b.end.col - b.start.col + 1);
     if u64::from(used_rows) * cols <= max_cells {
@@ -149,7 +146,11 @@ fn dump_sheet(
     let selected = selection.unwrap_or_else(|| RangeRef::new(CellRef::new(0, 0), CellRef::new(MAX_ROWS - 1, MAX_COLS - 1)));
     // Cells, styled blanks, spills, merges and rows stop at the cut; columns and drawings don't, as in
     // the Excel dump, which reads every column of its used range and the whole shape collection.
-    let cut = max_cells.and_then(|n| row_cut(sh, selected, n));
+    // Discover the full extent once. Both coordinate passes reuse the intersection instead of
+    // inspecting stored cells below the cut again to recover the same styled-blank bounds.
+    let covered = sh.used_range().and_then(|u| u.intersection(&selected));
+    let cut = covered.zip(max_cells).and_then(|(b, n)| row_cut(b, n));
+    let styled_extent = cut.map(|(r, _)| r).or(covered);
     let r = cut.map_or(selected, |(r, _)| r);
     let (fr, fc) = sh.freeze.unwrap_or_default();
     write!(out, "{{\"name\":")?;
@@ -182,7 +183,7 @@ fn dump_sheet(
     write!(out, ",\"drawings\":")?;
     drawings(out, sh, selection)?;
     write!(out, ",\"cells\":[")?;
-    let mut cells = coordinates(sh, r).peekable();
+    let mut cells = coordinates(sh, r, styled_extent).peekable();
     let layout = SheetText::new(wb, si, sh);
     let mut cf = CfCache::new();
     let mut first = true;
@@ -229,7 +230,7 @@ fn dump_sheet(
     )?;
     write!(out, ",\"rows\":")?;
     let mut previous_row = None;
-    let used_rows = coordinates(sh, r).filter_map(|c| (previous_row.replace(c.row) != Some(c.row)).then_some(c.row));
+    let used_rows = coordinates(sh, r, styled_extent).filter_map(|c| (previous_row.replace(c.row) != Some(c.row)).then_some(c.row));
     let rows = union(used_rows, sh.rows.range(r.start.row..=r.end.row).map(|(&row, _)| row));
     array(
         out,
