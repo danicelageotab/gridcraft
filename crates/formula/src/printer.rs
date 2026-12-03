@@ -273,6 +273,11 @@ pub trait Dialect {
     fn boolean(&self, b: bool) -> &'static str {
         if b { "TRUE" } else { "FALSE" }
     }
+    /// Maximum UTF-16 units in a scalar text literal in this syntax. Longer strings are
+    /// emitted as a parenthesized concatenation of literals.
+    fn scalar_text_limit(&self) -> Option<std::num::NonZeroUsize> {
+        None
+    }
     /// The separators between a call's arguments, between an inline array's columns, and between
     /// its rows (`,` `,` `;` in A1).
     fn separators(&self) -> (char, char, char) {
@@ -318,6 +323,14 @@ pub fn print_shifted(e: &Expr, dr: i64, dc: i64) -> String {
     s
 }
 
+/// Prints a shifted expression without cloning, using an A1 dialect with standard reference
+/// spelling. The dialect can customize other output, such as the scalar text length limit.
+pub fn print_shifted_with(e: &Expr, dr: i64, dc: i64, d: &dyn Dialect) -> String {
+    let mut s = String::new();
+    write_expr(&mut s, e, d, (dr, dc));
+    s
+}
+
 /// Prints an expression in R1C1 notation relative to `at`.
 pub fn print_r1c1(e: &Expr, at: CellRef) -> String {
     print_with(e, &R1C1(at))
@@ -352,15 +365,44 @@ fn write_reference(s: &mut String, r: &Reference, sep: &str, d: &dyn Dialect, sh
     true
 }
 
+fn write_text(s: &mut String, t: &str) {
+    s.push('"');
+    for part in t.split_inclusive('"') {
+        s.push_str(part);
+        if part.ends_with('"') {
+            s.push('"');
+        }
+    }
+    s.push('"');
+}
+
+fn write_scalar_text(s: &mut String, t: &str, d: &dyn Dialect) {
+    let Some(limit) = d.scalar_text_limit().map(std::num::NonZeroUsize::get) else { return write_text(s, t) };
+    let mut start = 0;
+    let mut units = 0;
+    for (at, c) in t.char_indices() {
+        if units != 0 && units + c.len_utf16() > limit {
+            if start == 0 {
+                s.push('(');
+            }
+            write_text(s, &t[start..at]);
+            s.push('&');
+            start = at;
+            units = 0;
+        }
+        units += c.len_utf16();
+    }
+    write_text(s, &t[start..]);
+    if start != 0 {
+        s.push(')');
+    }
+}
+
 fn write_expr(s: &mut String, e: &Expr, d: &dyn Dialect, shift: (i64, i64)) {
     let (arg_sep, col_sep, row_sep) = d.separators();
     match e {
         Expr::Number(n) => s.push_str(&number(*n)),
-        Expr::Text(t) => {
-            s.push('"');
-            s.push_str(&t.replace('"', "\"\""));
-            s.push('"');
-        }
+        Expr::Text(t) => write_scalar_text(s, t, d),
         Expr::Bool(b) => s.push_str(d.boolean(*b)),
         Expr::Error(err) => s.push_str(err.as_str()),
         Expr::Array(rows) => {
@@ -369,7 +411,17 @@ fn write_expr(s: &mut String, e: &Expr, d: &dyn Dialect, shift: (i64, i64)) {
                 if ri > 0 {
                     s.push(row_sep);
                 }
-                write_list(s, row, col_sep, d, shift);
+                for (ci, item) in row.iter().enumerate() {
+                    if ci > 0 {
+                        s.push(col_sep);
+                    }
+                    // An inline array takes constants, so a concatenation cannot replace one.
+                    if let Expr::Text(t) = item {
+                        write_text(s, t);
+                    } else {
+                        write_expr(s, item, d, shift);
+                    }
+                }
             }
             s.push('}');
         }

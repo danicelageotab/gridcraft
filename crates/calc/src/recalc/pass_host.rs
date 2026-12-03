@@ -423,7 +423,7 @@ impl PassHost<'_> {
         let outer_out_of_stack = std::mem::replace(&mut self.out_of_stack, false);
         let v = {
             let mut ev = Evaluator::with_shift(self, k.0, k.1, shift);
-            ev.value(&expr)
+            ev.value_root(&expr)
         };
         let out_of_stack = std::mem::replace(&mut self.out_of_stack, outer_out_of_stack);
         let unknown = std::mem::replace(&mut self.unknown_link, outer_unknown);

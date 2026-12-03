@@ -4,6 +4,14 @@
 use gridcraft_formula::Expr;
 use gridcraft_model::Formula;
 
+struct Xlsx;
+
+impl gridcraft_formula::printer::Dialect for Xlsx {
+    fn scalar_text_limit(&self) -> Option<std::num::NonZeroUsize> {
+        std::num::NonZeroUsize::new(255)
+    }
+}
+
 /// Formula text for a file.
 pub fn to_file(f: &Formula) -> String {
     if let Some((base, dr, dc)) = f.expr_shifted() {
@@ -11,7 +19,7 @@ pub fn to_file(f: &Formula) -> String {
     }
     match f.expr_arc() {
         // Most formulas have nothing the file spells differently: print them without copying.
-        Some(e) if !needs_file_spelling(&e) => gridcraft_formula::print(&e),
+        Some(e) if !needs_file_spelling(&e) => gridcraft_formula::printer::print_with(&e, &Xlsx),
         Some(e) => expr_to_file(Expr::clone(&e)),
         None => f.text().into_owned(),
     }
@@ -20,11 +28,7 @@ pub fn to_file(f: &Formula) -> String {
 /// File-format spelling of `base` shifted by `(dr, dc)` without cloning when no file-spelling rewrite applies.
 pub fn to_file_shifted(base: &Expr, dr: i32, dc: i32) -> String {
     if !needs_file_spelling(base) {
-        return if dr == 0 && dc == 0 {
-            gridcraft_formula::print(base)
-        } else {
-            gridcraft_formula::print_shifted(base, i64::from(dr), i64::from(dc))
-        };
+        return gridcraft_formula::printer::print_shifted_with(base, i64::from(dr), i64::from(dc), &Xlsx);
     }
     let expr = if dr == 0 && dc == 0 { base.clone() } else { gridcraft_formula::adjust::shift_relative(base.clone(), i64::from(dr), i64::from(dc)) };
     expr_to_file(expr)
@@ -150,7 +154,7 @@ fn expr_to_file(e: Expr) -> String {
         }
         other => other,
     });
-    gridcraft_formula::print(&e)
+    gridcraft_formula::printer::print_with(&e, &Xlsx)
 }
 
 /// The operands whose parentheses the reader adds back to `_xlfn.SINGLE(x)` (see the formula
@@ -300,7 +304,23 @@ pub(crate) fn test_known_function(n: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn xlsx_long_text_is_written_as_short_quoted_literals() {
+        let first = "a".repeat(254);
+        let rest = "😀\"last";
+        let input = format!("LEN(\"{first}{}\")", rest.replace('"', "\"\""));
+        let expected = format!("LEN((\"{first}\"&\"😀\"\"last\"))");
+        assert_eq!(to_file(&Formula::new(&input)), expected);
+        assert_eq!(text_to_file(&input), expected);
+    }
     use super::*;
+
+    #[test]
+    fn shared_formula_xlsx_splits_overlong_scalar_literals() {
+        let first = "a".repeat(254);
+        let base = gridcraft_formula::parse(&format!("A1&\"{first}😀\"")).unwrap();
+        assert_eq!(to_file_shifted(&base, 1, 1), format!("B2&(\"{first}\"&\"😀\")"));
+    }
 
     /// Formulas without a file spelling skip the rewrite; the text must be what it would give.
     #[test]
