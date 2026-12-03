@@ -1,0 +1,155 @@
+name: Publish web release
+
+on:
+  push:
+    branches: [integrated]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-web-release-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUSTUP_TOOLCHAIN: '1.100.0'
+  TRUNK_VERSION: '0.22.2'
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/integrated'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2.22.4
+        with:
+          egress-policy: audit
+      - name: Check out the triggering commit
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install pinned Rust and the WASM target
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
+          rustc --version
+      - name: Install pinned Trunk
+        uses: storytold/craft-common-actions/actions/install-trunk@94c8262155ee5424556db4e4983fe80ef9e779ba
+        with:
+          trunk-version: ${{ env.TRUNK_VERSION }}
+      - name: Build reproducible web ZIP and checksum
+        run: |
+          env -u CRAFT_FONTS_DIR -u CRAFT_FONTS_REQUIRED -u GRIDCRAFT_VERSION -u DIST \
+            packaging/web/package.sh --reproducible
+          wasm_bindgen=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)
+          [[ "$wasm_bindgen" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          cd dist/release
+          shopt -s nullglob
+          zips=(gridcraft-web-*.zip)
+          [[ ${#zips[@]} == 1 ]] || { echo 'Expected exactly one GridCraft web ZIP' >&2; exit 1; }
+          zip=${zips[0]}
+          sha256sum -- "$zip" | tee "$zip.sha256"
+          printf 'Commit: %s\n\nBranch: %s\n\n' "$GITHUB_SHA" "$GITHUB_REF_NAME" > release-notes.md
+          printf 'Toolchain: Rust %s, Trunk %s, wasm-bindgen %s, wasm-opt version_131 (Ubuntu 24.04 x64)\n\n' \
+            "$RUSTUP_TOOLCHAIN" "$TRUNK_VERSION" "$wasm_bindgen" >> release-notes.md
+          printf 'Build: packaging/web/package.sh --reproducible\n\nSHA-256:\n\n    %s\n' \
+            "$(<"$zip.sha256")" >> release-notes.md
+      - name: Transfer release package to the publish job
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: gridcraft-web-release
+          path: dist/release/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2.22.4
+        with:
+          egress-policy: audit
+      - name: Download the release package
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: gridcraft-web-release
+      - name: Upload to a draft and publish as latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          default_branch=$(gh api "repos/$GH_REPO" --jq .default_branch)
+          if [[ "$default_branch" != integrated ]]; then
+            echo '::error::Set the repository default branch to integrated. GITHUB_TOKEN cannot release a commit that changes workflows relative to the default branch.'
+            exit 1
+          fi
+          tag="web-${GITHUB_SHA:0:12}"
+          current_tip() {
+            gh api "repos/$GH_REPO/git/ref/heads/integrated" --jq .object.sha
+          }
+
+          # Use an exact match: GitHub's matching-refs endpoint also returns prefix matches.
+          tag_sha=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" \
+            --jq ".[] | select(.ref == \"refs/tags/$tag\") | .object.sha")
+          if [[ -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]]; then
+            echo "Tag $tag already points to another object" >&2
+            exit 1
+          fi
+          release=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$tag\")")
+          if [[ -n "$release" ]] && jq -e '.draft == false' <<< "$release" >/dev/null; then
+            [[ "$tag_sha" == "$GITHUB_SHA" ]]
+            echo "Release $tag is already published; leaving it unchanged."
+            exit 0
+          fi
+
+          tip=$(current_tip)
+          if [[ "$tip" != "$GITHUB_SHA" ]]; then
+            echo "Commit $GITHUB_SHA has been superseded by $tip; not publishing."
+            exit 0
+          fi
+
+          shopt -s nullglob
+          zips=(gridcraft-web-*.zip)
+          [[ ${#zips[@]} == 1 ]] || { echo 'Expected exactly one GridCraft web ZIP' >&2; exit 1; }
+          zip=${zips[0]}
+          sha256sum -- "$zip" | cmp - "$zip.sha256"
+          cat "$zip.sha256"
+          if [[ -z "$release" ]]; then
+            if ! create_output=$(gh release create "$tag" --draft --target "$GITHUB_SHA" \
+              --title "GridCraft web $tag" --notes-file release-notes.md 2>&1); then
+              printf '%s\n' "$create_output" >&2
+              if [[ "$create_output" =~ HTTP\ (403|404) ]]; then
+                echo '::error::GITHUB_TOKEN cannot release a commit that changes workflows relative to the default branch. Verify the default branch is integrated and this run is still its tip.'
+              fi
+              exit 1
+            fi
+            printf '%s\n' "$create_output"
+          else
+            # A cancelled run can leave a draft, but must not let this run take over a different commit.
+            jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish == $sha' <<< "$release" >/dev/null
+            gh release edit "$tag" --notes-file release-notes.md
+          fi
+          gh release upload "$tag" --clobber "$zip" "$zip.sha256"
+          gh release view "$tag" --json assets,isDraft | jq -e --arg zip "$zip" '
+            .isDraft and ([.assets[] | select(.state == "uploaded") | .name] | sort) == [$zip, ($zip + ".sha256")]
+            and (.assets | length) == 2
+          ' >/dev/null
+
+          tip=$(current_tip)
+          if [[ "$tip" != "$GITHUB_SHA" ]]; then
+            echo "Commit $GITHUB_SHA has been superseded by $tip; leaving $tag as a draft."
+            exit 0
+          fi
+          gh release edit "$tag" --draft=false --latest
