@@ -15,7 +15,9 @@ fn harness(s: Session) -> Harness {
     let mut h = egui_kittest::Harness::builder()
         .with_context_setup(gridcraft_ui_egui::framework::install_headless)
         .with_os(OperatingSystem::Mac)
-        .with_size(vec2(1400.0, 900.0))
+        // The Equation split button is at the far end of the Insert ribbon. These tests
+        // exercise its actions, not the ribbon's overflow and scrolling behavior.
+        .with_size(vec2(2000.0, 900.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
             |ui, app: &mut SheetApp| {
@@ -61,13 +63,7 @@ fn the_ribbon_button_opens_the_editor_and_typing_inserts_an_equation() {
     let mut h = harness(blank());
     h.state_mut().run("ui.ribbonTab", json!({"tab": "Insert"})).unwrap();
     h.run_steps(2);
-    let pos = h.get_by_label("Equation").rect().center();
-    h.input_mut().events.push(Event::PointerMoved(pos));
-    h.run_steps(2);
-    for pressed in [true, false] {
-        h.input_mut().events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
-        h.step();
-    }
+    h.get_by_label("Equation").click();
     h.run_steps(3);
     assert_eq!(dialog_latex(&h).as_deref(), Some(""), "a new, empty equation");
     // The source has focus: typing goes straight in.
