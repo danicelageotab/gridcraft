@@ -65,7 +65,8 @@ fn weekday0(sys: DateSystem, serial: i64) -> usize {
 fn date(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     let y = to_int(num(a, 0)?)?;
     let m = to_int(num(a, 1)?)?;
-    // Excel caps a positive day before applying month/day overflow.
+    // Excel caps a positive day before applying month/day overflow (measured at 32767 and 1e15;
+    // capping every day in between is inferred, see INTEGRATION_NOTES).
     let day = num(a, 2)?;
     let d = to_int(if day.is_finite() { day.min(f64::from(i16::MAX)) } else { day })?;
     // Unlike the day, an excessive month is rejected instead of capped.
@@ -107,6 +108,7 @@ fn day(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
 }
 
 /// Split a serial after rounding the clock to the nearest second, including a midnight carry.
+/// The upper bound is the date system's last date (2957003 in the 1904 system).
 fn rounded_day_and_seconds(a: &[Arg], i: usize, sys: DateSystem) -> R<(i64, i64)> {
     const SECONDS_PER_DAY: i64 = 86400;
     let max = max_serial(sys);
@@ -1070,6 +1072,20 @@ mod tests {
         // equals DATE(2025,1,32767), while DATE(2025,32767,1) is #NUM!.
         assert_eq!(d(2025.0, 1.0, 1e15), d(2025.0, 1.0, f64::from(i16::MAX)));
         is_err(ev("DATE", vec![n(2025.0), n(f64::from(i16::MAX)), n(1.0)]), CellError::Num);
+    }
+
+    #[test]
+    fn inferred_date_and_time_bounds() {
+        // Inferences documented in INTEGRATION_NOTES, not measured: 1900-02-28 is not February's
+        // last day once 1900-02-29 is; the day cap covers every day above 32767; the clock
+        // functions stop at the 1904 system's last date (2957003).
+        close(ev("DAYS360", vec![n(59.0), n(61.0)]), 3.0);
+        close(ev("DAYS360", vec![n(59.0), n(59.0)]), 0.0);
+        close(ev("DATE", vec![n(1900.0), n(1.0), n(45000.0)]), f64::from(i16::MAX));
+        let mut ctx = TestCtx { sys: gridcraft_core::DateSystem::D1904, ..TestCtx::default() };
+        let hour = crate::lookup("HOUR").unwrap();
+        close(crate::call(hour, &[n(2_957_003.5)], &mut ctx), 12.0);
+        is_err(crate::call(hour, &[n(2_957_004.5)], &mut ctx), CellError::Num);
     }
 
     #[test]
