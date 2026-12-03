@@ -539,10 +539,24 @@ series counts), `comments`, `hyperlinks`, `pivots`. Sheets are paired by name (t
 sides, in order), so one dropped sheet doesn't shift the comparison of the rest. `#SPILL!`/`#CALC!` compare equal to
 `#VALUE!` and `#CIRC!` to 0, as that's what the file format stores. `formulas` compares canonical formula text.
 
-One category is listed but doesn't gate (it is not in `differing`, doesn't make the round trip differ and doesn't
-change the exit code): `formulaSpelling`, a formula that came back the same but lost, changed or gained a
-formula-bar spelling (`=A2 * 2` saved as `=A2*2`, for example). If neither side stores a separate spelling,
-the check does not print or allocate formula text for this category.
+Four categories are listed but don't gate (they are not in `differing`, don't make the round trip differ and don't
+change the exit code). Every completed round trip lists all four with their count, 0 included, so "nothing lost"
+reads apart from "not checked":
+
+- `formulaSpelling`: a formula that came back the same but lost, changed or gained a formula-bar spelling (`=A2 * 2`
+  saved as `=A2*2`, for example). If neither side stores a separate spelling, the check does not print or allocate
+  formula text for this category.
+- `filters`: the sheet's AutoFilter (its range and each column's criterion) and the filter criteria of each table,
+  tables paired by name. A criterion is reported at the header cell of the column it filters, a table's with the
+  table's name: `Sheet1!E1: Values { values: ["x"], blanks: false, identities: [] } → (none)`,
+  `Sheet1!B1 (Table1): (none) → AboveAverage(true)`, `Sheet1: AutoFilter D1:E5 → E1:F5`.
+- `slicers`: each slicer, paired by name: what it filters and what is selected. A PivotTable slicer's selection is its
+  PivotTables' filter on the field: `Sheet1: slicer Region selection: Sheet1!PT ["East"] → Sheet1!PT all`,
+  `Sheet1: lost slicer Amount (Table1[Amount], selected ["1"])`.
+- `hiddenLines`: hidden rows and columns, with their outline level and collapsed state. Only the rows and columns the
+  workbook stores are compared (the grid is not expanded), and consecutive lines with the same change are one range,
+  so unhiding every row of a sheet is one line: `Sheet1!1:1048576: hidden → visible`,
+  `Sheet1!B:D: hidden, outline 1 → visible`.
 
 `package` compares the relationships *owner by owner*. The owners are the package, the workbook, each sheet and every
 part reached from them (a sheet's drawing, a drawing's charts…), found by following relationships from the package
@@ -641,7 +655,10 @@ added, a changed meaning bumps the version: in version 2, `staleCache` means tha
       "error": null,                   // write or read-back failure
       "differing": ["values"],
       "categories": {"values": {"equal": false, "diffs": 1, "examples": ["Sheet1!A1: 2 → 3"]}, "...": {}},
-      "nonGating": {"formulaSpelling": {"equal": false, "diffs": 1, "examples": ["Sheet1!B1: =A2 * 2 → =A2*2"]}}
+      "nonGating": {"formulaSpelling": {"equal": false, "diffs": 1, "examples": ["Sheet1!B1: =A2 * 2 → =A2*2"]},
+                    "filters": {"equal": true, "diffs": 0, "examples": []},
+                    "slicers": {"equal": true, "diffs": 0, "examples": []},
+                    "hiddenLines": {"equal": true, "diffs": 0, "examples": []}}
     }
   }],
   "totals": {"files": 1, "opened": 1, "failedToOpen": 0, "formulaCells": 3, "checked": 2, "matched": 1,
@@ -667,3 +684,4 @@ Values use the same JSON shapes as `eval --json`: numbers, strings, booleans, `n
 | 2026-11-11 | patch | `check`, older Excel versions: a legacy error cache is only a call's documented older answer for the inputs it is documented for (PMT with no periods `#DIV/0!`; IRR `#DIV/0!` before Excel 2003 per KB 30567 and `#NUM!` where its 20 tries give up; NORMSINV/NORMINV `#N/A` in the tails before Excel 2003; MOD `#NUM!` from 2^27 times the divisor, Excel 2003 and older); no other error is put in a call's place and the other inverse distributions and XIRR are not substituted. The formula must give the cache back with the older answer, differ from GridCraft's own value there, and give GridCraft's value with the calls held (`MATCH(…)+MOD(5,0)` and `+NORMSINV(0.5)` cached `#N/A` were excused by a made-up error and gate again) |
 | 2026-11-12 | patch | `check`, older Excel versions: every old-answer entry is backed by real older-Excel evidence. IRR's `#NUM!` give-up (Newton on the rate) is replaced by the flows an Excel 2007 cache shows giving up (Excel iterates on the discount factor, so the old model excused `{-5,1}`, `{-100,50}`, a workbook's Ret!K12/K24 flows, and contradicted Excel 2002's own 0.45188 for -85, 120, 100, -138 at 22%); the NORMSINV/NORMINV tail `#N/A` is removed (Excel XP and 97 tables are numbers: KB 826772, McCullough and Wilson 2005, Knüsel); a call is replaced by its older answer only when its arguments are verified (literals, or references to cells whose cache GridCraft matches), so `NORMSINV(MATCH(…)*1E-7)` cached `#N/A` gates with the bare MATCH; the human-report reason names the evidenced answers. PMT with no periods, IRR `#DIV/0!` before Excel 2003 and MOD 2^27 are unchanged. |
 | 2026-11-29 | additive | `check --json`: `roundTrip.nonGating` lists round-trip categories that don't gate, with the same shape as `categories`; `totals.nonGatingDiffering` counts their files. The first is `formulaSpelling`: a formula read back the same whose formula-bar spelling was lost, changed or gained. `differing`, the exit code and every existing category are unchanged |
+| 2026-12-03 | additive | `check --json`: `roundTrip.nonGating` adds `filters` (sheet AutoFilter and table filter criteria), `slicers` (each slicer's binding and selection) and `hiddenLines` (hidden rows and columns with outline level and collapsed state, consecutive lines with the same change as one range). They are listed on every completed round trip, 0 included, and counted in `totals.nonGatingDiffering`; `differing`, the exit code and every gating category are unchanged |

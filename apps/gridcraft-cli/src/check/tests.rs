@@ -1243,6 +1243,206 @@ fn a_shared_master_s_lost_spelling_is_listed_once() {
     assert_eq!(get("formulaSpelling").diffs, 1);
 }
 
+/// The examples of each named category of a model comparison.
+fn category_examples(a: &Workbook, b: &Workbook, names: &[&str]) -> Vec<Vec<String>> {
+    let cats = diff_workbooks(a, b, &Options::default());
+    names.iter().map(|name| cats.iter().find(|c| c.name == *name).unwrap().examples.clone()).collect()
+}
+
+const ROW_CATEGORIES: [&str; 3] = ["filters", "slicers", "hiddenLines"];
+
+/// A table over A1:B3 with a worksheet AutoFilter on D1:E5 filtering E for "x".
+fn filtered_book() -> Workbook {
+    use gridcraft_engine::model::{AutoFilter, FilterCriterion};
+    let mut wb = with_table(&[("A1", "Name", Value::text("Name")), ("B1", "Amount", Value::text("Amount"))], &["Name", "Amount"]);
+    wb.sheet_mut(0).unwrap().autofilter = Some(AutoFilter {
+        range: gridcraft_engine::core::RangeRef::parse("D1:E5").unwrap(),
+        criteria: vec![(1, FilterCriterion::Values { values: vec!["x".into()], blanks: false, identities: vec![] })],
+    });
+    wb
+}
+
+/// Each change to a filter is one line at the header cell of the column it filters; a table's
+/// criterion names its table. Nothing else in the comparison changes.
+#[test]
+fn filters_report_each_changed_criterion_at_its_column_header() {
+    use gridcraft_engine::model::FilterCriterion;
+    let a = filtered_book();
+    assert_eq!(category_examples(&a, &a.clone(), &ROW_CATEGORIES), [Vec::<String>::new(), vec![], vec![]]);
+    let only_filters = |b: &Workbook| {
+        let cats = diff_workbooks(&a, b, &Options::default());
+        assert!(cats.iter().filter(|c| c.name != "filters").all(|c| c.diffs == 0), "{cats:?}");
+        cats.into_iter().find(|c| c.name == "filters").unwrap().examples
+    };
+    let values = r#"Values { values: ["x"], blanks: false, identities: [] }"#;
+
+    let mut cleared = a.clone();
+    cleared.sheet_mut(0).unwrap().autofilter.as_mut().unwrap().criteria.clear();
+    assert_eq!(only_filters(&cleared), [format!("Sheet1!E1: {values} → (none)")]);
+
+    let mut moved = a.clone();
+    moved.sheet_mut(0).unwrap().autofilter.as_mut().unwrap().range = gridcraft_engine::core::RangeRef::parse("E1:F5").unwrap();
+    // The criterion now filters F, so E lost it and F gained it.
+    assert_eq!(
+        only_filters(&moved),
+        ["Sheet1: AutoFilter D1:E5 → E1:F5".to_string(), format!("Sheet1!E1: {values} → (none)"), format!("Sheet1!F1: (none) → {values}")]
+    );
+
+    let mut dropped = a.clone();
+    dropped.sheet_mut(0).unwrap().autofilter = None;
+    assert_eq!(only_filters(&dropped), ["Sheet1: AutoFilter D1:E5 with 1 criteria → (none)"]);
+
+    let mut table_filtered = a.clone();
+    table_filtered.sheet_mut(0).unwrap().tables[0].filter = vec![(1, FilterCriterion::AboveAverage(true))];
+    assert_eq!(only_filters(&table_filtered), ["Sheet1!B1 (Table1): (none) → AboveAverage(true)"]);
+}
+
+/// A table slicer keeps its selection itself; a PivotTable slicer's selection is its PivotTable's
+/// filter on the field. Slicers pair by name.
+#[test]
+fn slicers_compare_binding_and_selection_by_name() {
+    use gridcraft_engine::model::{PivotFilter, PivotTable, Slicer, SlicerPivot, SlicerSource};
+    let slicer = |name: &str, source: SlicerSource| Slicer {
+        id: 1,
+        source,
+        caption: String::new(),
+        anchor: Default::default(),
+        columns: 1,
+        name: name.into(),
+        style: String::new(),
+        row_height: None,
+        imported_cache: Default::default(),
+    };
+    let mut a = filtered_book();
+    let sh = a.sheet_mut(0).unwrap();
+    sh.slicers.push(slicer("Amount", SlicerSource::Table { table: "Table1".into(), column: "Amount".into(), selected: Some(vec!["1".into()]) }));
+    sh.pivots.push(PivotTable {
+        name: "PT".into(),
+        filters: vec![PivotFilter { source_col: "Region".into(), selected: Some(vec!["East".into()]), ..Default::default() }],
+        ..Default::default()
+    });
+    sh.slicers.push(slicer(
+        "Region",
+        SlicerSource::Pivot {
+            pivots: vec![SlicerPivot { sheet: "Sheet1".into(), name: "PT".into() }],
+            field: "Region".into(),
+            sort: Default::default(),
+            cross_filter: Default::default(),
+            show_missing: true,
+        },
+    ));
+    let slicers = |b: &Workbook| category_examples(&a, b, &["slicers"]).remove(0);
+    assert_eq!(slicers(&a.clone()), Vec::<String>::new());
+
+    let mut all = a.clone();
+    let SlicerSource::Table { selected, .. } = &mut all.sheet_mut(0).unwrap().slicers[0].source else { unreachable!() };
+    *selected = None;
+    assert_eq!(slicers(&all), [r#"Sheet1: slicer Amount selection: ["1"] → all"#]);
+
+    let mut pivot_cleared = a.clone();
+    pivot_cleared.sheet_mut(0).unwrap().pivots[0].filters[0].selected = None;
+    assert_eq!(slicers(&pivot_cleared), [r#"Sheet1: slicer Region selection: Sheet1!PT ["East"] → Sheet1!PT all"#]);
+
+    let mut rebound = a.clone();
+    let SlicerSource::Table { column, .. } = &mut rebound.sheet_mut(0).unwrap().slicers[0].source else { unreachable!() };
+    *column = "Name".into();
+    assert_eq!(slicers(&rebound), ["Sheet1: slicer Amount source: Table1[Amount] → Table1[Name]"]);
+
+    let mut renamed = a.clone();
+    renamed.sheet_mut(0).unwrap().slicers[0].name = "Amount 1".into();
+    assert_eq!(
+        slicers(&renamed),
+        [r#"Sheet1: lost slicer Amount (Table1[Amount], selected ["1"])"#, r#"Sheet1: gained slicer Amount 1 (Table1[Amount], selected ["1"])"#]
+    );
+}
+
+/// Hidden state, outline level and collapsed state compare per stored line, and a run of
+/// consecutive lines with the same change is one line.
+#[test]
+fn hidden_lines_report_runs_of_the_same_change() {
+    use gridcraft_engine::model::LineInfo;
+    let mut a = book(&[("A1", "1", n(1.0))]);
+    let sh = a.sheet_mut(0).unwrap();
+    for r in 1..=3 {
+        sh.rows.insert(r, LineInfo { hidden: true, ..Default::default() });
+    }
+    sh.rows.insert(4, LineInfo { hidden: true, outline: 1, collapsed: true, ..Default::default() });
+    // Stored, with nothing `hiddenLines` compares changed: no line of its own, and a gap between
+    // the runs on either side of it.
+    sh.rows.insert(5, LineInfo { size: Some(30.0), ..Default::default() });
+    sh.rows.insert(6, LineInfo { hidden: true, outline: 1, collapsed: true, ..Default::default() });
+    sh.cols.insert(1, LineInfo { outline: 2, ..Default::default() });
+    assert_eq!(category_examples(&a, &a.clone(), &ROW_CATEGORIES), [Vec::<String>::new(), vec![], vec![]]);
+
+    let mut b = a.clone();
+    let sh = b.sheet_mut(0).unwrap();
+    sh.rows.clear();
+    sh.cols.clear();
+    let cats = diff_workbooks(&a, &b, &Options::default());
+    assert!(cats.iter().filter(|c| c.name != "hiddenLines").all(|c| c.diffs == 0), "{cats:?}");
+    assert_eq!(
+        cats.iter().find(|c| c.name == "hiddenLines").unwrap().examples,
+        [
+            "Sheet1!2:4: hidden → visible",
+            "Sheet1!5:5: hidden, outline 1, collapsed → visible",
+            "Sheet1!7:7: hidden, outline 1, collapsed → visible",
+            "Sheet1!B:B: visible, outline 2 → visible",
+        ]
+    );
+}
+
+/// Unhiding every row of a sheet visits the stored lines only and is one report line, whichever
+/// side stores them.
+#[test]
+fn hidden_lines_over_every_row_are_one_line() {
+    use gridcraft_engine::core::MAX_ROWS;
+    use gridcraft_engine::model::LineInfo;
+    let mut hidden = Sheet::new("S");
+    hidden.rows = (0..MAX_ROWS).map(|r| (r, LineInfo { hidden: true, ..Default::default() })).collect();
+    let empty = Sheet::new("S");
+    for (a, b, line) in [(&hidden, &empty, "S!1:1048576: hidden → visible"), (&empty, &hidden, "S!1:1048576: visible → hidden")] {
+        let mut d = Diffs::new("hiddenLines", 20);
+        super::filtering::diff_hidden_lines(&mut d, "S", a, b);
+        let cat = d.done();
+        assert_eq!((cat.diffs, cat.examples), (1, vec![line.to_string()]));
+    }
+    // The last row alone is still one line, without visiting the rows before it.
+    let mut last = Sheet::new("S");
+    last.rows.insert(MAX_ROWS - 1, LineInfo { hidden: true, ..Default::default() });
+    let mut d = Diffs::new("hiddenLines", 20);
+    super::filtering::diff_hidden_lines(&mut d, "S", &last, &empty);
+    assert_eq!(d.done().examples, ["S!1048576:1048576: hidden → visible"]);
+}
+
+/// A save that loses a filter and a hidden row is listed under `filters` and `hiddenLines` and
+/// leaves the file clean, whatever the XLSX writer keeps.
+#[test]
+fn a_save_that_loses_a_filter_and_a_hidden_row_is_listed_and_does_not_gate() {
+    use gridcraft_engine::model::{AutoFilter, FilterCriterion, LineInfo};
+    let plain = book(&[("A1", "H", Value::text("H")), ("A2", "x", Value::text("x"))]);
+    let mut filtered = plain.clone();
+    let sh = filtered.sheet_mut(0).unwrap();
+    // The criterion keeps A2, so applying it or not hides nothing.
+    sh.autofilter = Some(AutoFilter {
+        range: gridcraft_engine::core::RangeRef::parse("A1:A2").unwrap(),
+        criteria: vec![(0, FilterCriterion::Values { values: vec!["x".into()], blanks: false, identities: vec![] })],
+    });
+    sh.rows.insert(9, LineInfo { hidden: true, ..Default::default() });
+    let source = gridcraft_engine::io::save_bytes(&filtered, "t.xlsx").unwrap();
+    let written = gridcraft_engine::io::save_bytes(&plain, "t.xlsx").unwrap();
+    let wb = gridcraft_engine::io::open_bytes("t.xlsx", &source).unwrap().0;
+    let opts = Options::default();
+    let r = FileReport { round_trip: fidelity::compare_written(wb, &source, written, "t.xlsx", &opts), ..FileReport::default() };
+    assert!(r.is_clean(), "{r:?}");
+    let v = report_json(std::slice::from_ref(&r), &opts);
+    let ng = &v["files"][0]["roundTrip"]["nonGating"];
+    assert_eq!(ng["filters"]["examples"], json!(["Sheet1: AutoFilter A1:A2 with 1 criteria → (none)"]));
+    assert_eq!(ng["hiddenLines"]["examples"], json!(["Sheet1!10:10: hidden → visible"]));
+    assert_eq!(ng["slicers"]["diffs"], json!(0));
+    assert_eq!(v["totals"]["nonGatingDiffering"], json!({"filters": 1, "hiddenLines": 1}));
+    assert_eq!(v["totals"]["roundTripDiffering"], json!(0));
+}
+
 #[test]
 fn number_format_fidelity_uses_inherited_styles_for_absent_cells() {
     use gridcraft_engine::model::{Cell, LineInfo, NumFmt, Style};
@@ -2106,7 +2306,9 @@ fn json_schema_keys() {
     assert_eq!(keys(&f["calc"]["calcPr"]), set(&["mode", "calcCompleted", "fullCalcOnLoad", "iterate", "calcId"]));
     assert_eq!(f["calc"]["mismatches"][0]["expected"], json!(3.0));
     assert_eq!(keys(&f["roundTrip"]), set(&["error", "differing", "categories", "nonGating"]));
-    assert_eq!(keys(&f["roundTrip"]["nonGating"]), set(&["formulaSpelling"]));
+    // Listed with their count even at 0, so "none lost" reads apart from "not checked".
+    assert_eq!(keys(&f["roundTrip"]["nonGating"]), set(&["formulaSpelling", "filters", "slicers", "hiddenLines"]));
+    assert!(["filters", "slicers", "hiddenLines"].iter().all(|c| f["roundTrip"]["nonGating"][c]["diffs"] == json!(0)));
     assert_eq!(
         keys(&f["roundTrip"]["categories"]),
         set(&[

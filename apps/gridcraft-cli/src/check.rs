@@ -30,6 +30,7 @@ use super::{Args, USAGE, number_text, pretty};
 
 mod calc;
 mod fidelity;
+mod filtering;
 mod foreign;
 mod legacy;
 mod locale;
@@ -353,7 +354,9 @@ pub struct RoundTrip {
     pub categories: Vec<Category>,
     /// Differences listed but not gating: neither in [`RoundTrip::differing`] nor against a clean
     /// round trip. `formulaSpelling`: a formula read back the same whose imported formula-bar
-    /// spelling (`A2 * 2` for `A2*2`) the save lost or changed.
+    /// spelling (`A2 * 2` for `A2*2`) the save lost or changed. `filters`: the worksheet
+    /// AutoFilter and table filter criteria. `slicers`: each slicer's binding and selection.
+    /// `hiddenLines`: hidden rows and columns, their outline level and collapsed state.
     pub non_gating: Vec<Category>,
 }
 
