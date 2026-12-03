@@ -370,11 +370,9 @@ fn number_systems() {
 #[test]
 fn math_cached_argument_rules() {
     // Excel's cached results in public test workbooks distinguish blanks, logicals and omissions.
-    is_text(ev("BASE", vec![n(0.0), n(2.0), n(0.0)]), "");
     is_err(ev2("BASE", -0.5, 2.0), Num);
     is_err(ev("BASE", vec![n(5.0), n(2.0), n(-0.5)]), Num);
     close(ev("DECIMAL", vec![t("20000000000000"), n(16.0)]), 9_007_199_254_740_992.0);
-    is_err(ev("DECIMAL", vec![t(" 10  "), n(2.0)]), Num);
     is_err(ev("DECIMAL", vec![t(&"1".repeat(256)), n(2.0)]), CellError::Value);
     is_err(ev("MROUND", vec![Arg::val(Value::Empty), n(5.0)]), NA);
     close(ev("MROUND", vec![rf(Value::Empty), n(5.0)]), 0.0);
@@ -383,6 +381,23 @@ fn math_cached_argument_rules() {
     is_err(ev("SERIESSUM", vec![b(true), n(0.0), n(1.0), n(2.0)]), CellError::Value);
     is_err(ev("MULTINOMIAL", vec![b(true), n(1.0), n(2.0)]), CellError::Value);
     is_err(ev("MULTINOMIAL", vec![av(arr(vec![vec![Value::Bool(true), nv(2.0)]]))]), CellError::Value);
+}
+
+#[test]
+fn base_distinguishes_omitted_min_length_from_empty_cell() {
+    // Excel's cached results in a public test workbook distinguish these formula forms.
+    is_text(ev("BASE", vec![n(0.0), n(2.0), Arg::val(Value::Empty)]), "0");
+    is_text(ev("BASE", vec![n(0.0), n(2.0), rf(Value::Empty)]), "");
+    is_text(ev("BASE", vec![n(0.0), n(2.0), n(0.0)]), "");
+}
+
+#[test]
+fn decimal_accepts_leading_spaces_but_not_surrounding_spaces() {
+    // Excel's cached results in a public test workbook for these strings in radix 2.
+    for input in [" 10", "    10"] {
+        close(ev("DECIMAL", vec![t(input), n(2.0)]), 2.0);
+    }
+    is_err(ev("DECIMAL", vec![t(" 10  "), n(2.0)]), Num);
 }
 
 #[test]
