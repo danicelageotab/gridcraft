@@ -61,7 +61,13 @@ fn the_ribbon_button_opens_the_editor_and_typing_inserts_an_equation() {
     let mut h = harness(blank());
     h.state_mut().run("ui.ribbonTab", json!({"tab": "Insert"})).unwrap();
     h.run_steps(2);
-    h.get_by_label("Equation").click();
+    let pos = h.get_by_label("Equation").rect().center();
+    h.input_mut().events.push(Event::PointerMoved(pos));
+    h.run_steps(2);
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
     h.run_steps(3);
     assert_eq!(dialog_latex(&h).as_deref(), Some(""), "a new, empty equation");
     // The source has focus: typing goes straight in.

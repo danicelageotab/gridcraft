@@ -15,19 +15,23 @@ use super::zoom::zoom;
 use super::{Dialog, Field, Json, Key, Map, RefPick, SheetApp, json, vec2};
 use gridcraft_engine::model::PageOrder;
 
+fn from_clipboard_params(d: &Dialog) -> Json {
+    let delimiter = match d.values.get("separator").and_then(Json::as_str) {
+        Some("semicolon") => ";",
+        Some("tab") => "\t",
+        Some("space") => " ",
+        Some("other") => d.values.get("other").and_then(Json::as_str).unwrap_or_default(),
+        _ => ",",
+    };
+    json!({"text": d.values.get("text"), "delimiter": delimiter, "at": d.values.get("at")})
+}
+
 /// Builds the command params from form values for dialogs that need translation.
 /// The parameters OK sends to the dialog's command: its field values, reshaped per dialog.
 /// Unchanged hyperlink display text is omitted so its number or formula stays intact.
 pub(crate) fn build_params(d: &Dialog) -> Json {
     if d.name == "fromClipboard" {
-        let delimiter = match d.values.get("separator").and_then(Json::as_str) {
-            Some("semicolon") => ";",
-            Some("tab") => "\t",
-            Some("space") => " ",
-            Some("other") => d.values.get("other").and_then(Json::as_str).unwrap_or_default(),
-            _ => ",",
-        };
-        return json!({"text": d.values.get("text"), "delimiter": delimiter, "at": d.values.get("at")});
+        return from_clipboard_params(d);
     }
     let mut v = Json::Object(d.values.clone());
     match d.name.as_str() {
@@ -646,7 +650,7 @@ pub(super) fn form_fields(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
                         };
                         take_first_focus(d, &r);
                         if r.changed() {
-                            d.values.insert(key.into(), json!(s));
+                            d.set_value(key, json!(s));
                         }
                         if let Some(pick) = d.pick.as_mut().filter(|pick| pick.key == key) {
                             track_pick(pick, &r, r.changed());

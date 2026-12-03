@@ -348,10 +348,15 @@ fn design_menus_apply_layout_totals_and_styles_to_a_live_report() {
     assert_eq!(pivot(&h).layout, PivotLayout::Tabular);
 
     let anchor = pivot(&h).anchor;
-    let old_style = sheet(&h).style_id(anchor);
+    let effective_style = |h: &Harness| {
+        let wb = &h.state().session.active().unwrap().wb;
+        gridcraft_engine::pivot::pivot_cell_style(wb, sheet(h), pivot(h), anchor)
+    };
+    let old_style = effective_style(&h);
     click(&mut h, "PivotTable Styles");
     click(&mut h, "Medium 9");
-    assert_ne!(sheet(&h).style_id(anchor), old_style, "the gallery restyles the actual cells");
+    assert_eq!(pivot(&h).style, "PivotStyleMedium9");
+    assert_ne!(effective_style(&h), old_style, "the gallery changes the rendered style without rewriting the stored style");
     click(&mut h, "Show Headers");
     assert!(!pivot(&h).show_headers);
 }

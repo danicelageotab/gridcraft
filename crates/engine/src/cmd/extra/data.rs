@@ -148,9 +148,8 @@ fn resized_column_names(texts: &[Option<String>]) -> Vec<String> {
     names
 }
 
-/// Most cells (rows × columns, blanks included) Get Data imports. The rows are built densely
-/// before they are written, so a few sparse records or one far-away CSV cell must not expand
-/// into a rectangle of billions of slots.
+/// Most cells (rows × columns, blanks included) Get Data imports. A few sparse records or
+/// one far-away CSV cell must not expand into a rectangle of billions of slots.
 const MAX_IMPORT_CELLS: u64 = 10_000_000;
 
 fn too_many_cells() -> EngineError {
@@ -159,110 +158,56 @@ fn too_many_cells() -> EngineError {
 
 pub(super) fn from_csv(s: &mut Session, p: &Json) -> Result<Json> {
     let bytes = if let Some(t) = str_param(p, "text") {
-        t.as_bytes().to_vec()
+        std::borrow::Cow::Borrowed(t.as_bytes())
     } else if let Some(path) = str_param(p, "path") {
-        crate::io::read_file(path)?
+        std::borrow::Cow::Owned(crate::io::read_file(path)?)
     } else {
         s.ui_requests.push(crate::UiRequest::Dialog("open".into(), json!({})));
         return ok();
     };
-    if let Some((sheet, cell)) = paste_target(s, p)? {
-        let opts = gridcraft_xlsx::CsvOptions {
-            delimiter: delimiter_param(p)?.unwrap_or(0),
-            date_system: s.doc()?.wb.date_system,
-            max_used_cells: Some(MAX_IMPORT_CELLS),
-            ..Default::default()
-        };
-        let (read, report) = gridcraft_xlsx::read_csv_with_report(&bytes, &opts).map_err(|e| match e {
-            gridcraft_xlsx::IoError::TooLarge(_) => too_many_cells(),
-            e => EngineError::Other(e.to_string()),
-        })?;
-        if report.truncated {
-            return Err(EngineError::Other("The text has more rows or columns than a sheet has.".into()));
-        }
-        if report.records == 0 || report.fields == 0 {
-            return Err(EngineError::Other("The file is empty.".into()));
-        }
-        let src = RangeRef::new(CellRef::new(0, 0), CellRef::new(report.records - 1, report.fields - 1));
-        if src.count() > MAX_IMPORT_CELLS {
-            return Err(too_many_cells());
-        }
-        let range = write_parsed(s, sheet, cell, &read, src)?;
+    let at = paste_target(s, p)?;
+    let delimiter = delimiter_param(p)?;
+    // A JSON array of objects is read as records, unless a separator says the text is delimited.
+    // Any other text, such as a copied range whose first field is `[Draft]`, is delimited.
+    if delimiter.is_none()
+        && let Some(records) = json_records(&String::from_utf8_lossy(&bytes))
+    {
+        let rows = json_rows(&records)?;
+        return write_json_rows(s, p, at, rows);
+    }
+    // With no separator given (0) the reader picks comma, semicolon or tab by the text. Dates are
+    // read as serials of the workbook they go into.
+    let opts = gridcraft_xlsx::CsvOptions {
+        delimiter: delimiter.unwrap_or(0),
+        date_system: s.doc()?.wb.date_system,
+        max_used_cells: Some(MAX_IMPORT_CELLS),
+        ..Default::default()
+    };
+    // The cell limit is enforced while parsing, before an oversized file is stored.
+    let (wb, report) = gridcraft_xlsx::read_csv_with_report(&bytes, &opts).map_err(|e| match e {
+        gridcraft_xlsx::IoError::TooLarge(_) => too_many_cells(),
+        e => EngineError::Other(e.to_string()),
+    })?;
+    // Pasted at a cell, the text covers every field it has, blank ones included (all of them, for
+    // text like `,`), so they clear what is under them; it must not lose records or fields past a
+    // sheet's last row or column. Imported into a sheet of its own, it is its cells with data.
+    let src = match (at, wb.sheet(0).and_then(|sh| sh.used_range())) {
+        (Some(_), _) if report.truncated => return Err(EngineError::Other("The text has more rows or columns than a sheet has.".into())),
+        (Some(_), _) if report.records > 0 => RangeRef::new(CellRef::new(0, 0), CellRef::new(report.records - 1, report.fields.saturating_sub(1))),
+        (None, Some(used)) => used,
+        _ => return Err(EngineError::Other("The file is empty.".into())),
+    };
+    if src.count() > MAX_IMPORT_CELLS {
+        return Err(too_many_cells());
+    }
+    if let Some((sheet, cell)) = at {
+        let range = write_parsed(s, sheet, cell, &wb, src)?;
         return pasted(s, sheet, range);
     }
-    let text = String::from_utf8_lossy(&bytes);
-    // JSON array of objects → rows.
-    let rows: Vec<Vec<Json>> =
-        if text.trim_start().starts_with('[') {
-            let arr: Vec<Json> = serde_json::from_str(&text).map_err(|e| bad("data.getData", e.to_string()))?;
-            let mut keys: Vec<String> = Vec::new();
-            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-            for o in &arr {
-                if let Some(m) = o.as_object() {
-                    for k in m.keys() {
-                        if !seen.contains(k.as_str()) {
-                            // Stop collecting at the column limit.
-                            if keys.len() >= gridcraft_core::MAX_COLS as usize {
-                                return Err(EngineError::Other("The data has more fields than a sheet has columns.".into()));
-                            }
-                            seen.insert(k.as_str());
-                            keys.push(k.clone());
-                        }
-                    }
-                }
-            }
-            if arr.len() as u64 + 1 > u64::from(gridcraft_core::MAX_ROWS) {
-                return Err(EngineError::Other("The data has more rows than a sheet has.".into()));
-            }
-            if (arr.len() as u64 + 1).saturating_mul(keys.len().max(1) as u64) > MAX_IMPORT_CELLS {
-                return Err(too_many_cells());
-            }
-            let mut out = vec![keys.iter().map(|k| json!(k)).collect::<Vec<_>>()];
-            for o in &arr {
-                out.push(keys.iter().map(|k| o.get(k).cloned().unwrap_or(Json::Null)).collect());
-            }
-            out
-        } else {
-            let delim = str_param(p, "delimiter")
-                .and_then(|d| d.chars().next())
-                .unwrap_or(if text.lines().next().is_some_and(|l| l.contains('\t')) { '\t' } else { ',' });
-            let opts = gridcraft_xlsx::CsvOptions { delimiter: delim as u8, max_used_cells: Some(MAX_IMPORT_CELLS), ..Default::default() };
-            // The cell limit is enforced while parsing, before an oversized file is stored.
-            let wb = gridcraft_xlsx::read_csv(&bytes, &opts).map_err(|e| match e {
-                gridcraft_xlsx::IoError::TooLarge(_) => too_many_cells(),
-                e => EngineError::Other(e.to_string()),
-            })?;
-            let sh = wb.sheet(0).ok_or(EngineError::NoDocument)?;
-            let Some(u) = sh.used_range() else { return Err(EngineError::Other("The file is empty.".into())) };
-            if u.count() > MAX_IMPORT_CELLS {
-                return Err(too_many_cells());
-            }
-            (u.start.row..=u.end.row)
-                .map(|r| {
-                    (u.start.col..=u.end.col)
-                        .map(|c| match sh.value(CellRef::new(r, c)) {
-                            Value::Number(n) => json!(n),
-                            Value::Bool(b) => json!(b),
-                            Value::Empty => Json::Null,
-                            v => json!(v.display()),
-                        })
-                        .collect()
-                })
-                .collect()
-        };
-    if rows.is_empty() || rows.len() > 1_048_576 {
-        return Err(EngineError::Other("Nothing to import.".into()));
-    }
-    let name = str_param(p, "sheet").map(str::to_string).or_else(|| {
-        str_param(p, "path").and_then(|x| std::path::Path::new(x).file_stem().and_then(std::ffi::OsStr::to_str).map(|f| f.chars().take(31).collect()))
-    });
-    let r = s.execute("home.insertSheet", json!({"name": name})).or_else(|_| s.execute("home.insertSheet", json!({})))?;
-    let w = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
-    s.execute("range.setValues", json!({"range": "A1", "values": rows}))?;
-    let range = RangeRef::new(CellRef::new(0, 0), CellRef::new(rows.len() as u32 - 1, w as u32 - 1));
-    let _ = s.execute("insert.table", json!({"range": range.a1(), "header": true}));
-    let _ = s.execute("home.autofitColumnWidth", json!({"cols": RangeRef::cols(0, w as u32 - 1).a1()}));
-    Ok(json!({"sheet": r["name"], "rows": rows.len(), "cols": w}))
+    let name = new_sheet(s, p)?;
+    let sheet = s.doc()?.wb.active_sheet();
+    write_parsed(s, sheet, CellRef::new(0, 0), &wb, src)?;
+    Ok(as_table(s, name, src.height(), src.width()))
 }
 
 /// The `delimiter` parameter as the byte the CSV reader splits at: one character other than a
@@ -301,6 +246,62 @@ fn paste_target(s: &Session, p: &Json) -> Result<Option<(usize, CellRef)>> {
 
 fn doesnt_fit() -> EngineError {
     EngineError::Other("The data doesn't fit on the sheet from that cell.".into())
+}
+
+/// The records of text that is a JSON array of objects (`[]` included); `None` for any other
+/// text, which is read as delimited text.
+fn json_records(text: &str) -> Option<Vec<Json>> {
+    if !text.trim_start().starts_with('[') {
+        return None;
+    }
+    serde_json::from_str::<Vec<Json>>(text).ok().filter(|arr| arr.iter().all(Json::is_object))
+}
+
+/// JSON records as rows: a header row of every key, then one row per object.
+fn json_rows(arr: &[Json]) -> Result<Vec<Vec<Json>>> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for o in arr {
+        if let Some(m) = o.as_object() {
+            for k in m.keys() {
+                if !seen.contains(k.as_str()) {
+                    // Stop collecting at the column limit.
+                    if keys.len() >= gridcraft_core::MAX_COLS as usize {
+                        return Err(EngineError::Other("The data has more fields than a sheet has columns.".into()));
+                    }
+                    seen.insert(k.as_str());
+                    keys.push(k.clone());
+                }
+            }
+        }
+    }
+    if arr.is_empty() {
+        return Err(EngineError::Other("Nothing to import.".into()));
+    }
+    if arr.len() as u64 + 1 > u64::from(gridcraft_core::MAX_ROWS) {
+        return Err(EngineError::Other("The data has more rows than a sheet has.".into()));
+    }
+    if (arr.len() as u64 + 1).saturating_mul(keys.len().max(1) as u64) > MAX_IMPORT_CELLS {
+        return Err(too_many_cells());
+    }
+    let mut out = vec![keys.iter().map(|k| json!(k)).collect::<Vec<_>>()];
+    for o in arr {
+        out.push(keys.iter().map(|k| o.get(k).cloned().unwrap_or(Json::Null)).collect());
+    }
+    Ok(out)
+}
+
+fn write_json_rows(s: &mut Session, p: &Json, at: Option<(usize, CellRef)>, rows: Vec<Vec<Json>>) -> Result<Json> {
+    let h = u32::try_from(rows.len()).map_err(|_| too_many_cells())?;
+    let w = u32::try_from(rows.iter().map(Vec::len).max().unwrap_or(1).max(1)).map_err(|_| too_many_cells())?;
+    if let Some((sheet, cell)) = at {
+        let end = cell.offset(i64::from(h) - 1, i64::from(w) - 1).ok_or_else(doesnt_fit)?;
+        s.execute("range.setValues", json!({"range": cell.a1(), "sheet": sheet, "values": rows}))?;
+        return pasted(s, sheet, RangeRef::new(cell, end));
+    }
+    let name = new_sheet(s, p)?;
+    s.execute("range.setValues", json!({"range": "A1", "values": rows}))?;
+    Ok(as_table(s, name, h, w))
 }
 
 /// Writes the CSV reader's cells in `src` to `sheet` from `at`, as a paste replaces cells: each
@@ -344,6 +345,23 @@ fn pasted(s: &mut Session, sheet: usize, range: RangeRef) -> Result<Json> {
     Ok(json!({"sheet": name, "range": range.a1(), "rows": range.height(), "cols": range.width()}))
 }
 
+/// A new sheet for an import, named by `sheet` or the file's name when that name is free.
+fn new_sheet(s: &mut Session, p: &Json) -> Result<Json> {
+    let name = str_param(p, "sheet").map(str::to_string).or_else(|| {
+        str_param(p, "path").and_then(|x| std::path::Path::new(x).file_stem().and_then(std::ffi::OsStr::to_str).map(|f| f.chars().take(31).collect()))
+    });
+    let r = s.execute("home.insertSheet", json!({"name": name})).or_else(|_| s.execute("home.insertSheet", json!({})))?;
+    Ok(r["name"].clone())
+}
+
+/// The imported block at A1 of the new sheet as a table with a header row, its columns fitted.
+fn as_table(s: &mut Session, name: Json, rows: u32, cols: u32) -> Json {
+    let range = RangeRef::new(CellRef::new(0, 0), CellRef::new(rows.saturating_sub(1), cols.saturating_sub(1)));
+    let _ = s.execute("insert.table", json!({"range": range.a1(), "header": true}));
+    let _ = s.execute("home.autofitColumnWidth", json!({"cols": RangeRef::cols(0, cols.saturating_sub(1)).a1()}));
+    json!({"sheet": name, "rows": rows, "cols": cols})
+}
+
 pub(super) fn from_table_range(s: &mut Session, p: &Json) -> Result<Json> {
     let r = target_range(s, p)?;
     let d = s.doc()?;
@@ -377,6 +395,94 @@ mod tests {
         let mut s = Session::new();
         s.new_workbook();
         s
+    }
+
+    #[test]
+    fn pasted_text_keeps_its_place_formats_and_sheet() {
+        use gridcraft_core::{CellRef, Value};
+        let mut s = s();
+        s.execute("cell.set", json!({"cell": "B2", "input": "old"})).unwrap();
+        // Another sheet is active when the paste aimed at Sheet1 runs.
+        s.execute("home.insertSheet", json!({"name": "Other"})).unwrap();
+        // A separator rules out JSON (`[Draft]` is a field), and the blank first field keeps the
+        // rest one column right of `at`.
+        let text = "\t[Draft]\t2026-01-15\n\t\t15%";
+        s.execute("data.fromTextCsv", json!({"text": text, "delimiter": "\t", "at": "Sheet1!B2"})).unwrap();
+        let d = s.doc().unwrap();
+        let sh = d.wb.active().unwrap();
+        assert_eq!(sh.name, "Sheet1", "the paste shows its sheet");
+        let at = |a1: &str| CellRef::parse(a1).unwrap();
+        assert_eq!(sh.value(at("B2")), Value::Empty, "a blank field clears what was there");
+        assert_eq!(sh.value(at("C2")), Value::text("[Draft]"));
+        for a1 in ["D2", "D3"] {
+            assert!(matches!(sh.value(at(a1)), Value::Number(_)), "{a1}");
+            assert_ne!(d.wb.styles.get(sh.style_id(at(a1))).num_fmt.as_str(), "General", "{a1} keeps the format the reader gave it");
+        }
+        let other = d.wb.sheet(d.wb.sheet_index("Other").unwrap()).unwrap();
+        assert!(other.used_range().is_none(), "the active sheet at OK is left alone");
+    }
+
+    #[test]
+    fn a_paste_clears_under_trailing_blanks_and_dates_follow_the_workbooks_date_system() {
+        use gridcraft_core::{CellRef, DateSystem, Value};
+        let at = |a1: &str| CellRef::parse(a1).unwrap();
+        let pasted = |system: DateSystem| {
+            let mut s = s();
+            std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb).date_system = system;
+            s.execute("range.setValues", json!({"range": "B1", "values": [["x", "y"], ["z", "w"]]})).unwrap();
+            // The second field and the second record are blank: they clear C1 and B2:C2.
+            s.execute("data.fromTextCsv", json!({"text": "2026-01-15,\n,\n", "delimiter": ",", "at": "B1"})).unwrap();
+            let sh = s.doc().unwrap().wb.active().unwrap().clone();
+            for a1 in ["C1", "B2", "C2"] {
+                assert_eq!(sh.value(at(a1)), Value::Empty, "{a1}");
+            }
+            match sh.value(at("B1")) {
+                Value::Number(n) => n,
+                v => panic!("{v:?}"),
+            }
+        };
+        // The same day is 1,462 serials lower in the 1904 date system.
+        assert_eq!(pasted(DateSystem::D1900) - pasted(DateSystem::D1904), 1462.0);
+
+        // Text of blank fields only clears the cells it covers.
+        let mut s = s();
+        s.execute("range.setValues", json!({"range": "B1", "values": [["x", "y", "z"]]})).unwrap();
+        s.execute("data.fromTextCsv", json!({"text": ",", "delimiter": ",", "at": "B1"})).unwrap();
+        let sh = s.doc().unwrap().wb.active().unwrap();
+        assert_eq!((sh.value(at("B1")), sh.value(at("C1"))), (Value::Empty, Value::Empty));
+        assert_eq!(sh.value(at("D1")), Value::text("z"), "past the text's two fields");
+    }
+
+    #[test]
+    fn a_paste_with_more_records_or_fields_than_a_sheet_has_is_refused() {
+        use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, Value};
+        let mut s = s();
+        s.execute("cell.set", json!({"cell": "A1", "input": "old"})).unwrap();
+        // One record per line break, so a record past the last row; then a field past the last column.
+        let long = format!("new{}", "\n".repeat(MAX_ROWS as usize + 1));
+        let wide = format!("new{}", ",".repeat(MAX_COLS as usize));
+        for text in [long, wide] {
+            let err = s.execute("data.fromTextCsv", json!({"text": text, "delimiter": ",", "at": "A1"})).expect_err("too large");
+            assert!(err.to_string().contains("more rows or columns"), "{err}");
+            let sh = s.doc().unwrap().wb.active().unwrap();
+            assert_eq!(sh.value(CellRef::parse("A1").unwrap()), Value::text("old"), "nothing is written");
+        }
+        // A record exactly as wide as the sheet fits.
+        let fits = format!("new{}x", ",".repeat(MAX_COLS as usize - 1));
+        s.execute("data.fromTextCsv", json!({"text": fits, "delimiter": ",", "at": "A1"})).unwrap();
+        let sh = s.doc().unwrap().wb.active().unwrap();
+        assert_eq!(sh.value(CellRef::new(0, MAX_COLS - 1)), Value::text("x"));
+    }
+
+    #[test]
+    fn a_separator_is_one_character_the_reader_can_split_at() {
+        let mut s = s();
+        for bad in ["||", "", "\"", "€"] {
+            assert!(s.execute("data.fromTextCsv", json!({"text": "a||b", "delimiter": bad})).is_err(), "{bad:?}");
+        }
+        // Up to U+00FF the reader splits at the character itself.
+        let out = s.execute("data.fromTextCsv", json!({"text": "a§b\n1§2", "delimiter": "§"})).unwrap();
+        assert_eq!(out["cols"].as_u64(), Some(2), "{out}");
     }
 
     #[test]
