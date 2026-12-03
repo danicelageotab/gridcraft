@@ -415,6 +415,29 @@ fn trig_poles_and_hyperbolic_limits() {
     }
 }
 
+#[test]
+fn sin_cos_share_the_pole_reduction() {
+    // Excel's cached results in a public test workbook for SIN and COS at and beside
+    // multiples of π/2; TAN at the same arguments uses the same reduction.
+    let half_pi = PI / 2.0;
+    for (name, x, expected) in [
+        ("SIN", PI, 1.225_148_454_908_62e-16),
+        ("TAN", PI, -1.225_148_454_908_62e-16),
+        ("COS", half_pi, 6.125_742_274_543_1e-17),
+        ("SIN", 2.0 * PI, -2.450_296_909_817_24e-16),
+        ("SIN", PI - 1e-12, 1.000_211_415_427_831_9e-12),
+        ("COS", half_pi - 1e-12, 1.000_150_158_005_086_4e-12),
+        ("COS", half_pi + 1e-12, -1.000_027_643_159_595_6e-12),
+    ] {
+        match ev1(name, x) {
+            Value::Number(v) => assert!((v - expected).abs() <= 1e-13 * expected.abs(), "{name}({x}): {v} vs {expected}"),
+            other => panic!("{name}({x}): {other:?}"),
+        }
+    }
+    close(ev1("SIN", half_pi), 1.0);
+    close(ev1("COS", PI), -1.0);
+}
+
 /// Every number where Excel's forms 2 and 3 differ from a plain ratio limit (issue #733):
 /// form 2 subtracts I from C and X from M, form 3 also V from M.
 #[test]

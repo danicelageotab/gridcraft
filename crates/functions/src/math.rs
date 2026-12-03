@@ -618,8 +618,10 @@ fn multinomial(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
 // ---------------------------------------------------------------------------------------------
 // Trigonometry
 
-/// Reduce small pole residuals with the low part of Excel's effective π/2. Outside this
-/// range the ordinary trigonometric functions already round within spreadsheet precision.
+/// Reduce small residuals near a nonzero multiple of π/2 with the low part of Excel's effective
+/// π/2. Excel's cached SIN, COS, TAN, SEC, CSC and COT results at multiples 1, 2 and 4 follow this
+/// reduction. The 1e-7 window is not a measured Excel threshold; the low-part term grows with the
+/// multiple, so far from the origin its effect beyond the window is unmeasured.
 fn near_quadrant(x: f64) -> Option<(i32, f64)> {
     let half_pi = std::f64::consts::FRAC_PI_2;
     let quadrant = (x / half_pi).round();
@@ -675,10 +677,10 @@ fn excel_tan(x: f64) -> f64 {
 }
 
 fn sin(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    unary(a, |x| Ok(trig_arg(x)?.sin()))
+    unary(a, |x| Ok(excel_sin(trig_arg(x)?)))
 }
 fn cos(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    unary(a, |x| Ok(trig_arg(x)?.cos()))
+    unary(a, |x| Ok(excel_cos(trig_arg(x)?)))
 }
 fn tan(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     unary(a, |x| Ok(excel_tan(trig_arg(x)?)))

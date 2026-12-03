@@ -789,13 +789,33 @@ fn statistical_cached_boundaries_and_tails() {
         is_err(ev("BETA.INV", vec![n(p), n(2.0), n(2.5), n(0.234), n(1.2)]), CellError::Num);
     }
     close_tol(ev("BETA.INV", vec![n(0.999_999_999_999_996_2), n(2.0), n(2.5), n(0.234), n(1.2)]), 1.199_999_004_352_299, 1e-12);
-    close_tol(ev("T.INV.2T", vec![n(0.999_999_9), n(10.0)]), 1.284_989_016_788_888_4e-7, 1e-15);
+    close_tol(ev("T.INV.2T", vec![n(0.999_999_9), n(10.0)]), 1.284_989_016_788_888_4e-7, 1e-13 * 1.284_989_016_788_888_4e-7);
     close_tol(ev("LOGNORM.INV", vec![n(0.499_999_999_999_156_73), n(3.5), n(1e12)]), 3.999_765_880_934_408, 1e-12);
     is_err(ev("POISSON.DIST", vec![n(-1e-6), n(5.0), b(true)]), CellError::Num);
     is_err(ev("SKEW.P", vec![n(1.0), n(2.0)]), CellError::Div0);
     is_err(ev("PROB", vec![rf(arr(vec![vec![tv("Hi"), tv("ho")]])), rf(arr(vec![vec![tv("hi"), tv("ho")]])), n(1.0)]), CellError::Div0);
     for (name, rank) in [("PERCENTRANK.INC", 0.939), ("PERCENTRANK.EXC", 0.829)] {
         close(ev(name, vec![c(&[12.0, -1.0, 7.5, 56.0, 12.0, -4.0, 3.0]), n(40.0)]), rank);
+    }
+}
+
+#[test]
+fn t_inverse_is_continuous_near_the_centre() {
+    // T.INV(p, 1) is tan(π(p − 1/2)); for large degrees the density at 0 is (1 − 1/(4v))/√(2π).
+    // The upper tail near 1/2 cannot place t this small, so these need the centre mass.
+    for p in [0.499_999_99, 0.499_999_9, 0.499_999, 0.499_99, 0.4] {
+        let cauchy = -(std::f64::consts::PI * (0.5 - p)).tan();
+        close_tol(ev("T.INV", vec![n(p), n(1.0)]), cauchy, 1e-12 * cauchy.abs());
+        let upper = 1.0 - p;
+        let cauchy = (std::f64::consts::PI * (upper - 0.5)).tan();
+        close_tol(ev("T.INV", vec![n(upper), n(1.0)]), cauchy, 1e-12 * cauchy.abs());
+    }
+    for p in [0.499_999_99, 0.499_999_9, 0.499_999] {
+        let d = 0.5 - p;
+        let v: f64 = 1e6;
+        let normalish = -d * (2.0 * std::f64::consts::PI).sqrt() / (1.0 - 0.25 / v);
+        close_tol(ev("T.INV", vec![n(p), n(v)]), normalish, 1e-9 * normalish.abs());
+        close_tol(ev("T.INV.2T", vec![n(1.0 - 2.0 * d), n(v)]), -normalish, 1e-9 * normalish.abs());
     }
 }
 

@@ -32,16 +32,22 @@ fn t_pdf(t: f64, v: f64) -> f64 {
     (log_gamma_ratio - 0.5 * (v.ln() + std::f64::consts::PI.ln()) - (v + 1.0) / 2.0 * (t * t / v).ln_1p()).exp()
 }
 
+/// P(0 < T < t) for t ≥ 0, from I_x(a, b) = 1 − I_{1−x}(b, a) applied to [`t_upper`]. Its beta
+/// argument t²/(v + t²) keeps full precision near t = 0, where v/(v + t²) rounds to 1.
+fn t_centre(t: f64, v: f64) -> f64 {
+    let t2 = t * t;
+    0.5 * reg_inc_beta(t2 / (v + t2), 0.5, v / 2.0)
+}
+
 /// t ≥ 0 with P(T > t) = q, q in (0, 0.5].
 fn t_inv_upper(q: f64, v: f64) -> f64 {
     if q >= 0.5 {
         return 0.0;
     }
-    // In the centre the beta argument rounds to 1, losing the t² displacement.
-    // Invert the linear CDF there: the first omitted term is cubic in t.
-    let delta = 0.5 - q;
-    if delta < 1e-7 {
-        return delta / t_pdf(0.0, v);
+    if q > 0.25 {
+        // Near the centre, solve for the exact mass 1/2 − q (Sterbenz: no rounding) instead of
+        // the upper tail, whose values near 1/2 are spaced too coarsely to place a small t.
+        return invert(|t| t_centre(t, v), 0.5 - q, 0.0, 1.0, 1e60);
     }
     invert(|t| t_upper(t, v), q, 0.0, 1.0, 1e60)
 }

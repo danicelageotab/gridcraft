@@ -22,6 +22,8 @@ fn ordinary_seed(x: f64, order_one: bool, second_kind: bool) -> f64 {
             (
                 x - 785_398_164.0 / 1e9,
                 poly(t, &[1.0, -0.001_098_628_627, 0.000_027_345_104_07, -0.000_002_073_370_639, 0.000_000_209_388_721_1]),
+                // Numerical Recipes prints the last Q₀ term as 0.934945152e-7 for Y₀ but
+                // 0.934935152e-7 for J₀; Excel's cached BESSELY(10,0) matches the Y₀ value exactly.
                 poly(t, &[-0.015_624_999_95, 0.000_143_048_876_5, -0.000_006_911_147_651, 0.000_000_762_109_516_1, -0.000_000_093_494_515_2]),
             )
         };
