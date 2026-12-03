@@ -104,11 +104,12 @@ fn styled_blanks(sh: &Sheet, r: RangeRef) -> impl Iterator<Item = CellRef> + '_ 
 /// uses) has more than `max_cells` positions, only its first `max(1, max_cells / columns)` rows.
 #[derive(Clone, Copy, Serialize)]
 struct RowCut {
+    first_row: u32,
     used_rows: u32,
     read_rows: u32,
 }
 
-/// `r` shortened to the kept rows and the cut, or `None` when the rectangle fits.
+/// The kept portion of the covered rectangle and the cut, or `None` when the rectangle fits.
 fn row_cut(sh: &Sheet, r: RangeRef, max_cells: u64) -> Option<(RangeRef, RowCut)> {
     let b = sh.used_range()?.intersection(&r)?;
     let used_rows = b.end.row - b.start.row + 1;
@@ -116,9 +117,9 @@ fn row_cut(sh: &Sheet, r: RangeRef, max_cells: u64) -> Option<(RangeRef, RowCut)
     if u64::from(used_rows) * cols <= max_cells {
         return None;
     }
-    // Below `used_rows`, since `used_rows * cols > max_cells`.
-    let read_rows = u32::try_from(max_cells / cols).unwrap_or(used_rows).max(1);
-    Some((RangeRef::new(r.start, CellRef::new(b.start.row + read_rows - 1, r.end.col)), RowCut { used_rows, read_rows }))
+    // At most `used_rows`, since `used_rows * cols > max_cells` and `used_rows >= 1`.
+    let read_rows = (max_cells / cols).max(1) as u32;
+    Some((RangeRef::new(b.start, CellRef::new(b.start.row + read_rows - 1, b.end.col)), RowCut { first_row: b.start.row + 1, used_rows, read_rows }))
 }
 
 fn dump(out: &mut impl Write, wb: &Workbook, index: Option<usize>, selection: Option<RangeRef>, max_cells: Option<u64>) -> io::Result<()> {
@@ -185,11 +186,11 @@ fn dump_sheet(
     let layout = SheetText::new(wb, si, sh);
     let mut cf = CfCache::new();
     let mut first = true;
-    let mut used_cols = vec![false; (r.end.col - r.start.col + 1) as usize];
+    let mut used_cols = vec![false; (selected.end.col - selected.start.col + 1) as usize];
     while cells.peek().is_some() {
         let frame = context.frame();
         for c in cells.by_ref().take(512) {
-            used_cols[(c.col - r.start.col) as usize] = true;
+            used_cols[(c.col - selected.start.col) as usize] = true;
             let raw = sh.value_ref(c).unwrap_or(&Value::Empty);
             let look = cell_look(wb, si, sh, c, &mut cf);
             let text = layout.cell(&frame, c, raw, &look);
@@ -203,13 +204,13 @@ fn dump_sheet(
         }
     }
     write!(out, "],\"columns\":")?;
-    for &col in sh.cols.range(r.start.col..=r.end.col).map(|(k, _)| k) {
-        used_cols[(col - r.start.col) as usize] = true;
+    for (&col, _) in sh.cols.range(selected.start.col..=selected.end.col) {
+        used_cols[(col - selected.start.col) as usize] = true;
     }
     array(
         out,
         used_cols.into_iter().enumerate().filter(|(_, used)| *used).map(|(i, _)| {
-            let col = r.start.col + i as u32;
+            let col = selected.start.col + i as u32;
             let line = sh.cols.get(&col);
             let size = line.and_then(|l| l.size);
             let px = f64::from(sh.col_width(col));
@@ -1240,7 +1241,7 @@ mod tests {
         assert!(!cells.is_empty() && cells.len() <= 1000, "{}", cells.len());
         let limits = &sheet["limits"]["max_cells"];
         let read_rows = limits["read_rows"].as_u64().unwrap();
-        assert!(limits["used_rows"] == 1_000_000 && read_rows < 1_000_000, "{limits}");
+        assert_eq!(limits, &json!({"first_row": 1, "used_rows": 1_000_000, "read_rows": 2}));
         let cell_rows = cells.iter().map(|c| u64::from(address(c["a1"].as_str().unwrap()).row) + 1);
         let axis_rows = sheet["rows"].as_array().unwrap().iter().map(|r| r["row"].as_u64().unwrap());
         assert!(cell_rows.chain(axis_rows).all(|row| row <= read_rows));
@@ -1254,7 +1255,27 @@ mod tests {
         sh.set_cell(address("C4"), Cell::value(Value::Number(2.0)));
         assert!(render_bounded(&wb, None, Some(6))["sheets"][0].get("limits").is_none());
         assert!(render(&wb, None)["sheets"][0].get("limits").is_none());
-        assert_eq!(render_bounded(&wb, None, Some(5))["sheets"][0]["limits"], json!({"max_cells": {"used_rows": 3, "read_rows": 2}}));
+        assert_eq!(render_bounded(&wb, None, Some(5))["sheets"][0]["limits"], json!({"max_cells": {"first_row": 2, "used_rows": 3, "read_rows": 2}}));
+    }
+
+    #[test]
+    fn display_max_cells_uses_the_rectangle_start_even_without_a_cell_on_that_row() {
+        let mut wb = Workbook::new();
+        let sh = Arc::make_mut(&mut wb.sheets[0]);
+        sh.set_cell(address("A3"), Cell::value(Value::Number(1.0)));
+        sh.set_cell(address("D8"), Cell::value(Value::Number(2.0)));
+        sh.rows.insert(0, LineInfo { hidden: true, ..LineInfo::default() });
+        sh.rows.insert(2, LineInfo { size: Some(30.0), custom: true, ..LineInfo::default() });
+        sh.merges.push(range("B1:C2"));
+        sh.merges.push(range("B3:C4"));
+        let result = render_bounded(&wb, Some("B1:D8"), Some(2));
+        let sheet = &result["sheets"][0];
+        assert_eq!(sheet["limits"], json!({"max_cells": {"first_row": 3, "used_rows": 6, "read_rows": 1}}));
+        assert_eq!(sheet["cells"], json!([]));
+        assert_eq!(sheet["merges"], json!(["B3:C4"]));
+        let rows = sheet["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["row"], 3);
     }
 
     #[test]
