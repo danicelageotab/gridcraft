@@ -1,5 +1,6 @@
 use super::descriptive::{kth, median, percentile_exc, percentile_inc, sorted};
 use super::{MAX_REGRESSORS, aggregate_values, aggregate_values_k, check_regression_size};
+use crate::Arg;
 use crate::util::R;
 use crate::util::testutil::*;
 use gridcraft_core::{CellError, Value};
