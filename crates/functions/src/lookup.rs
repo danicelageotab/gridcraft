@@ -149,11 +149,15 @@ fn binary_order(v: &Value, x: &Value, desc: bool) -> Ordering {
 
 /// Binary search for XLOOKUP / XMATCH (search mode 2, or -2 for descending data): the position of
 /// the needle (`Equal`), else of the entry just below it (`Less`, next smaller) or just above it
-/// (`Greater`, next larger). Descending data is searched as if reversed: Excel's cached results in
-/// a public test workbook over 1,2,3,4,5,5,5,6,7,7,7,8,9 give the first 5 or 7 when the needle is
-/// found and the last 7 as the next smaller of 7.1, while the same keys in descending order give
-/// the last 5 or 7 found and the first 7 as the next smaller of 7.1.
+/// (`Greater`, next larger). For approximate modes, descending data is searched as if reversed:
+/// Excel's cached results in a public test workbook over 1,2,3,4,5,5,5,6,7,7,7,8,9 give the
+/// first equal key ascending and the last descending. The next smaller of 7.1 is the last 7
+/// ascending and the first descending. Exact-only descending duplicates were not measured.
 fn bsearch_x(x: &Value, hay: &[Value], desc: bool, want: Ordering) -> Option<usize> {
+    if desc && want == Ordering::Equal {
+        let p = hay.partition_point(|v| binary_order(v, x, true) == Ordering::Less);
+        return hay.get(p).is_some_and(|v| binary_order(v, x, true) == Ordering::Equal).then_some(p);
+    }
     if desc {
         // Entries up to `end` are at or above the needle; the last of them is the match.
         let end = hay.partition_point(|v| binary_order(v, x, true) != Ordering::Greater);
@@ -1106,6 +1110,8 @@ mod tests {
         close(pos(7.1, &desc, -1.0, -2.0), 3.0);
         close(pos(7.1, &desc, 1.0, -2.0), 2.0);
         is_err(pos(7.1, &desc, 0.0, -2.0), CellError::NA);
+        // Preserve the old exact-only descending tie behavior; the cached cases use ±1.
+        close(pos(7.0, &desc, 0.0, -2.0), 3.0);
         // Wildcard (and regex) matching has no binary search.
         is_err(ev("XMATCH", vec![t("a*"), rf(arr(vec![vec![tv("ab")]])), n(2.0), n(2.0)]), CellError::Value);
         is_err(ev("XMATCH", vec![t("a*"), rf(arr(vec![vec![tv("ab")]])), n(2.0), n(-2.0)]), CellError::Value);

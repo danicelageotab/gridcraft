@@ -116,10 +116,10 @@ pub(crate) fn render_date(sec: &Section, v: f64, sys: DateSystem) -> Option<Out>
         ms -= 86_400_000;
         day += 1;
     }
-    // Rounding to the shown precision can carry past the last day, which is out of range even
-    // when only the time shows (Excel's cached result in a public test workbook:
-    // `TEXT(2958465+86399.6/86400,"h:mm:ss")` is #VALUE!, as it is for `yyyy-mm-dd hh:mm:ss`).
-    if day > max_serial(sys) {
+    // A carried clock wraps to the next date, which is outside the supported calendar even if
+    // only the clock is shown (Excel's cached result for TEXT with "h:mm:ss"). An elapsed-only
+    // format displays a duration; keep its previous behavior at this unmeasured boundary.
+    if day > max_serial(sys) && (sec.needs_date || !sec.toks.iter().any(|t| matches!(t, Tok::Date(d) if d.is_elapsed()))) {
         return None;
     }
     let total_ms = day.saturating_mul(86_400_000).saturating_add(ms);

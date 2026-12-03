@@ -478,13 +478,17 @@ fn spill_of_a_returned_reference() {
     t.set("B1", "=SEQUENCE(A1)");
     t.set("C1", "=SUM(_xlfn.ANCHORARRAY(OFFSET(A1,0,1)))");
     t.set("C2", "=SUM(_xlfn.ANCHORARRAY(OFFSET(A1,0,0)))");
+    t.set("C3", "=LET(anchorarray,LAMBDA(x,5),ANCHORARRAY(B1))");
+    t.set("C4", "=LET(anchorarray,LAMBDA(x,5),SUM(OFFSET(A1,0,1)#))");
+    t.set("C5", "=LET(anchorarray,LAMBDA(x,5),LAMBDA(ANCHORARRAY(B1))())");
     assert_eq!(t.num("C1"), 6.0);
     assert_eq!(t.get("C2"), Value::Error(CellError::Ref));
+    assert_eq!((t.num("C3"), t.num("C4"), t.num("C5")), (5.0, 6.0, 5.0));
 }
 
 /// Excel's cached results in a public test workbook: `SHEET` returns an error argument, and
-/// `COLUMN` of one whole row runs to the sheet's edge, while reading the row's values trims it,
-/// so that both sides of `(7:7<>"")*COLUMN(7:7)` line up.
+/// `COLUMN` of one whole row runs to the sheet's edge; reading the row's values also keeps its
+/// full width, so that both sides of `(7:7<>"")*COLUMN(7:7)` line up.
 #[test]
 fn sheet_error_and_whole_row_columns() {
     let mut t = T::new();
@@ -2894,9 +2898,27 @@ fn lambda_optional_parameters() {
     t.set("A1", &format!("={f}(12)"));
     t.set("A2", &format!("={f}(12,3)"));
     t.set("A3", &format!("={f}(12,3,4)"));
+    t.set("A4", &format!("=LET(half,{f},half(12))"));
+    t.set("A5", &format!("={f}(12,Z1)"));
+    t.set("A6", "=LAMBDA(a,b,_xlop.d,a+b)(12)");
+    t.wb.names.push(gridcraft_model::DefinedName {
+        name: "Recur".into(),
+        scope: None,
+        formula: "LAMBDA(n,_xlop.total,IF(n=0,IF(ISOMITTED(total),0,total),Recur(n-1,n+IF(ISOMITTED(total),0,total))))".into(),
+        comment: String::new(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
+    t.calc.rebuild(&t.wb);
+    t.set("A7", "=Recur(3)");
     assert_eq!(t.num("A1"), 6.0);
     assert_eq!(t.num("A2"), 36.0);
     assert_eq!(t.get("A3"), Value::Error(CellError::Value));
+    assert_eq!(t.num("A4"), 6.0);
+    assert_eq!(t.num("A5"), 0.0);
+    assert_eq!(t.get("A6"), Value::Error(CellError::Value));
+    assert_eq!(t.num("A7"), 6.0);
 }
 
 #[test]

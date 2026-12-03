@@ -13,13 +13,10 @@ fn search_len(area: &Area, keys: &Area, vertical: bool) -> usize {
 }
 
 impl<'h> Evaluator<'h> {
-    /// Whole rows/columns trimmed for ROW()/COLUMN() arrays, as reading their values trims them
-    /// ([`Evaluator::read_range`]), so that `(7:7<>"")*COLUMN(7:7)` lines up. One whole row is read
-    /// at its full width, so `COLUMN(7:7)` runs to column 16,384 (Excel's cached results in a
-    /// public test workbook: `MAX(COLUMN(Sheet2!7:7))` is 16384).
+    /// Whole-line ROW/COLUMN arrays follow value reads so that `(7:7<>"")*COLUMN(7:7)` lines
+    /// up. A single whole row keeps its full width, as in Excel's cached `MAX(COLUMN(7:7))`.
     pub(super) fn trim_lines(&mut self, a: &Area) -> RangeRef {
-        let cells = u64::from(a.range.height()) * u64::from(a.range.width());
-        if cells > super::FULL_SIZE_CELLS && (a.range.is_full_cols() || a.range.is_full_rows()) { self.trim(a) } else { a.range }
+        if a.range.is_full_cols() || a.range.is_full_rows() { self.read_range(a) } else { a.range }
     }
     pub(super) fn offset(&mut self, args: &[Expr]) -> Ev {
         self.host.note_volatile();

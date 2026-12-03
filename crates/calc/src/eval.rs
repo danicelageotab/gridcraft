@@ -74,8 +74,8 @@ pub struct Area {
 #[derive(Clone, Debug)]
 pub struct Lambda {
     pub params: Vec<String>,
-    /// How many leading parameters a call must give; the rest are optional (`[b]` in the formula
-    /// bar, `_xlop.b` in a file) and bind as omitted when a call leaves them out.
+    /// Number of positions through the last required parameter. Trailing optional parameters
+    /// (`_xlop.b` in a file) bind as omitted if their positions aren't supplied.
     pub required: usize,
     pub body: Expr,
     pub env: Vec<(String, Ev)>,

@@ -22,15 +22,7 @@ impl<'h> Evaluator<'h> {
         // `LET(vstack,LAMBDA(x,5),_xlfn.VSTACK(1))` (Excel for Mac 16.115.2, object-model
         // measurement of a synthetic workbook).
         let qualified = gridcraft_formula::qualified_builtin(name);
-        // `#` after anything but a cell (`OFFSET(A1,1,1)#`) stays a call in the tree, as files
-        // spell it: the spill range of the cell the operand refers to (Excel's cached result in a
-        // public test workbook: `SUM(_xlfn.ANCHORARRAY(OFFSET(A1,1,1)))` sums the spill at B2).
-        if qualified.unwrap_or(name).eq_ignore_ascii_case("ANCHORARRAY")
-            && let [anchor] = args
-        {
-            return self.unary(gridcraft_formula::UnOp::Spill, anchor);
-        }
-        if qualified.is_some_and(|bare| !gridcraft_functions::is_known_function(bare)) {
+        if qualified.is_some_and(|bare| !gridcraft_functions::is_known_function(bare) && !bare.eq_ignore_ascii_case("ANCHORARRAY")) {
             return err(CellError::Name);
         }
         let name = qualified.unwrap_or(name);
@@ -111,6 +103,12 @@ impl<'h> Evaluator<'h> {
             }
             "SHEET" | "SHEETS" => self.sheet_call(name, args),
             "OFFSET" => self.offset(args),
+            // Non-cell `#` operands stay ANCHORARRAY calls in the tree. Unqualified lexical
+            // LAMBDAs have already taken precedence, as for other future functions.
+            "ANCHORARRAY" => match args {
+                [anchor] => self.unary(gridcraft_formula::UnOp::Spill, anchor),
+                _ => err(CellError::Name),
+            },
             "INDIRECT" => self.indirect(args),
             "INDEX" => self.index(args),
             "FILTER" => self.filter_call(args),
@@ -149,20 +147,18 @@ impl<'h> Evaluator<'h> {
                 if args.is_empty() {
                     return err(CellError::Value);
                 }
-                // A file spells an optional parameter `_xlop.b` (`[b]` in the formula bar). Every
-                // parameter after the first optional one is optional too.
-                let mut params = Vec::new();
-                let mut required = None;
+                let mut params = Vec::with_capacity(args.len() - 1);
+                let mut required = 0;
                 for p in &args[..args.len() - 1] {
                     let Expr::Name(n) = p else { return err(CellError::Value) };
-                    let optional = n.get(..6).filter(|s| s.eq_ignore_ascii_case("_xlop.")).and_then(|_| n.get(6..));
-                    if optional.is_some() && required.is_none() {
-                        required = Some(params.len());
+                    if let Some(optional) = gridcraft_formula::optional_lambda_parameter(n) {
+                        params.push(optional.to_string());
+                    } else {
+                        params.push(n.trim_start_matches('[').trim_end_matches(']').to_string());
+                        required = params.len();
                     }
-                    params.push(optional.unwrap_or(n.as_str()).trim_start_matches('[').trim_end_matches(']').to_string());
                 }
                 let Some(body) = args.last() else { return err(CellError::Value) };
-                let required = required.unwrap_or(params.len());
                 Ev::L(Arc::new(Lambda { params, required, body: body.clone(), env: self.env.clone(), shift: self.shift }))
             }
             "ISOMITTED" => {
@@ -346,7 +342,7 @@ impl<'h> Evaluator<'h> {
             }
             // An error argument is returned as it is (Excel's cached result in a public test
             // workbook: `SHEET(1/0)` is #DIV/0!).
-            Ev::V(Value::Error(e)) => err(e),
+            Ev::V(Value::Error(e)) if is_sheet => err(e),
             _ => err(CellError::NA),
         }
     }

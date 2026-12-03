@@ -670,8 +670,8 @@ fn find_matches(text: &[char], delims: &[Vec<char>], insensitive: bool, from_end
 /// - An empty delimiter matches without moving on, so every instance is the start (from the end:
 ///   the end) of the text: `TEXTAFTER("a-b-c","",2)` and `TEXTAFTER("a-b-c","",100)` are
 ///   "a-b-c", `TEXTBEFORE("a-b-c","",-100)` is "a-b-c".
-/// - A given `instance_num` with every delimiter longer than the text is `#VALUE!`
-///   (`TEXTAFTER("del","deli",1)`), while `TEXTAFTER("del","deli")` is `#N/A`.
+/// - With `match_end` off, a given `instance_num` with every delimiter longer than the text is
+///   `#VALUE!` (`TEXTAFTER("del","deli",1)`), while `TEXTAFTER("del","deli")` is `#N/A`.
 /// - `match_end` other than 0 or 1 is `#VALUE!` (2 and -12 were saved as such).
 /// - An `if_not_found` read from an empty cell gives "", not a blank.
 fn text_before_after(a: &[Arg], before: bool) -> R<Value> {
@@ -689,7 +689,7 @@ fn text_before_after(a: &[Arg], before: bool) -> R<Value> {
         let at = if inst > 0 { 0 } else { s_len };
         return text_val(if before { s[..at].iter().collect::<String>() } else { s[at..].iter().collect::<String>() });
     }
-    if k > s_len.max(1) || inst_given && delims.iter().filter(|d| !d.is_empty()).all(|d| d.len() > s_len) {
+    if k > s_len.max(1) || inst_given && match_end == 0 && delims.iter().filter(|d| !d.is_empty()).all(|d| d.len() > s_len) {
         return Err(CellError::Value);
     }
     let mut m = find_matches(&s, &delims, mode == 1, inst < 0)?;
@@ -1553,6 +1553,13 @@ mod tests {
         is_text(ev("TEXTBEFORE", vec![t("aaaa"), t("aa"), n(-2.0)]), "");
         is_text(ev("TEXTBEFORE", vec![t("AaA"), t("aa"), n(-1.0), n(1.0)]), "A");
         is_text(ev("TEXTAFTER", vec![t("aaa"), t("aa"), n(1.0)]), "a");
+    }
+
+    #[test]
+    fn explicit_first_instance_can_match_end_with_a_long_delimiter() {
+        // Match the virtual delimiter documented by Microsoft even if the literal cannot fit.
+        is_text(ev("TEXTBEFORE", vec![t("a"), t("long"), n(1.0), n(0.0), n(1.0)]), "a");
+        is_text(ev("TEXTAFTER", vec![t("a"), t("long"), n(-1.0), n(0.0), n(1.0)]), "a");
     }
 
     /// Thousands of copies of one delimiter are tried once; delimiters that can't start where the

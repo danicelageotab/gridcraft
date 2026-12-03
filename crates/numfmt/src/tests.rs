@@ -402,6 +402,13 @@ fn time_rounding_past_the_last_date_is_out_of_range() {
 }
 
 #[test]
+fn final_day_carry_preserves_elapsed_duration() {
+    let last = 2_958_465.0;
+    let near_end = Value::Number(last + 86399.6 / 86400.0);
+    assert_eq!(text_function(&near_end, "[h]:mm", S), Ok(format!("{}:00", ((last + 1.0) * 24.0) as u64)));
+}
+
+#[test]
 fn minutes_after_seconds_and_negative_times() {
     // `m` right after `s` is minutes, as it is after `h` and before `s`.
     assert_eq!(f("s:m", 61.0 / 86400.0), "1:1");
