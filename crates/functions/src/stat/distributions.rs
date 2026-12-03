@@ -37,7 +37,8 @@ fn t_pdf(t: f64, v: f64) -> f64 {
 /// this avoids subtracting from 1 to recover a small argument inside the fraction.
 fn t_inverse_mass(t: f64, v: f64, density_at_zero: f64, central: bool) -> f64 {
     let t2 = t * t;
-    let front = density_at_zero * t * (-0.5 * (v + 1.0) * (t2 / v).ln_1p()).exp();
+    // Combined in logs: far in the tail the power factor alone can underflow while the product is normal.
+    let front = (density_at_zero.ln() + t.ln() - 0.5 * (v + 1.0) * (t2 / v).ln_1p()).exp();
     if central || t2 < 3.0 * v / (v + 2.0) {
         let mass = 0.5 * reg_inc_beta_front(t2 / (v + t2), 0.5, v / 2.0, front);
         if central { mass } else { 0.5 - mass }
@@ -52,13 +53,19 @@ fn t_inv_upper(q: f64, v: f64) -> f64 {
         return 0.0;
     }
     let delta = 0.5 - q;
-    if v >= 1e8 {
-        // First two corrections in the large-v Student-t quantile expansion.
-        // Even at |z| ≈ 39 (the smallest binary64 tail), the omitted term is O(z⁷/v³).
+    if v >= 1e6 {
+        // Abramowitz & Stegun 26.7.5: t = z + g₁/v + g₂/v² + g₃/v³ + g₄/v⁴. At |z| ≈ 38.5 (the
+        // smallest binary64 tail) the next term is below 1e-17 absolute from 10⁶ degrees on,
+        // where the beta continued fraction, with a = v/2 and its argument near 1, has
+        // already lost about 1e-12 relative in the tails.
         let z = if q > 0.25 { invert(|x| 0.5 * erf(x / std::f64::consts::SQRT_2), delta, 0.0, 1.0, 1.0) } else { -norm_inv(q) };
         let z2 = z * z;
+        let g1 = (z2 + 1.0) / 4.0;
+        let g2 = ((5.0 * z2 + 16.0) * z2 + 3.0) / 96.0;
+        let g3 = (((3.0 * z2 + 19.0) * z2 + 17.0) * z2 - 15.0) / 384.0;
+        let g4 = ((((79.0 * z2 + 776.0) * z2 + 1482.0) * z2 - 1920.0) * z2 - 945.0) / 92_160.0;
         let inv_v = 1.0 / v;
-        return z + z * inv_v * ((z2 + 1.0) / 4.0 + inv_v * ((5.0 * z2 + 16.0) * z2 + 3.0) / 96.0);
+        return z + z * inv_v * (g1 + inv_v * (g2 + inv_v * (g3 + inv_v * g4)));
     }
     let density_at_zero = t_pdf(0.0, v);
     if q > 0.25 {

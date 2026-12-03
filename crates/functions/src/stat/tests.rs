@@ -834,6 +834,21 @@ fn t_inverse_keeps_precision_at_large_degrees() {
 }
 
 #[test]
+fn t_inverse_tails_stay_accurate_across_degree_regimes() {
+    // Quantiles from the regularized incomplete beta at 40 digits: below, at and above the
+    // switch to the large-degree expansion, and far in the tail of a small-degree case.
+    for (p, v, expected) in [
+        (1e-300, 10.0, -2.564_525_718_948_198e30),
+        (1e-300, 1e6, -37.059_820_872_774_39),
+        (0.01, 1e7, -2.326_348_246_948_322_5),
+        (0.001, 99_999_999.0, -3.090_232_387_669_106_5),
+        (1e-6, 99_999_999.0, -4.753_424_589_216_039),
+    ] {
+        close_tol(ev("T.INV", vec![n(p), n(v)]), expected, 1e-13);
+    }
+}
+
+#[test]
 fn student_t_inverse_matches_cached_callers() {
     // Excel's cached results in public test workbooks for the direct and scaled inverse.
     close_tol(ev("T.INV.2T", vec![n(0.5), n(10.0)]), 0.699_812_061_312_431_7, 1e-12);
