@@ -1,5 +1,6 @@
 use super::{
-    Arg, CellError, Ctx, DateSystem, R, Value, datetime_from_serial, days_in_month, is_leap, max_serial, num, num_val, opt_num, serial_from_ymd,
+    Arg, CellError, Ctx, DateSystem, R, Value, datetime_from_serial, days_in_month, is_leap, max_serial, num, num_no_logical, num_val, opt_num,
+    serial_from_ymd,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -7,7 +8,16 @@ use super::{
 // ---------------------------------------------------------------------------------------------
 
 pub(super) fn date(a: &[Arg], i: usize) -> R<f64> {
-    let d = num(a, i)?.trunc();
+    date_serial(num(a, i)?)
+}
+
+/// `date` for the functions that refuse a logical value (see `num_no_logical`).
+pub(super) fn date_no_logical(a: &[Arg], i: usize) -> R<f64> {
+    date_serial(num_no_logical(a, i)?)
+}
+
+fn date_serial(n: f64) -> R<f64> {
+    let d = n.trunc();
     if !(0.0..=2_958_465.0).contains(&d) {
         return Err(CellError::Num);
     }
@@ -107,21 +117,6 @@ pub(super) fn year_frac(sys: DateSystem, s1: f64, s2: f64, basis: u32) -> R<f64>
             Ok(days / avg)
         }
     }
-}
-
-/// Days in a year for discount securities.
-pub(super) fn year_basis(sys: DateSystem, basis: u32, s: f64) -> R<f64> {
-    Ok(match basis {
-        0 | 2 | 4 => 360.0,
-        3 => 365.0,
-        _ => {
-            if is_leap(ymd(sys, s)?.0) {
-                366.0
-            } else {
-                365.0
-            }
-        }
-    })
 }
 
 /// Date `months` months before/after an anchor date, keeping end-of-month alignment.

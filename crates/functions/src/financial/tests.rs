@@ -698,3 +698,126 @@ fn accrintm_equal_dates_accrue_zero() {
         close(crate::call(crate::lookup("ACCRINTM").unwrap(), &args, &mut ctx), 0.0);
     }
 }
+
+type Ymd = (i64, i64, i64);
+
+/// ACCRINT(issue, first_interest, settlement, rate, par, frequency, basis, calc_method).
+fn accrint([issue, first, settle]: [Ymd; 3], [rate, par, freq, basis]: [f64; 4], calc_method: bool) -> Value {
+    let day = |(y, m, dd): Ymd| d(y, m, dd);
+    ev("ACCRINT", vec![day(issue), day(first), day(settle), n(rate), n(par), n(freq), n(basis), b(calc_method)])
+}
+
+/// Excel's cached ACCRINT results in a public test workbook. Whole coupon periods between issue
+/// and the coupon before first_interest count one period each, settlement is measured from that
+/// coupon (so it can be negative), and calc_method FALSE drops those whole periods.
+#[test]
+fn accrint_follows_excels_cached_results() {
+    let first = (2021, 12, 1);
+    // Issue on a coupon date two periods before first_interest, settlement in the earlier one.
+    let dates = [(2020, 12, 1), first, (2021, 3, 1)];
+    close(accrint(dates, [0.075, 100.0, 2.0, 0.0], true), 1.875);
+    close(accrint(dates, [0.075, 100.0, 2.0, 0.0], false), -1.875);
+    close(accrint(dates, [0.075, 100.0, 2.0, 1.0], true), 1.8647540983606556);
+    close(accrint(dates, [0.075, 100.0, 2.0, 2.0], true), 1.8333333333333335);
+    close(accrint(dates, [0.075, 100.0, 2.0, 2.0], false), -1.9166666666666665);
+    // Issue inside a period: its stub counts over that period's own length; FALSE equals TRUE.
+    let dates = [(2020, 12, 26), first, (2021, 3, 1)];
+    close(accrint(dates, [0.025, 5000.0, 2.0, 0.0], false), 22.569444444444446);
+    close(accrint(dates, [0.025, 5000.0, 2.0, 1.0], true), 22.494070137512765);
+    // Settlement after first_interest: TRUE counts regular periods, FALSE is linear from the coupon.
+    let dates = [(2021, 6, 1), first, (2022, 3, 1)];
+    close(accrint(dates, [0.025, 5000.0, 2.0, 2.0], true), 93.75);
+    close(accrint(dates, [0.025, 5000.0, 2.0, 2.0], false), 94.79166666666666);
+    close(accrint(dates, [0.025, 5000.0, 2.0, 1.0], true), 93.23770491803279);
+    close(accrint([(2021, 6, 1), first, (2022, 9, 1)], [0.075, 100.0, 2.0, 1.0], true), 9.385245901639344);
+    // Settlement on a coupon date after first_interest counts that period by its days.
+    close(accrint([(2020, 1, 1), (2020, 7, 1), (2021, 1, 1)], [0.025, 5000.0, 2.0, 1.0], true), 125.68681318681318);
+    // Quarterly, issue off a coupon date seven quarters back.
+    let dates = [(2020, 2, 3), first, (2021, 4, 12)];
+    close(accrint(dates, [0.1, 1000.0, 4.0, 0.0], true), 119.16666666666667);
+    close(accrint(dates, [0.1, 1000.0, 4.0, 0.0], false), -30.833333333333336);
+    close(accrint(dates, [0.1, 1000.0, 4.0, 1.0], true), 118.4065934065934);
+}
+
+/// Excel's cached odd-period prices in a public test workbook: a whole quasi-coupon period of
+/// ODDFPRICE's odd first period counts 1 under Actual/360, and ODDLPRICE measures its quasi-coupon
+/// periods in actual days under Actual/360 and Actual/365.
+#[test]
+fn odd_period_prices_follow_excels_cached_results() {
+    let first = |rate: f64, yld: f64, freq: f64, basis: f64| {
+        ev("ODDFPRICE", vec![d(2020, 3, 1), d(2030, 3, 1), d(2020, 1, 15), d(2021, 3, 1), n(rate), n(yld), n(120.0), n(freq), n(basis)])
+    };
+    close(first(0.075, 0.067, 1.0, 2.0), 115.98854775223758);
+    close(first(0.075, 0.067, 2.0, 2.0), 115.84574814124899);
+    close(first(0.08, 0.06, 2.0, 3.0), 125.74920319203889);
+    let last = |rate: f64, yld: f64, freq: f64, basis: f64| {
+        ev("ODDLPRICE", vec![d(2020, 3, 1), d(2030, 3, 1), d(2020, 1, 15), n(rate), n(yld), n(120.0), n(freq), n(basis)])
+    };
+    close(last(0.075, 0.0589, 2.0, 2.0), 122.36705839417525);
+    close(last(0.08, 0.0711, 2.0, 3.0), 116.47102012136368);
+    close(last(0.075, 0.0589, 1.0, 2.0), 122.3689285685928);
+    close(last(0.08, 0.0711, 1.0, 3.0), 116.47338382128387);
+    // Unchanged under the other bases.
+    close(last(0.075, 0.06, 2.0, 1.0), 121.51937811334447);
+    close(last(0.075, 0.02, 2.0, 4.0), 162.34027777777777);
+}
+
+/// Excel's cached results in public test workbooks for discount and T-bill functions.
+#[test]
+fn discount_securities_follow_excels_cached_results() {
+    // Actual/actual over seven years divides by YEARFRAC's average year, 365.25 here.
+    let s = n(46170.0);
+    close(ev("DISC", vec![s.clone(), n(48728.0), n(12.5), n(123.0), n(1.0)]), 0.1282764259425237);
+    // Within one leap year it is still 366.
+    close(ev("DISC", vec![n(39472.0), n(39614.0), n(97.975), n(100.0), n(1.0)]), 0.05219366197183125);
+    // A 366-day T-bill is one year for TBILLEQ; 365 days is unchanged.
+    close(ev("TBILLEQ", vec![d(1940, 1, 30), d(1941, 1, 30), n(0.5)]), 0.8522961312491701);
+    close(ev("TBILLEQ", vec![d(1940, 1, 30), d(1941, 1, 29), n(0.5)]), 0.8482759796652481);
+}
+
+/// Excel's cached CUMIPMT/CUMPRINC, IPMT/PPMT, FV and XNPV results in public test workbooks.
+#[test]
+fn cash_flow_functions_follow_excels_cached_results() {
+    let cum = |f: &str, np: f64, start: f64, end: f64| ev(f, vec![n(0.01), n(np), n(8000.0), n(start), n(end), n(1.0)]);
+    // The whole periods inside [start, end]: 1.2..8.53 is periods 2 to 8.
+    close(cum("CUMIPMT", 36.0, 1.2, 8.53), -501.92756475693704);
+    close(cum("CUMPRINC", 36.0, 1.2, 8.53), -1339.6579298169904);
+    is_err(cum("CUMPRINC", 36.0, 5.1, 5.0), CellError::Num);
+    // A fractional nper is kept, not truncated.
+    let frac = |f: &str| ev(f, vec![n(0.1), n(29.9), n(8000.0), n(3.0), n(10.0), n(1.0)]);
+    close(frac("CUMIPMT"), -5557.470043410287);
+    close(frac("CUMPRINC"), -618.008757727844);
+    // IPMT and PPMT take a period up to, not including, nper + 1.
+    let per = |f: &str, p: f64| ev(f, vec![n(0.1), n(p), n(3.0), n(8000.0), n(10.0), n(1.0)]);
+    close(per("IPMT", 3.9), -26.866364667656377);
+    close(per("PPMT", 3.9), -2900.351432640776);
+    is_err(per("IPMT", 4.0), CellError::Num);
+    is_err(per("PPMT", 4.0), CellError::Num);
+    // (1 + rate)^nper divides by zero at -100% over negative periods.
+    is_err(ev("FV", vec![n(-1.0), n(-2.0), n(1.0)]), CellError::Div0);
+    is_err(ev("FV", vec![n(-3.0), n(-3.5), n(1.0)]), CellError::Num);
+    // XNPV refuses a negative rate.
+    let flows = rf(col(&[-100.0, 23.0, 30.0, 10.0, 20.0, 5.0]));
+    let dates = rf(col(&[44958.0, 44986.0, 45017.0, 45078.0, 45108.0, 45139.0]));
+    is_err(ev("XNPV", vec![n(-0.3), flows.clone(), dates.clone()]), CellError::Num);
+    assert!(matches!(ev("XNPV", vec![n(0.1), flows, dates]), Value::Number(_)));
+}
+
+/// Excel's cached results in public test workbooks: a TRUE or FALSE argument cell is #VALUE! for
+/// these functions, where the core functions (FV, PMT...) read it as 1 or 0.
+#[test]
+fn analysis_functions_refuse_logical_cells() {
+    let t_ = || rf(Value::Bool(true));
+    is_err(ev("CUMIPMT", vec![n(0.01), n(36.0), n(8000.0), t_(), n(10.0), n(0.0)]), CellError::Value);
+    is_err(ev("CUMPRINC", vec![n(0.0083), n(36.0), n(8000.0), n(3.0), n(10.0), t_()]), CellError::Value);
+    is_err(ev("EFFECT", vec![n(10.0), t_()]), CellError::Value);
+    is_err(ev("NOMINAL", vec![rf(Value::Bool(false)), n(2.9)]), CellError::Value);
+    is_err(ev("DOLLARDE", vec![t_(), n(2.0)]), CellError::Value);
+    is_err(ev("DOLLARFR", vec![n(2.0), t_()]), CellError::Value);
+    is_err(ev("TBILLPRICE", vec![t_(), n(45731.0), n(0.5)]), CellError::Value);
+    is_err(ev("TBILLEQ", vec![n(45366.0), n(45731.0), t_()]), CellError::Value);
+    is_err(ev("TBILLYIELD", vec![t_(), n(45731.0), n(2000.0)]), CellError::Value);
+    // Numeric text still reads as a number, and FV still reads TRUE as type 1.
+    close(ev("TBILLPRICE", vec![rf(tv("45366")), rf(tv("45731")), rf(tv("0.5"))]), 49.30555555555556);
+    close(ev("FV", vec![n(-0.9), n(3.0), n(100.0), n(300.0), t_()]), -11.399999999999995);
+}
