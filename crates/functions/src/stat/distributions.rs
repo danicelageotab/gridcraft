@@ -32,11 +32,18 @@ fn t_pdf(t: f64, v: f64) -> f64 {
     (log_gamma_ratio - 0.5 * (v.ln() + std::f64::consts::PI.ln()) - (v + 1.0) / 2.0 * (t * t / v).ln_1p()).exp()
 }
 
-/// P(0 < T < t) for t ≥ 0, from I_x(a, b) = 1 − I_{1−x}(b, a) applied to [`t_upper`]. Its beta
-/// argument t²/(v + t²) keeps full precision near t = 0, where v/(v + t²) rounds to 1.
-fn t_centre(t: f64, v: f64) -> f64 {
+/// Student-t probability for t ≥ 0, using the exact small beta argument and stable
+/// prefactor. In upper-tail mode choose the beta orientation at its fraction's pivot;
+/// this avoids subtracting from 1 to recover a small argument inside the fraction.
+fn t_inverse_mass(t: f64, v: f64, density_at_zero: f64, central: bool) -> f64 {
     let t2 = t * t;
-    0.5 * reg_inc_beta(t2 / (v + t2), 0.5, v / 2.0)
+    let front = density_at_zero * t * (-0.5 * (v + 1.0) * (t2 / v).ln_1p()).exp();
+    if central || t2 < 3.0 * v / (v + 2.0) {
+        let mass = 0.5 * reg_inc_beta_front(t2 / (v + t2), 0.5, v / 2.0, front);
+        if central { mass } else { 0.5 - mass }
+    } else {
+        0.5 * reg_inc_beta_front(v / (v + t2), v / 2.0, 0.5, front)
+    }
 }
 
 /// t ≥ 0 with P(T > t) = q, q in (0, 0.5].
@@ -44,12 +51,21 @@ fn t_inv_upper(q: f64, v: f64) -> f64 {
     if q >= 0.5 {
         return 0.0;
     }
-    if q > 0.25 {
-        // Near the centre, solve for the exact mass 1/2 − q (Sterbenz: no rounding) instead of
-        // the upper tail, whose values near 1/2 are spaced too coarsely to place a small t.
-        return invert(|t| t_centre(t, v), 0.5 - q, 0.0, 1.0, 1e60);
+    let delta = 0.5 - q;
+    if v >= 1e8 {
+        // First two corrections in the large-v Student-t quantile expansion.
+        // Even at |z| ≈ 39 (the smallest binary64 tail), the omitted term is O(z⁷/v³).
+        let z = if q > 0.25 { invert(|x| 0.5 * erf(x / std::f64::consts::SQRT_2), delta, 0.0, 1.0, 1.0) } else { -norm_inv(q) };
+        let z2 = z * z;
+        let inv_v = 1.0 / v;
+        return z + z * inv_v * ((z2 + 1.0) / 4.0 + inv_v * ((5.0 * z2 + 16.0) * z2 + 3.0) / 96.0);
     }
-    invert(|t| t_upper(t, v), q, 0.0, 1.0, 1e60)
+    let density_at_zero = t_pdf(0.0, v);
+    if q > 0.25 {
+        // Sterbenz: 1/2 − q is exact, unlike the spacing of upper-tail values near 1/2.
+        return invert(|t| t_inverse_mass(t, v, density_at_zero, true), delta, 0.0, 1.0, 1e60);
+    }
+    invert(|t| t_inverse_mass(t, v, density_at_zero, false), q, 0.0, 1.0, 1e60)
 }
 
 fn chi_inv(p: f64, v: f64) -> f64 {

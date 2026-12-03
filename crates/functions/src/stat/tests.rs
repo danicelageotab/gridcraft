@@ -820,6 +820,31 @@ fn t_inverse_is_continuous_near_the_centre() {
 }
 
 #[test]
+fn t_inverse_keeps_precision_at_large_degrees() {
+    let d = f64::EPSILON / 4.0;
+    let near_centre = d * (2.0 * std::f64::consts::PI).sqrt();
+    close_tol(ev("T.INV", vec![n(0.5 - d), n(1e16)]), -near_centre, 1e-13 * near_centre);
+    // At 10^16 degrees the difference from the normal limit is less than one ulp here.
+    for p in [0.25, 0.25_f64.next_up()] {
+        close_tol(ev("T.INV", vec![n(p), n(1e16)]), -0.674_489_750_196_081_7, 2e-15);
+    }
+    close_tol(ev("T.INV.2T", vec![n(0.05), n(1e16)]), 1.959_963_984_540_054, 3e-15);
+    // T.INV truncates fractional degrees of freedom, including in the central branch.
+    assert_eq!(ev("T.INV", vec![n(0.4), n(2.9)]), ev("T.INV", vec![n(0.4), n(2.0)]));
+}
+
+#[test]
+fn student_t_inverse_matches_cached_callers() {
+    // Excel's cached results in public test workbooks for the direct and scaled inverse.
+    close_tol(ev("T.INV.2T", vec![n(0.5), n(10.0)]), 0.699_812_061_312_431_7, 1e-12);
+    for (alpha, sd, size, expected) in
+        [(0.05, 1.0, 50.0, 0.284_196_855_495_729_8), (0.3, 0.5, 2.0, 0.693_887_598_635_324_9), (1e-6, 1.0, 50.0, 0.790_368_877_130_345_5)]
+    {
+        close_tol(ev("CONFIDENCE.T", vec![n(alpha), n(sd), n(size)]), expected, 1e-9);
+    }
+}
+
+#[test]
 fn binom_inv_huge_trials_returns() {
     // Above 2^53 neighbouring f64 values are more than 1 apart; the bisection must still end.
     let cases: [(&str, f64, f64, f64); 3] = [("BINOM.INV", 1e17, 0.5, 0.5), ("CRITBINOM", 1e300, 1.0, 0.5), ("BINOM.INV", 1e300, 0.5, 0.5)];
