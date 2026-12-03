@@ -226,7 +226,9 @@ fn arithmetic() {
     close(ev2("POWER", -2.0, 3.0), -8.0);
     is_err(ev2("POWER", 0.0, 0.0), Num);
     is_err(ev2("POWER", 0.0, -1.0), Div0);
-    is_err(ev2("POWER", -8.0, 1.0 / 3.0), Num);
+    // Excel's cached result in a public test workbook for POWER(-8,1/3).
+    close(ev2("POWER", -8.0, 1.0 / 3.0), -2.0);
+    is_err(ev2("POWER", -8.0, 2.0 / 3.0), Num);
     is_err(ev2("POWER", 10.0, 400.0), Num);
     close(ev1("EXP", 1.0), std::f64::consts::E);
     close(ev2("LOG", 8.0, 2.0), 3.0);
