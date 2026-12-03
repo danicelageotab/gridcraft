@@ -1335,8 +1335,9 @@ fn slicers_compare_binding_and_selection_by_name() {
     assert_eq!(slicers(&a.clone()), Vec::<String>::new());
 
     let mut all = a.clone();
-    let SlicerSource::Table { selected, .. } = &mut all.sheet_mut(0).unwrap().slicers[0].source else { unreachable!() };
-    *selected = None;
+    if let SlicerSource::Table { selected, .. } = &mut all.sheet_mut(0).unwrap().slicers[0].source {
+        *selected = None;
+    }
     assert_eq!(slicers(&all), [r#"Sheet1: slicer Amount selection: ["1"] → all"#]);
 
     let mut pivot_cleared = a.clone();
@@ -1344,8 +1345,9 @@ fn slicers_compare_binding_and_selection_by_name() {
     assert_eq!(slicers(&pivot_cleared), [r#"Sheet1: slicer Region selection: Sheet1!PT ["East"] → Sheet1!PT all"#]);
 
     let mut rebound = a.clone();
-    let SlicerSource::Table { column, .. } = &mut rebound.sheet_mut(0).unwrap().slicers[0].source else { unreachable!() };
-    *column = "Name".into();
+    if let SlicerSource::Table { column, .. } = &mut rebound.sheet_mut(0).unwrap().slicers[0].source {
+        *column = "Name".into();
+    }
     assert_eq!(slicers(&rebound), ["Sheet1: slicer Amount source: Table1[Amount] → Table1[Name]"]);
 
     let mut renamed = a.clone();

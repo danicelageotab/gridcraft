@@ -9,17 +9,25 @@ use gridcraft_engine::formula::quote_sheet;
 use gridcraft_engine::model::{AutoFilter, FilterCriterion, LineInfo, SlicerSource};
 use std::sync::Arc;
 
-/// What the `filters` category keeps of a sheet: its AutoFilter and, per table, the table's range
-/// and criteria (table name → (range, criteria)).
+/// What the `filters` category keeps of a sheet: its AutoFilter and each table's criteria.
 pub(super) struct FilterSnap {
     autofilter: Option<AutoFilter>,
-    tables: Vec<(String, RangeRef, Vec<(u32, FilterCriterion)>)>,
+    tables: Vec<TableFilter>,
+}
+
+/// A table's filter criteria (column offset within the table → criterion), with the table's name
+/// and range.
+struct TableFilter {
+    name: String,
+    range: RangeRef,
+    criteria: Vec<(u32, FilterCriterion)>,
 }
 
 impl FilterSnap {
     /// Moves the filters out of `sheet`, which is about to be dropped.
     pub(super) fn take(sheet: &mut Sheet) -> Self {
-        let tables = sheet.tables.iter_mut().map(|t| (t.name.clone(), t.range, std::mem::take(&mut t.filter))).collect();
+        let tables =
+            sheet.tables.iter_mut().map(|t| TableFilter { name: t.name.clone(), range: t.range, criteria: std::mem::take(&mut t.filter) }).collect();
         Self { autofilter: sheet.autofilter.take(), tables }
     }
 }
@@ -119,7 +127,7 @@ pub(super) fn diff_filters(d: &mut Diffs, name: &str, a: &FilterSnap, sb: &Sheet
         }
         (x, y) => d.push(|| format!("{name}: {} → {}", autofilter_text(x.as_ref()), autofilter_text(y.as_ref()))),
     }
-    for (table, range, criteria) in &a.tables {
+    for TableFilter { name: table, range, criteria } in &a.tables {
         let lower = table.to_lowercase();
         let Some(tb) = sb.tables.iter().find(|t| t.name.to_lowercase() == lower) else { continue };
         let at = |c: CellRef| format!("{name}!{} ({table})", c.a1());
