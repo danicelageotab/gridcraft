@@ -239,15 +239,18 @@ fn bond(sys: DateSystem, settle: f64, mat: f64, freq: f64, basis: u32) -> R<Bond
 
 fn bond_price(b: &Bond, rate: f64, yld: f64, red: f64) -> f64 {
     let f = b.freq;
-    // Microsoft documents DSR = E - A for single-coupon PRICE. Excel's cached multi-coupon
-    // PRICE and YIELD results under Actual/360 and Actual/365 also use E - A, although
-    // COUPDAYSNC counts actual days and E is a fixed basis length.
-    let frac = (b.e - b.a) / b.e;
     let coupon = 100.0 * rate / f;
     let accrued = coupon * b.a / b.e;
+    // One coupon left: Microsoft's N <= 1 formula takes DSR, the days from settlement to
+    // redemption (`b.dsc`, actual days under Actual/360 and Actual/365), as single-coupon YIELD
+    // does, so the two stay inverses. No public cache constrains this case.
     if b.n == 1.0 {
-        return (red + coupon) / (1.0 + frac * yld / f) - accrued;
+        return (red + coupon) / (1.0 + b.dsc / b.e * yld / f) - accrued;
     }
+    // Excel's cached multi-coupon PRICE and YIELD results under Actual/360 and Actual/365 use
+    // DSC = E - A, not Microsoft's days to the next coupon (COUPDAYSNC counts actual days while E
+    // is a fixed basis length); under the other bases the two agree.
+    let frac = (b.e - b.a) / b.e;
     let base = 1.0 + yld / f;
     let mut sum = red / base.powf(b.n - 1.0 + frac);
     let mut k = 1.0;

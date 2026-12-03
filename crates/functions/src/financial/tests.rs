@@ -796,6 +796,13 @@ fn price_takes_dsc_as_e_minus_a() {
     close(ev("DURATION", bond()), 366.0 / 360.0);
     close(ev("MDURATION", bond()), 366.0 / 360.0 / 1.05);
     close(ev("YIELD", vec![d(2020, 1, 1), d(2021, 1, 1), n(0.0), n(95.0), n(100.0), n(1.0), n(2.0)]), (1.0 - 0.95) / 0.95 * 360.0 / 366.0);
+    // Single-coupon PRICE takes the same DSR, so PRICE and YIELD stay inverses at bases 2 and 3.
+    close(ev("PRICE", vec![d(2020, 1, 1), d(2021, 1, 1), n(0.0), n(0.05), n(100.0), n(1.0), n(2.0)]), 100.0 / (1.0 + 366.0 / 360.0 * 0.05));
+    for basis in [2.0, 3.0] {
+        let p = ev("PRICE", vec![d(2020, 3, 10), d(2020, 9, 1), n(0.04), n(0.07), n(100.0), n(2.0), n(basis)]);
+        let Value::Number(p) = p else { panic!("PRICE: {p:?}") };
+        close(ev("YIELD", vec![d(2020, 3, 10), d(2020, 9, 1), n(0.04), n(p), n(100.0), n(2.0), n(basis)]), 0.07);
+    }
 }
 
 /// Excel's cached COUPDAYS results in public test workbooks: under Actual/actual the period runs
