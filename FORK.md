@@ -183,19 +183,24 @@ Trunk's `wasm-opt` to `version_131`, the default for Trunk 0.22.2. Trunk can sti
 on `PATH` if it reports the pinned version; otherwise it resolves the pinned release. When
 upgrading Trunk, check the new version's default `wasm-opt` and update the pin in
 `packaging/web/package.sh` together with the Trunk version. Reproducible mode clears inherited
-`TRUNK_*`, `CARGO_PROFILE_*` and `CARGO_INCREMENTAL` environment settings
-before setting its own `TRUNK_TOOLS_WASM_OPT` pin, and replaces custom Rust flags. The
-`web-zip <site-directory> <out.zip>` command writes sorted entries, fixed
-timestamps and permissions, and Deflate level 9 from the locked `zip` crate (its `zlib-rs`
-backend). The default package command still calls the `zip` CLI. Neither Python nor the `zip`
+`TRUNK_*`, `CARGO_PROFILE_*`, `CARGO_BUILD_*`, `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_*`,
+`CARGO_INCREMENTAL`, `WASM_BINDGEN_*` and `BINARYEN_*` before setting its own wasm-opt pin,
+target directory and Rust flags. The `web-zip <site-directory> <out.zip>` command writes sorted
+entries, fixed timestamps and permissions, and Deflate level 9 from the locked `zip` crate (its
+`zlib-rs` backend). The default package command still calls the `zip` CLI. Neither Python nor the `zip`
 CLI is needed to produce a reproducible ZIP.
 
-The hash still depends on the Rust toolchain (this hand-off: 1.100.0), the Trunk version
-(0.22.2), the `wasm-bindgen` version (resolved from Cargo's locked dependencies unless a
-`[tools]` entry in `Trunk.toml` overrides it; this repository sets no such entry), and the
-build inputs (version, no `CRAFT_FONTS_DIR`). Neither Rust nor Trunk
-is pinned by this repository. Matching hashes have been checked across checkout paths on
-macOS arm64, not across operating systems.
+For the same source and build inputs, the script does not control:
+
+- The Rust toolchain (1.100.0 for this hand-off), including `RUSTC` and `RUSTUP_TOOLCHAIN`.
+- Cargo configuration outside the repo, such as `[profile.release]` in `$CARGO_HOME/config.toml`
+  or a parent directory's `.cargo/config.toml`.
+- The installed Trunk version (0.22.2 for this hand-off) and the binaries for the selected tool
+  versions: wasm-opt `version_131` and wasm-bindgen from Cargo's locked dependencies unless a
+  `[tools]` entry in `Trunk.toml` overrides it. This repository has no such entry.
+
+Neither Rust nor Trunk is pinned by this repository. Matching hashes have been checked across
+checkout paths on macOS arm64, not across operating systems.
 
 From the repository root:
 

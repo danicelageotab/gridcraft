@@ -18,16 +18,16 @@ if [[ "${1:-}" == "--reproducible" ]]; then
   : "${HOME:?--reproducible needs HOME to remap build paths}"
   ROOT=$(cd "$ROOT" && pwd -P)
   DIST=$(cd "$DIST" && pwd -P)
-  # The target directory's path reaches the wasm (build-script outputs), so keep it under the
-  # remapped checkout rather than wherever CARGO_TARGET_DIR points.
-  export CARGO_TARGET_DIR="$ROOT/target"
-  # Use the checked-in configuration, not ambient overrides: Trunk settings and Cargo profile
-  # settings (CARGO_PROFILE_RELEASE_OPT_LEVEL and the like change the wasm).
-  for name in ${!TRUNK_@} ${!CARGO_PROFILE_@} CARGO_INCREMENTAL; do
+  # Drop ambient build overrides, leaving toolchain, Cargo home and network settings alone.
+  for name in ${!TRUNK_@} ${!CARGO_PROFILE_@} ${!CARGO_BUILD_@} \
+    ${!CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_@} CARGO_INCREMENTAL \
+    ${!WASM_BINDGEN_@} ${!BINARYEN_@}; do
     unset "$name"
   done
-  # Without a pin, Trunk 0.22.2 takes any wasm-opt on PATH; with it, a PATH binary is used
-  # only if it reports this version, else Trunk fetches it. This is the 0.22.2 default.
+  # Keep build-script output paths under the remapped checkout.
+  export CARGO_TARGET_DIR="$ROOT/target"
+  # Use the Trunk 0.22.2 default. A PATH binary must report this version;
+  # otherwise Trunk uses its cached copy or downloads the pinned release.
   export TRUNK_TOOLS_WASM_OPT=version_131
   trunk_args+=(--locked)
   # Cargo prefers these flags to RUSTFLAGS. Later mappings override broader ones.
