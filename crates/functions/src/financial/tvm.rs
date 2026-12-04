@@ -580,7 +580,15 @@ fn irr_solve(v: &[f64], guess: f64) -> R<f64> {
 }
 
 pub(super) fn irr(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let v = array_numbers(&a.first().ok_or(CellError::Value)?.value)?;
+    let values = &a.first().ok_or(CellError::Value)?.value;
+    // An error among the values is #VALUE!, not that error (Excel's cached results in a public
+    // test workbook: `IRR($C$32:$O$32)` over a row holding #REF! cells is #VALUE!).
+    if let Value::Array(arr) = values
+        && arr.data.iter().any(|x| matches!(x, Value::Error(_)))
+    {
+        return Err(CellError::Value);
+    }
+    let v = array_numbers(values)?;
     let guess = opt_num(a, 1, 0.1)?;
     // Excel: a guess at or below -100% is #VALUE! for IRR (#NUM! for XIRR).
     if guess <= -1.0 {

@@ -58,7 +58,19 @@ impl Criterion {
             Value::Error(e) => Criterion { op: Op::Eq, operand: Operand::Error(*e), bare_empty: false },
             Value::Empty => Criterion { op: Op::Eq, operand: Operand::Number(0.0), bare_empty: false },
             Value::Array(a) => Criterion::parse(a.data.first().unwrap_or(&Value::Empty)),
-            Value::Text(t) => Criterion::parse_text(t),
+            Value::Text(t) => Criterion::parse_text(t, false),
+        }
+    }
+
+    /// Parses a criteria cell of a database function (DGET, DSUM…): like [`Criterion::parse`],
+    /// except for text, where TRUE and FALSE are text, not logicals, and `~` escapes only `?`
+    /// and `*` (any other `~` is itself). Both from Excel's cached results in a public test
+    /// workbook: the text criteria `=TRUE` and `FALSE` match no logical cell, and `=cap~~`
+    /// matches no `cap~`.
+    pub(crate) fn parse_database(v: &Value) -> Criterion {
+        match v {
+            Value::Text(t) => Criterion::parse_text(t, true),
+            other => Criterion::parse(other),
         }
     }
 
@@ -89,7 +101,7 @@ impl Criterion {
                 for (i, c) in t.char_indices() {
                     if units + c.len_utf16() > MAX_CRITERION_UTF16_UNITS {
                         if units == MAX_CRITERION_UTF16_UNITS {
-                            return Criterion::parse_text(&t[..i]);
+                            return Criterion::parse_text(&t[..i], false);
                         }
                         // The cut falls between the two halves of `c`.
                         let (op, rest) = split_op(&t[..i]);
@@ -97,13 +109,13 @@ impl Criterion {
                     }
                     units += c.len_utf16();
                 }
-                Criterion::parse_text(t)
+                Criterion::parse_text(t, false)
             }
             other => Criterion::parse(other),
         }
     }
 
-    fn parse_text(t: &str) -> Criterion {
+    fn parse_text(t: &str, database: bool) -> Criterion {
         if t.is_empty() {
             return Criterion { op: Op::Eq, operand: Operand::Blank, bare_empty: true };
         }
@@ -112,14 +124,14 @@ impl Criterion {
             Operand::Blank
         } else if let Some(n) = parse_number_text(rest) {
             Operand::Number(n)
-        } else if rest.eq_ignore_ascii_case("TRUE") {
+        } else if !database && rest.eq_ignore_ascii_case("TRUE") {
             Operand::Bool(true)
-        } else if rest.eq_ignore_ascii_case("FALSE") {
+        } else if !database && rest.eq_ignore_ascii_case("FALSE") {
             Operand::Bool(false)
         } else if let Some(e) = CellError::parse(rest) {
             Operand::Error(e)
         } else if matches!(op, Op::Eq | Op::Ne) && has_wildcards(rest) {
-            Operand::Wildcard(CompiledWildcard::new(rest))
+            Operand::Wildcard(if database { CompiledWildcard::database(rest) } else { CompiledWildcard::new(rest) })
         } else {
             Operand::Text(rest.to_string())
         };
@@ -273,10 +285,17 @@ enum Tok {
 }
 
 fn tokenize(pattern: &str) -> Vec<Tok> {
+    tokenize_with(pattern, true)
+}
+
+/// `tilde_escapes_any`: `~` makes the next character literal, whatever it is (COUNTIF); otherwise
+/// only a following `?` or `*`, and any other `~` is itself (database criteria).
+fn tokenize_with(pattern: &str, tilde_escapes_any: bool) -> Vec<Tok> {
     let mut out = Vec::new();
-    let mut it = pattern.chars();
+    let mut it = pattern.chars().peekable();
     while let Some(c) = it.next() {
         match c {
+            '~' if !tilde_escapes_any && !matches!(it.peek(), Some('?' | '*')) => out.push(Tok::Char('~')),
             '~' => match it.next() {
                 Some(n) => out.extend(std::iter::once(lower_char(n)).map(Tok::Char)),
                 None => out.push(Tok::Char('~')),
@@ -332,7 +351,16 @@ enum AsciiTok {
 
 impl CompiledWildcard {
     pub(crate) fn new(pattern: &str) -> Self {
-        let raw = tokenize(pattern);
+        Self::compile(tokenize(pattern))
+    }
+
+    /// A database criterion's pattern, where `~` escapes only `?` and `*` (see
+    /// [`Criterion::parse_database`]).
+    fn database(pattern: &str) -> Self {
+        Self::compile(tokenize_with(pattern, false))
+    }
+
+    fn compile(raw: Vec<Tok>) -> Self {
         // Collapse adjacent stars: `**` is identical to `*` and avoids redundant backtracking.
         let mut tokens = Vec::with_capacity(raw.len());
         for tk in raw {

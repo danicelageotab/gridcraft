@@ -87,6 +87,10 @@ pub(super) struct RowState {
     /// The cell being read lost its shared formula to a copy limit: its cached value is kept, even
     /// inside an array range (where a formula's cached values otherwise give way to the spill).
     shared_copy_refused: bool,
+    /// The ranges above whose formula reads a linked workbook: their cached values are kept (in
+    /// `Sheet::spill`), as what Excel showed for a formula it can't calculate from the link's
+    /// saved values.
+    linked: Vec<RangeRef>,
 }
 /// The known dynamic range `pos` lies in, when it isn't the range's anchor: the cell's cached
 /// value gives way to the formula that will fill it (or, for a Python cell, becomes its
@@ -595,6 +599,12 @@ pub(super) fn apply_streamed_cell(
             Value::Empty
         }
         Some(_) if python_anchor => value,
+        Some(r) if st.linked.contains(&r) => {
+            if !value.is_empty() {
+                sheet.spill.insert(pos, value);
+            }
+            Value::Empty
+        }
         Some(_) => Value::Empty,
         None => value,
     };
@@ -837,6 +847,9 @@ fn read_streamed_formula_text(
             let range = f.range.unwrap_or(RangeRef::cell(pos));
             if !range.is_single() {
                 push_dynamic(st, range);
+                if st.dynamic.contains(&range) && crate::external::reads_linked(&fm) && !st.linked.contains(&range) {
+                    st.linked.push(range);
+                }
             }
             if !dynamic {
                 fm.array = Some(range);

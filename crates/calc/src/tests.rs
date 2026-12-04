@@ -517,6 +517,29 @@ fn sheet_error_and_whole_row_columns() {
     assert_eq!(t.num("A4"), 2.0);
 }
 
+/// Excel's cached results in public test workbooks: whole rows that end short of the sheet's
+/// bottom keep their height past the data (`ROW($1:$175)` lines up with `$B$2:$B$176`), and ROW
+/// or COLUMN of an array of values passes each error through and is #VALUE! elsewhere.
+#[test]
+fn bounded_whole_rows_and_row_column_of_values() {
+    let mut t = T::new();
+    t.set("B2", "x");
+    t.set("D1", "=ROWS(ROW($1:$175))");
+    t.set("D2", "=ROWS($2:$176)");
+    t.set("D3", "=SUM(--(($B$2:$B$176=\"x\")*ROW($1:$175)>0))");
+    t.set("D4", "=ROWS(ROW(A:A))");
+    t.set("A10", "=NA()");
+    t.set("B10", "5");
+    t.set("C10", "=NA()");
+    t.set("D10", "=MATCH(3,ERROR.TYPE(COLUMN(IF(A10:C10<>\"~N/A\",A10:C10))),0)");
+    t.set("D11", "=ERROR.TYPE(ROW({1,2}))");
+    assert_eq!((t.num("D1"), t.num("D2"), t.num("D3")), (175.0, 175.0, 1.0));
+    // A whole column still stops at the used range.
+    assert_eq!(t.num("D4"), 11.0);
+    assert_eq!(t.num("D10"), 2.0);
+    assert_eq!(t.num("D11"), 3.0);
+}
+
 #[test]
 fn arrays_that_spill_as_before_do_not_requeue_their_dependents() {
     // Two arrays that each read the other's spill area, and a formula reading both spills.
@@ -896,6 +919,27 @@ fn dde_and_ole_links_read_saved_items_and_keep_other_values() {
     assert_eq!((t.num("A1"), t.num("A2")), (85.33, 170.66));
     assert_eq!([t.num("A3"), t.num("A4"), t.num("A5")], [3.0, 4.0, 5.0]);
     assert!((t.num("A6") - 89.33).abs() < 1e-9, "{}", t.num("A6"));
+}
+
+#[test]
+fn array_formula_over_an_unsaved_dde_item_keeps_every_saved_value() {
+    use gridcraft_model::ExternalBook;
+    let mut t = T::new();
+    // Excel's cached results in a public test workbook: `{=[2]!'0#CN: 2 16 5 14'}` entered over
+    // DX4:DX17, with a DDE item saved without values, shows #REF! in every cell of the range, and
+    // `=VALUE(DX5)` beside it is #REF!.
+    t.wb.external_books = vec![ExternalBook { opaque: true, ..Default::default() }].into();
+    let mut cse = Formula::new("=[1]!'0#CN: 2 16 5 14'");
+    cse.array = gridcraft_core::RangeRef::parse("A1:A3");
+    let r = Value::Error(CellError::Ref);
+    let sh = t.wb.sheet_mut(0).unwrap();
+    sh.cells.set(c("A1"), Cell { value: r.clone(), ..Cell::formula(cse) });
+    // The reader keeps the cached values of the other cells of an array over a link here.
+    sh.spill.insert(c("A2"), r.clone());
+    sh.spill.insert(c("A3"), r.clone());
+    sh.cells.set(c("B2"), Cell { value: r.clone(), ..Cell::formula(Formula::new("=VALUE(A2)")) });
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!([t.get("A1"), t.get("A2"), t.get("A3"), t.get("B2")], [r.clone(), r.clone(), r.clone(), r]);
 }
 
 #[test]

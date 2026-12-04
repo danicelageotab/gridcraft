@@ -450,6 +450,8 @@ impl<'h> Evaluator<'h> {
         let wb = self.host.workbook();
         match s {
             SheetSel::Current => Ok(vec![self.sheet]),
+            // `!A1` in a defined name: the sheet of the formula that uses the name.
+            SheetSel::Named(n) if n.is_empty() => Ok(vec![self.sheet]),
             SheetSel::Named(n) => wb.sheet_index(n).map(|i| vec![i]).ok_or(CellError::Ref),
             SheetSel::Span(a, b) => {
                 let (i, j) = (wb.sheet_index(a).ok_or(CellError::Ref)?, wb.sheet_index(b).ok_or(CellError::Ref)?);
@@ -634,9 +636,24 @@ impl<'h> Evaluator<'h> {
         let cells = u64::from(a.range.height()) * u64::from(a.range.width());
         // `A:A`, `1:1` and `A2:A1048576` run to the edge of the sheet: they stand for "the rest of
         // the column", not for a block of a chosen size.
-        let to_edge = a.range.end.row == MAX_ROWS - 1 || a.range.end.col == MAX_COLS - 1;
+        let (rows_to_edge, cols_to_edge) = (a.range.end.row == MAX_ROWS - 1, a.range.end.col == MAX_COLS - 1);
+        let to_edge = rows_to_edge || cols_to_edge;
         let full_size = cells <= FULL_SIZE_CELLS || (!to_edge && cells <= FULL_SIZE_BOUNDED_CELLS);
-        if full_size { a.range } else { self.trim(a) }
+        if full_size {
+            return a.range;
+        }
+        let trimmed = self.trim(a);
+        // Only the direction that runs to the edge stops at the used range: whole rows `$1:$175`
+        // are 175 rows, as Excel reads them (its cached results in a public test workbook line
+        // `ROW($1:$175)` up with `$B$2:$B$176` past the data's last row), while small enough.
+        let kept = RangeRef::new(
+            trimmed.start,
+            CellRef::new(
+                if rows_to_edge { trimmed.end.row } else { a.range.end.row },
+                if cols_to_edge { trimmed.end.col } else { a.range.end.col },
+            ),
+        );
+        if u64::from(kept.height()) * u64::from(kept.width()) <= FULL_SIZE_BOUNDED_CELLS { kept } else { trimmed }
     }
 
     /// Trims the bottom/right of an area to the sheet's used range (keeps the top-left so

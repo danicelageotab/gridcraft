@@ -306,6 +306,11 @@ fn false_fn(_a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
 // Web and cube
 
 fn hyperlink(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
+    // An error for the link is the result, friendly name or not (Excel's cached results in a
+    // public test workbook: `HYPERLINK(L8,"See on Google Maps")` with L8 #N/A is #N/A).
+    if let Some(Value::Error(e)) = a.first().map(scalar) {
+        return Err(e);
+    }
     if has(a, 1) {
         let v = a.get(1).map(scalar).unwrap_or(Value::Empty);
         return Ok(empty_to_zero(v));
@@ -623,6 +628,7 @@ mod tests {
         is_text(ev("HYPERLINK", vec![b(true)]), "TRUE");
         is_text(ev("HYPERLINK", vec![rf(Value::Empty)]), "");
         is_err(ev("HYPERLINK", vec![e(CellError::Div0)]), CellError::Div0);
+        is_err(ev("HYPERLINK", vec![e(CellError::NA), t("Click")]), CellError::NA);
         is_text(ev("ENCODEURL", vec![t("a b&c/é")]), "a%20b%26c%2F%C3%A9");
         // Excel's cached results in a public test workbook: 32,766 characters out is the most.
         let spaces = ev("ENCODEURL", vec![t(&" ".repeat(10_922))]);

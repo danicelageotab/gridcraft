@@ -69,9 +69,9 @@ enum Param {
     Array,
     /// The parameter is evaluated like the call itself (IF's and CHOOSE's results).
     Pass,
-    /// A value read from the top-left cell of a reference, never intersected (T: Excel caches
-    /// `T(H12:J12)` as T of H12 in a formula outside columns H:J). The function lifts over the
-    /// cells, so the legacy result is the top-left one.
+    /// A value read from the top-left cell of a reference, never intersected (T and N: Excel
+    /// caches `T(H12:J12)` as T of H12, and `N('Sheet'!T2:U2)` as N of T2, in formulas outside
+    /// those columns). The function lifts over the cells, so the legacy result is the top-left one.
     First,
     /// An array parameter of a dynamic-array-era function: whether Excel evaluates a legacy
     /// formula there as an array is not established, so such formulas are written as dynamic.
@@ -438,6 +438,9 @@ struct Legacy<'a> {
     discarded: bool,
     /// Analysing a union that is a function's single-value argument (see [`Legacy::expr`]).
     union_arg: bool,
+    /// Analysing a single-value argument ([`Param::Single`]: IF's condition, IFERROR's and
+    /// IFNA's arguments), where an array gives its top-left value (see [`Legacy::expr`]).
+    single_arg: bool,
     /// The kind of the whole formula, before any whole-formula `@`.
     top: Kind,
 }
@@ -465,6 +468,7 @@ impl<'a> Legacy<'a> {
             foreign: false,
             discarded: false,
             union_arg: false,
+            single_arg: false,
             top: Kind::Scalar,
         }
     }
@@ -553,14 +557,20 @@ impl<'a> Legacy<'a> {
         self.deepest = self.deepest.max(depth);
         if depth >= MAX_DEPTH || self.remaining == 0 {
             self.complete = false;
+            self.single_arg = false;
             return (e, Kind::Array);
         }
         self.remaining -= 1;
-        // The flag reaches the union through parentheses and `@`, and not its operands.
+        // The flags reach the union, or the single-value argument, through parentheses and `@`
+        // (only `@` for the single-value argument, so its `@` goes outside the file's
+        // parentheses), and not its operands.
         let union_arg = std::mem::take(&mut self.union_arg);
         self.union_arg = union_arg && matches!(e, Expr::Paren(_) | Expr::Unary(UnOp::At, _));
+        let single_arg = std::mem::take(&mut self.single_arg);
+        self.single_arg = single_arg && matches!(e, Expr::Unary(UnOp::At, _));
         let (e, kind) = self.node(e, sheet, ctx, depth);
         self.union_arg = false;
+        self.single_arg = false;
         if ctx == Ctx::Value && kind == Kind::Ref {
             if matches!(e, Expr::Binary(BinOp::Union, ..)) && !union_arg {
                 // A union, which only stands in parentheses, as an operand: Excel has no legacy
@@ -568,6 +578,15 @@ impl<'a> Legacy<'a> {
                 // way. A function's argument is intersected, as the function would spill it.
                 return (e, Kind::Scalar);
             }
+            self.inserted += 1;
+            (at(e), Kind::Scalar)
+        } else if ctx == Ctx::Value && kind == Kind::Array && single_arg {
+            // Several values where IF, IFERROR or IFNA take one: the top-left value, as implicit
+            // intersection gives for an array (Microsoft support, "Implicit intersection
+            // operator: @"). Excel's cached results in a public test workbook: the legacy
+            // `AVERAGE(ABS(IF((FREQUENCY(E34:E40,E34:E40)-1)>0,1)))` is 1 where FREQUENCY's first
+            // count is above 1, and `AVERAGE(ABS(IF((FREQUENCY(…)-1)>0,1)+FREQUENCY(…)))` adds
+            // that one value to each of FREQUENCY's eight counts.
             self.inserted += 1;
             (at(e), Kind::Scalar)
         } else {
@@ -798,6 +817,7 @@ impl<'a> Legacy<'a> {
                 operand = x;
             }
             self.union_arg = arg_ctx == Ctx::Value && matches!(operand, Expr::Binary(BinOp::Union, ..));
+            self.single_arg = arg_ctx == Ctx::Value && param == Param::Single;
             let (arg, kind) = self.expr(arg, sheet, arg_ctx, depth);
             // A value parameter given several values evaluates the function once per value.
             lifted |= match param {
@@ -933,8 +953,12 @@ impl Legacy<'_> {
             } else {
                 Kind::Array
             };
-            // An inner operation is an operand: `expr` would intersect it there.
-            (acc, kind) = if i > 0 && node_ctx == Ctx::Value && k == Kind::Ref {
+            // An inner operation is an operand: `expr` would intersect it there, except a union
+            // (see `expr`; Excel's cached FORMULATEXT in a public test workbook shows the legacy
+            // `(F25, F25+F26)` without an `@`).
+            (acc, kind) = if i > 0 && node_ctx == Ctx::Value && op == BinOp::Union {
+                (node, Kind::Scalar)
+            } else if i > 0 && node_ctx == Ctx::Value && k == Kind::Ref {
                 self.inserted += 1;
                 (at(node), Kind::Scalar)
             } else {
@@ -1055,8 +1079,7 @@ fn param(name: &str, i: usize, functions: FunctionInfo) -> Param {
         "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS" | "ISREF" | "ISFORMULA" | "FORMULATEXT" | "SHEET" | "SHEETS" | "TRIMRANGE"
         | "ANCHORARRAY" => Param::Ref,
         "CELL" | "GETPIVOTDATA" if i == 1 => Param::Ref,
-        "T" => Param::First,
-        "N" if i == 0 => Param::Value,
+        "T" | "N" => Param::First,
         "FILTER" | "SORT" | "SORTBY" | "UNIQUE" | "VSTACK" | "HSTACK" | "TOROW" | "TOCOL" | "WRAPROWS" | "WRAPCOLS" | "TAKE" | "DROP"
         | "CHOOSEROWS" | "CHOOSECOLS" | "EXPAND" | "GROUPBY" | "PIVOTBY"
             if !scalar_arg(name, i) =>
