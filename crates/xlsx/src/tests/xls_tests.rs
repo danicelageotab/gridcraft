@@ -937,6 +937,26 @@ fn xls_duplicate_sheet_names_are_refused() {
     assert!(crate::xls::read_xls_budgeted(&file("One", "Two"), Default::default(), Default::default()).is_ok());
 }
 
+/// A sheet the file stores as `History` opens and saves under that name: Excel reserves it when a
+/// person names a sheet, but [MS-XLS] BoundSheet8 doesn't forbid it. Naming a sheet `History` in
+/// GridCraft is still refused, as are stored names the format itself forbids.
+#[test]
+fn xls_sheet_stored_as_history_keeps_its_name() {
+    let file = |name: &str| {
+        let boundsheet = |pos: u32| rec(0x0085, &cat(&[&pos.to_le_bytes(), &[0, 0, name.len() as u8, 0], name.as_bytes()]));
+        let globals = |pos: u32| cat(&[&bof(0x0005), &boundsheet(pos), &eof()]);
+        let sheet = cat(&[&bof(0x0010), &rec(0x0203, &cat(&[&cell(0, 0, 0), &7.0f64.to_le_bytes()])), &eof()]);
+        compound("Workbook", &cat(&[&globals(globals(0).len() as u32), &sheet]))
+    };
+    let (wb, _) = read_xls(&file("History")).unwrap();
+    assert_eq!(wb.sheets[0].name, "History");
+    assert!(wb.check_sheet_name("History", Some(0)).is_err(), "naming a sheet History is still refused");
+    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    assert_eq!(back.sheets[0].name, "History");
+    assert_eq!(v(&back, 0, "A1"), Value::Number(7.0));
+    assert!(read_xls(&file("a/b")).is_err());
+}
+
 /// A one-sheet (`Sheet1`) workbook with workbook-scope names `names` (Lbl 1, 2, … in order) and
 /// the cell records `cells`.
 fn names_book(names: &[(&str, &[u8])], cells: &[&[u8]]) -> Vec<u8> {

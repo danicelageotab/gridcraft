@@ -1072,8 +1072,19 @@ impl Workbook {
         (1..).map(|n| format!("Sheet{n}")).find(|n| self.sheet_index(n).is_none()).unwrap_or_else(|| "Sheet".into())
     }
     /// Validates a sheet name like Excel: 1–31 chars, none of `: \ / ? * [ ]`, not starting or
-    /// ending with `'`, unique (case-insensitive) unless it is `except`'s own name.
+    /// ending with `'`, not the reserved `History`, unique (case-insensitive) unless it is
+    /// `except`'s own name.
     pub fn check_sheet_name(&self, name: &str, except: Option<usize>) -> Result<(), String> {
+        self.sheet_name_rules(name, except, true)
+    }
+    /// [`Workbook::check_sheet_name`] for a name a file holds: the rules of the file formats
+    /// ([MS-XLS] 2.4.28 BoundSheet8, [MS-XLSB] 2.4.316 BrtBundleSh), which don't reserve
+    /// `History`. Excel refuses that name when a person types it; a sheet a file stores under it
+    /// opens with its name as stored.
+    pub fn check_read_sheet_name(&self, name: &str, except: Option<usize>) -> Result<(), String> {
+        self.sheet_name_rules(name, except, false)
+    }
+    fn sheet_name_rules(&self, name: &str, except: Option<usize>, reserve_history: bool) -> Result<(), String> {
         let n = name.chars().count();
         if n == 0 {
             return Err("A sheet name can't be blank.".into());
@@ -1087,7 +1098,7 @@ impl Workbook {
         if name.starts_with('\'') || name.ends_with('\'') {
             return Err("A sheet name can't begin or end with an apostrophe.".into());
         }
-        if name.eq_ignore_ascii_case("History") {
+        if reserve_history && name.eq_ignore_ascii_case("History") {
             return Err("\"History\" is a reserved name.".into());
         }
         if let Some(i) = self.sheet_index(name)

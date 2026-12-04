@@ -107,7 +107,7 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
 
     let mut names: Vec<&str> = Vec::new();
     for s in &book.sheets {
-        wb.check_sheet_name(&s.name, None).map_err(invalid)?;
+        wb.check_read_sheet_name(&s.name, None).map_err(invalid)?;
         if names.iter().any(|n| n.eq_ignore_ascii_case(&s.name)) {
             return Err(invalid("That name is already taken. Try a different one."));
         }

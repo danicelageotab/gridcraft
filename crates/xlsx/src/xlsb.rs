@@ -166,7 +166,7 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
             file_to_model.push(None);
             continue;
         }
-        wb.check_sheet_name(&entry.name, None).map_err(|e| IoError::Format(format!("XLSB: {e}")))?;
+        wb.check_read_sheet_name(&entry.name, None).map_err(|e| IoError::Format(format!("XLSB: {e}")))?;
         if let Some(ref part_name) = entry.part
             && ct.of(part_name) != Some("application/vnd.ms-excel.worksheet")
         {
