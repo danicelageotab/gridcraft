@@ -12,6 +12,33 @@ fn search_len(area: &Area, keys: &Area, vertical: bool) -> usize {
     (if vertical { r.height() } else { r.width() }) as usize
 }
 
+/// Sum SUBTOTAL inputs without losing small addends before a large cancellation.
+fn subtotal_sum(values: &[Value]) -> Value {
+    let (mut sum, mut correction) = (0.0_f64, 0.0);
+    let mut add = |v: &Value| -> Result<(), CellError> {
+        match v {
+            Value::Number(x) => {
+                let next = sum + x;
+                correction += if sum.abs() >= x.abs() { (sum - next) + x } else { (x - next) + sum };
+                sum = next;
+            }
+            Value::Error(e) => return Err(*e),
+            _ => {}
+        }
+        Ok(())
+    };
+    for v in values {
+        let result = match v {
+            Value::Array(arr) => arr.iter().try_for_each(&mut add),
+            other => add(other),
+        };
+        if let Err(e) = result {
+            return Value::Error(e);
+        }
+    }
+    Value::number(sum + correction)
+}
+
 impl<'h> Evaluator<'h> {
     /// Whole-line ROW/COLUMN arrays follow value reads so that `(7:7<>"")*COLUMN(7:7)` lines
     /// up. A single whole row keeps its full width, as in Excel's cached `MAX(COLUMN(7:7))`.
@@ -806,6 +833,9 @@ impl<'h> Evaluator<'h> {
         }
         if let Some(k) = k {
             return Ev::V(gridcraft_functions::aggregate_values_k(func, &values, &k));
+        }
+        if name == "SUBTOTAL" && func == 9 {
+            return Ev::V(subtotal_sum(&values));
         }
         Ev::V(gridcraft_functions::aggregate_values(func, &values))
     }

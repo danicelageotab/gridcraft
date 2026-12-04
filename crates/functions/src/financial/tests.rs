@@ -480,6 +480,24 @@ fn depreciation() {
 }
 
 #[test]
+fn amordegrc_rounds_the_output_without_rounding_each_prior_year() {
+    // Excel's cached result in a public test workbook (period 5, 30/360 European).
+    close(ev("AMORDEGRC", vec![n(12064.0), d(2008, 5, 5), d(2008, 11, 30), n(285.0), n(5.0), n(0.14), n(4.0)]), 604.0);
+}
+
+#[test]
+fn coupon_day_counts_accept_zero_settlement() {
+    // Excel's cached results in public test workbooks with blank settlement arguments.
+    let coupon = |name, m, f| ev(name, vec![n(0.0), m, n(f), n(0.0)]);
+    let maturity = d(2011, 8, 27);
+    close(coupon("COUPDAYBS", maturity.clone(), 2.0), 0.0);
+    close(coupon("COUPDAYS", maturity.clone(), 2.0), 180.0);
+    close(coupon("COUPDAYSNC", maturity, 2.0), 57.0);
+    close(coupon("COUPDAYSNC", d(2010, 10, 28), 4.0), 28.0);
+    close(coupon("COUPDAYSNC", d(2011, 4, 21), 1.0), 111.0);
+}
+
+#[test]
 fn coupons() {
     let args = |f: &str| ev(f, vec![d(2011, 1, 25), d(2011, 11, 15), n(2.0), n(1.0)]);
     close(args("COUPDAYBS"), 71.0);
@@ -517,6 +535,8 @@ fn securities() {
     close_tol(ev("ACCRINT", vec![d(2008, 3, 5), d(2008, 8, 31), d(2008, 5, 1), n(0.1), n(1000.0), n(2.0), n(0.0), b(false)]), 15.55555556, 1e-9);
     close_tol(ev("PRICEMAT", vec![d(2008, 2, 15), d(2008, 4, 13), d(2007, 11, 11), n(0.061), n(0.061), n(0.0)]), 99.98449888, 1e-9);
     close_tol(ev("YIELDMAT", vec![d(2008, 3, 15), d(2008, 11, 3), d(2007, 11, 8), n(0.0625), n(100.0123), n(0.0)]), 0.060954, 1e-6);
+    // Excel's cached result in a public test workbook with an empty issue date (serial zero).
+    close_tol(ev("PRICEMAT", vec![d(2008, 2, 22), d(2008, 4, 13), n(0.0), n(0.13), n(0.22), n(0.0)]), 56.27135211824066, 1e-12);
     close_tol(ev("PRICE", vec![d(2008, 2, 15), d(2017, 11, 15), n(0.0575), n(0.065), n(100.0), n(2.0), n(0.0)]), 94.63436, 1e-7);
     close_tol(ev("YIELD", vec![d(2008, 2, 15), d(2016, 11, 15), n(0.0575), n(95.04287), n(100.0), n(2.0), n(0.0)]), 0.065, 1e-6);
     is_err(ev("PRICE", vec![d(2008, 2, 15), d(2017, 11, 15), n(-0.01), n(0.065), n(100.0), n(2.0)]), CellError::Num);

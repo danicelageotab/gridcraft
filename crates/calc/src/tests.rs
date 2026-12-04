@@ -41,6 +41,18 @@ impl T {
 }
 
 #[test]
+fn near_zero_at_the_end_of_an_arithmetic_formula() {
+    let mut t = T::new();
+    // Microsoft's documented example of cancellation in a final addition/subtraction.
+    t.set("A1", "=1.333+1.225-1.333-1.225");
+    t.set("A2", "=(1.333+1.225-1.333-1.225)*1E16");
+    t.set("A3", "=1E-15-0");
+    assert_eq!(t.num("A1"), 0.0);
+    assert_ne!(t.num("A2"), 0.0);
+    assert_eq!(t.num("A3"), 1e-15);
+}
+
+#[test]
 fn power_operator_and_function_share_odd_reciprocal_exponents() {
     let mut t = T::new();
     // Excel's cached result in a public test workbook is approximately -2 for POWER(-8, 1/3) and (-8)^(1/3).
@@ -3285,6 +3297,19 @@ fn flat_chains_as_long_as_excel_allows() {
         .expect("spawn")
         .join()
         .expect("long chains must not overflow the stack");
+}
+
+#[test]
+fn subtotal_sum_preserves_opposite_summands() {
+    let mut t = T::new();
+    t.set("A1", "1E16");
+    t.set("A2", "1");
+    t.set("A3", "-1E16");
+    t.set("A4", "-1");
+    t.set("B1", "=SUBTOTAL(9,A1:A4)");
+    t.set("B2", "=SUBTOTAL(109,A1:A3)");
+    assert_eq!(t.num("B1"), 0.0);
+    assert_eq!(t.num("B2"), 1.0);
 }
 
 #[test]
