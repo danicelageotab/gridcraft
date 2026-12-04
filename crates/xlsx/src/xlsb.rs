@@ -159,8 +159,7 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
     let mut file_to_model = Vec::with_capacity(book.sheets.len());
     let stored: Vec<(usize, &str)> =
         book.sheets.iter().enumerate().filter(|(_, e)| e.kind == craft_xlsx::SheetKind::Worksheet).map(|(i, e)| (i, e.name.as_str())).collect();
-    let sheet_names =
-        crate::import_rules::stored_sheet_names(&wb, &stored, &mut report).map_err(|e| IoError::Format(format!("XLSB: {e}")))?;
+    let sheet_names = crate::import_rules::stored_sheet_names(&wb, &stored, &mut report).map_err(|e| IoError::Format(format!("XLSB: {e}")))?;
     let mut next_name = sheet_names.iter();
     for entry in &book.sheets {
         if entry.kind != craft_xlsx::SheetKind::Worksheet {
