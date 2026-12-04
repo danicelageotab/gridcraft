@@ -487,6 +487,62 @@ fn minverse_scale_relative() {
 }
 
 #[test]
+fn minverse_inverts_matrices_whose_pivots_only_round_to_non_zero() {
+    let m = |rows: &[&[f64]]| av(arr(rows.iter().map(|r| r.iter().map(|v| nv(*v)).collect()).collect()));
+    // Excel's cached result in a public test workbook: `{1,1,3;2,3,-1;5,7,1}` is singular (its
+    // determinant is 0), but its last pivot rounds to -2.2e-15, not 0, so Excel returns the
+    // (huge) inverse instead of #NUM!.
+    let inv = rows_of(&ev("MINVERSE", vec![m(&[&[1.0, 1.0, 3.0], &[2.0, 3.0, -1.0], &[5.0, 7.0, 1.0]])]));
+    let cached = [
+        [2251799813685247.2, 4503599627370494.5, -2251799813685247.2],
+        [-1576259869579673.0, -3152519739159346.0, 1576259869579673.2],
+        [-225179981368524.44, -450359962737049.6, 225179981368524.75],
+    ];
+    for (got, want) in inv.iter().zip(cached) {
+        assert_eq!(got, &want.map(nv).to_vec());
+    }
+    // Excel's cached result in another: the cross products of a constant, years near 1983 and
+    // their squares, padded with an identity to 6×6, invert to the cached values bit for bit
+    // (the block's condition number is far beyond 1e15, the old cut-off).
+    let z = 0.0;
+    let inv = rows_of(&ev(
+        "MINVERSE",
+        vec![m(&[
+            &[21.0, 41643.0, 82578839.0, z, z, z],
+            &[41643.0, 82578839.0, 163756891557.0, z, z, z],
+            &[82578839.0, 163756891557.0, 324738999595787.0, z, z, z],
+            &[z, z, z, 1.0, z, z],
+            &[z, z, z, z, 1.0, z],
+            &[z, z, z, z, z, 1.0],
+        ])],
+    ));
+    let cached = [
+        [689292758.2949398, -695205.8821396374, 175.29079849072693],
+        [-695205.88214726, 701.1710307358162, -0.17679519214164707],
+        [175.29079849457088, -0.17679519214358547, 4.4577708558597467e-05],
+    ];
+    for (i, want) in cached.iter().enumerate() {
+        assert_eq!(inv[i][..3], want.map(nv), "row {i}");
+        assert!(inv[i][3..].iter().all(|v| *v == nv(0.0)), "row {i}");
+    }
+    assert_eq!(inv[4], [0.0, 0.0, 0.0, 0.0, 1.0, 0.0].map(nv));
+    // An exactly zero pivot is still #NUM!.
+    is_err(ev("MINVERSE", vec![m(&[&[1.0, 2.0], &[3.0, 6.0]])]), Num);
+}
+
+#[test]
+fn minverse_overflow_does_not_cross_structural_zeros() {
+    let a = av(arr(vec![vec![nv(1.0), nv(0.0)], vec![nv(0.0), nv(1e-310)]]));
+    let r = rows_of(&ev("MINVERSE", vec![a]));
+    assert_eq!(r, vec![vec![nv(1.0), nv(0.0)], vec![nv(0.0), Value::Error(Num)]]);
+    // A nonzero coupling carries the overflow: the second column of the inverse
+    // ([[1,-1e310],[0,1e310]]) is #NUM! in both rows.
+    let a = av(arr(vec![vec![nv(1.0), nv(1.0)], vec![nv(0.0), nv(1e-310)]]));
+    let r = rows_of(&ev("MINVERSE", vec![a]));
+    assert_eq!(r, vec![vec![nv(1.0), Value::Error(Num)], vec![nv(0.0), Value::Error(Num)]]);
+}
+
+#[test]
 fn matrices() {
     let a = arr(vec![vec![nv(1.0), nv(2.0)], vec![nv(3.0), nv(4.0)]]);
     let b2 = arr(vec![vec![nv(5.0), nv(6.0)], vec![nv(7.0), nv(8.0)]]);
@@ -511,6 +567,9 @@ fn matrices() {
     close(r[1][0].clone(), -1.0);
     close(r[1][1].clone(), 2.0);
     is_err(ev("MINVERSE", vec![av(arr(vec![vec![nv(1.0), nv(2.0)], vec![nv(2.0), nv(4.0)]]))]), Num);
+    is_err(ev("MINVERSE", vec![av(row(&[1.0, 2.0]))]), CellError::Value);
+    is_err(ev("MINVERSE", vec![av(arr(vec![vec![Value::Empty]]))]), CellError::Value);
+    is_err(ev("MINVERSE", vec![av(arr(vec![vec![tv("1")]]))]), CellError::Value);
     assert_eq!(rows_of(&ev1("MUNIT", 2.0)), vec![vec![nv(1.0), nv(0.0)], vec![nv(0.0), nv(1.0)]]);
     is_err(ev1("MUNIT", 0.0), CellError::Value);
     is_err(ev1("MUNIT", 1e6), Num);

@@ -574,8 +574,8 @@ fn linest_noisy_fits_match_exact_rational_least_squares() {
 
 #[test]
 fn linest_drops_collinear_columns() {
-    // x2 = 2·x1: the later column is dropped (coefficient and standard error 0), the fit is the
-    // one on x1 alone, and the degrees of freedom count only the kept column.
+    // x2 = 2·x1: GridCraft keeps the first predictor. The later column is dropped (coefficient
+    // and standard error 0), and the degrees of freedom count only the kept column.
     let x1 = [1.0, 2.0, 3.0, 4.0, 5.0];
     let y = [2.0, 4.0, 5.0, 4.0, 5.0];
     let x2: Vec<f64> = x1.iter().map(|v| 2.0 * v).collect();
@@ -589,6 +589,12 @@ fn linest_drops_collinear_columns() {
     assert_eq!(r[3][1], Some(3.0));
     rel_close(r[4][0], 3.6, 1e-12, "ssreg");
     rel_close(r[4][1], 2.4, 1e-12, "ssresid");
+    // Columns that are identical after centring: the first is kept (Microsoft's GROWTH article:
+    // LOGEST over columns B and C = B + 1 removes C).
+    let x3: Vec<f64> = x1.iter().map(|v| v + 1.0).collect();
+    let r = linest_rows(&y, &[x1.to_vec(), x3], true);
+    assert_eq!(r[0][0], Some(0.0), "the later of two identical centred columns is dropped");
+    rel_close(r[0][1], 0.6, 1e-12, "slope on the first column");
     // A constant column is collinear with the intercept and dropped as well.
     let r = linest_rows(&y, &[vec![7.0; 5], x1.to_vec()], true);
     assert_eq!(r[0][1], Some(0.0));
@@ -629,6 +635,31 @@ fn linest_drops_collinear_columns() {
     // More predictors than observations: the surplus columns drop, no panic.
     let r = linest_rows(&[1.0, 2.0], &[vec![1.0, 2.0], vec![2.0, 1.0], vec![0.0, 5.0]], true);
     assert_eq!(r[0].len(), 4);
+}
+
+#[test]
+fn trend_single_known_y_takes_each_x_row_as_a_variable() {
+    // Excel's cached results in a public test workbook: one known y (12) with nine known x's in a
+    // column is one observation of nine variables. The choice of predictor with distinct new x
+    // is not established, so test the shape independently of that choice.
+    let x = [24.0, 24.0, 654.0, 234.0, 567.0, 57.0, 324.0, 234.0, 234.0];
+    // At the known x's themselves the single observation is fitted exactly, with or without a
+    // constant (TREND(F2,G2:G10), TREND(F2,G2:G10,,FALSE) cache 12).
+    assert_eq!(rows_of(&ev("TREND", vec![n(12.0), c(&x)])), vec![vec![nv(12.0)]]);
+    assert_eq!(rows_of(&ev("TREND", vec![n(12.0), c(&x), empty(), b(false)])), vec![vec![nv(12.0)]]);
+    // New x's laid out like the known x's predict the same 12, whichever predictor is kept; a row
+    // of known x's beside the single y is already one observation of nine variables.
+    assert_eq!(rows_of(&ev("TREND", vec![n(12.0), c(&x), c(&x), b(false)])), vec![vec![nv(12.0)]]);
+    assert_eq!(rows_of(&ev("TREND", vec![n(12.0), av(row(&x)), av(row(&x)), b(false)])), vec![vec![nv(12.0)]]);
+    // One variable per row gives nine coefficients and an intercept, even in LINEST.
+    let l = rows_of(&ev("LINEST", vec![n(12.0), c(&x), b(false)]));
+    assert_eq!(l[0].len(), 10);
+    assert_eq!(l[0].iter().filter(|v| **v == nv(0.0)).count(), 9);
+    // New x's that are not one value per variable, and known x's whose rows and columns both
+    // differ from y's, are #REF! (TREND(F2,G2:G10,0,FALSE) and TREND(F2,G2:H10) cache #REF!).
+    is_err(ev("TREND", vec![n(12.0), c(&x), n(0.0), b(false)]), CellError::Ref);
+    let wide = av(arr(x.iter().map(|v| vec![nv(*v), nv(*v + 1.0)]).collect()));
+    is_err(ev("TREND", vec![n(12.0), wide]), CellError::Ref);
 }
 
 #[test]
