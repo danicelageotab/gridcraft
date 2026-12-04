@@ -377,6 +377,7 @@ fn dxf_font_and_parts_stated_at_their_defaults_survive_save() {
         r#"<dxf><protection locked="1" hidden="0"/></dxf>"#,
         r#"<dxf><font><b/></font><protection locked="0" hidden="1"/></dxf>"#,
         r#"<dxf><font><sz val="9"/><name val="Arial"/><family val="3"/><charset val="1"/></font><numFmt numFmtId="164" formatCode="0.00E+00;\_x0000_"/></dxf>"#,
+        r#"<dxf><font><sz val="10"/><name val="Arial"/><family val="2"/><charset val="1"/></font></dxf>"#,
     );
     let styles = format!(
         r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -384,7 +385,7 @@ fn dxf_font_and_parts_stated_at_their_defaults_survive_save() {
       <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
       <borders count="1"><border/></borders>
       <cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellXfs>
-      <dxfs count="4">{dxfs}</dxfs>
+      <dxfs count="5">{dxfs}</dxfs>
     </styleSheet>"#
     );
     let rels = r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#;
@@ -392,14 +393,15 @@ fn dxf_font_and_parts_stated_at_their_defaults_survive_save() {
       <conditionalFormatting sqref="A1"><cfRule type="cellIs" dxfId="0" priority="1" operator="greaterThan"><formula>0</formula></cfRule></conditionalFormatting>
       <conditionalFormatting sqref="A2"><cfRule type="cellIs" dxfId="1" priority="2" operator="greaterThan"><formula>0</formula></cfRule></conditionalFormatting>
       <conditionalFormatting sqref="A3"><cfRule type="cellIs" dxfId="2" priority="3" operator="greaterThan"><formula>0</formula></cfRule></conditionalFormatting>
-      <conditionalFormatting sqref="A4"><cfRule type="cellIs" dxfId="3" priority="4" operator="greaterThan"><formula>0</formula></cfRule></conditionalFormatting>"#;
+      <conditionalFormatting sqref="A4"><cfRule type="cellIs" dxfId="3" priority="4" operator="greaterThan"><formula>0</formula></cfRule></conditionalFormatting>
+      <conditionalFormatting sqref="A5"><cfRule type="cellIs" dxfId="4" priority="5" operator="greaterThan"><formula>0</formula></cfRule></conditionalFormatting>"#;
     let bytes = minimal(body, &[("xl/styles.xml", &styles)], rels, "");
     let (wb, _) = read_xlsx(&bytes).unwrap();
     let out = crate::write_xlsx(&wb).unwrap();
     let st = crate::package::Package::open(&out).unwrap().read("xl/styles.xml").unwrap().unwrap();
     let st = String::from_utf8(st).unwrap();
     let written = st.split_once("<dxfs").and_then(|(_, r)| r.split_once("</dxfs>")).map(|(d, _)| d);
-    assert_eq!(written, Some(format!(r#" count="4">{dxfs}"#).as_str()));
+    assert_eq!(written, Some(format!(r#" count="5">{dxfs}"#).as_str()));
     let (again, _) = read_xlsx(&out).unwrap();
     for (before, after) in wb.sheets[0].cond_formats.iter().zip(&again.sheets[0].cond_formats) {
         assert_eq!(before.rule, after.rule);
