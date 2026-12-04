@@ -527,7 +527,11 @@ pub fn read_pivots(
                 pt.custom_style = PivotCustomStyle(caches.custom_style(cx, &pt.style));
             }
             caches.next_id = caches.next_id.saturating_add(1);
-            if cache.keep_parts {
+            // A PivotTable that asks for a refresh on open but uses something GridCraft can't model
+            // (a Top 10, value or date filter, a calculated item) is kept with its parts too, so a
+            // save gives back what Excel wrote, not a rebuild without that part that the next open
+            // would refresh over Excel's report.
+            if cache.keep_parts || (cache.refresh_on_load && losses) {
                 // The kept parts go back with it ([`crate::passthrough`]); only a PivotTable kept
                 // without them is checked for a source that doesn't resolve on import.
                 cx.pivot_parts.push(crate::pivot::PivotPartsIn { pivot: pt.id, table_part: rel.target.clone(), cache_part: cache_part.clone() });
