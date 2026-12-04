@@ -401,20 +401,7 @@ pub(super) fn norm_dist(a: &[Arg], _: C) -> R<Value> {
         return Err(CellError::Num);
     }
     let z = (x - m) / sd;
-    if cum {
-        return num_val(norm_cdf(z));
-    }
-    // Excel's cached NORMDIST density results return zero when the exponential underflows,
-    // but #NUM! when its normal exponential scales to a denormalized density.
-    let exponential = (-0.5 * z * z).exp();
-    if exponential < f64::MIN_POSITIVE {
-        return num_val(0.0);
-    }
-    let density = exponential / (2.0 * std::f64::consts::PI).sqrt() / sd;
-    if density < f64::MIN_POSITIVE {
-        return Err(CellError::Num);
-    }
-    num_val(density)
+    num_val(if cum { norm_cdf(z) } else { norm_pdf(z) / sd })
 }
 
 pub(super) fn norm_inv_fn(a: &[Arg], _: C) -> R<Value> {
