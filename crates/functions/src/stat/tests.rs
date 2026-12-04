@@ -589,11 +589,11 @@ fn linest_drops_collinear_columns() {
     assert_eq!(r[3][1], Some(3.0));
     rel_close(r[4][0], 3.6, 1e-12, "ssreg");
     rel_close(r[4][1], 2.4, 1e-12, "ssresid");
-    // Identical centred columns tie: the first is kept (Microsoft's GROWTH article: LOGEST over
-    // columns B and C = B + 1 removes C).
+    // Columns that are identical after centring: the first is kept (Microsoft's GROWTH article:
+    // LOGEST over columns B and C = B + 1 removes C).
     let x3: Vec<f64> = x1.iter().map(|v| v + 1.0).collect();
     let r = linest_rows(&y, &[x1.to_vec(), x3], true);
-    assert_eq!(r[0][0], Some(0.0), "the later of two tied columns is dropped");
+    assert_eq!(r[0][0], Some(0.0), "the later of two identical centred columns is dropped");
     rel_close(r[0][1], 0.6, 1e-12, "slope on the first column");
     // A constant column is collinear with the intercept and dropped as well.
     let r = linest_rows(&y, &[vec![7.0; 5], x1.to_vec()], true);
@@ -647,6 +647,10 @@ fn trend_single_known_y_takes_each_x_row_as_a_variable() {
     // constant (TREND(F2,G2:G10), TREND(F2,G2:G10,,FALSE) cache 12).
     assert_eq!(rows_of(&ev("TREND", vec![n(12.0), c(&x)])), vec![vec![nv(12.0)]]);
     assert_eq!(rows_of(&ev("TREND", vec![n(12.0), c(&x), empty(), b(false)])), vec![vec![nv(12.0)]]);
+    // New x's laid out like the known x's predict the same 12, whichever predictor is kept; a row
+    // of known x's beside the single y is already one observation of nine variables.
+    assert_eq!(rows_of(&ev("TREND", vec![n(12.0), c(&x), c(&x), b(false)])), vec![vec![nv(12.0)]]);
+    assert_eq!(rows_of(&ev("TREND", vec![n(12.0), av(row(&x)), av(row(&x)), b(false)])), vec![vec![nv(12.0)]]);
     // One variable per row gives nine coefficients and an intercept, even in LINEST.
     let l = rows_of(&ev("LINEST", vec![n(12.0), c(&x), b(false)]));
     assert_eq!(l[0].len(), 10);

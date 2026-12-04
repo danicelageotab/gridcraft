@@ -170,7 +170,8 @@ pub(super) fn minverse(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
             let mut s = x.get(i).copied().unwrap_or(0.0);
             for j in i + 1..n {
                 let u = at(&m, i, j);
-                // A structural zero does not couple this entry to an overflowing solution entry.
+                // A structural zero does not couple this entry to an overflowing solution entry
+                // (0 · ∞ would be NaN); Excel's result for an overflowing inverse is unmeasured.
                 if u != 0.0 {
                     s -= u * x.get(j).copied().unwrap_or(0.0);
                 }

@@ -535,6 +535,11 @@ fn minverse_overflow_does_not_cross_structural_zeros() {
     let a = av(arr(vec![vec![nv(1.0), nv(0.0)], vec![nv(0.0), nv(1e-310)]]));
     let r = rows_of(&ev("MINVERSE", vec![a]));
     assert_eq!(r, vec![vec![nv(1.0), nv(0.0)], vec![nv(0.0), Value::Error(Num)]]);
+    // A nonzero coupling still carries the overflow: only column 1 of the inverse
+    // ([[1,-1e310],[0,1e310]]) is #NUM!.
+    let a = av(arr(vec![vec![nv(1.0), nv(1.0)], vec![nv(0.0), nv(1e-310)]]));
+    let r = rows_of(&ev("MINVERSE", vec![a]));
+    assert_eq!(r, vec![vec![nv(1.0), Value::Error(Num)], vec![nv(0.0), Value::Error(Num)]]);
 }
 
 #[test]
