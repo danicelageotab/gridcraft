@@ -1,7 +1,7 @@
 use super::day_count::{
     basis_arg, coup_daybs, coup_days, coup_daysnc, coupons, date, date_no_logical, day_count, freq_arg, shift_months, year_frac, ymd,
 };
-use super::{Arg, CellError, Ctx, DateSystem, R, Value, days_in_month, has, num, num_no_logical, num_val, opt_bool};
+use super::{Arg, CellError, Ctx, DateSystem, R, Value, days_in_month, has, num, num_val, num_without_bool, opt_bool};
 
 // ---------------------------------------------------------------------------------------------
 // Securities
@@ -146,7 +146,7 @@ pub(super) fn received(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
 }
 
 fn tbill_args(a: &[Arg], sys: DateSystem) -> R<(f64, f64)> {
-    let (s, m, x) = (date_no_logical(a, 0)?, date_no_logical(a, 1)?, num_no_logical(a, 2)?);
+    let (s, m, x) = (date_no_logical(a, 0)?, date_no_logical(a, 1)?, num_without_bool(a, 2)?);
     if s >= m || x <= 0.0 {
         return Err(CellError::Num);
     }

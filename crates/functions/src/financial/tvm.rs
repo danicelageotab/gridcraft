@@ -1,4 +1,6 @@
-use super::{Arg, CellError, Ctx, DateSystem, R, Value, array_numbers, as_array, flatten, num, num_no_logical, num_val, numbers, opt_num, type_arg};
+use super::{
+    Arg, CellError, Ctx, DateSystem, R, Value, array_numbers, as_array, flatten, num, num_val, num_without_bool, numbers, opt_num, type_arg,
+};
 
 // ---------------------------------------------------------------------------------------------
 // Time value of money
@@ -136,8 +138,8 @@ pub(super) fn ppmt(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
 /// sums from period 2, end 8.53 to period 8, start 5.1 with end 5 is #NUM!) and keep a fractional
 /// nper (29.9 and 30.34 differ from 29 and 30). A logical argument is #VALUE!.
 pub(crate) fn cumulative_args(a: &[Arg]) -> R<(f64, f64, f64, f64, f64, f64)> {
-    let (rate, np, pv) = (num_no_logical(a, 0)?, num_no_logical(a, 1)?, num_no_logical(a, 2)?);
-    let (start, end, typ) = (num_no_logical(a, 3)?, num_no_logical(a, 4)?, num_no_logical(a, 5)?);
+    let (rate, np, pv) = (num_without_bool(a, 0)?, num_without_bool(a, 1)?, num_without_bool(a, 2)?);
+    let (start, end, typ) = (num_without_bool(a, 3)?, num_without_bool(a, 4)?, num_without_bool(a, 5)?);
     if rate <= 0.0 || np <= 0.0 || pv <= 0.0 || start < 1.0 || end < start || end > np || (typ != 0.0 && typ != 1.0) {
         return Err(CellError::Num);
     }
@@ -628,7 +630,7 @@ pub(super) fn fvschedule(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
 }
 
 pub(super) fn effect(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let (nom, n) = (num_no_logical(a, 0)?, num_no_logical(a, 1)?.trunc());
+    let (nom, n) = (num_without_bool(a, 0)?, num_without_bool(a, 1)?.trunc());
     if nom <= 0.0 || n < 1.0 {
         return Err(CellError::Num);
     }
@@ -636,7 +638,7 @@ pub(super) fn effect(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
 }
 
 pub(super) fn nominal(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let (eff, n) = (num_no_logical(a, 0)?, num_no_logical(a, 1)?.trunc());
+    let (eff, n) = (num_without_bool(a, 0)?, num_without_bool(a, 1)?.trunc());
     if eff <= 0.0 || n < 1.0 {
         return Err(CellError::Num);
     }
@@ -678,14 +680,14 @@ fn dollar_digits(fraction: f64) -> R<f64> {
 }
 
 pub(super) fn dollarde(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let (x, f) = (num_no_logical(a, 0)?, num_no_logical(a, 1)?.trunc());
+    let (x, f) = (num_without_bool(a, 0)?, num_without_bool(a, 1)?.trunc());
     let p = dollar_digits(f)?;
     let int = x.trunc();
     num_val(int + (x - int) * p / f)
 }
 
 pub(super) fn dollarfr(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let (x, f) = (num_no_logical(a, 0)?, num_no_logical(a, 1)?.trunc());
+    let (x, f) = (num_without_bool(a, 0)?, num_without_bool(a, 1)?.trunc());
     let p = dollar_digits(f)?;
     let int = x.trunc();
     num_val(int + (x - int) * f / p)

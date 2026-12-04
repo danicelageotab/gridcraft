@@ -6,7 +6,12 @@
 use gridcraft_core::date::{datetime_from_serial, days_in_month, is_leap, max_serial, serial_from_ymd};
 use gridcraft_core::{CellError, DateSystem, Value};
 
-use crate::util::{R, S, array_numbers, as_array, flatten, has, num, num_val, numbers, opt_bool, opt_num, round_half_away, text, to_sig_digits};
+// `num_without_bool` serves the functions that refuse a logical value with #VALUE! where `num`
+// reads TRUE as 1: Excel's cached results in public test workbooks for CUMIPMT, CUMPRINC, EFFECT,
+// NOMINAL, DOLLARDE, DOLLARFR and the TBILL functions with TRUE or FALSE in an argument cell.
+use crate::util::{
+    R, S, array_numbers, as_array, flatten, has, num, num_val, num_without_bool, numbers, opt_bool, opt_num, round_half_away, text, to_sig_digits,
+};
 use crate::{Arg, Ctx, FnSpec, VAR};
 
 mod day_count;
@@ -28,16 +33,6 @@ use tvm::{
 
 fn type_arg(args: &[Arg], i: usize) -> R<f64> {
     Ok(if opt_num(args, i, 0.0)? != 0.0 { 1.0 } else { 0.0 })
-}
-
-/// Number coercion for the functions that refuse a logical value with #VALUE! where `num` reads
-/// TRUE as 1: Excel's cached results in public test workbooks for CUMIPMT, CUMPRINC, EFFECT,
-/// NOMINAL, DOLLARDE, DOLLARFR and the TBILL functions with TRUE or FALSE in an argument cell.
-fn num_no_logical(args: &[Arg], i: usize) -> R<f64> {
-    match args.get(i).ok_or(CellError::Value)?.value.scalar() {
-        Value::Bool(_) => Err(CellError::Value),
-        v => v.to_number(),
-    }
 }
 
 // ---------------------------------------------------------------------------------------------

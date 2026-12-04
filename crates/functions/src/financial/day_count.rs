@@ -1,5 +1,5 @@
 use super::{
-    Arg, CellError, Ctx, DateSystem, R, Value, datetime_from_serial, days_in_month, is_leap, max_serial, num, num_no_logical, num_val, opt_num,
+    Arg, CellError, Ctx, DateSystem, R, Value, datetime_from_serial, days_in_month, is_leap, max_serial, num, num_val, num_without_bool, opt_num,
     serial_from_ymd,
 };
 
@@ -11,9 +11,9 @@ pub(super) fn date(a: &[Arg], i: usize) -> R<f64> {
     date_serial(num(a, i)?)
 }
 
-/// `date` for the functions that refuse a logical value (see `num_no_logical`).
+/// `date` for the functions that refuse a logical value (see `num_without_bool`).
 pub(super) fn date_no_logical(a: &[Arg], i: usize) -> R<f64> {
-    date_serial(num_no_logical(a, i)?)
+    date_serial(num_without_bool(a, i)?)
 }
 
 fn date_serial(n: f64) -> R<f64> {
