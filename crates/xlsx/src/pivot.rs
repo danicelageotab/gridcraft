@@ -45,7 +45,7 @@ use gridcraft_formula::quote_sheet;
 use gridcraft_model::{
     PivotCalcField, PivotColRole, PivotCustomStyle, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLabelFilter, PivotLabelOp, PivotLayout,
     PivotRowRole, PivotScopeItem, PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions, PivotTable,
-    PivotValue, Workbook,
+    PivotValue, PivotValueFilter, PivotValueOp, Workbook,
 };
 
 use crate::IoError;
@@ -134,6 +134,22 @@ const LABEL_FILTERS: [(&str, PivotLabelOp); 14] = [
     ("captionLessThanOrEqual", PivotLabelOp::LessThanOrEqual),
     ("captionBetween", PivotLabelOp::Between),
     ("captionNotBetween", PivotLabelOp::NotBetween),
+];
+
+/// The value and Top 10 filter types (`ST_PivotFilterType`) the model's [`PivotValueOp`]s stand
+/// for.
+const VALUE_FILTERS: [(&str, PivotValueOp); 11] = [
+    ("valueEqual", PivotValueOp::Equal),
+    ("valueNotEqual", PivotValueOp::NotEqual),
+    ("valueGreaterThan", PivotValueOp::GreaterThan),
+    ("valueGreaterThanOrEqual", PivotValueOp::GreaterThanOrEqual),
+    ("valueLessThan", PivotValueOp::LessThan),
+    ("valueLessThanOrEqual", PivotValueOp::LessThanOrEqual),
+    ("valueBetween", PivotValueOp::Between),
+    ("valueNotBetween", PivotValueOp::NotBetween),
+    ("count", PivotValueOp::Count),
+    ("percent", PivotValueOp::Percent),
+    ("sum", PivotValueOp::Sum),
 ];
 
 pub(crate) fn is_x14_cache_definition(ns: &quick_xml::name::NamespaceResolver, e: &quick_xml::events::BytesStart<'_>) -> bool {

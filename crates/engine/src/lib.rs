@@ -346,8 +346,8 @@ fn refresh_on_open(wb: &mut Workbook) -> (Vec<(usize, RangeRef)>, Vec<String>) {
         for idx in 0..count {
             let Some((needs_refresh, asked)) = wb.sheet(si).and_then(|s| {
                 let pt = s.pivots.get(idx)?;
-                // Consolidation and scenario reports keep their saved cells on open.
-                if pt.cached.is_some() {
+                // These reports keep their saved cells, even if the report area is empty.
+                if pt.cached.is_some() || pt.import.unrefreshable.is_some() {
                     return None;
                 }
                 let empty = match pt.last_range {

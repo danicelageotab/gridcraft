@@ -4008,6 +4008,11 @@ fn preserved_unresolved_local_pivot_remaps_dxf_and_num_fmt_ids_on_save() {
 /// A PivotTable on `Data!A1:B4` (K: text, V: numbers) whose cache asks for a refresh on open when
 /// `refresh_on_load`, with `filters` as its `<filters>` children.
 fn filtered_pivot(filters: &str, refresh_on_load: bool) -> Vec<u8> {
+    pivot_with(filters, refresh_on_load, "")
+}
+
+/// [`filtered_pivot`] whose cache definition also has `calculated_items` after its fields.
+fn pivot_with(filters: &str, refresh_on_load: bool, calculated_items: &str) -> Vec<u8> {
     let rows: String = [("K", "V"), ("alpha", "1"), ("alpine", "2"), ("beta", "3")]
         .iter()
         .enumerate()
@@ -4019,7 +4024,7 @@ fn filtered_pivot(filters: &str, refresh_on_load: bool) -> Vec<u8> {
         .collect();
     let refresh = if refresh_on_load { r#" refreshOnLoad="1""# } else { "" };
     let cache = format!(
-        r#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"{refresh} recordCount="3"><cacheSource type="worksheet"><worksheetSource ref="A1:B4" sheet="Data"/></cacheSource><cacheFields count="2"><cacheField name="K"><sharedItems><s v="alpha"/><s v="alpine"/><s v="beta"/></sharedItems></cacheField><cacheField name="V"><sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" containsInteger="1" minValue="1" maxValue="3"/></cacheField></cacheFields></pivotCacheDefinition>"#
+        r#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"{refresh} recordCount="3"><cacheSource type="worksheet"><worksheetSource ref="A1:B4" sheet="Data"/></cacheSource><cacheFields count="2"><cacheField name="K"><sharedItems><s v="alpha"/><s v="alpine"/><s v="beta"/></sharedItems></cacheField><cacheField name="V"><sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" containsInteger="1" minValue="1" maxValue="3"/></cacheField></cacheFields>{calculated_items}</pivotCacheDefinition>"#
     );
     let filters = if filters.is_empty() { String::new() } else { format!("<filters>{filters}</filters>") };
     let table = format!(
@@ -4082,20 +4087,108 @@ fn label_filters_are_read_and_written_back() {
     assert_eq!(again.autofit_on_update, pt.autofit_on_update);
 }
 
-/// GEOAPP-1850: a filter GridCraft doesn't model (Top 10 here) still warns, and marks the
-/// PivotTable as read with losses; one whose cache asks for a refresh on open also says, naming
-/// it, that it shows the result Excel saved.
+/// A value or Top 10 filter of type `ty` on K in the AutoFilter form Excel writes: `iMeasureFld`
+/// names the data field, `conditions` (`customFilters` or `top10`) hold the test.
+fn value_filter_xml(id: u32, ty: &str, conditions: &str) -> String {
+    format!(
+        r#"<filter fld="0" type="{ty}" evalOrder="-1" id="{id}" iMeasureFld="0"><autoFilter ref="A1"><filterColumn colId="0">{conditions}</filterColumn></autoFilter></filter>"#
+    )
+}
+
+/// GEOAPP-1875: a PivotTable read from a file and saved without a refresh keeps its value filter
+/// (it was rebuilt from a model that had dropped it, so Excel's next refresh showed every item).
+#[test]
+fn a_value_filter_is_kept_by_a_save_without_refresh() {
+    let gt = value_filter_xml(2, "valueGreaterThan", r#"<customFilters><customFilter operator="greaterThan" val="1"/></customFilters>"#);
+    let (wb, report) = read_xlsx(&filtered_pivot(&gt, false)).unwrap();
+    assert!(!report.warnings.iter().any(|w| w.contains("PivotTable")), "{:?}", report.warnings);
+    let pt = &wb.sheet(0).unwrap().pivots[0];
+    assert!(!pt.import.losses && pt.import.unrefreshable.is_none());
+    let bytes = write_xlsx(&wb).unwrap();
+    let table = String::from_utf8(unzip(&bytes)["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+    assert!(table.contains(r#"type="valueGreaterThan""#) && table.contains(r#"iMeasureFld="0""#), "{table}");
+    let (back, _) = read_xlsx(&bytes).unwrap();
+    assert_eq!(back.sheet(0).unwrap().pivots[0].value_filters, pt.value_filters);
+}
+
+/// GEOAPP-1875: value and Top 10 filters (`count`, `percent`, `sum`; top and bottom) are read into
+/// the model, not dropped with a warning, and written back so the file reads the same again.
+#[test]
+fn value_and_top_10_filters_are_read_and_written_back() {
+    let filters = [
+        value_filter_xml(1, "valueGreaterThan", r#"<customFilters><customFilter operator="greaterThan" val="1"/></customFilters>"#),
+        value_filter_xml(
+            2,
+            "valueBetween",
+            r#"<customFilters and="1"><customFilter operator="greaterThanOrEqual" val="1.5"/><customFilter operator="lessThanOrEqual" val="3"/></customFilters>"#,
+        ),
+        value_filter_xml(3, "count", r#"<top10 val="2" filterVal="2"/>"#),
+        value_filter_xml(4, "percent", r#"<top10 top="0" percent="1" val="50" filterVal="1"/>"#),
+        value_filter_xml(5, "sum", r#"<top10 val="3" filterVal="3"/>"#),
+    ]
+    .concat();
+    let (wb, report) = read_xlsx(&filtered_pivot(&filters, true)).unwrap();
+    assert!(!report.warnings.iter().any(|w| w.contains("PivotTable")), "{:?}", report.warnings);
+    let pt = &wb.sheet(0).unwrap().pivots[0];
+    let read: Vec<_> = pt.value_filters.iter().map(|f| (f.source_col.as_str(), f.value_field.as_str(), f.op, f.value, f.value2, f.bottom)).collect();
+    assert_eq!(
+        read,
+        [
+            ("K", "Sum of V", PivotValueOp::GreaterThan, 1.0, None, false),
+            ("K", "Sum of V", PivotValueOp::Between, 1.5, Some(3.0), false),
+            ("K", "Sum of V", PivotValueOp::Count, 2.0, None, false),
+            ("K", "Sum of V", PivotValueOp::Percent, 50.0, None, true),
+            ("K", "Sum of V", PivotValueOp::Sum, 3.0, None, false),
+        ]
+    );
+    // Nothing is lost, so the PivotTable refreshes when the file opens, and is saved so it does.
+    assert!(pt.import.refresh_on_load && !pt.import.losses && pt.import.unrefreshable.is_none());
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let table = String::from_utf8(parts["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+    // Five filters on one field: the table must allow several.
+    assert!(table.contains(r#"multipleFieldFilters="1""#), "{table}");
+    let cache = String::from_utf8(parts["xl/pivotCache/pivotCacheDefinition1.xml"].clone()).unwrap();
+    assert!(cache.contains(r#"refreshOnLoad="1""#), "{cache}");
+    let (back, report) = read_xlsx(&bytes).unwrap();
+    assert!(!report.warnings.iter().any(|w| w.contains("PivotTable")), "{:?}", report.warnings);
+    assert_eq!(back.sheet(0).unwrap().pivots[0].value_filters, pt.value_filters);
+}
+
+/// GEOAPP-1850/1875: a filter GridCraft can't apply (a date filter here) still warns and marks the
+/// PivotTable as read with losses; it can't be refreshed, and a save keeps it as the file had it
+/// (its filter goes back), whether or not its cache asks for a refresh on open. One that does also
+/// says, naming it, that it shows the result Excel saved.
 #[test]
 fn unsupported_filter_marks_the_pivot_read_with_losses() {
-    let top10 = r#"<filter fld="0" type="count" evalOrder="-1" id="1" iMeasureFld="0"><autoFilter ref="A1"><filterColumn colId="0"><top10 val="1" filterVal="1"/></filterColumn></autoFilter></filter>"#;
+    let date = r#"<filter fld="0" type="dateNewerThan" evalOrder="-1" id="1"><autoFilter ref="A1"><filterColumn colId="0"><customFilters><customFilter operator="greaterThan" val="45000"/></customFilters></filterColumn></autoFilter></filter>"#;
     for refresh_on_load in [true, false] {
-        let (wb, report) = read_xlsx(&filtered_pivot(top10, refresh_on_load)).unwrap();
+        let (wb, report) = read_xlsx(&filtered_pivot(date, refresh_on_load)).unwrap();
         let pt = &wb.sheet(0).unwrap().pivots[0];
-        assert!(pt.import.losses && pt.label_filters.is_empty());
-        assert!(report.warnings.iter().any(|w| w.contains("\"count\" filter is not supported")), "{:?}", report.warnings);
+        assert!(pt.import.losses && pt.label_filters.is_empty() && pt.value_filters.is_empty());
+        assert_eq!(pt.import.unrefreshable, Some(PivotUnrefreshable::Filter));
+        assert!(report.warnings.iter().any(|w| w.contains("\"dateNewerThan\" filter is not supported")), "{:?}", report.warnings);
         let stale = report.warnings.iter().any(|w| w.contains("PivotTable \"P\" on sheet \"Data\"") && w.contains("Excel last saved"));
         assert_eq!(stale, refresh_on_load, "{:?}", report.warnings);
+        let saved = write_xlsx(&wb).unwrap();
+        let table = String::from_utf8(unzip(&saved)["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+        assert!(table.contains("dateNewerThan"), "{table}");
     }
     let (wb, _) = read_xlsx(&filtered_pivot("", true)).unwrap();
     assert!(!wb.sheet(0).unwrap().pivots[0].import.losses);
+}
+
+/// GEOAPP-1875: calculated items (in the cache definition) aren't computed, so the PivotTable is
+/// marked as one that can't be refreshed, and a save keeps the calculated items as Excel wrote them.
+#[test]
+fn calculated_items_are_kept_on_save() {
+    let items = r#"<calculatedItems count="1"><calculatedItem formula="alpha+beta"><pivotArea cacheIndex="1" outline="0" fieldPosition="0"><references count="1"><reference field="0" count="1"><x v="3"/></reference></references></pivotArea></calculatedItem></calculatedItems>"#;
+    let (wb, report) = read_xlsx(&pivot_with("", false, items)).unwrap();
+    let pt = &wb.sheet(0).unwrap().pivots[0];
+    assert_eq!(pt.import.unrefreshable, Some(PivotUnrefreshable::CalculatedItems));
+    assert!(report.warnings.iter().any(|w| w.contains("calculated items are not supported")), "{:?}", report.warnings);
+    let saved = unzip(&write_xlsx(&wb).unwrap());
+    // The PivotTable goes on the kept-parts path, which names its cache part anew.
+    let caches: Vec<_> = saved.iter().filter(|(k, _)| k.starts_with("xl/pivotCache/") && !k.contains("/_rels/")).collect();
+    assert!(caches.iter().any(|(_, v)| String::from_utf8_lossy(v).contains(r#"<calculatedItem formula="alpha+beta">"#)), "{:?}", saved.keys());
 }

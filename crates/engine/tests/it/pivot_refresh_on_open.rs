@@ -187,11 +187,12 @@ fn refresh_on_open_rebuilds_a_stale_report_without_dirtying_the_workbook() {
     }
 }
 
-/// [`stale_file`] on `source` with a Top 10 filter GridCraft doesn't model added to its PivotTable.
+/// [`stale_file`] on `source` with a date filter, which GridCraft doesn't apply, added to its
+/// PivotTable.
 fn lossy_file(source: &str) -> (Vec<u8>, (Vec<String>, f64)) {
     let (bytes, saved) = stale_file(source);
-    let top10 = r#"<filter fld="0" type="count" evalOrder="-1" id="9" iMeasureFld="0"><autoFilter ref="A1"><filterColumn colId="0"><top10 val="1" filterVal="1"/></filterColumn></autoFilter></filter>"#;
-    (edit_parts(&bytes, "xl/pivotTables/pivotTable", |x| x.replace("</filters>", &format!("{top10}</filters>"))), saved)
+    let date = r#"<filter fld="0" type="dateNewerThan" evalOrder="-1" id="9"><autoFilter ref="A1"><filterColumn colId="0"><customFilters><customFilter operator="greaterThan" val="45000"/></customFilters></filterColumn></autoFilter></filter>"#;
+    (edit_parts(&bytes, "xl/pivotTables/pivotTable", |x| x.replace("</filters>", &format!("{date}</filters>"))), saved)
 }
 
 /// The open warning that the PivotTable shows what Excel last saved.
@@ -218,7 +219,7 @@ fn saving_a_pivot_read_with_losses_keeps_what_excel_wrote() {
         let (opened, _, _) = open(&bytes);
         let resaved = io::save_bytes(&opened, "r.xlsx").unwrap();
         let table = part(&resaved, "xl/pivotTables/pivotTable");
-        assert!(table.contains(r#"type="count""#), "{source}: the Top 10 filter was dropped: {table}");
+        assert!(table.contains(r#"type="dateNewerThan""#), "{source}: the date filter was dropped: {table}");
         let (again, _, warnings) = open(&resaved);
         assert_eq!(report(&again), saved, "{source}: reopening replaced Excel's report");
         assert!(says_not_refreshed(&again, &warnings), "{source}: {warnings:?}");
