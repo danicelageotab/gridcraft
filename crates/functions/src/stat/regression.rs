@@ -78,7 +78,7 @@ pub(super) fn check_regression_size(n: usize, k: usize) -> R<()> {
 fn parse_xy(y: &Value, x: Option<&Value>, response_errors_are_invalid: bool) -> R<Xy> {
     let ya = as_array(y);
     let n = ya.data.len();
-    let y_is_row = ya.rows == 1 && ya.cols > 1;
+    let mut y_is_row = ya.rows == 1 && ya.cols > 1;
     let yv: Vec<f64> = ya
         .data
         .iter()
@@ -100,7 +100,12 @@ fn parse_xy(y: &Value, x: Option<&Value>, response_errors_are_invalid: bool) -> 
                     rows.push((0..xa.cols).map(|c| strict_num(xa.get(r, c).unwrap_or(&Value::Empty))).collect::<R<Vec<_>>>()?);
                 }
                 (rows, xa.cols)
-            } else if y_is_row && xa.cols == n {
+            } else if ya.rows == 1 && xa.cols == n {
+                // A single known y is one row as well as one column: when known_x's rows don't
+                // match it, each row of known_x's is a variable observed once (Excel's cached
+                // result in a public test workbook: `TREND(F2,G2:G10,H2:H10,FALSE)` over nine
+                // x values is the single y over the largest x, times the new x in that row).
+                y_is_row = true;
                 check_regression_size(n, xa.rows)?;
                 let mut rows = Vec::with_capacity(n);
                 for c in 0..n {
@@ -151,10 +156,17 @@ struct QrFit {
 }
 
 /// Least squares by Householder QR on unit-norm columns, instead of the normal equations, whose
-/// condition number is the square of the data's. Columns are taken left to right; one whose part
-/// outside the span of the kept columns is under 1e-6 of its own length (the 1e-12 relative
-/// pivot of the earlier normal-equation solver, on squares) is collinear: it is dropped, with
-/// coefficient and standard error 0, as Excel does.
+/// condition number is the square of the data's. Each step takes the remaining column whose part
+/// outside the span of the kept columns is longest in the data's own units (column pivoting, the
+/// first such column on a tie); a column whose remaining part is under 1e-6 of its own length
+/// (the 1e-12 relative pivot of the earlier normal-equation solver, on squares) is collinear: it
+/// is dropped, with coefficient and standard error 0, as Excel does.
+///
+/// Microsoft documents that collinear columns are removed and that the choice among them is
+/// arbitrary, not which one goes; taking the longest first is empirical. Excel's cached result in
+/// a public test workbook keeps the largest of nine x values observed once
+/// (`TREND(F2,G2:G10,H2:H10,FALSE)` is F2 over the largest x, times the new x in its row), where
+/// taking columns left to right would keep the first.
 ///
 /// `constant[j]` says column `j` was constant before centring. Centring it leaves rounding
 /// residue, not 0 (`[0.1; 3]` centres to about -1.4e-17): it is collinear with the intercept, so
@@ -166,10 +178,6 @@ fn qr_solve(mut cols: Vec<Vec<f64>>, mut y: Vec<f64>, xm: &[f64], constant: &[bo
     let k = cols.len();
     let mut scale = vec![1.0; k];
     let mut dropped = vec![false; k];
-    // Householder vectors (unit norm, acting on rows `at..n`) and the columns of R.
-    let mut refl: Vec<(usize, Vec<f64>)> = Vec::new();
-    let mut r_cols: Vec<Vec<f64>> = Vec::new();
-    let mut kept: Vec<usize> = Vec::new();
     for (j, col) in cols.iter_mut().enumerate() {
         let len = norm2(col);
         if constant.get(j).copied().unwrap_or(false) || !(len > 1e-300 && len.is_finite()) {
@@ -178,16 +186,39 @@ fn qr_solve(mut cols: Vec<Vec<f64>>, mut y: Vec<f64>, xm: &[f64], constant: &[bo
         }
         col.iter_mut().for_each(|v| *v /= len);
         scale[j] = len;
-        for (at, v) in &refl {
-            apply_reflector(*at, v, col);
-        }
+    }
+    // Householder vectors (unit norm, acting on rows `at..n`) and the columns of R.
+    let mut refl: Vec<(usize, Vec<f64>)> = Vec::new();
+    let mut r_cols: Vec<Vec<f64>> = Vec::new();
+    let mut kept: Vec<usize> = Vec::new();
+    // Columns still to be kept or dropped.
+    let mut open: Vec<bool> = dropped.iter().map(|d| !d).collect();
+    loop {
         let at = refl.len();
-        let tail = col.get(at..).unwrap_or(&[]);
-        let alpha = norm2(tail);
-        if alpha * alpha <= 1e-12 {
-            dropped[j] = true;
-            continue;
+        // Every remaining column already has the kept reflectors applied.
+        let mut pick: Option<(usize, f64, f64)> = None;
+        for (j, col) in cols.iter().enumerate() {
+            if !open.get(j).copied().unwrap_or(false) {
+                continue;
+            }
+            let alpha = norm2(col.get(at..).unwrap_or(&[]));
+            if alpha * alpha <= 1e-12 {
+                if let Some(d) = dropped.get_mut(j) {
+                    *d = true;
+                }
+                if let Some(o) = open.get_mut(j) {
+                    *o = false;
+                }
+                continue;
+            }
+            let size = alpha * scale.get(j).copied().unwrap_or(1.0);
+            if pick.is_none_or(|(_, _, best)| size > best) {
+                pick = Some((j, alpha, size));
+            }
         }
+        let Some((j, alpha, _)) = pick else { break };
+        let Some(col) = cols.get(j) else { break };
+        let tail = col.get(at..).unwrap_or(&[]);
         let sign = if tail.first().is_some_and(|t| *t < 0.0) { -1.0 } else { 1.0 };
         let mut v: Vec<f64> = tail.to_vec();
         if let Some(h) = v.first_mut() {
@@ -198,8 +229,16 @@ fn qr_solve(mut cols: Vec<Vec<f64>>, mut y: Vec<f64>, xm: &[f64], constant: &[bo
         let mut rc: Vec<f64> = col.get(..at).unwrap_or(&[]).to_vec();
         rc.push(-sign * alpha);
         r_cols.push(rc);
-        refl.push((at, v));
         kept.push(j);
+        if let Some(o) = open.get_mut(j) {
+            *o = false;
+        }
+        for (i, other) in cols.iter_mut().enumerate() {
+            if open.get(i).copied().unwrap_or(false) {
+                apply_reflector(at, &v, other);
+            }
+        }
+        refl.push((at, v));
     }
     for (at, v) in &refl {
         apply_reflector(*at, v, &mut y);

@@ -106,66 +106,81 @@ pub(super) fn mdeterm(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     num_val(if d.abs() > 1e-300 { to_sig_digits(d, 15) } else { d })
 }
 
+/// The inverse by LU decomposition with partial pivoting (the first row holding the largest
+/// magnitude in the column), then forward and back substitution for each column of the identity.
+///
+/// Microsoft documents `#NUM!` for a singular matrix and an accuracy of "approximately 16 digits".
+/// Which matrices count as singular is empirical: only a pivot that is exactly 0. A numerically
+/// singular matrix whose pivots round to tiny non-zero values inverts to very large numbers, as
+/// Excel's cached results in public test workbooks show: `MINVERSE` of `{1,1,3;2,3,-1;5,7,1}`
+/// is 2251799813685247.25 in its first cell, and an ill-conditioned 3×3 cross-product block of a
+/// regression (in a 6×6 matrix) inverts bit for bit as this elimination order computes it.
 pub(super) fn minverse(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     let (n, mut m) = square(a)?;
-    let mut inv = vec![0.0; n * n];
-    for i in 0..n {
-        if let Some(x) = inv.get_mut(i * n + i) {
-            *x = 1.0;
-        }
-    }
-    let scale = m.iter().fold(0.0f64, |acc, x| acc.max(x.abs())).max(1e-300);
+    let at = |m: &[f64], r: usize, c: usize| m.get(r * n + c).copied().unwrap_or(0.0);
+    // perm[i]: the input row now at row i.
+    let mut perm: Vec<usize> = (0..n).collect();
     for col in 0..n {
         let mut piv = col;
-        let mut best = 0.0;
-        for row in col..n {
-            let v = m.get(row * n + col).copied().unwrap_or(0.0).abs();
+        let mut best = at(&m, col, col).abs();
+        for row in col + 1..n {
+            let v = at(&m, row, col).abs();
             if v > best {
                 best = v;
                 piv = row;
             }
         }
-        if best <= scale * 1e-15 {
+        if best == 0.0 || !best.is_finite() {
             return Err(CellError::Num);
         }
         if piv != col {
             for k in 0..n {
                 m.swap(piv * n + k, col * n + k);
-                inv.swap(piv * n + k, col * n + k);
             }
+            perm.swap(piv, col);
         }
-        let p = m.get(col * n + col).copied().unwrap_or(1.0);
-        for k in 0..n {
-            if let Some(x) = m.get_mut(col * n + k) {
-                *x /= p;
+        let p = at(&m, col, col);
+        for row in col + 1..n {
+            let f = at(&m, row, col) / p;
+            if let Some(x) = m.get_mut(row * n + col) {
+                *x = f;
             }
-            if let Some(x) = inv.get_mut(col * n + k) {
-                *x /= p;
-            }
-        }
-        for row in 0..n {
-            if row == col {
-                continue;
-            }
-            let f = m.get(row * n + col).copied().unwrap_or(0.0);
-            if f == 0.0 {
-                continue;
-            }
-            for k in 0..n {
-                let mv = m.get(col * n + k).copied().unwrap_or(0.0);
-                let iv = inv.get(col * n + k).copied().unwrap_or(0.0);
+            for k in col + 1..n {
+                let u = at(&m, col, k);
                 if let Some(x) = m.get_mut(row * n + k) {
-                    *x -= f * mv;
-                }
-                if let Some(x) = inv.get_mut(row * n + k) {
-                    *x -= f * iv;
+                    *x -= f * u;
                 }
             }
         }
     }
-    // Rounding noise in the inverse scales with 1/scale of the input matrix.
-    let noise = 1e-15 / scale;
-    let inv = inv.into_iter().map(|x| if x.abs() < noise { 0.0 } else { x }).collect();
+    let mut inv = vec![0.0; n * n];
+    let mut x = vec![0.0; n];
+    for col in 0..n {
+        // L y = P e_col (unit lower triangle), then U x = y.
+        for i in 0..n {
+            let mut s = if perm.get(i) == Some(&col) { 1.0 } else { 0.0 };
+            for j in 0..i {
+                s -= at(&m, i, j) * x.get(j).copied().unwrap_or(0.0);
+            }
+            if let Some(v) = x.get_mut(i) {
+                *v = s;
+            }
+        }
+        for i in (0..n).rev() {
+            let mut s = x.get(i).copied().unwrap_or(0.0);
+            for j in i + 1..n {
+                s -= at(&m, i, j) * x.get(j).copied().unwrap_or(0.0);
+            }
+            if let Some(v) = x.get_mut(i) {
+                *v = s / at(&m, i, i);
+            }
+        }
+        for (i, v) in x.iter().enumerate() {
+            if let Some(cell) = inv.get_mut(i * n + col) {
+                *cell = *v;
+            }
+        }
+    }
     to_value_array(n, n, inv)
 }
 

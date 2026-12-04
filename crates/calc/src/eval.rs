@@ -875,6 +875,42 @@ impl<'h> Evaluator<'h> {
         None
     }
 
+    /// An `OFFSET` call that a legacy array formula evaluates once per element of an array
+    /// argument: its row, column, height or width is a `ROW` or `COLUMN` of a reference (which
+    /// returns an array, Microsoft's ROW and COLUMN documentation, even for one cell) or an array
+    /// constant, alone or in arithmetic. Such a call is an array of references, not one
+    /// reference, so the range operator can't take it: Excel's cached result in a public test
+    /// workbook is `#VALUE!` for an array-entered
+    /// `LINEST(OFFSET($T$5,$S$2-ROW($T$5),0,1,1):$T$370,…)` over numeric cells.
+    fn lifted_offset(e: &Expr) -> bool {
+        // Iterative: a long operator chain must not recurse once per operand.
+        fn array_valued(e: &Expr) -> bool {
+            let mut pending = vec![e];
+            while let Some(e) = pending.pop() {
+                match e {
+                    Expr::Array(_) => return true,
+                    Expr::Call(name, args) if name == "ROW" || name == "COLUMN" => {
+                        if args.first().is_some_and(|a| !matches!(a, Expr::Missing)) {
+                            return true;
+                        }
+                    }
+                    Expr::Paren(x) | Expr::Unary(_, x) => pending.push(x),
+                    Expr::Binary(op, x, y) if !matches!(op, BinOp::Range | BinOp::Union | BinOp::Intersect) => {
+                        pending.push(x);
+                        pending.push(y);
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        match e {
+            Expr::Paren(x) => Self::lifted_offset(x),
+            Expr::Call(name, args) if name == "OFFSET" => args.iter().skip(1).any(array_valued),
+            _ => false,
+        }
+    }
+
     fn binary(&mut self, op: BinOp, a: &Expr, b: &Expr) -> Ev {
         match op {
             BinOp::Range => {
@@ -888,6 +924,9 @@ impl<'h> Evaluator<'h> {
                     }
                     return err(CellError::Value);
                 };
+                if self.legacy_array && (Self::lifted_offset(a) || Self::lifted_offset(b)) {
+                    return err(CellError::Value);
+                }
                 let all: Vec<&Area> = xa.iter().chain(ya.iter()).collect();
                 let Some(first) = all.first() else { return err(CellError::Ref) };
                 if all.iter().any(|ar| ar.sheet != first.sheet) {
