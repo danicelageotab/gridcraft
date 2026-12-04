@@ -48,7 +48,7 @@ pub(super) fn mmult(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     to_value_array(ar, bc, out)
 }
 
-/// LU decomposition with partial pivoting; returns (lu, perm, sign) or None when singular.
+/// A square numeric matrix within the matrix functions' size limit.
 fn square(a: &[Arg]) -> R<(usize, Vec<f64>)> {
     let (r, c, d) = matrix(&crate::util::arg(a, 0)?.value)?;
     if r != c {
@@ -110,10 +110,10 @@ pub(super) fn mdeterm(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
 /// magnitude in the column), then forward and back substitution for each column of the identity.
 ///
 /// Microsoft documents `#NUM!` for a singular matrix and an accuracy of "approximately 16 digits".
-/// Which matrices count as singular is empirical: only a pivot that is exactly 0. A numerically
-/// singular matrix whose pivots round to tiny non-zero values inverts to very large numbers, as
-/// Excel's cached results in public test workbooks show: `MINVERSE` of `{1,1,3;2,3,-1;5,7,1}`
-/// is 2251799813685247.25 in its first cell, and an ill-conditioned 3×3 cross-product block of a
+/// Which finite pivots count as singular is empirical: only one that is exactly 0. A numerically
+/// singular matrix whose pivots round to tiny non-zero values can invert to very large numbers,
+/// as Excel's cached results in public test workbooks show: `MINVERSE` of `{1,1,3;2,3,-1;5,7,1}`
+/// is 2251799813685247.2 in its first cell, and an ill-conditioned 3×3 cross-product block of a
 /// regression (in a 6×6 matrix) inverts bit for bit as this elimination order computes it.
 pub(super) fn minverse(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     let (n, mut m) = square(a)?;
@@ -169,7 +169,11 @@ pub(super) fn minverse(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
         for i in (0..n).rev() {
             let mut s = x.get(i).copied().unwrap_or(0.0);
             for j in i + 1..n {
-                s -= at(&m, i, j) * x.get(j).copied().unwrap_or(0.0);
+                let u = at(&m, i, j);
+                // A structural zero does not couple this entry to an overflowing solution entry.
+                if u != 0.0 {
+                    s -= u * x.get(j).copied().unwrap_or(0.0);
+                }
             }
             if let Some(v) = x.get_mut(i) {
                 *v = s / at(&m, i, i);

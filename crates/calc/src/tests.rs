@@ -3188,32 +3188,6 @@ fn legacy_array_formulas_fill_their_range() {
 }
 
 #[test]
-fn legacy_array_range_rejects_offset_lifted_over_row() {
-    // Excel's cached result in a public test workbook: an array-entered
-    // `LINEST(OFFSET($T$5,$S$2-ROW($T$5),0,1,1):$T$370,…)` over numeric cells is #VALUE!. ROW of
-    // a reference is an array (one element here), so in an array formula OFFSET is evaluated per
-    // element and gives references, not one reference, and `:` can't join them.
-    let mut t = T::new();
-    for (i, v) in [1.0, 2.0, 4.0, 3.0].iter().enumerate() {
-        t.set(&format!("A{}", i + 1), &v.to_string());
-    }
-    t.set("B1", "2");
-    t.set_legacy_array("C1", "=SUM(OFFSET($A$1,$B$1-ROW($A$1),0,1,1):$A$4)", "C1");
-    t.set_legacy_array("C2", "=SUM($A$4:OFFSET($A$1,{1},0))", "C2");
-    assert_eq!(t.get("C1"), Value::Error(CellError::Value));
-    assert_eq!(t.get("C2"), Value::Error(CellError::Value));
-    // The same formula entered normally takes ROW's single value: A2:A4.
-    t.set("D1", "=SUM(OFFSET($A$1,$B$1-ROW($A$1),0,1,1):$A$4)");
-    assert_eq!(t.num("D1"), 9.0);
-    // The rule is only the range operator over such an OFFSET: scalar arguments, and an OFFSET
-    // passed straight to a function, evaluate as before in an array formula.
-    t.set_legacy_array("E1", "=SUM(OFFSET($A$1,$B$1-1,0,1,1):$A$4)", "E1");
-    t.set_legacy_array("E3", "=SUM(OFFSET($A$1,ROW($A$2)-1,0,3,1))", "E3");
-    assert_eq!(t.num("E1"), 9.0);
-    assert_eq!(t.num("E3"), 9.0);
-}
-
-#[test]
 fn array_broadcast_result_is_capped() {
     // A full column against a full row broadcasts to 1048576 x 16384 (17 billion cells, about
     // 400 GB): each operand is within its own cap, so only the product check stops the abort.

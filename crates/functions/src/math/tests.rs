@@ -531,6 +531,13 @@ fn minverse_inverts_matrices_whose_pivots_only_round_to_non_zero() {
 }
 
 #[test]
+fn minverse_overflow_does_not_cross_structural_zeros() {
+    let a = av(arr(vec![vec![nv(1.0), nv(0.0)], vec![nv(0.0), nv(1e-310)]]));
+    let r = rows_of(&ev("MINVERSE", vec![a]));
+    assert_eq!(r, vec![vec![nv(1.0), nv(0.0)], vec![nv(0.0), Value::Error(Num)]]);
+}
+
+#[test]
 fn matrices() {
     let a = arr(vec![vec![nv(1.0), nv(2.0)], vec![nv(3.0), nv(4.0)]]);
     let b2 = arr(vec![vec![nv(5.0), nv(6.0)], vec![nv(7.0), nv(8.0)]]);
@@ -555,6 +562,9 @@ fn matrices() {
     close(r[1][0].clone(), -1.0);
     close(r[1][1].clone(), 2.0);
     is_err(ev("MINVERSE", vec![av(arr(vec![vec![nv(1.0), nv(2.0)], vec![nv(2.0), nv(4.0)]]))]), Num);
+    is_err(ev("MINVERSE", vec![av(row(&[1.0, 2.0]))]), CellError::Value);
+    is_err(ev("MINVERSE", vec![av(arr(vec![vec![Value::Empty]]))]), CellError::Value);
+    is_err(ev("MINVERSE", vec![av(arr(vec![vec![tv("1")]]))]), CellError::Value);
     assert_eq!(rows_of(&ev1("MUNIT", 2.0)), vec![vec![nv(1.0), nv(0.0)], vec![nv(0.0), nv(1.0)]]);
     is_err(ev1("MUNIT", 0.0), CellError::Value);
     is_err(ev1("MUNIT", 1e6), Num);

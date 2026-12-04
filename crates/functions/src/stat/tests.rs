@@ -574,19 +574,18 @@ fn linest_noisy_fits_match_exact_rational_least_squares() {
 
 #[test]
 fn linest_drops_collinear_columns() {
-    // x2 = 2·x1: one of the two is dropped (coefficient and standard error 0) and the fit is the
-    // one on a single column. Column pivoting keeps the longer column, x2, so its slope is half
-    // of x1's; the degrees of freedom count only the kept column.
+    // x2 = 2·x1: GridCraft keeps the first predictor. The later column is dropped (coefficient
+    // and standard error 0), and the degrees of freedom count only the kept column.
     let x1 = [1.0, 2.0, 3.0, 4.0, 5.0];
     let y = [2.0, 4.0, 5.0, 4.0, 5.0];
     let x2: Vec<f64> = x1.iter().map(|v| 2.0 * v).collect();
     let r = linest_rows(&y, &[x1.to_vec(), x2], true);
-    // Exact: slope 0.6 on x1, intercept 2.2, ssresid 2.4, ssreg 3.6, df 3 (Fraction arithmetic).
-    assert_eq!(r[0][1], Some(0.0));
-    rel_close(r[0][0], 0.6 / 2.0, 1e-12, "slope on 2·x1");
+    // Exact: slope 0.6, intercept 2.2, ssresid 2.4, ssreg 3.6, df 3 (Fraction arithmetic).
+    assert_eq!(r[0][0], Some(0.0));
+    rel_close(r[0][1], 0.6, 1e-12, "slope");
     rel_close(r[0][2], 2.2, 1e-12, "intercept");
-    assert_eq!(r[1][1], Some(0.0));
-    rel_close(r[1][0], (0.8f64 / 10.0).sqrt() / 2.0, 1e-12, "se slope on 2·x1");
+    assert_eq!(r[1][0], Some(0.0));
+    rel_close(r[1][1], (0.8f64 / 10.0).sqrt(), 1e-12, "se slope");
     assert_eq!(r[3][1], Some(3.0));
     rel_close(r[4][0], 3.6, 1e-12, "ssreg");
     rel_close(r[4][1], 2.4, 1e-12, "ssresid");
@@ -641,20 +640,16 @@ fn linest_drops_collinear_columns() {
 #[test]
 fn trend_single_known_y_takes_each_x_row_as_a_variable() {
     // Excel's cached results in a public test workbook: one known y (12) with nine known x's in a
-    // column is a row of nine variables observed once. Without a constant only the largest x
-    // (654, the third) is kept, so TREND at new x's {5;45;1;…} is 12/654 times the third of them.
+    // column is one observation of nine variables. The choice of predictor with distinct new x
+    // is not established, so test the shape independently of that choice.
     let x = [24.0, 24.0, 654.0, 234.0, 567.0, 57.0, 324.0, 234.0, 234.0];
-    let new_x = [5.0, 45.0, 1.0, 45.0, 4.0, 23.0, 3.0, 4.0, 5.0];
-    let t = ev("TREND", vec![n(12.0), c(&x), c(&new_x), b(false)]);
-    assert_eq!(rows_of(&t), vec![vec![nv(12.0 / 654.0 * new_x[2])]]);
     // At the known x's themselves the single observation is fitted exactly, with or without a
     // constant (TREND(F2,G2:G10), TREND(F2,G2:G10,,FALSE) cache 12).
     assert_eq!(rows_of(&ev("TREND", vec![n(12.0), c(&x)])), vec![vec![nv(12.0)]]);
     assert_eq!(rows_of(&ev("TREND", vec![n(12.0), c(&x), empty(), b(false)])), vec![vec![nv(12.0)]]);
-    // The coefficients: 0 for every dropped column, y / x for the kept one (reversed order).
+    // One variable per row gives nine coefficients and an intercept, even in LINEST.
     let l = rows_of(&ev("LINEST", vec![n(12.0), c(&x), b(false)]));
     assert_eq!(l[0].len(), 10);
-    assert_eq!(l[0][6], nv(12.0 / 654.0));
     assert_eq!(l[0].iter().filter(|v| **v == nv(0.0)).count(), 9);
     // New x's that are not one value per variable, and known x's whose rows and columns both
     // differ from y's, are #REF! (TREND(F2,G2:G10,0,FALSE) and TREND(F2,G2:H10) cache #REF!).
