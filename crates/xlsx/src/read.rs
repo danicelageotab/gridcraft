@@ -274,6 +274,9 @@ pub struct Ctx<'a> {
     /// Cumulative transient work bytes charged across all PivotTables' OOXML `data_index` builds
     /// (capped by `pivot::read::MAX_WORKBOOK_WORK_BYTES`; never rolled back on failed tables).
     pub(crate) pivot_index_workbook_work_bytes: usize,
+    /// Warnings raised so far, repeats included (the report keeps one of each), so a reader can
+    /// tell whether reading one part raised any.
+    pub warn_count: u32,
 }
 
 /// The most worksheets read from one workbook (as the XLS reader allows).
@@ -329,6 +332,7 @@ impl SheetNames {
 
 impl Ctx<'_> {
     pub fn warn(&mut self, m: impl Into<String>) {
+        self.warn_count = self.warn_count.saturating_add(1);
         self.report.warn(m);
     }
     /// Stores the phonetic data read from `xl/sharedStrings.xml`: the readings of the `<si>`
@@ -794,6 +798,7 @@ pub fn read_xlsx<'a>(
         pivot_index_retained_bytes: 0,
         pivot_index_iterations: 0,
         pivot_index_workbook_work_bytes: 0,
+        warn_count: 0,
     };
     let root_rels = cx.pkg.rels("")?;
     let wb_part = find_rel(&root_rels, "officeDocument").map(|r| r.target.clone()).unwrap_or_else(|| "xl/workbook.xml".into());

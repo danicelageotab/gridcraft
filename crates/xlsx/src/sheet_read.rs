@@ -1419,6 +1419,7 @@ mod tests {
             pivot_index_retained_bytes: 0,
             pivot_index_iterations: 0,
             pivot_index_workbook_work_bytes: 0,
+            warn_count: 0,
         }
     }
 

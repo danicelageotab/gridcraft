@@ -43,8 +43,9 @@ use gridcraft_core::date::{datetime_from_serial, iso_ymd, serial_from_iso_ymd};
 use gridcraft_core::{CellRef, DateSystem, RangeRef, Value, number_to_text};
 use gridcraft_formula::quote_sheet;
 use gridcraft_model::{
-    PivotCalcField, PivotColRole, PivotCustomStyle, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLayout, PivotRowRole, PivotScopeItem,
-    PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions, PivotTable, PivotValue, Workbook,
+    PivotCalcField, PivotColRole, PivotCustomStyle, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLabelFilter, PivotLabelOp, PivotLayout,
+    PivotRowRole, PivotScopeItem, PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions, PivotTable,
+    PivotValue, Workbook,
 };
 
 use crate::IoError;
@@ -115,6 +116,25 @@ const NS_X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/m
 /// written as `subtotal="count"` as a Distinct Count (see the module documentation).
 const EXT_GC_DATA_FIELD: &str = "{80B1AD42-0C9F-45FF-B109-D57FB0F4F0B4}";
 const NS_GC: &str = "https://github.com/storytold/gridcraft/ns/pivot/2026";
+
+/// The label filter types (`ST_PivotFilterType`, ECMA-376 §18.18.58) the model's
+/// [`PivotLabelOp`]s stand for.
+const LABEL_FILTERS: [(&str, PivotLabelOp); 14] = [
+    ("captionEqual", PivotLabelOp::Equal),
+    ("captionNotEqual", PivotLabelOp::NotEqual),
+    ("captionBeginsWith", PivotLabelOp::BeginsWith),
+    ("captionNotBeginsWith", PivotLabelOp::NotBeginsWith),
+    ("captionEndsWith", PivotLabelOp::EndsWith),
+    ("captionNotEndsWith", PivotLabelOp::NotEndsWith),
+    ("captionContains", PivotLabelOp::Contains),
+    ("captionNotContains", PivotLabelOp::NotContains),
+    ("captionGreaterThan", PivotLabelOp::GreaterThan),
+    ("captionGreaterThanOrEqual", PivotLabelOp::GreaterThanOrEqual),
+    ("captionLessThan", PivotLabelOp::LessThan),
+    ("captionLessThanOrEqual", PivotLabelOp::LessThanOrEqual),
+    ("captionBetween", PivotLabelOp::Between),
+    ("captionNotBetween", PivotLabelOp::NotBetween),
+];
 
 pub(crate) fn is_x14_cache_definition(ns: &quick_xml::name::NamespaceResolver, e: &quick_xml::events::BytesStart<'_>) -> bool {
     let (resolved, name) = ns.resolve_element(e.name());
