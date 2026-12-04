@@ -127,6 +127,23 @@ fn edit_parts(bytes: &[u8], prefix: &str, edit: impl Fn(String) -> String) -> Ve
     out.finish().unwrap().into_inner()
 }
 
+/// The one part of the package whose name starts with `prefix`.
+fn part(bytes: &[u8], prefix: &str) -> String {
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut found = Vec::new();
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).unwrap();
+        let name = f.name().unwrap().to_string();
+        if name.starts_with(prefix) && name.ends_with(".xml") {
+            let mut s = String::new();
+            f.read_to_string(&mut s).unwrap();
+            found.push(s);
+        }
+    }
+    assert_eq!(found.len(), 1, "parts named {prefix}…");
+    found.pop().unwrap()
+}
+
 /// Opens `bytes` as `file.open` does: the workbook, whether it is dirty, and the open warnings.
 fn open(bytes: &[u8]) -> (Workbook, bool, Vec<String>) {
     let mut s = Session::new();
@@ -170,16 +187,52 @@ fn refresh_on_open_rebuilds_a_stale_report_without_dirtying_the_workbook() {
     }
 }
 
+/// [`stale_file`] on `source` with a Top 10 filter GridCraft doesn't model added to its PivotTable.
+fn lossy_file(source: &str) -> (Vec<u8>, (Vec<String>, f64)) {
+    let (bytes, saved) = stale_file(source);
+    let top10 = r#"<filter fld="0" type="count" evalOrder="-1" id="9" iMeasureFld="0"><autoFilter ref="A1"><filterColumn colId="0"><top10 val="1" filterVal="1"/></filterColumn></autoFilter></filter>"#;
+    (edit_parts(&bytes, "xl/pivotTables/pivotTable", |x| x.replace("</filters>", &format!("{top10}</filters>"))), saved)
+}
+
+/// The open warning that the PivotTable shows what Excel last saved.
+fn says_not_refreshed(wb: &Workbook, warnings: &[String]) -> bool {
+    let name = &wb.sheet(0).unwrap().pivots[0].name;
+    warnings.iter().any(|w| w.contains(&format!("PivotTable \"{name}\"")) && w.contains("Excel last saved"))
+}
+
 #[test]
 fn refresh_on_open_skips_a_pivot_read_with_losses_and_says_so() {
-    let (bytes, saved) = stale_file("AllData");
-    let top10 = r#"<filter fld="0" type="count" evalOrder="-1" id="9" iMeasureFld="0"><autoFilter ref="A1"><filterColumn colId="0"><top10 val="1" filterVal="1"/></filterColumn></autoFilter></filter>"#;
-    let bytes = edit_parts(&bytes, "xl/pivotTables/pivotTable", |x| x.replace("</filters>", &format!("{top10}</filters>")));
-    let (wb, dirty, warnings) = open(&bytes);
-    assert_eq!(report(&wb), saved);
-    assert!(!dirty);
-    let name = &wb.sheet(0).unwrap().pivots[0].name;
-    assert!(warnings.iter().any(|w| w.contains(&format!("PivotTable \"{name}\"")) && w.contains("Excel last saved")), "{warnings:?}");
+    for source in ["AllData", "Sheet1!$A$1:$C$7"] {
+        let (bytes, saved) = lossy_file(source);
+        let (wb, dirty, warnings) = open(&bytes);
+        assert_eq!(report(&wb), saved, "{source}");
+        assert!(!dirty, "{source}");
+        assert!(says_not_refreshed(&wb, &warnings), "{source}: {warnings:?}");
+    }
+}
+
+#[test]
+fn saving_a_pivot_read_with_losses_keeps_what_excel_wrote() {
+    for source in ["AllData", "Sheet1!$A$1:$C$7"] {
+        let (bytes, saved) = lossy_file(source);
+        let (opened, _, _) = open(&bytes);
+        let resaved = io::save_bytes(&opened, "r.xlsx").unwrap();
+        let table = part(&resaved, "xl/pivotTables/pivotTable");
+        assert!(table.contains(r#"type="count""#), "{source}: the Top 10 filter was dropped: {table}");
+        let (again, _, warnings) = open(&resaved);
+        assert_eq!(report(&again), saved, "{source}: reopening replaced Excel's report");
+        assert!(says_not_refreshed(&again, &warnings), "{source}: {warnings:?}");
+    }
+}
+
+#[test]
+fn an_edited_pivot_read_with_losses_is_saved_without_a_refresh_on_open() {
+    let (bytes, _) = lossy_file("Sheet1!$A$1:$C$7");
+    let (mut opened, _, _) = open(&bytes);
+    opened.sheet_mut(0).unwrap().pivots[0].label_filters.clear();
+    let resaved = io::save_bytes(&opened, "r.xlsx").unwrap();
+    let cache = part(&resaved, "xl/pivotCache/pivotCacheDefinition");
+    assert!(!cache.contains("refreshOnLoad=\"1\""), "{cache}");
 }
 
 #[test]

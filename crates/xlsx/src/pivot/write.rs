@@ -657,8 +657,10 @@ impl PivotWriter {
         let tables: Vec<(&PivotTable, usize)> = members.iter().map(|((gs, _), pt)| (*pt, *gs)).collect();
         let (mut cache, maps) = build_cache(wb, catalog, &tables, &slicer_fields)?;
         // A refresh on open would recompute a Distinct Count field as Count (the file format has
-        // no distinct count), so such a PivotTable opens showing the values on the sheet.
-        let refresh_on_load = !members.iter().any(|(_, pt)| pt.values.iter().any(|v| v.func == PivotFunc::DistinctCount));
+        // no distinct count), so such a PivotTable opens showing the values on the sheet. So does
+        // one read with losses and rebuilt here (edited, so its parts aren't kept): the rebuild
+        // lacks what was lost, and a refresh would replace the report Excel saved.
+        let refresh_on_load = !members.iter().any(|(_, pt)| pt.import.losses || pt.values.iter().any(|v| v.func == PivotFunc::DistinctCount));
         if cache.slicer_fields.is_empty()
             && members.len() == 1
             && let Some((b, &(n, cache_id, _, _))) = self
