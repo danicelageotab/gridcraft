@@ -372,11 +372,11 @@ impl KeptReader {
         let mut queue = VecDeque::from([(root.target.clone(), 0usize)]);
         while let Some((name, depth)) = queue.pop_front() {
             let key = normalize(&name);
-            if seen.contains(&key) || !local.insert(key) {
-                continue;
-            }
             if drawing.is_some_and(|owner| key.eq_ignore_ascii_case(owner)) {
                 return Err("it refers to its rewritten drawing".into());
+            }
+            if seen.contains(&key) || !local.insert(key) {
+                continue;
             }
             if depth > MAX_CHAIN {
                 return Err("its relationships are nested too deeply".into());

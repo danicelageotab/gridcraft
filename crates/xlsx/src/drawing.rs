@@ -19,7 +19,6 @@ use gridcraft_model::{
 };
 
 use crate::IoError;
-use crate::package::Rel;
 use crate::read::Ctx;
 use crate::tables::EMU_PER_PX;
 use crate::xml::{El, esc, esc_attr};
