@@ -609,11 +609,15 @@ fn acc_value(input: &AggregateInput<'_>, calc: &CalcSet, accs: &[Acc], vi: usize
 
 /// The items, of one group of an axis field's items, that pass the value filter `f`, given each
 /// item's value (`None` when it isn't a number, which fails every test). Top 10 ranks by value,
-/// then in item order, so a tie at a cut is decided the same way every time.
+/// then in item order, and keeps every item tied with the last one it needs, as Excel does.
 fn value_filter_items(f: &PivotValueFilter, items: Vec<(u32, Option<f64>)>) -> Vec<u32> {
     use gridcraft_model::PivotValueOp as Op;
-    let v2 = f.value2.unwrap_or(f.value);
-    let between = |v: f64| v >= f.value && v <= v2;
+    // Between takes its bounds in either order.
+    let (lo, hi) = {
+        let v2 = f.value2.unwrap_or(f.value);
+        (f.value.min(v2), f.value.max(v2))
+    };
+    let between = |v: f64| v >= lo && v <= hi;
     let test = |v: f64| match f.op {
         Op::Equal => v == f.value,
         Op::NotEqual => v != f.value,
@@ -633,26 +637,27 @@ fn value_filter_items(f: &PivotValueFilter, items: Vec<(u32, Option<f64>)>) -> V
         let by_value = a.1.total_cmp(&b.1);
         (if f.bottom { by_value } else { by_value.reverse() }).then(a.0.cmp(&b.0))
     });
-    if f.op == Op::Count {
-        // The `value` first items, and any tied with the last of them. (A float saturates.)
-        let n = f.value.floor() as usize;
-        let Some(&(_, cut)) = n.checked_sub(1).and_then(|last| ranked.get(last)) else { return Vec::new() };
-        return ranked.into_iter().filter(|(_, v)| if f.bottom { *v <= cut } else { *v >= cut }).map(|(i, _)| i).collect();
-    }
-    // The fewest first items whose values add up to the target: `value` itself, or `value` % of
-    // the group's total. A relative tolerance keeps 10 % of 30 from wanting more than 3.
-    let target = if f.op == Op::Percent { ranked.iter().map(|(_, v)| v).sum::<f64>() * f.value / 100.0 } else { f.value };
-    let reached = |sum: f64| sum >= target - 1e-9 * target.abs().max(1.0);
-    let mut sum = 0.0;
-    let mut out = Vec::new();
-    for (i, v) in ranked {
-        if reached(sum) {
-            break;
-        }
-        out.push(i);
-        sum += v;
-    }
-    out
+    // How many first items the filter needs (at least one while there are any)…
+    let needed = if f.op == Op::Count {
+        // The `value` first items, or all of them when there are fewer. (A float saturates.)
+        (f.value.floor() as usize).min(ranked.len())
+    } else {
+        // The fewest first items whose values add up to the target: `value` itself, or `value` %
+        // of the group's total. A relative tolerance keeps 10 % of 30 from wanting more than 3.
+        let target = if f.op == Op::Percent { ranked.iter().map(|(_, v)| v).sum::<f64>() * f.value / 100.0 } else { f.value };
+        let reached = |sum: f64| sum >= target - 1e-9 * target.abs().max(1.0);
+        let mut sum = 0.0;
+        ranked
+            .iter()
+            .position(|(_, v)| {
+                sum += v;
+                reached(sum)
+            })
+            .map_or(ranked.len(), |last| last + 1)
+    };
+    // …and every item tied with the last of them.
+    let Some(&(_, cut)) = needed.checked_sub(1).and_then(|last| ranked.get(last)) else { return Vec::new() };
+    ranked.into_iter().enumerate().take_while(|(k, (_, v))| *k < needed || *v == cut).map(|(_, (i, _))| i).collect()
 }
 
 /// The records a PivotTable's value filters let through (`None` when it has none that apply): the
@@ -1134,4 +1139,48 @@ fn item_refs(fields: &[&PivotField], items: &[FieldItems], path: &[u32]) -> Vec<
             Some(PivotItemRef { field: f.source_col.clone(), label: item.label.clone(), value: item.value.clone() })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod value_filter_tests {
+    use gridcraft_model::{PivotValueFilter, PivotValueOp as Op};
+
+    use super::value_filter_items;
+
+    /// The items (by position in `values`) the filter keeps, in order.
+    fn kept(op: Op, value: f64, value2: Option<f64>, bottom: bool, values: &[f64]) -> Vec<u32> {
+        let f = PivotValueFilter { op, value, value2, bottom, ..Default::default() };
+        let mut kept = value_filter_items(&f, values.iter().zip(0..).map(|(v, i)| (i, Some(*v))).collect());
+        kept.sort_unstable();
+        kept
+    }
+
+    #[test]
+    fn top_n_keeps_every_item_when_there_are_fewer_than_n() {
+        // Excel's default Top 10 over three items, and a bottom 3 over one.
+        assert_eq!(kept(Op::Count, 10.0, None, false, &[50.0, 25.0, 30.0]), [0, 1, 2]);
+        assert_eq!(kept(Op::Count, 3.0, None, true, &[5.0]), [0]);
+        assert_eq!(kept(Op::Count, 0.0, None, false, &[5.0]), [0; 0]);
+    }
+
+    #[test]
+    fn top_percent_and_sum_keep_the_items_tied_at_the_cut() {
+        // 60 % of 100, or a sum of 60, is reached with B (75); C ties B, so it stays too.
+        assert_eq!(kept(Op::Percent, 60.0, None, false, &[50.0, 25.0, 25.0]), [0, 1, 2]);
+        assert_eq!(kept(Op::Sum, 60.0, None, false, &[50.0, 25.0, 25.0]), [0, 1, 2]);
+        assert_eq!(kept(Op::Percent, 60.0, None, false, &[50.0, 25.0, 20.0]), [0, 1]);
+    }
+
+    #[test]
+    fn top_percent_of_negative_values_keeps_the_items_reaching_it() {
+        // 50 % of -60 is -30, which the largest item (-10) reaches on its own.
+        assert_eq!(kept(Op::Percent, 50.0, None, false, &[-10.0, -20.0, -30.0]), [0]);
+    }
+
+    #[test]
+    fn between_takes_its_bounds_in_either_order() {
+        let values = [10.0, 20.0, 50.0, 80.0, 90.0];
+        assert_eq!(kept(Op::Between, 80.0, Some(20.0), false, &values), [1, 2, 3]);
+        assert_eq!(kept(Op::NotBetween, 80.0, Some(20.0), false, &values), [0, 4]);
+    }
 }

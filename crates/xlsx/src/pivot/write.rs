@@ -321,13 +321,46 @@ impl PivotWriter {
                     ));
                 }
             };
+            // A PivotTable GridCraft can't refresh (calculated items, a filter it can't apply) is
+            // never rebuilt, slicers or not: a rebuild would drop what it can't compute. Its kept
+            // cache serves its slicers, which connect it alone (`can_share`) on fields that cache
+            // lists (`slicer_field_ok`); slicers that can't are saved without it, and the save
+            // says so.
+            let group = out.slicers.cache_group(si, idx);
+            let unrefreshable = pt.import.unrefreshable;
             if found.rebound.is_none()
-                && out.slicers.cache_group(si, idx).is_none()
+                && (group.is_none() || unrefreshable.is_some())
                 && let Some(pp) = crate::passthrough::kept_pivot(sheet, pt)
-                && self.add_kept(pp, pt, wb, si, &bound, out, rels)
             {
-                written(out);
-                continue;
+                let fields = match &group {
+                    Some(g) if g.len() == 1 => kept_slicer_fields(pp, &out.slicers.fields_for(si, idx), wb.date_system),
+                    _ => None,
+                };
+                if let Some(cache_id) = self.add_kept(pp, pt, wb, si, &bound, out, rels) {
+                    if let Some(fields) = fields {
+                        self.slicer_info.insert((si, idx), self.infos.len());
+                        self.infos.push(PivotSlicerInfo { cache_id, fields });
+                    } else if let Some(why) = unrefreshable
+                        && slicer_connects(wb, &sheet.name, &pt.name)
+                    {
+                        out.warn(format!(
+                            "PivotTable \"{}\" on sheet \"{}\" was saved as the file had it, without its slicers: {}, so it keeps its own cache, which they can't filter.",
+                            pt.name,
+                            sheet.name,
+                            why.describe()
+                        ));
+                    }
+                    written(out);
+                    continue;
+                }
+            }
+            if let Some(why) = unrefreshable {
+                out.warn(format!(
+                    "PivotTable \"{}\" on sheet \"{}\" was rebuilt from its data, without what it had that GridCraft can't save that way: {}.",
+                    pt.name,
+                    sheet.name,
+                    why.describe()
+                ));
             }
             let (n, cache_id, cache, axis_map) = match self.shared.remove(&(si, idx)) {
                 Some(x) => x,
@@ -512,8 +545,8 @@ impl PivotWriter {
     /// relationship to it. Its cache's source is written as `bound` says when the file's would no
     /// longer read back to what it stands for. A cache written already is shared only while the
     /// source written for this PivotTable is the very same: a PivotTable whose kept cache needs
-    /// another source gets a copy of it with that source and its own cache id. False, with a
-    /// warning, when it can't be kept (nothing is written).
+    /// another source gets a copy of it with that source and its own cache id. Returns the cache's
+    /// id; `None`, with a warning, when it can't be kept (nothing is written).
     #[allow(clippy::too_many_arguments)]
     fn add_kept(
         &mut self,
@@ -524,7 +557,7 @@ impl PivotWriter {
         bound: &BoundSource,
         out: &mut Out,
         rels: &mut Rels,
-    ) -> bool {
+    ) -> Option<u32> {
         let sheet_name = wb.sheet(si).map_or("", |s| s.name.as_str());
         // A renamed PivotTable isn't written beside a PivotChart that still names it as it was.
         if !same(&pt.name, &pp.table.name) && pivot_named_elsewhere(wb, sheet_name, &pp.table.name) {
@@ -532,7 +565,7 @@ impl PivotWriter {
                 "PivotTable \"{}\" on sheet \"{sheet_name}\" can't be saved as the file had it: a PivotChart still names it \"{}\".",
                 pt.name, pp.table.name
             ));
-            return false;
+            return None;
         }
         let source = match bound {
             BoundSource::Text | BoundSource::Hidden(_) => None,
@@ -548,13 +581,13 @@ impl PivotWriter {
             Err(why) => {
                 let sheet = wb.sheet(si).map_or("", |s| s.name.as_str());
                 out.warn(format!("PivotTable \"{}\" on sheet \"{sheet}\" can't be saved as the file had it: {why}.", pp.table.name));
-                return false;
+                return None;
             }
         };
         let cache_part = match written {
             Some((_, part)) => part,
             None => {
-                let Some(part) = crate::passthrough::write_pivot_cache(pp, &mut kept, out) else { return false };
+                let part = crate::passthrough::write_pivot_cache(pp, &mut kept, out)?;
                 self.kept_by_source.insert(key, self.kept.len());
                 self.kept.push((n, part.clone()));
                 part
@@ -567,7 +600,7 @@ impl PivotWriter {
             self.preserved_names.push((si, name));
         }
         crate::passthrough::write_pivot_table(pp, &format!("xl/pivotTables/pivotTable{t}.xml"), kept, &cache_part, out);
-        true
+        Some(n)
     }
 
     /// Writes the cache of PivotTable `idx` on sheet `si` (shared with the PivotTables its
@@ -1121,11 +1154,48 @@ fn header_text(v: &Value) -> String {
 }
 
 /// Whether a slicer on `field` of `pt` can be written: the PivotTable's cache can be built and its
-/// source has the field.
+/// source has the field. A PivotTable GridCraft can't refresh is saved with its kept cache
+/// ([`PivotWriter::add_sheet`]), which must list the field's items for the slicer.
 pub(crate) fn slicer_field_ok(wb: &Workbook, catalog: &Workbook, pt: &PivotTable, pivot_sheet: usize, field: &str) -> bool {
+    if pt.import.unrefreshable.is_some()
+        && let Some(sheet) = wb.sheet(pivot_sheet)
+        && let Some(pp) = crate::passthrough::kept_pivot(sheet, pt)
+    {
+        return kept_slicer_fields(pp, std::slice::from_ref(&field.to_string()), wb.date_system).is_some();
+    }
     let Some((si, r, _)) = resolve_pivot(wb, catalog, pt, pivot_sheet) else { return false };
     let Some(sh) = wb.sheet(si) else { return false };
     r.count() <= MAX_SOURCE_CELLS && (r.start.col..=r.end.col).any(|c| same(&header_text(&sh.value(CellRef::new(r.start.row, c)).scalar()), field))
+}
+
+/// The slicer fields `fields` as the kept cache of `pp` lists them: each a source field with its
+/// shared items (what a slicer cache's `<i x>` indices refer to). `None` when the cache has no
+/// slicer id (`x14:pivotCacheDefinition pivotCacheId`) or one of them isn't such a field (it is
+/// grouped, or not in the cache).
+fn kept_slicer_fields(pp: &gridcraft_model::PreservedPivot, fields: &[String], sys: DateSystem) -> Option<Vec<SlicerField>> {
+    let part = pp.parts.iter().find(|p| crate::package::normalize(&p.name) == pp.cache)?;
+    let x = crate::xml::parse(&part.data).ok()?;
+    x.child("extLst")?.kids("ext").flat_map(|e| e.kids("x14:pivotCacheDefinition")).find_map(|d| d.attr_u32("pivotCacheId"))?;
+    let cache_fields = x.child("cacheFields")?;
+    fields
+        .iter()
+        .map(|name| {
+            let f = cache_fields.kids("cacheField").find(|f| f.attr("name").is_some_and(|n| same(n, name)))?;
+            if !f.flag("databaseField", true) || f.child("fieldGroup").is_some() {
+                return None;
+            }
+            let labels: Vec<String> = f.child("sharedItems")?.children.iter().map(|e| super::read::item_label_val_el(e, sys).0).collect();
+            (!labels.is_empty()).then(|| SlicerField { name: name.clone(), labels, grouped: false })
+        })
+        .collect()
+}
+
+/// Whether a PivotTable slicer of the workbook names the PivotTable `name` on sheet `sheet`.
+fn slicer_connects(wb: &Workbook, sheet: &str, name: &str) -> bool {
+    wb.sheets.iter().flat_map(|s| &s.slicers).any(|sl| match &sl.source {
+        gridcraft_model::SlicerSource::Pivot { pivots, .. } => pivots.iter().any(|p| same(&p.sheet, sheet) && same(&p.name, name)),
+        gridcraft_model::SlicerSource::Table { .. } => false,
+    })
 }
 
 /// Whether the PivotTables `members` (sheet, index) can be written with one pivot cache, as the
@@ -1136,7 +1206,8 @@ pub(crate) fn slicer_field_ok(wb: &Workbook, catalog: &Workbook, pt: &PivotTable
 /// `slicer_fields` counting as used by all.
 pub(crate) fn can_share(wb: &Workbook, catalog: &Workbook, members: &[(usize, usize)], slicer_fields: &[String]) -> bool {
     let pts: Vec<(&PivotTable, usize)> = members.iter().filter_map(|&(si, pi)| Some((wb.sheet(si)?.pivots.get(pi)?, si))).collect();
-    if pts.len() != members.len() {
+    // A PivotTable GridCraft can't refresh keeps its own cache: it shares none.
+    if pts.len() != members.len() || (pts.len() > 1 && pts.iter().any(|(pt, _)| pt.import.unrefreshable.is_some())) {
         return false;
     }
     let mut source: Option<(usize, RangeRef, String)> = None;
@@ -1639,7 +1710,9 @@ fn write_filters(s: &mut String, pt: &PivotTable, axis_map: &[Option<usize>], va
         at.and_then(|p| axis_map.get(p).copied().flatten())
     };
     let before = s.len();
-    let head = |s: &mut String, fld: usize, ty: &str, eval_order: Option<i32>, id: u32, name: &Option<String>, description: &Option<String>| {
+    let mut count = 0;
+    let mut head = |s: &mut String, fld: usize, ty: &str, eval_order: Option<i32>, id: u32, name: &Option<String>, description: &Option<String>| {
+        count += 1;
         if s.len() == before {
             s.push_str("<filters>");
         }
@@ -1726,6 +1799,7 @@ fn write_filters(s: &mut String, pt: &PivotTable, axis_map: &[Option<usize>], va
         condition(s, and, &conditions);
     }
     if s.len() > before {
+        s.insert_str(before + "<filters".len(), &format!(" count=\"{count}\""));
         s.push_str("</filters>");
     }
 }

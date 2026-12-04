@@ -220,7 +220,10 @@ pub(super) fn refresh(s: &mut Session, p: &Json) -> Result<Json> {
 
 pub(super) fn refresh_all(s: &mut Session, p: &Json) -> Result<Json> {
     let replace = bool_param(p, "replace").unwrap_or(false);
-    edit(s, |cx| {
+    // When no PivotTable refreshes, nothing changed: the result is given without an edit, so the
+    // document stays clean and Undo has nothing to undo.
+    let mut unchanged = None;
+    let r = edit(s, |cx| {
         let mut n = 0;
         let mut errors = vec![];
         for si in 0..cx.wb.sheets.len() {
@@ -233,8 +236,14 @@ pub(super) fn refresh_all(s: &mut Session, p: &Json) -> Result<Json> {
                 }
             }
         }
-        Ok(json!({"refreshed": n, "errors": errors}))
-    })
+        let result = json!({"refreshed": n, "errors": errors});
+        if n == 0 {
+            unchanged = Some(result);
+            return Err(other("nothing was refreshed"));
+        }
+        Ok(result)
+    });
+    unchanged.map_or(r, Ok)
 }
 
 pub(super) fn change_source(s: &mut Session, p: &Json) -> Result<Json> {
