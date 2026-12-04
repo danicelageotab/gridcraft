@@ -885,6 +885,16 @@ fn t_inverse_beyond_the_search_bound_is_an_error() {
     for (name, p, v) in [("T.INV", 1e-200, 3.0), ("T.INV.2T", 1e-200, 3.0), ("T.INV", 1e-250, 4.0), ("T.INV", 1e-305, 5.0)] {
         is_err(ev(name, vec![n(p), n(v)]), CellError::Num);
     }
+    is_err(ev("TINV", vec![n(1e-200), n(3.0)]), CellError::Num);
+    is_err(ev("CONFIDENCE.T", vec![n(1e-200), n(1.0), n(4.0)]), CellError::Num);
+}
+
+#[test]
+fn f_inverse_right_tail_rejects_unbracketed_root() {
+    // F(2,10) has survival (1 + x/5)^(-5). The first root fits in the search bound;
+    // the second exceeds it, although both positive bracket residuals are tiny.
+    close_tol(ev("F.INV.RT", vec![n(1e-290), n(2.0), n(10.0)]), 5e58, 1e-13);
+    is_err(ev("F.INV.RT", vec![n(1e-310), n(2.0), n(10.0)]), CellError::Num);
 }
 
 #[test]
