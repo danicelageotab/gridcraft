@@ -1060,8 +1060,7 @@ fn assert_diagram_graph(saved: &[u8]) {
     let model_image = rels.iter().find(|r| r.kind == "image").unwrap();
     assert_ne!(model_image.id, "rId1");
     assert!(xml.contains(&format!("r:embed=\"{}\"", model_image.id)));
-    let (dir, name) = crate::package::split_dir(data);
-    let data_rels = pkg.read_xml(&format!("{dir}/_rels/{name}.rels")).unwrap().unwrap();
+    let data_rels = pkg.read_xml(&craft_opc::rels_path(data)).unwrap().unwrap();
     let local = data_rels.child("Relationship").unwrap();
     assert_eq!(local.attr("Target"), Some("#Data!A1"));
     assert!(local.attr("TargetMode").is_none());

@@ -39,7 +39,7 @@ fn kind<'a>(e: &'a El, external_images: &HashSet<&str>) -> Option<Kind<'a>> {
         "xdr:graphicFrame" => {
             let gd = e.path(&["a:graphic", "a:graphicData"])?;
             matches!(gd.attr("uri"), Some(DIAGRAM | STRICT_DIAGRAM)).then_some(())?;
-            gd.child("dgm:relIds").map(Kind::Diagram)
+            gd.child("dgm:relIds").or_else(|| (gd.attr("uri") == Some(STRICT_DIAGRAM)).then(|| gd.child("?:relIds")).flatten()).map(Kind::Diagram)
         }
         "xdr:pic" => {
             let blip = e.path(&["xdr:blipFill", "a:blip"])?;
@@ -163,7 +163,10 @@ impl<'a> Reader<'a> {
 /// MS-ODRAWXML CT_DataModelExtBlock: `relId` is an unqualified attribute whose target is on the
 /// worksheet drawing, not on the diagram data part that contains the attribute.
 fn backlinks(data: &[u8]) -> Result<Vec<String>, String> {
-    let opts = Options { strict_end_tags: true, ..Options::canonical(&craft_xml::Canonical { namespaces: &[("dsp", DSP)], unknown: "?", element: None, attr_value: None }) };
+    let opts = Options {
+        strict_end_tags: true,
+        ..Options::canonical(&craft_xml::Canonical { namespaces: &[("dsp", DSP)], unknown: "?", element: None, attr_value: None })
+    };
     let utf8 = to_utf8(data);
     let mut events = opts.events(&utf8);
     let mut ids = Vec::new();
@@ -294,12 +297,14 @@ pub(super) fn write(out: &mut String, o: &OpaqueDrawing, id: usize, transform: O
     let mut xfrm_end = None;
     while let Ok(Some(e)) = events.next() {
         match e {
-            Event::Start { name, .. } => {
+            Event::Start { name, attrs } => {
                 path.push(name);
                 let span = events.span();
                 let eligible = |a: &str, b: &str, c: &str| path.iter().map(String::as_str).eq([a, b, c]);
                 if eligible("xdr:graphicFrame", "xdr:nvGraphicFramePr", "xdr:cNvPr") || eligible("xdr:pic", "xdr:nvPicPr", "xdr:cNvPr") {
-                    if let Some((_, r, _)) = attribute_spans(&xml[span.clone()]).into_iter().find(|(name, _, _)| *name == "id") {
+                    if attrs.iter().find(|(k, _)| k == "id").and_then(|(_, v)| v.parse::<usize>().ok()) != Some(id)
+                        && let Some((_, r, _)) = attribute_spans(&xml[span.clone()]).into_iter().find(|(name, _, _)| *name == "id")
+                    {
                         let r = span.start + r.start..span.start + r.end;
                         out.push_str(&xml[pos..r.start]);
                         let _ = write!(out, "{id}");
@@ -318,7 +323,9 @@ pub(super) fn write(out: &mut String, o: &OpaqueDrawing, id: usize, transform: O
                         _ => continue,
                     };
                     for (name, r, _) in attribute_spans(&xml[span.clone()]) {
-                        if let Some((_, value)) = values.iter().find(|(key, _)| *key == name) {
+                        if let Some((_, value)) = values.iter().find(|(key, value)| {
+                            *key == name && attrs.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.parse::<i64>().ok()) != Some(*value)
+                        }) {
                             let r: Range<usize> = span.start + r.start..span.start + r.end;
                             out.push_str(&xml[pos..r.start]);
                             let _ = write!(out, "{value}");
