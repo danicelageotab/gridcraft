@@ -2305,9 +2305,14 @@ fn implicit_tables_only_count_when_referenced_by_a_sheet() {
     assert_eq!(lost(&pkg(true, false, used), &empty), losses);
     assert!(lost(&pkg(true, false, ""), &empty).is_empty());
     assert_eq!(lost(&pkg(true, true, used), &empty), ["lost relationship madeUp in workbook", losses[0], losses[1]]);
-    // A workbook part that lists no readable sheet proves nothing about use.
-    let unreadable = "<workbook><sheets>";
-    assert_eq!(lost(&pkg_with(true, false, "", unreadable), &pkg_with(false, false, "", unreadable)), losses);
+    for unreadable in [
+        "<workbook><sheets>",
+        r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" r:id="rId4"/>"#,
+        &listed.replace("</sheets>", r#"<sheet name="Lost"/></sheets>"#),
+        &listed.replace("</sheets>", r#"<sheet name="Duplicate" r:id="rId4"/></sheets>"#),
+    ] {
+        assert_eq!(lost(&pkg_with(true, false, "", unreadable), &pkg_with(false, false, "", unreadable)), losses);
+    }
 }
 
 #[test]

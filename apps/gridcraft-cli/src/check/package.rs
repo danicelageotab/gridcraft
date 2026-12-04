@@ -334,7 +334,7 @@ fn holds_something_uncached(zip: &mut Zip<'_>, index: usize, marker: &'static st
     // compressed stream looks like. Some producers write an empty file as a deflate entry with no
     // stream at all, which can't be decoded and must not be mistaken for an unreadable part.
     if f.size() == 0 {
-        return Some(false);
+        return Some(matches!(marker, "uses-shared-strings" | "uses-cell-metadata"));
     }
     // One byte past what is allowed shows that the answer isn't within it. Only what the scan
     // reads is charged, not the size of the part: it stops at the first element that decides.
