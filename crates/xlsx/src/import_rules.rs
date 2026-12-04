@@ -109,28 +109,167 @@ pub(crate) fn excel_names<'a>(written: impl Iterator<Item = &'a str> + Clone, ne
 /// The names the `.xls` and XLSB readers give the worksheets a file stores as `stored` (each with
 /// its index among the file's sheets), in order. A name the file formats allow
 /// ([`Workbook::check_read_sheet_name`]) is kept as stored, `History` included. A name they forbid
-/// (a character of `: \ / ? * [ ]`, an apostrophe at either end, blank, over 31 characters) is
-/// repaired by [`readable_sheet_name`], apart from every kept name, and [`RENAMED`] is said once.
-/// Two kept names that are the same are refused. `wb` holds no sheet yet.
+/// (a character of `: \ / ? * [ ]`, NUL, ETX, an apostrophe at either end, blank or over 31
+/// characters) is repaired using [`readable_sheet_name`], and [`RENAMED`] is said once.
+/// Duplicate stored names are refused whether or not they can be kept. `wb` holds no sheet yet.
 pub(crate) fn stored_sheet_names(wb: &Workbook, stored: &[(usize, &str)], report: &mut ReadReport) -> Result<Vec<String>, String> {
     let allowed: Vec<bool> = stored.iter().map(|&(_, name)| wb.check_read_sheet_name(name, None).is_ok()).collect();
     let mut names = crate::read::SheetNames::default();
-    let mut kept = HashSet::new();
-    for (&(_, name), _) in stored.iter().zip(&allowed).filter(|(_, ok)| **ok) {
-        if !kept.insert(name.to_ascii_lowercase()) {
+    let mut invalid_names = HashSet::new();
+    for (&(_, name), &ok) in stored.iter().zip(&allowed) {
+        let new = if ok { names.insert(name) } else { invalid_names.insert(name.to_ascii_lowercase()) };
+        if !new {
             return Err("That name is already taken. Try a different one.".into());
         }
-        names.insert(name);
     }
     if allowed.contains(&false) {
         report.warn(RENAMED);
     }
-    Ok(stored.iter().zip(&allowed).map(|(&(i, name), &ok)| if ok { name.to_owned() } else { readable_sheet_name(&mut names, name, i) }).collect())
+    Ok(stored
+        .iter()
+        .zip(&allowed)
+        .map(|(&(i, name), &ok)| {
+            if ok {
+                name.to_owned()
+            } else if name.contains(['\0', '\u{3}']) {
+                readable_sheet_name(&mut names, &name.replace(['\0', '\u{3}'], ""), i)
+            } else {
+                readable_sheet_name(&mut names, name, i)
+            }
+        })
+        .collect())
 }
 
-/// Points every reference the workbook holds (cells, defined names, conditional formats, data
-/// validations) at the sheets [`stored_sheet_names`] renamed: `renames` pairs each stored name
-/// with its new one. No new name is any stored one, so the renames don't chain.
+/// Binary readers flatten local, span and external reference identities into formula text.
+/// Check the original text, before normalization or a parse can lose the distinction.
+pub(crate) struct AmbiguousQualifiers<'a>(HashMap<String, &'a str>);
+
+impl<'a> AmbiguousQualifiers<'a> {
+    pub(crate) fn new(names: impl Iterator<Item = &'a str>) -> Self {
+        Self(
+            names
+                .filter(|n| n.is_empty() || n.contains(':') || n.split_once('[').is_some_and(|(_, right)| right.contains(']')))
+                .map(|n| (n.to_ascii_lowercase(), n))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn check(&self, text: &str) -> Result<(), String> {
+        if self.is_empty() || !text.contains('!') {
+            return Ok(());
+        }
+        let error = |name: &str| format!("ambiguous sheet qualifier {name:?}: a stored sheet name cannot be distinguished from another reference");
+        let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '$' | '\\' | '?' | ':');
+        let mut rest = text;
+        let mut previous_sheet: Option<&str> = None;
+        while let Some(c) = rest.chars().next() {
+            let after = &rest[c.len_utf8()..];
+            let preceding_sheet = previous_sheet.take();
+            if c == '"' || c == '\'' {
+                // The readers quote a sheet or a text literal by doubling its delimiter.
+                let mut tail = after;
+                rest = "";
+                while let Some(i) = tail.find(c) {
+                    tail = &tail[i + 1..];
+                    if let Some(next) = tail.strip_prefix(c) {
+                        tail = next;
+                        continue;
+                    }
+                    if c == '\'' && tail.starts_with('!') {
+                        let mut body = after[..after.len() - tail.len() - 1].replace("''", "'");
+                        body.make_ascii_lowercase();
+                        if let Some(name) = self.match_qualifier(&body) {
+                            return Err(error(name));
+                        }
+                    }
+                    rest = tail;
+                    break;
+                }
+            } else if c == '[' {
+                // `[digits]` before a sheet or a name is a workbook ordinal. Other bracketed
+                // text here is a structured reference; its labels aren't sheet qualifiers.
+                let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+                if let Some(sheet) = after[digits..].strip_prefix(']').filter(|_| digits != 0) {
+                    let end = sheet.find(|c| !word(c)).unwrap_or(sheet.len());
+                    if sheet[end..].starts_with('!') {
+                        let qualifier = &rest[..rest.len() - sheet.len() + end];
+                        if let Some(name) = self.match_qualifier(&qualifier.to_ascii_lowercase()) {
+                            return Err(error(name));
+                        }
+                    }
+                    rest = if sheet[end..].starts_with('!') { &sheet[end + 1..] } else { sheet };
+                } else {
+                    let mut depth = 1;
+                    let mut chars = after.char_indices();
+                    rest = "";
+                    while let Some((i, c)) = chars.next() {
+                        match c {
+                            '\'' => {
+                                chars.next();
+                            }
+                            '[' => depth += 1,
+                            ']' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    rest = &after[i + 1..];
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            } else if word(c) {
+                let end = rest.find(|c| !word(c)).unwrap_or(rest.len());
+                let (qualifier, tail) = rest.split_at(end);
+                // `Data!A1:Data!A2` repeats a sheet in a cell range, not a 3-D span.
+                let qualifier = qualifier
+                    .split_once(':')
+                    .filter(|(left, right)| preceding_sheet.is_some_and(|sheet| sheet.eq_ignore_ascii_case(right)) && CellRef::parse(left).is_some())
+                    .map_or(qualifier, |(_, right)| right);
+                if tail.starts_with('!')
+                    && let Some(name) = self.match_qualifier(&qualifier.to_ascii_lowercase())
+                {
+                    return Err(error(name));
+                }
+                previous_sheet = tail.starts_with('!').then_some(qualifier);
+                rest = tail.strip_prefix('!').unwrap_or(tail);
+            } else {
+                rest = after;
+            }
+        }
+        Ok(())
+    }
+
+    fn match_qualifier(&self, text: &str) -> Option<&str> {
+        self.0
+            .get(text)
+            .or_else(|| {
+                // A span can also include an endpoint whose stored name has a colon.
+                text.match_indices(':').find_map(|(i, _)| self.0.get(&text[..i]).or_else(|| self.0.get(&text[i + 1..])))
+            })
+            .copied()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn binary_qualifier_guard_distinguishes_formulas_from_literals_and_ranges() {
+    let guard = AmbiguousQualifiers::new(["A1:Data", "a:b", "[1]Data", "O'Brien:a", ""].into_iter());
+    for text in ["SUM(A:B!A1)", "'[1]DATA'!A1", "[1]Data!A1", "'O''Brien:a:c'!A1", "''!A1"] {
+        assert!(guard.check(text).is_err(), "{text}");
+    }
+    for text in ["\"a:b!A1\"", "Table[[a:b!A1],[Q4]]", "[2]Data!A1", "Data!A1:Data!A2", "#REF!"] {
+        assert!(guard.check(text).is_ok(), "{text}");
+    }
+}
+
+/// Points imported references (cells, defined names and validations) at their repaired sheets.
+/// No new name is any stored name, so the renames don't chain.
 pub(crate) fn follow_sheet_renames(wb: &mut Workbook, renames: &[(&str, &str)]) {
     if renames.is_empty() {
         return;

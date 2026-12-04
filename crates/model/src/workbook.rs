@@ -1082,6 +1082,9 @@ impl Workbook {
     /// `History`. Excel refuses that name when a person types it; a sheet a file stores under it
     /// opens with its name as stored.
     pub fn check_read_sheet_name(&self, name: &str, except: Option<usize>) -> Result<(), String> {
+        if name.contains(['\0', '\u{3}']) {
+            return Err("A stored sheet name can't contain U+0000 or U+0003.".into());
+        }
         self.sheet_name_rules(name, except, false)
     }
     fn sheet_name_rules(&self, name: &str, except: Option<usize>, reserve_history: bool) -> Result<(), String> {

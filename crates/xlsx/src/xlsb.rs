@@ -160,6 +160,11 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
     let stored: Vec<(usize, &str)> =
         book.sheets.iter().enumerate().filter(|(_, e)| e.kind == craft_xlsx::SheetKind::Worksheet).map(|(i, e)| (i, e.name.as_str())).collect();
     let sheet_names = crate::import_rules::stored_sheet_names(&wb, &stored, &mut report).map_err(|e| IoError::Format(format!("XLSB: {e}")))?;
+    let ambiguous = crate::import_rules::AmbiguousQualifiers::new(stored.iter().map(|&(_, name)| name));
+    let qualifier_error = |e| craft_xlsx::Error::Invalid(format!("XLSB: {e}"));
+    for n in &book.defined_names {
+        ambiguous.check(&n.formula).map_err(qualifier_error).map_err(map_error)?;
+    }
     let mut next_name = sheet_names.iter();
     for entry in &book.sheets {
         if entry.kind != craft_xlsx::SheetKind::Worksheet {
@@ -182,6 +187,9 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
             .sheet(entry, |row| {
                 for cell in row.cells {
                     let value = map_value(cell.value.resolve(&strings, book.date_1904));
+                    if let Some(f) = &cell.formula {
+                        ambiguous.check(&f.text).map_err(qualifier_error)?;
+                    }
                     let formula = cell.formula.as_ref().and_then(|f| map_formula(f, cell.at, &mut report));
                     if !value.is_empty() || formula.is_some() {
                         sheet.cells.set(

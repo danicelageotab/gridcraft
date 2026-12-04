@@ -962,7 +962,7 @@ fn xls_sheet_stored_as_history_keeps_its_name() {
 #[test]
 fn xls_sheet_names_the_format_forbids_are_repaired_and_references_follow() {
     let long = "L".repeat(34);
-    let names = ["Sheet1", "a/b", "[Sheet1]", "'x'", long.as_str()];
+    let names = ["Sheet1", "a/b", "[sheet1]", "'x'", long.as_str(), "c\0d", "e\u{3}f"];
     let boundsheet = |pos: u32, name: &str| rec(0x0085, &cat(&[&pos.to_le_bytes(), &[0, 0, name.len() as u8, 0], name.as_bytes()]));
     // Lbl "Rate" = 'a/b'!$A$1 (PtgRef3d through XTI 1).
     let rate = cat(&[&[0x3A], &1u16.to_le_bytes(), &u16s(&[0, 0])]);
@@ -973,17 +973,24 @@ fn xls_sheet_names_the_format_forbids_are_repaired_and_references_follow() {
             g.extend(boundsheet(p, name));
         }
         g.extend(rec(0x01AE, &u16s(&[names.len() as u16, 0x0401])));
-        g.extend(rec(0x0017, &cat(&[&u16s(&[2]), &u16s(&[0, 0, 0]), &u16s(&[0, 1, 1])])));
+        // XTI 2 selects the sheet containing NUL; XTI 3 selects the one containing ETX.
+        g.extend(rec(0x0017, &u16s(&[4, 0, 0, 0, 0, 1, 1, 0, 5, 5, 0, 6, 6])));
         g.extend(&lbl);
         g.extend(eof());
         g
     };
     // Sheet1!A1 = 'a/b'!A1 (PtgRef3d through XTI 1, relative).
     let ref3d = cat(&[&[0x5A], &1u16.to_le_bytes(), &u16s(&[0, 0xC000])]);
-    let mut sheets = vec![cat(&[&bof(0x0010), &formula(0, 0, num(7.0), &ref3d), &eof()])];
+    let mut first = bof(0x0010);
+    for (row, ixti) in [(0, 1u16), (1, 2), (2, 3)] {
+        let by_index = cat(&[&ref3d[..1], &ixti.to_le_bytes(), &ref3d[3..]]);
+        first.extend(formula(row, 0, num(7.0), &by_index));
+    }
+    first.extend(eof());
+    let mut sheets = vec![first];
     sheets.push(cat(&[&bof(0x0010), &rec(0x0203, &cat(&[&cell(0, 0, 0), &7.0f64.to_le_bytes()])), &eof()]));
     sheets.extend(std::iter::repeat_n(cat(&[&bof(0x0010), &eof()]), names.len() - 2));
-    let mut pos = vec![globals(&[0; 5]).len() as u32];
+    let mut pos = vec![globals(&vec![0; names.len()]).len() as u32];
     for s in &sheets[..sheets.len() - 1] {
         pos.push(pos[pos.len() - 1] + s.len() as u32);
     }
@@ -991,14 +998,52 @@ fn xls_sheet_names_the_format_forbids_are_repaired_and_references_follow() {
 
     let (wb, report) = read_xls(&file).unwrap();
     let read: Vec<&str> = wb.sheets.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(read, ["Sheet1", "ab", "Sheet1 (2)", "x", &long[..31]]);
+    assert_eq!(read, ["Sheet1", "ab", "sheet1 (2)", "x", &long[..31], "cd", "ef"]);
     assert_eq!(report.warnings.iter().filter(|w| *w == crate::import_rules::RENAMED).count(), 1, "{:?}", report.warnings);
     assert_eq!(ftext(&wb, "A1").as_deref(), Some("ab!A1"));
+    assert_eq!(ftext(&wb, "A2").as_deref(), Some("cd!A1"));
+    assert_eq!(ftext(&wb, "A3").as_deref(), Some("ef!A1"));
     assert_eq!((wb.names[0].name.as_str(), wb.names[0].formula.as_str()), ("Rate", "ab!$A$1"));
     let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
     assert_eq!(back.sheets[1].name, "ab");
     assert_eq!(ftext(&back, "A1").as_deref(), Some("ab!A1"));
     assert_eq!(v(&back, 1, "A1"), Value::Number(7.0));
+}
+
+#[test]
+fn xls_rejects_a_real_3d_span_that_aliases_a_stored_sheet_name() {
+    let make = |qualifier: &str, tokens: &[u8]| {
+        let sheet = cat(&[&bof(0x0010), &formula(0, 0, num(7.0), tokens), &eof()]);
+        let blank = cat(&[&bof(0x0010), &eof()]);
+        let globals = |mut pos: u32| {
+            let mut g = bof(0x0005);
+            for (i, name) in ["a", "b", qualifier].into_iter().enumerate() {
+                g.extend(rec(0x0085, &cat(&[&pos.to_le_bytes(), &[0, 0, name.len() as u8, 0], name.as_bytes()])));
+                pos += if i == 0 { sheet.len() } else { blank.len() } as u32;
+            }
+            g.extend(rec(0x01AE, &u16s(&[3, 0x0401])));
+            g.extend(rec(0x01AE, &cat(&[&u16s(&[1]), &xlstr("Source.xlsx"), &xlstr("Unrelated")])));
+            g.extend(rec(0x0017, &u16s(&[3, 0, 0, 1, 1, 0, 0, 0, 2, 2])));
+            g.extend(eof());
+            g
+        };
+        compound("Workbook", &cat(&[&globals(globals(0).len() as u32), &sheet, &blank, &blank]))
+    };
+    let span = [0x3A, 0, 0, 0, 0, 0, 0]; // XTI 0 spans a:b, not the sheet at index 2.
+    let (wb, _) = read_xls(&make("Other", &span)).unwrap();
+    assert_eq!(ftext(&wb, "A1").as_deref(), Some("a:b!$A$1"));
+    let err = read_xls(&make("a:b", &span)).unwrap_err().to_string();
+    assert!(err.contains("ambiguous sheet qualifier") && err.contains("a:b"), "{err}");
+    let local = [0x3A, 2, 0, 0, 0, 0, 0]; // XTI 2 really points to the local [1]Data.
+    let err = read_xls(&make("[1]Data", &local)).unwrap_err().to_string();
+    assert!(err.contains("ambiguous sheet qualifier") && err.contains("[1]Data"), "{err}");
+    let external = [0x3A, 1, 0, 0, 0, 0, 0]; // XTI 1 is an unrelated external reference.
+    let literal = [0x17, 5, 0, b'a', b':', b'b', b'!', b'A'];
+    for tokens in [external.as_slice(), &literal] {
+        let (wb, report) = read_xls(&make("a:b", tokens)).unwrap();
+        assert_eq!(wb.sheets[2].name, "ab");
+        assert!(report.warnings.iter().any(|w| w == crate::import_rules::RENAMED));
+    }
 }
 
 /// A one-sheet (`Sheet1`) workbook with workbook-scope names `names` (Lbl 1, 2, … in order) and

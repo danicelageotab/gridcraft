@@ -121,9 +121,9 @@ pub(crate) struct SheetNames {
 }
 
 impl SheetNames {
-    /// Records `name` as taken.
-    pub(crate) fn insert(&mut self, name: &str) {
-        self.taken.insert(name.to_ascii_lowercase());
+    /// Records `name` as taken, returning whether it was new.
+    pub(crate) fn insert(&mut self, name: &str) -> bool {
+        self.taken.insert(name.to_ascii_lowercase())
     }
 
     /// A valid name for the `i`-th sheet based on `name`, not yet taken; it is recorded as taken.

@@ -107,6 +107,10 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
 
     let stored: Vec<(usize, &str)> = book.sheets.iter().map(|s| s.name.as_str()).enumerate().collect();
     let sheet_names = crate::import_rules::stored_sheet_names(&wb, &stored, &mut report).map_err(invalid)?;
+    let ambiguous = crate::import_rules::AmbiguousQualifiers::new(stored.iter().map(|&(_, name)| name));
+    if !ambiguous.is_empty() {
+        check_sheet_qualifiers(&book, &ambiguous).map_err(invalid)?;
+    }
     let mut unparsed = false;
     for (s, name) in book.sheets.iter().zip(&sheet_names) {
         // Report rules craft-xls kept that the adapter cannot represent. craft-xls already warns
@@ -119,8 +123,7 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
                 report.warn(warning(&skipped));
             }
         }
-        let mut sheet = sheet_of(s, &styles, &book.names, &mut unparsed);
-        sheet.name.clone_from(name);
+        let sheet = sheet_of(s, name, &styles, &book.names, &mut unparsed);
         wb.sheets.push(Arc::new(sheet));
     }
     if unparsed {
@@ -163,6 +166,34 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
         report.warnings.insert(0, notice);
     }
     Ok((wb, report))
+}
+
+fn check_sheet_qualifiers(book: &x::Workbook, ambiguous: &crate::import_rules::AmbiguousQualifiers<'_>) -> Result<(), String> {
+    for n in &book.names {
+        ambiguous.check(&n.formula)?;
+    }
+    for s in &book.sheets {
+        for f in s.cells.values().filter_map(|c| c.formula.as_ref()) {
+            ambiguous.check(&f.text)?;
+        }
+        for rule in &s.validations {
+            ambiguous.check(&rule.formula1)?;
+            ambiguous.check(rule.formula2.as_deref().unwrap_or_default())?;
+        }
+        for rule in &s.conditional_formats {
+            match &rule.rule {
+                x::ConditionRule::CellIs { formula1, formula2, .. } => {
+                    ambiguous.check(formula1)?;
+                    ambiguous.check(formula2.as_deref().unwrap_or_default())?;
+                }
+                x::ConditionRule::Expression { formula } => ambiguous.check(formula)?,
+            }
+        }
+        for f in s.print_area.iter().chain(&s.print_titles) {
+            ambiguous.check(f)?;
+        }
+    }
+    Ok(())
 }
 
 /// The cells holding a formula that is not a Ctrl+Shift+Enter array.
@@ -244,9 +275,9 @@ fn with_trim_prefixes<'a>(text: &'a str, names: &[x::DefinedName]) -> Cow<'a, st
 
 /// One worksheet. `unparsed` is set when a formula's text is one GridCraft can't parse: the cell
 /// keeps its saved result.
-fn sheet_of(s: &x::Sheet, styles: &[StyleId], names: &[x::DefinedName], unparsed: &mut bool) -> Sheet {
+fn sheet_of(s: &x::Sheet, name: &str, styles: &[StyleId], names: &[x::DefinedName], unparsed: &mut bool) -> Sheet {
     let style = |f: Option<u16>| f.and_then(|i| styles.get(usize::from(i)).copied()).unwrap_or(StyleId::DEFAULT);
-    let mut sheet = Sheet::new(&s.name);
+    let mut sheet = Sheet::new(name);
     sheet.visibility = match s.visibility {
         x::Visibility::Hidden => Visibility::Hidden,
         x::Visibility::VeryHidden => Visibility::VeryHidden,
