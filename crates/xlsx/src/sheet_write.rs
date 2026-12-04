@@ -152,24 +152,41 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
             }
         }
     }
-    // Dynamic-array spills: anchor → range, and the spilled values to cache. A legacy formula
-    // over a linked workbook is saved as read, without its spill (`external::saved_as_read`).
-    let as_read = |a: &CellRef| sheet.cells.get(*a).and_then(|c| c.formula.as_ref()).is_some_and(|f| crate::external::saved_as_read(f));
-    let dynamic: BTreeMap<CellRef, RangeRef> = sheet
-        .spill_ranges
-        .iter()
-        .filter(|(a, r)| {
-            !r.is_single()
-                && sheet.cells.get(**a).is_some_and(|c| c.py.is_some() || c.formula.as_ref().is_some_and(|f| f.array.is_none()))
-                && !as_read(a)
-        })
-        .map(|(a, r)| (*a, *r))
-        .collect();
-    let mut extra: BTreeMap<CellRef, Value> = BTreeMap::new();
-    // Values inside spills and legacy array ranges.
-    for (a, r) in sheet.spill_ranges.iter().filter(|(a, r)| !r.is_single() && !as_read(a)) {
+    let mut spills = BTreeMap::new();
+    let mut extra = BTreeMap::new();
+    // Decide how each stored spill is saved before materializing any of its cached values.
+    for (&a, &r) in sheet.spill_ranges.iter().filter(|(_, r)| !r.is_single()) {
+        if let Some(cell) = sheet.cells.get(a) {
+            if let Some(f) = cell.formula.as_deref().filter(|f| f.array.is_none()) {
+                // An unchanged legacy linked formula is saved as read, whatever it calculated.
+                if crate::external::saved_as_read(f) {
+                    continue;
+                }
+                // Import may have replaced implicit intersection with explicit `@`, clearing
+                // the legacy marker. A formula that exports back to legacy syntax still doesn't
+                // spill; its old cached range must not override that decision.
+                if !f.dynamic {
+                    let legacy = match crate::array_formula::export(wb, si, a, f, out.functions, &mut out.names) {
+                        crate::array_formula::Export::Legacy(e) => Some(crate::fmla::to_file_shifted(&e, 0, 0)),
+                        crate::array_formula::Export::LegacyShared(base) => {
+                            let (_, dr, dc) = f.expr_shifted().unwrap_or((&base, 0, 0));
+                            Some(crate::fmla::to_file_shifted(&base, dr, dc))
+                        }
+                        _ => None,
+                    };
+                    if let Some(text) = legacy {
+                        spills.insert(a, SpillExport::Legacy(text));
+                        continue;
+                    }
+                }
+                spills.insert(a, SpillExport::Dynamic(r));
+            } else if cell.py.is_some() {
+                spills.insert(a, SpillExport::Dynamic(r));
+            }
+        }
+        // Values inside dynamic spills and legacy array ranges.
         for c in r.iter().take(1_000_000) {
-            if c != *a
+            if c != a
                 && let Some(v) = sheet.spill.get(&c)
                 && sheet.cells.get(c).is_none_or(|x| x.formula.is_none() && x.value.is_empty())
             {
@@ -286,7 +303,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
     } else {
         (shell.len(), shell.len())
     };
-    let data = SheetCellData { workbook: wb, index: si, sheet, overrides: &overrides, extra: &extra, dynamic: &dynamic };
+    let data = SheetCellData { workbook: wb, index: si, sheet, overrides: &overrides, extra: &extra, spills };
     let (sheet_data, used_dim) = stream_sheet_data(data, &sid, out);
 
     let mut xml = String::with_capacity(shell.len() + sheet_data.len() + notes_frag.len() + 32);
@@ -486,7 +503,7 @@ struct CellWriteInput<'a> {
     picture: Option<&'a std::sync::Arc<gridcraft_model::CellPicture>>,
     header_override: Option<&'a String>,
     spill_value: Option<&'a Value>,
-    dynamic_range: Option<&'a RangeRef>,
+    spill: Option<SpillExport>,
     /// The `vm` of value metadata kept by pass-through, for a cell that still holds its value.
     value_meta: Option<u32>,
     /// The reading (furigana) a text cell names instead of its text's first ([`named_reading`]).
@@ -904,13 +921,18 @@ fn build_sheet_rules(
     (frag, x14_cf)
 }
 
+enum SpillExport {
+    Dynamic(RangeRef),
+    Legacy(String),
+}
+
 struct SheetCellData<'a> {
     workbook: &'a Workbook,
     index: usize,
     sheet: &'a Sheet,
     overrides: &'a BTreeMap<CellRef, String>,
     extra: &'a BTreeMap<CellRef, Value>,
-    dynamic: &'a BTreeMap<CellRef, RangeRef>,
+    spills: BTreeMap<CellRef, SpillExport>,
 }
 
 /// A contiguous vertical shared-formula run in one column (`start_row..=end_row`).
@@ -1031,7 +1053,7 @@ fn collect_shared_runs(data: &SheetCellData<'_>, out: &mut Out) -> HashMap<u32, 
         }
     }
 
-    let SheetCellData { workbook, index, sheet, overrides, dynamic, .. } = data;
+    let SheetCellData { workbook, index, sheet, overrides, spills, .. } = data;
     if !sheet.cells.iter().any(|(_, c)| c.formula.as_ref().is_some_and(|f| f.is_shared())) {
         return HashMap::new();
     }
@@ -1040,7 +1062,7 @@ fn collect_shared_runs(data: &SheetCellData<'_>, out: &mut Out) -> HashMap<u32, 
     let mut bounds_cache: HashMap<usize, Option<(i64, i64, i64, i64)>> = HashMap::new();
 
     for (pos, cell) in sheet.cells.iter() {
-        let eligible = if overrides.contains_key(&pos) || sheet.cell_pictures.contains_key(&pos) || dynamic.contains_key(&pos) {
+        let eligible = if overrides.contains_key(&pos) || sheet.cell_pictures.contains_key(&pos) || spills.contains_key(&pos) {
             None
         } else if let Some(f) = cell.formula.as_deref()
             && f.is_shared()
@@ -1121,8 +1143,8 @@ enum SharedEmit {
 /// Streams `<sheetData>…</sheetData>` directly into a single `String` without intermediate
 /// `CraftRow`/`CraftCell` structs or per-cell `String` allocations, returning `(xml, used_bounds)`.
 fn stream_sheet_data(data: SheetCellData<'_>, sid: &dyn Fn(gridcraft_model::StyleId) -> u32, out: &mut Out) -> (String, Option<(CellRef, CellRef)>) {
-    let SheetCellData { workbook, index, sheet, overrides, extra, dynamic } = data;
     let mut shared_runs = collect_shared_runs(&data, out);
+    let SheetCellData { workbook, index, sheet, overrides, extra, mut spills } = data;
     let mut run_cursors: HashMap<u32, usize> = HashMap::with_capacity(shared_runs.len());
     let metas = crate::passthrough::cell_meta_index(sheet, out);
 
@@ -1288,7 +1310,7 @@ fn stream_sheet_data(data: SheetCellData<'_>, sid: &dyn Fn(gridcraft_model::Styl
                     picture: sheet.cell_pictures.get(&cell_ref),
                     header_override: overrides.get(&cell_ref),
                     spill_value: extra.get(&cell_ref),
-                    dynamic_range: dynamic.get(&cell_ref),
+                    spill: spills.remove(&cell_ref),
                     value_meta: metas.get(&cell_ref).filter(|m| crate::passthrough::cell_meta_holds(m, cell)).map(|m| m.vm),
                     reading: if sheet.phonetic_cells.is_empty() { None } else { named_reading(workbook, sheet, cell_ref, cell) },
                 },
@@ -1316,7 +1338,7 @@ fn write_streamed_cell(
     style: u32,
     out: &mut Out,
 ) {
-    let CellWriteInput { reference: c, cell, picture, header_override: ov, spill_value: extra, dynamic_range, value_meta, reading } = input;
+    let CellWriteInput { reference: c, cell, picture, header_override: ov, spill_value: extra, spill, value_meta, reading } = input;
 
     if let Some(picture) = picture {
         let vm = out.cell_pictures.index(picture);
@@ -1437,11 +1459,15 @@ fn write_streamed_cell(
         return;
     }
 
-    let mut legacy_override: Option<String> = None;
-    let array_range = if matches!(shared_emit, SharedEmit::Master { .. }) {
+    let (dynamic_range, mut legacy_override) = match spill {
+        Some(SpillExport::Dynamic(r)) => (Some(r), None),
+        Some(SpillExport::Legacy(text)) => (None, Some(text)),
+        None => (None, None),
+    };
+    let array_range = if legacy_override.is_some() || matches!(shared_emit, SharedEmit::Master { .. }) {
         None
     } else {
-        dynamic_range.copied().or_else(|| {
+        dynamic_range.or_else(|| {
             let f = formula.filter(|f| f.array.is_none())?;
             if f.dynamic {
                 return Some(RangeRef::cell(c));

@@ -1345,10 +1345,10 @@ mod tests {
 
     #[test]
     #[allow(clippy::disallowed_methods)] // tests run only off wasm, where the clock exists
-    fn hostile_10k_single_cells_x_400_blanks_rules_print_and_pdf_fast() {
-        // (1) Via XLSX parse: 10,000 distinct single cells x 400 containsBlanks rules with solid fill.
+    fn hostile_10k_single_cells_x_401_blanks_rules_print_and_pdf_fast() {
+        // (1) Via XLSX parse: 10,000 distinct single cells x 401 containsBlanks rules with solid fill.
         let sq = (1..=10_000).map(|r| format!("A{r}")).collect::<Vec<_>>().join(" ");
-        let rules = r#"<cfRule type="containsBlanks" dxfId="0" priority="1"/>"#.repeat(400);
+        let rules = r#"<cfRule type="containsBlanks" dxfId="0" priority="1"/>"#.repeat(401);
         let sheet_xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="B1"><v>42</v></c></row></sheetData><conditionalFormatting sqref="{sq}">{rules}</conditionalFormatting></worksheet>"#
         );
@@ -1356,13 +1356,15 @@ mod tests {
         let xlsx = minimal_xlsx_with_sheet_xml(&sheet_xml, styles_xml);
 
         let t0 = std::time::Instant::now();
-        let (wb_parsed, _) = gridcraft_xlsx::read_xlsx(&xlsx).unwrap();
-        assert_eq!(wb_parsed.sheets[0].cond_formats.len(), 10, "parse cap must keep 10 rules (100,000 range entries)");
+        let (wb_parsed, report) = gridcraft_xlsx::read_xlsx(&xlsx).unwrap();
+        assert_eq!(wb_parsed.sheets[0].cond_formats.len(), 400, "parse cap must keep 4,000,000 range entries");
+        assert!(report.warnings.iter().any(|w| w.contains("4000000 kept range entries were dropped")), "{:?}", report.warnings);
         let lay_parsed = layout_sheet(&wb_parsed, 0, &PrintOptions::default(), None).unwrap();
         let pdf_parsed = super::super::render_pdf(&wb_parsed, &[lay_parsed], "hostile.xlsx", "").unwrap();
         let parsed_elapsed = t0.elapsed();
         assert!(pdf_parsed.bytes.starts_with(b"%PDF-"));
         assert!(parsed_elapsed.as_secs_f64() < 2.0, "XLSX-parsed hostile sheet took {:?}", parsed_elapsed);
+        drop(wb_parsed);
 
         // (2) Directly in Workbook model (bypassing parse cap): all 400 rules x 10,000 single cells = 4,000,000 range entries.
         let mut wb_direct = Workbook::new();

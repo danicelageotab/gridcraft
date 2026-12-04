@@ -2841,7 +2841,10 @@ fn tables_and_structured_refs() {
 }
 
 fn structured_ref_session() -> Session {
-    let mut s = s();
+    structured_ref_session_from(s())
+}
+
+fn structured_ref_session_from(mut s: Session) -> Session {
     s.execute("sheet.rename", json!({"name": "Data"})).unwrap();
     s.execute("range.setValues", json!({"range": "A1", "values": [["Item", "Qty", "Double"], ["a", 3], ["b", 4], ["c", 5], ["d", 6]]})).unwrap();
     s.execute("insert.table", json!({"range": "A1:C5", "hasHeaders": true})).unwrap();
@@ -3053,14 +3056,16 @@ fn x46_typed_bare_structured_ref_is_refused_outside_every_table() {
 
 #[test]
 fn x46_multicell_autosum_validates_the_generated_formula_at_each_destination() {
-    let mut s = structured_ref_session();
+    let mut inside = structured_ref_session();
     // The total lands at B4, inside Sales.
-    s.execute("formulas.autoSum", json!({"range": "B2:B3", "function": "SUM([#Headers])+SUM"})).unwrap();
-    assert_eq!(s.execute("cell.get", json!({"cell": "B4"})).unwrap()["formula"], "=SUM([#Headers])+SUM(B2:B3)");
-    assert_eq!(v(&s, "B4"), Value::Number(7.0));
+    inside.execute("formulas.autoSum", json!({"range": "B2:B3", "function": "SUM([#Headers])+SUM"})).unwrap();
+    assert_eq!(inside.execute("cell.get", json!({"cell": "B4"})).unwrap()["formula"], "=SUM([#Headers])+SUM(B2:B3)");
+    assert_eq!(v(&inside, "B4"), Value::Number(7.0));
 
-    let mut s = structured_ref_session();
+    // Put the adjacent value in place before creating Sales; typing it next to Sales grows the table.
+    let mut s = s();
     s.execute("cell.set", json!({"cell": "D2", "input": "7"})).unwrap();
+    let mut s = structured_ref_session_from(s);
     let before = s.doc().unwrap().wb.clone();
     let undo = s.doc().unwrap().undo.len();
     // The first total is C3 (inside) and the second is D3 (outside).

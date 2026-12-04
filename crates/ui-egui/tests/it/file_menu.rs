@@ -1158,7 +1158,7 @@ fn an_autosave_hold_ends_with_its_notice() {
     h.state_mut().ui.autosave = false;
     h.run_steps(2);
     assert_eq!(h.state().notice.as_ref(), Some(&other));
-    // A Save the user agreed to ends it too.
+    // A Save the user agreed to replaces the hold with the completed save's information.
     h.state_mut().notice = None;
     h.state_mut().ui.autosave = true;
     assert!(until(&mut h, held));
@@ -1166,7 +1166,10 @@ fn an_autosave_hold_ends_with_its_notice() {
     h.run_steps(3);
     click(&mut h, "Save Anyway");
     h.run_steps(2);
-    assert_eq!(h.state().notice, None);
+    let notice = h.state().notice.as_ref().expect("the completed save reports the loss");
+    assert_eq!(notice.kind, gridcraft_ui_egui::NoticeKind::Info);
+    assert!(notice.action.is_none(), "the hold's Save action is gone");
+    assert!(notice.text.contains("left out of whole-workbook printing"), "{notice:?}");
     assert!(!h.state().session.active().unwrap().is_dirty());
     let _ = std::fs::remove_dir_all(&dir);
 }

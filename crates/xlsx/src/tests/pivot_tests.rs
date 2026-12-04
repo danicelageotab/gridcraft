@@ -3923,8 +3923,8 @@ fn preserved_unresolved_local_pivot_remaps_dxf_and_num_fmt_ids_on_save() {
     pt.name = "RenamedStyledPivot".into();
 
     let saved_bytes = write_xlsx(&read_wb).unwrap();
-    let saved = unzip(&saved_bytes);
-    let saved_styles = xml::parse(saved.get("xl/styles.xml").unwrap()).unwrap();
+    let mut saved = crate::package::Package::open(&saved_bytes).unwrap();
+    let saved_styles = saved.read_xml("xl/styles.xml").unwrap().unwrap();
 
     // Locate the saved custom numFmt for our pivot and verify it shifted away from 200.
     let saved_fmt_id = saved_styles
@@ -3943,7 +3943,8 @@ fn preserved_unresolved_local_pivot_remaps_dxf_and_num_fmt_ids_on_save() {
         .position(|d| d.child("font").and_then(|f| f.child("u")).is_some())
         .expect("pivot dxf must be registered in saved styles.xml") as u32;
     assert_ne!(saved_dxf_id, 0, "dxfId should shift from source index 0 after CF takes index 0");
-    let saved_table = xml::parse(saved.get("xl/pivotTables/pivotTable2.xml").unwrap()).unwrap();
+    let table_part = "xl/pivotTables/pivotTable2.xml";
+    let saved_table = saved.read_xml(table_part).unwrap().unwrap();
     assert_eq!(saved_table.attr("name"), Some("RenamedStyledPivot"), "table rewrite must survive finish_style_ids");
     let table_dxf_id =
         saved_table.child("formats").and_then(|fs| fs.child("format")).and_then(|f| f.attr_u32("dxfId")).expect("saved pivotTable format dxfId");
@@ -3955,7 +3956,31 @@ fn preserved_unresolved_local_pivot_remaps_dxf_and_num_fmt_ids_on_save() {
         .expect("saved pivotTable dataField numFmtId");
     assert_eq!(table_fmt_id, saved_fmt_id, "pivotTable <dataField numFmtId> must match saved styles.xml <numFmts>");
 
-    let saved_cache = xml::parse(saved.get("xl/pivotCache/pivotCacheDefinition2.xml").unwrap()).unwrap();
+    // Kept and rebuilt caches have different part allocation. Follow the table's relationship
+    // and check the workbook registers the same cache under the table's cacheId.
+    let cache_link = saved.rels(table_part).unwrap().into_iter().find(|r| !r.external && r.kind == "pivotCacheDefinition").unwrap();
+    let workbook_part = "xl/workbook.xml";
+    let workbook = saved.read_xml(workbook_part).unwrap().unwrap();
+    let cache_rid = workbook
+        .child("pivotCaches")
+        .unwrap()
+        .kids("pivotCache")
+        .find(|c| c.attr("cacheId") == saved_table.attr("cacheId"))
+        .and_then(|c| c.attr("id"))
+        .unwrap();
+    let workbook_link = saved.rels(workbook_part).unwrap().into_iter().find(|r| r.id == cache_rid).unwrap();
+    assert!(!workbook_link.external && workbook_link.kind == "pivotCacheDefinition");
+    assert_eq!(cache_link.target, workbook_link.target);
+    let saved_cache = saved.read_xml(&cache_link.target).unwrap().unwrap();
+    assert_eq!(saved_cache.path(&["cacheSource", "worksheetSource"]).unwrap().attr("name"), Some("missing_styled_table"));
+    let records_link = saved
+        .rels(&cache_link.target)
+        .unwrap()
+        .into_iter()
+        .find(|r| !r.external && r.kind == "pivotCacheRecords" && Some(r.id.as_str()) == saved_cache.attr("id"))
+        .unwrap();
+    let records = saved.read_xml(&records_link.target).unwrap().unwrap();
+    assert_eq!(records.child("r").and_then(|r| r.child("n")).and_then(|n| n.attr("v")), Some("5"));
     let cache_fmt_id = saved_cache
         .child("cacheFields")
         .and_then(|cfs| cfs.kids("cacheField").find(|cf| cf.attr("name") == Some("Qty")))

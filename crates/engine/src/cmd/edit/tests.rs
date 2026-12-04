@@ -1333,4 +1333,7 @@ fn report_blocks_spills_and_table_growth_without_blocking_neighbouring_edits() {
 
     s.execute("pivot.delete", json!({})).unwrap();
     assert_eq!(pivot_cell(&s, "E3"), Value::number(2.0), "deleting the report unblocks the spill");
+
+    s.execute("cell.set", json!({"cell": "E1", "input": "new column"})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.active().unwrap().tables[0].range.a1(), "D1:E2", "deleting the report also unblocks growth");
 }
