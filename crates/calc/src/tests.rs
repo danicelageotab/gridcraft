@@ -41,6 +41,22 @@ impl T {
 }
 
 #[test]
+fn power_operator_and_function_share_odd_reciprocal_exponents() {
+    let mut t = T::new();
+    // Excel's cached result in a public test workbook is approximately -2 for POWER(-8, 1/3) and (-8)^(1/3).
+    for (exp, result) in [("1/3", Some(-2.0)), ("1/5", Some(-8.0_f64.powf(0.2))), ("2/3", None), ("1/2", None), ("0.3333333333333334", None)] {
+        t.set("A1", &format!("=(-8)^({exp})"));
+        t.set("A2", &format!("=POWER(-8,{exp})"));
+        assert_eq!(t.get("A1"), t.get("A2"));
+        if let Some(expected) = result {
+            assert!((t.num("A1") - expected).abs() < 1e-14, "{exp}");
+        } else {
+            assert_eq!(t.get("A1"), Value::Error(CellError::Num), "{exp}");
+        }
+    }
+}
+
+#[test]
 fn unary_plus_preserves_values_but_not_reference_identity() {
     let mut t = T::new();
     t.set("A1", "TRUE");

@@ -93,7 +93,7 @@ const UNITS: &[Unit] = &[
     // Pressure (pascal)
     u(&["Pa", "p"], Dim::Pressure, 1.0, Pre::Si(1)),
     u(&["atm", "at"], Dim::Pressure, 101_325.0, Pre::Si(1)),
-    u(&["mmHg"], Dim::Pressure, 133.322_387_415, Pre::Si(1)),
+    u(&["mmHg"], Dim::Pressure, 133.322, Pre::Si(1)),
     u(&["psi"], Dim::Pressure, 6_894.757_293_168_36, Pre::No),
     u(&["Torr"], Dim::Pressure, 101_325.0 / 760.0, Pre::No),
     // Force (newton)
@@ -132,7 +132,7 @@ const UNITS: &[Unit] = &[
     u(&["oz"], Dim::Volume, GAL / 128.0, Pre::No),
     u(&["cup"], Dim::Volume, GAL / 16.0, Pre::No),
     u(&["pt", "us_pt"], Dim::Volume, GAL / 8.0, Pre::No),
-    u(&["uk_pt"], Dim::Volume, 0.000_568_261_25, Pre::No),
+    u(&["uk_pt"], Dim::Volume, 0.000_568_261_25, Pre::Si(1)),
     u(&["qt"], Dim::Volume, GAL / 4.0, Pre::No),
     u(&["uk_qt"], Dim::Volume, 0.001_136_522_5, Pre::No),
     u(&["gal"], Dim::Volume, GAL, Pre::No),
@@ -171,7 +171,7 @@ const UNITS: &[Unit] = &[
     // Speed (metres per second)
     u(&["m/s", "m/sec"], Dim::Speed, 1.0, Pre::Si(1)),
     u(&["m/h", "m/hr"], Dim::Speed, 1.0 / 3600.0, Pre::Si(1)),
-    u(&["mph"], Dim::Speed, MI / 3600.0, Pre::No),
+    u(&["mph"], Dim::Speed, MI / 3600.0, Pre::Si(1)),
     u(&["kn"], Dim::Speed, NMI / 3600.0, Pre::No),
     u(&["admkn"], Dim::Speed, 6080.0 * FT / 3600.0, Pre::No),
 ];

@@ -1,5 +1,6 @@
 use super::descriptive::{kth, median, percentile_exc, percentile_inc, sorted};
 use super::{MAX_REGRESSORS, aggregate_values, aggregate_values_k, check_regression_size};
+use crate::Arg;
 use crate::util::R;
 use crate::util::testutil::*;
 use gridcraft_core::{CellError, Value};
@@ -764,14 +765,147 @@ fn t_density_is_stable_for_large_degrees() {
 }
 
 #[test]
-fn t_inv_zero_probability_returns_div0() {
+fn t_inv_zero_probability_returns_num() {
     is_err(ev("T.INV", vec![n(-0.1), n(1.0)]), CellError::Num);
-    is_err(ev("T.INV", vec![n(0.0), n(1.0)]), CellError::Div0);
+    is_err(ev("T.INV", vec![n(0.0), n(1.0)]), CellError::Num);
     close_tol(ev("T.INV", vec![n(0.75), n(2.0)]), 0.8164966, D7);
     is_err(ev("T.INV", vec![n(1.0), n(1.0)]), CellError::Num);
     is_err(ev("T.INV", vec![n(1.1), n(1.0)]), CellError::Num);
     is_err(ev("T.INV", vec![n(0.0), n(0.0)]), CellError::Num);
     is_err(ev("T.INV.2T", vec![n(0.0), n(1.0)]), CellError::Num);
+}
+
+#[test]
+fn statistical_cached_boundaries_and_tails() {
+    // Excel's cached results in public test workbooks.
+    for name in ["BINOM.INV", "CRITBINOM"] {
+        is_err(ev(name, vec![n(10.0), n(0.0), n(0.8)]), CellError::Num);
+        is_err(ev(name, vec![n(10.0), n(1.0), n(0.8)]), CellError::Num);
+        is_err(ev(name, vec![n(10.0), n(0.7), Arg::val(Value::Empty)]), CellError::Num);
+        is_err(ev(name, vec![n(10.0), n(0.7), n(1.0)]), CellError::Num);
+    }
+    for p in [0.0, 1.0] {
+        is_err(ev("NEGBINOM.DIST", vec![n(2.0), n(10.0), n(p), b(true)]), CellError::Num);
+        is_err(ev("BETA.INV", vec![n(p), n(2.0), n(2.5), n(0.234), n(1.2)]), CellError::Num);
+    }
+    close_tol(ev("BETA.INV", vec![n(0.999_999_999_999_996_2), n(2.0), n(2.5), n(0.234), n(1.2)]), 1.199_999_004_352_299, 1e-12);
+    close_tol(ev("T.INV.2T", vec![n(0.999_999_9), n(10.0)]), 1.284_989_016_788_888_4e-7, 1e-13 * 1.284_989_016_788_888_4e-7);
+    close_tol(ev("LOGNORM.INV", vec![n(0.499_999_999_999_156_73), n(3.5), n(1e12)]), 3.999_765_880_934_408, 1e-12);
+    is_err(ev("POISSON.DIST", vec![n(-1e-6), n(5.0), b(true)]), CellError::Num);
+    is_err(ev("SKEW.P", vec![n(1.0), n(2.0)]), CellError::Div0);
+    is_err(ev("PROB", vec![rf(arr(vec![vec![tv("Hi"), tv("ho")]])), rf(arr(vec![vec![tv("hi"), tv("ho")]])), n(1.0)]), CellError::Div0);
+    for (name, rank) in [("PERCENTRANK.INC", 0.939), ("PERCENTRANK.EXC", 0.829)] {
+        close(ev(name, vec![c(&[12.0, -1.0, 7.5, 56.0, 12.0, -4.0, 3.0]), n(40.0)]), rank);
+    }
+}
+
+#[test]
+fn t_inverse_is_continuous_near_the_centre() {
+    // T.INV(p, 1) is tan(π(p − 1/2)); for large degrees the density at 0 is (1 − 1/(4v))/√(2π).
+    // The upper tail near 1/2 cannot place t this small, so these need the centre mass.
+    for p in [0.499_999_99, 0.499_999_9, 0.499_999, 0.499_99, 0.4] {
+        let cauchy = -(std::f64::consts::PI * (0.5 - p)).tan();
+        close_tol(ev("T.INV", vec![n(p), n(1.0)]), cauchy, 1e-12 * cauchy.abs());
+        let upper = 1.0 - p;
+        let cauchy = (std::f64::consts::PI * (upper - 0.5)).tan();
+        close_tol(ev("T.INV", vec![n(upper), n(1.0)]), cauchy, 1e-12 * cauchy.abs());
+    }
+    for p in [0.499_999_99, 0.499_999_9, 0.499_999] {
+        let d = 0.5 - p;
+        let v: f64 = 1e6;
+        let normalish = -d * (2.0 * std::f64::consts::PI).sqrt() / (1.0 - 0.25 / v);
+        close_tol(ev("T.INV", vec![n(p), n(v)]), normalish, 1e-9 * normalish.abs());
+        close_tol(ev("T.INV.2T", vec![n(1.0 - 2.0 * d), n(v)]), -normalish, 1e-9 * normalish.abs());
+    }
+}
+
+#[test]
+fn t_inverse_keeps_precision_at_large_degrees() {
+    let d = f64::EPSILON / 4.0;
+    let near_centre = d * (2.0 * std::f64::consts::PI).sqrt();
+    close_tol(ev("T.INV", vec![n(0.5 - d), n(1e16)]), -near_centre, 1e-13 * near_centre);
+    // At 10^16 degrees the difference from the normal limit is less than one ulp here.
+    for p in [0.25, 0.25_f64.next_up()] {
+        close_tol(ev("T.INV", vec![n(p), n(1e16)]), -0.674_489_750_196_081_7, 2e-15);
+    }
+    close_tol(ev("T.INV.2T", vec![n(0.05), n(1e16)]), 1.959_963_984_540_054, 3e-15);
+    // T.INV truncates fractional degrees of freedom, including in the central branch.
+    assert_eq!(ev("T.INV", vec![n(0.4), n(2.9)]), ev("T.INV", vec![n(0.4), n(2.0)]));
+}
+
+#[test]
+fn t_inverse_tails_stay_accurate_across_degree_regimes() {
+    // Quantiles from the regularized incomplete beta at 40 digits: below, at and above the
+    // switch to the large-degree expansion, and far in the tail of a small-degree case.
+    for (p, v, expected) in [
+        (1e-300, 10.0, -2.564_525_718_948_198e30),
+        (1e-300, 999_999.0, -37.059_820_885_502_62),
+        (1e-300, 1e6, -37.059_820_872_774_39),
+        (1e-300, 1_000_001.9, -37.059_820_860_046_19),
+        (f64::from_bits(1), 1e6, -38.481_650_083_567_73),
+        (0.01, 1e7, -2.326_348_246_948_322_5),
+        (0.001, 99_999_999.0, -3.090_232_387_669_106_5),
+        (1e-6, 99_999_999.0, -4.753_424_589_216_039),
+    ] {
+        close_tol(ev("T.INV", vec![n(p), n(v)]), expected, 1e-13);
+    }
+}
+
+#[test]
+fn t_inverse_keeps_subnormal_probabilities_on_both_paths() {
+    // 40-digit references. The beta path below 10⁶ degrees and the large-degree path agree in
+    // accuracy at the smallest probability; the two-tailed form halves it below binary64.
+    let tiny = f64::from_bits(1);
+    for (name, v, expected) in [
+        ("T.INV", 10.0, -5.490_711_096_791_307e32),
+        ("T.INV", 999_999.0, -38.481_650_097_816_605),
+        ("T.INV.2T", 100.0, 16_675.183_414_853_465),
+        ("T.INV.2T", 1e6, 38.499_672_805_659_27),
+    ] {
+        close_tol(ev(name, vec![n(tiny), n(v)]), expected, 1e-13);
+    }
+    // Reference quantiles for 100 df, also reached by a fractional df that truncates to 100.
+    for alpha in [tiny, 2e-310_f64.next_down(), 2e-310, 2e-310_f64.next_up()] {
+        let (one_tail, two_tail) =
+            if alpha == tiny { (16_559.999_468_166_71, 16_675.183_414_853_465) } else { (12_105.641_175_361_64, 12_189.842_625_222_84) };
+        close_tol(ev("T.INV", vec![n(alpha), n(100.9)]), -one_tail, 1e-13);
+        for name in ["T.INV.2T", "TINV"] {
+            close_tol(ev(name, vec![n(alpha), n(100.9)]), two_tail, 1e-13);
+        }
+        close_tol(ev("CONFIDENCE.T", vec![n(alpha), n(1.0), n(101.0)]), two_tail / 101.0_f64.sqrt(), 1e-13);
+    }
+}
+
+#[test]
+fn t_inverse_beyond_the_search_bound_is_an_error() {
+    // Quantiles from the tail's power law c·t^(-v)/v, exact to binary64 this far out.
+    close_tol(ev("T.INV", vec![n(1e-170), n(3.0)]), -4.795_275_720_469_224e56, 1e-13);
+    close_tol(ev("T.INV", vec![n(1e-290), n(5.0)]), -1.568_392_559_099_337_7e58, 1e-13);
+    // Beyond 1E+60 the same-sign residuals at the bracket ends no longer pass for a root.
+    for (name, p, v) in [("T.INV", 1e-200, 3.0), ("T.INV.2T", 1e-200, 3.0), ("T.INV", 1e-250, 4.0), ("T.INV", 1e-305, 5.0)] {
+        is_err(ev(name, vec![n(p), n(v)]), CellError::Num);
+    }
+    is_err(ev("TINV", vec![n(1e-200), n(3.0)]), CellError::Num);
+    is_err(ev("CONFIDENCE.T", vec![n(1e-200), n(1.0), n(4.0)]), CellError::Num);
+}
+
+#[test]
+fn f_inverse_right_tail_rejects_unbracketed_root() {
+    // F(2,10) has survival (1 + x/5)^(-5). The first root fits in the search bound;
+    // the second exceeds it, although both positive bracket residuals are tiny.
+    close_tol(ev("F.INV.RT", vec![n(1e-290), n(2.0), n(10.0)]), 5e58, 1e-13);
+    is_err(ev("F.INV.RT", vec![n(1e-310), n(2.0), n(10.0)]), CellError::Num);
+}
+
+#[test]
+fn student_t_inverse_matches_cached_callers() {
+    // Excel's cached results in public test workbooks for the direct and scaled inverse.
+    close_tol(ev("T.INV.2T", vec![n(0.5), n(10.0)]), 0.699_812_061_312_431_7, 1e-12);
+    for (alpha, sd, size, expected) in
+        [(0.05, 1.0, 50.0, 0.284_196_855_495_729_8), (0.3, 0.5, 2.0, 0.693_887_598_635_324_9), (1e-6, 1.0, 50.0, 0.790_368_877_130_345_5)]
+    {
+        close_tol(ev("CONFIDENCE.T", vec![n(alpha), n(sd), n(size)]), expected, 1e-9);
+    }
 }
 
 #[test]

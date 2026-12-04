@@ -226,7 +226,9 @@ fn arithmetic() {
     close(ev2("POWER", -2.0, 3.0), -8.0);
     is_err(ev2("POWER", 0.0, 0.0), Num);
     is_err(ev2("POWER", 0.0, -1.0), Div0);
-    is_err(ev2("POWER", -8.0, 1.0 / 3.0), Num);
+    // Excel's cached result in a public test workbook for POWER(-8,1/3).
+    close(ev2("POWER", -8.0, 1.0 / 3.0), -2.0);
+    is_err(ev2("POWER", -8.0, 2.0 / 3.0), Num);
     is_err(ev2("POWER", 10.0, 400.0), Num);
     close(ev1("EXP", 1.0), std::f64::consts::E);
     close(ev2("LOG", 8.0, 2.0), 3.0);
@@ -363,6 +365,77 @@ fn number_systems() {
     close(ev("DECIMAL", vec![t("111"), n(2.0)]), 7.0);
     close(ev("DECIMAL", vec![t("zap"), n(36.0)]), 45745.0);
     is_err(ev("DECIMAL", vec![t("12"), n(2.0)]), Num);
+}
+
+#[test]
+fn math_cached_argument_rules() {
+    // Excel's cached results in public test workbooks distinguish blanks, logicals and omissions.
+    is_err(ev2("BASE", -0.5, 2.0), Num);
+    is_err(ev("BASE", vec![n(5.0), n(2.0), n(-0.5)]), Num);
+    close(ev("DECIMAL", vec![t("20000000000000"), n(16.0)]), 9_007_199_254_740_992.0);
+    is_err(ev("DECIMAL", vec![t(&"1".repeat(256)), n(2.0)]), CellError::Value);
+    is_err(ev("MROUND", vec![Arg::val(Value::Empty), n(5.0)]), NA);
+    close(ev("MROUND", vec![rf(Value::Empty), n(5.0)]), 0.0);
+    is_err(ev("MROUND", vec![b(true), n(2.0)]), CellError::Value);
+    is_err(ev("QUOTIENT", vec![b(false), b(true)]), CellError::Value);
+    is_err(ev("SERIESSUM", vec![b(true), n(0.0), n(1.0), n(2.0)]), CellError::Value);
+    is_err(ev("MULTINOMIAL", vec![b(true), n(1.0), n(2.0)]), CellError::Value);
+    is_err(ev("MULTINOMIAL", vec![av(arr(vec![vec![Value::Bool(true), nv(2.0)]]))]), CellError::Value);
+}
+
+#[test]
+fn base_distinguishes_omitted_min_length_from_empty_cell() {
+    // Excel's cached results in a public test workbook distinguish these formula forms.
+    is_text(ev("BASE", vec![n(0.0), n(2.0), Arg::val(Value::Empty)]), "0");
+    is_text(ev("BASE", vec![n(0.0), n(2.0), rf(Value::Empty)]), "");
+    is_text(ev("BASE", vec![n(0.0), n(2.0), n(0.0)]), "");
+}
+
+#[test]
+fn decimal_accepts_leading_spaces_but_not_surrounding_spaces() {
+    // Excel's cached results in a public test workbook for these strings in radix 2.
+    for input in [" 10", "    10"] {
+        close(ev("DECIMAL", vec![t(input), n(2.0)]), 2.0);
+    }
+    is_err(ev("DECIMAL", vec![t(" 10  "), n(2.0)]), Num);
+}
+
+#[test]
+fn trig_poles_and_hyperbolic_limits() {
+    // Excel's cached results in a public test workbook on either side of a pole.
+    let half_pi = PI / 2.0;
+    for name in ["TAN", "SEC"] {
+        close_tol(ev1(name, half_pi - 1e-12), 999_849_864_538.954_8, 1e-12);
+        close_tol(ev1(name, half_pi + 1e-12), -999_972_357_604.527_6, 1e-12);
+    }
+    close_tol(ev1("COT", PI - 1e-12), -999_788_629_259.203_7, 1e-12);
+    close_tol(ev1("CSC", PI - 1e-12), 999_788_629_259.203_7, 1e-12);
+    for (name, expected) in [("COTH", 1.0), ("CSCH", 0.0), ("SECH", 0.0)] {
+        close(ev1(name, 9_999_999_999_999.0), expected);
+    }
+}
+
+#[test]
+fn sin_cos_share_the_pole_reduction() {
+    // Excel's cached results in a public test workbook for SIN and COS at and beside
+    // multiples of π/2; TAN at the same arguments uses the same reduction.
+    let half_pi = PI / 2.0;
+    for (name, x, expected) in [
+        ("SIN", PI, 1.225_148_454_908_62e-16),
+        ("TAN", PI, -1.225_148_454_908_62e-16),
+        ("COS", half_pi, 6.125_742_274_543_1e-17),
+        ("SIN", 2.0 * PI, -2.450_296_909_817_24e-16),
+        ("SIN", PI - 1e-12, 1.000_211_415_427_831_9e-12),
+        ("COS", half_pi - 1e-12, 1.000_150_158_005_086_4e-12),
+        ("COS", half_pi + 1e-12, -1.000_027_643_159_595_6e-12),
+    ] {
+        match ev1(name, x) {
+            Value::Number(v) => assert!((v - expected).abs() <= 1e-13 * expected.abs(), "{name}({x}): {v} vs {expected}"),
+            other => panic!("{name}({x}): {other:?}"),
+        }
+    }
+    close(ev1("SIN", half_pi), 1.0);
+    close(ev1("COS", PI), -1.0);
 }
 
 /// Every number where Excel's forms 2 and 3 differ from a plain ratio limit (issue #733):
