@@ -6774,7 +6774,7 @@ fn opaque_group_member_moves_and_its_parts_follow_sheet_copy_and_delete() {
     let kept = names(&only, 0);
     let zip = zip::ZipArchive::new(std::io::Cursor::new(saved)).unwrap();
     for part in original.iter().chain(&copied).filter(|p| !kept.contains(p)) {
-        assert!(!zip.file_names().any(|n| n == part), "stale closure part {part}");
+        assert!(!zip.file_names().any(|n| n.is_ok_and(|n| n.as_ref() == part)), "stale closure part {part}");
     }
 }
 
