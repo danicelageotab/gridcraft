@@ -1274,7 +1274,7 @@ fn filters_report_each_changed_criterion_at_its_column_header() {
         assert!(cats.iter().filter(|c| c.name != "filters").all(|c| c.diffs == 0), "{cats:?}");
         cats.into_iter().find(|c| c.name == "filters").unwrap().examples
     };
-    let values = r#"Values { values: ["x"], blanks: false, identities: [] }"#;
+    let values = r#"values ["x"]"#;
 
     let mut cleared = a.clone();
     cleared.sheet_mut(0).unwrap().autofilter.as_mut().unwrap().criteria.clear();
@@ -1285,16 +1285,25 @@ fn filters_report_each_changed_criterion_at_its_column_header() {
     // The criterion now filters F, so E lost it and F gained it.
     assert_eq!(
         only_filters(&moved),
-        ["Sheet1: AutoFilter D1:E5 → E1:F5".to_string(), format!("Sheet1!E1: {values} → (none)"), format!("Sheet1!F1: (none) → {values}")]
+        [
+            "Sheet1!D1: AutoFilter D1:E5 → AutoFilter E1:F5".to_string(),
+            format!("Sheet1!E1: {values} → (none)"),
+            format!("Sheet1!F1: (none) → {values}")
+        ]
     );
 
     let mut dropped = a.clone();
     dropped.sheet_mut(0).unwrap().autofilter = None;
-    assert_eq!(only_filters(&dropped), ["Sheet1: AutoFilter D1:E5 with 1 criteria → (none)"]);
+    assert_eq!(only_filters(&dropped), ["Sheet1!D1: AutoFilter D1:E5 (1 filter entry) → (none)"]);
 
     let mut table_filtered = a.clone();
     table_filtered.sheet_mut(0).unwrap().tables[0].filter = vec![(1, FilterCriterion::AboveAverage(true))];
-    assert_eq!(only_filters(&table_filtered), ["Sheet1!B1 (Table1): (none) → AboveAverage(true)"]);
+    assert_eq!(only_filters(&table_filtered), ["Sheet1!B1 (Table1): (none) → above average"]);
+    table_filtered.sheet_mut(0).unwrap().tables[0].name = "TABLE1".into();
+    assert_eq!(category_examples(&a, &table_filtered, &["filters"]), [["Sheet1!B1 (Table1): (none) → above average"]]);
+    let opts = Options { max_report: 1, ..Options::default() };
+    let report = diff_workbooks(&a, &moved, &opts).into_iter().find(|c| c.name == "filters").unwrap();
+    assert_eq!((report.diffs, report.examples.len()), (3, 1));
 }
 
 /// A table slicer keeps its selection itself; a PivotTable slicer's selection is its PivotTable's
@@ -1338,24 +1347,81 @@ fn slicers_compare_binding_and_selection_by_name() {
     if let SlicerSource::Table { selected, .. } = &mut all.sheet_mut(0).unwrap().slicers[0].source {
         *selected = None;
     }
-    assert_eq!(slicers(&all), [r#"Sheet1: slicer Amount selection: ["1"] → all"#]);
+    assert_eq!(slicers(&all), [r#"Sheet1!A1 (slicer Amount selection): ["1"] → all"#]);
 
     let mut pivot_cleared = a.clone();
     pivot_cleared.sheet_mut(0).unwrap().pivots[0].filters[0].selected = None;
-    assert_eq!(slicers(&pivot_cleared), [r#"Sheet1: slicer Region selection: Sheet1!PT ["East"] → Sheet1!PT all"#]);
+    assert_eq!(slicers(&pivot_cleared), [r#"Sheet1!A1 (slicer Region selection): Sheet1!PT ["East"] → Sheet1!PT all"#]);
 
     let mut rebound = a.clone();
     if let SlicerSource::Table { column, .. } = &mut rebound.sheet_mut(0).unwrap().slicers[0].source {
         *column = "Name".into();
     }
-    assert_eq!(slicers(&rebound), ["Sheet1: slicer Amount source: Table1[Amount] → Table1[Name]"]);
+    assert_eq!(slicers(&rebound), ["Sheet1!A1 (slicer Amount source): Table1[Amount] → Table1[Name]"]);
 
     let mut renamed = a.clone();
     renamed.sheet_mut(0).unwrap().slicers[0].name = "Amount 1".into();
-    assert_eq!(
-        slicers(&renamed),
-        [r#"Sheet1: lost slicer Amount (Table1[Amount], selected ["1"])"#, r#"Sheet1: gained slicer Amount 1 (Table1[Amount], selected ["1"])"#]
-    );
+    assert_eq!(slicers(&renamed), ["Sheet1!A1 (slicer Amount): Table1[Amount] → (none)", "Sheet1!A1 (slicer Amount 1): (none) → Table1[Amount]"]);
+}
+
+#[test]
+fn pivot_slicer_compares_each_targets_cache_field_selection() {
+    use gridcraft_engine::model::{PivotDateGroup, PivotFilter, PivotTable, Slicer, SlicerPivot, SlicerSource};
+    let mut a = filtered_book();
+    let sh = a.sheet_mut(0).unwrap();
+    let filter = |group, selected: &str| PivotFilter {
+        source_col: "REGION".into(),
+        selected: Some(vec![selected.into()]),
+        date_group: group,
+        ..Default::default()
+    };
+    sh.pivots = vec![
+        PivotTable { name: "First".into(), ..Default::default() },
+        PivotTable {
+            name: "Second".into(),
+            filters: vec![filter(PivotDateGroup::Years, "2026"), filter(PivotDateGroup::Months, "Jan")],
+            ..Default::default()
+        },
+    ];
+    sh.slicers.push(Slicer {
+        id: 1,
+        source: SlicerSource::Pivot {
+            pivots: ["First", "Second"].map(|name| SlicerPivot { sheet: "Sheet1".into(), name: name.into() }).into(),
+            field: "Region".into(),
+            sort: Default::default(),
+            cross_filter: Default::default(),
+            show_missing: true,
+        },
+        caption: String::new(),
+        anchor: Default::default(),
+        columns: 1,
+        name: "Region".into(),
+        style: String::new(),
+        row_height: None,
+        imported_cache: Default::default(),
+    });
+    let slicers = |b: &Workbook| category_examples(&a, b, &["slicers"]).remove(0);
+    let mut b = a.clone();
+    let sh = b.sheet_mut(0).unwrap();
+    sh.pivots[1].name = "SECOND".into();
+    if let SlicerSource::Pivot { pivots, .. } = &mut sh.slicers[0].source {
+        pivots.reverse();
+    }
+    assert!(slicers(&b).is_empty());
+    b.sheet_mut(0).unwrap().pivots[1].filters[1].selected = None;
+    assert_eq!(slicers(&b), [r#"Sheet1!A1 (slicer Region selection): Sheet1!Second months ["Jan"] → Sheet1!Second all"#]);
+    b.sheet_mut(0).unwrap().pivots.pop();
+    assert_eq!(slicers(&b), [r#"Sheet1!A1 (slicer Region selection): Sheet1!Second months ["Jan"] → Sheet1!Second (missing PivotTable)"#]);
+}
+
+#[test]
+fn filter_diff_keeps_multiple_stored_criteria_at_one_column() {
+    use gridcraft_engine::model::FilterCriterion;
+    let mut a = filtered_book();
+    let first = FilterCriterion::FillColor(gridcraft_engine::model::Color::Rgb(0xFF0000));
+    a.sheet_mut(0).unwrap().autofilter.as_mut().unwrap().criteria.insert(0, (1, first));
+    let b = filtered_book();
+    assert_eq!(category_examples(&a, &b, &["filters"]), [[r#"Sheet1!E1: fill color #FF0000; values ["x"] → values ["x"]"#]]);
 }
 
 /// Hidden state, outline level and collapsed state compare per stored line, and a run of
@@ -1397,7 +1463,7 @@ fn hidden_lines_report_runs_of_the_same_change() {
 /// side stores them.
 #[test]
 fn hidden_lines_over_every_row_are_one_line() {
-    use gridcraft_engine::core::MAX_ROWS;
+    use gridcraft_engine::core::{MAX_COLS, MAX_ROWS};
     use gridcraft_engine::model::LineInfo;
     let mut hidden = Sheet::new("S");
     hidden.rows = (0..MAX_ROWS).map(|r| (r, LineInfo { hidden: true, ..Default::default() })).collect();
@@ -1414,6 +1480,11 @@ fn hidden_lines_over_every_row_are_one_line() {
     let mut d = Diffs::new("hiddenLines", 20);
     super::filtering::diff_hidden_lines(&mut d, "S", &last, &empty);
     assert_eq!(d.done().examples, ["S!1048576:1048576: hidden → visible"]);
+    let mut hidden_cols = Sheet::new("S");
+    hidden_cols.cols = (0..MAX_COLS).map(|c| (c, LineInfo { hidden: true, ..Default::default() })).collect();
+    let mut d = Diffs::new("hiddenLines", 20);
+    super::filtering::diff_hidden_lines(&mut d, "S", &hidden_cols, &empty);
+    assert_eq!(d.done().examples, ["S!A:XFD: hidden → visible"]);
 }
 
 /// A save that loses a filter and a hidden row is listed under `filters` and `hiddenLines` and
@@ -1438,7 +1509,7 @@ fn a_save_that_loses_a_filter_and_a_hidden_row_is_listed_and_does_not_gate() {
     assert!(r.is_clean(), "{r:?}");
     let v = report_json(std::slice::from_ref(&r), &opts);
     let ng = &v["files"][0]["roundTrip"]["nonGating"];
-    assert_eq!(ng["filters"]["examples"], json!(["Sheet1: AutoFilter A1:A2 with 1 criteria → (none)"]));
+    assert_eq!(ng["filters"]["examples"], json!(["Sheet1!A1: AutoFilter A1:A2 (1 filter entry) → (none)"]));
     assert_eq!(ng["hiddenLines"]["examples"], json!(["Sheet1!10:10: hidden → visible"]));
     assert_eq!(ng["slicers"]["diffs"], json!(0));
     assert_eq!(v["totals"]["nonGatingDiffering"], json!({"filters": 1, "hiddenLines": 1}));

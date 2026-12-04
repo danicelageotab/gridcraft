@@ -548,15 +548,19 @@ reads apart from "not checked":
   formula text for this category.
 - `filters`: the sheet's AutoFilter (its range and each column's criterion) and the filter criteria of each table,
   tables paired by name. A criterion is reported at the header cell of the column it filters, a table's with the
-  table's name: `Sheet1!E1: Values { values: ["x"], blanks: false, identities: [] } → (none)`,
-  `Sheet1!B1 (Table1): (none) → AboveAverage(true)`, `Sheet1: AutoFilter D1:E5 → E1:F5`.
-- `slicers`: each slicer, paired by name: what it filters and what is selected. A PivotTable slicer's selection is its
-  PivotTables' filter on the field: `Sheet1: slicer Region selection: Sheet1!PT ["East"] → Sheet1!PT all`,
-  `Sheet1: lost slicer Amount (Table1[Amount], selected ["1"])`.
+  table's name: `Sheet1!E1: values ["x"] → (none)`, `Sheet1!B1 (Table1): (none) → above average`,
+  `Sheet1!D1: AutoFilter D1:E5 → AutoFilter E1:F5`.
+- `slicers`: each slicer, paired by name: what it filters and what is selected. PivotTable slicer selections are
+  compared at the slicer field's cache grouping for each connected PivotTable, independent of connection and item
+  order: `Sheet1!A1 (slicer Region selection): Sheet1!PT ["East"] → Sheet1!PT all`.
 - `hiddenLines`: hidden rows and columns, with their outline level and collapsed state. Only the rows and columns the
   workbook stores are compared (the grid is not expanded), and consecutive lines with the same change are one range,
   so unhiding every row of a sheet is one line: `Sheet1!1:1048576: hidden → visible`,
   `Sheet1!B:D: hidden, outline 1 → visible`.
+
+`filters`, `slicers` and `hiddenLines` compare the imported model with the model read back after saving, for every
+input format. Details GridCraft never imports are absent from both models, so a zero count does not prove that
+all details in the original file were preserved.
 
 `package` compares the relationships *owner by owner*. The owners are the package, the workbook, each sheet and every
 part reached from them (a sheet's drawing, a drawing's charts…), found by following relationships from the package

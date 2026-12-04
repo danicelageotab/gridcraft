@@ -3,10 +3,10 @@
 //! selection) and `hiddenLines` (hidden rows and columns with their outline level and collapsed
 //! state).
 
-use super::{BTreeMap, Diffs, Sheet};
+use super::{Diffs, Sheet};
 use gridcraft_engine::core::{CellRef, RangeRef, col_to_letters};
 use gridcraft_engine::formula::quote_sheet;
-use gridcraft_engine::model::{AutoFilter, FilterCriterion, LineInfo, SlicerSource};
+use gridcraft_engine::model::{AutoFilter, Color, FilterCriterion, LineInfo, PivotDateGroup, SlicerSource};
 use std::sync::Arc;
 
 /// What the `filters` category keeps of a sheet: its AutoFilter and each table's criteria.
@@ -32,30 +32,52 @@ impl FilterSnap {
     }
 }
 
-/// A slicer as the `slicers` category compares it.
+/// Binding and selection stay structured: report formatting is not an equality key.
 pub(super) struct SlicerSnap {
     name: String,
-    /// What it filters: `Table1[Region]`, or the PivotTables and the field.
-    source: String,
-    /// What is selected: a table slicer's own selection; for a PivotTable slicer, each of its
-    /// PivotTables' filter on the field, where the model keeps that selection.
-    selection: String,
+    anchor: CellRef,
+    binding: SlicerBinding,
 }
 
-fn selection_text(selected: Option<&Vec<String>>) -> String {
-    selected.map_or_else(|| "all".to_string(), |v| serde_json::to_string(v).unwrap_or_default())
+enum SlicerBinding {
+    Table { table: String, column: String, selected: Option<Vec<String>> },
+    Pivot { field: String, targets: Vec<PivotTarget> },
 }
 
-/// The slicers of each sheet of `sheets`, in sheet order. PivotTable slicers read their selection
-/// from the PivotTables they name, which may be on other sheets.
+struct PivotTarget {
+    sheet: String,
+    name: String,
+    selection: PivotSelection,
+}
+
+#[derive(PartialEq, Eq)]
+enum PivotSelection {
+    Missing,
+    All,
+    Items(PivotDateGroup, Vec<String>),
+}
+
+fn selected_items(items: &[String]) -> Vec<String> {
+    let mut items = items.to_vec();
+    items.sort_unstable();
+    items.dedup();
+    items
+}
+
+/// Follow the same field and grouping as the XLSX cache writer and slicer tiles.
 pub(super) fn slicer_snaps(sheets: &[Arc<Sheet>]) -> Vec<Vec<SlicerSnap>> {
-    let pivot_selection = |sheet: &str, pivot: &str, field: &str| -> String {
-        let sheet = sheet.to_lowercase();
-        let found = sheets.iter().find(|s| s.name.to_lowercase() == sheet).and_then(|s| s.pivots.iter().find(|p| p.name == pivot));
-        match found {
-            Some(p) => selection_text(p.filters.iter().find(|f| f.source_col == field).and_then(|f| f.selected.as_ref())),
-            None => "(no such PivotTable)".to_string(),
-        }
+    let pivot_selection = |sheet: &str, pivot: &str, field: &str| {
+        let Some(pt) =
+            sheets.iter().find(|s| s.name.eq_ignore_ascii_case(sheet)).and_then(|s| s.pivots.iter().find(|p| p.name.eq_ignore_ascii_case(pivot)))
+        else {
+            return PivotSelection::Missing;
+        };
+        let group = pt.field_group(field);
+        pt.filters
+            .iter()
+            .find(|f| f.source_col.eq_ignore_ascii_case(field) && pt.filter_group(f) == group)
+            .and_then(|f| f.selected.as_deref())
+            .map_or(PivotSelection::All, |items| PivotSelection::Items(group, selected_items(items)))
     };
     sheets
         .iter()
@@ -63,97 +85,233 @@ pub(super) fn slicer_snaps(sheets: &[Arc<Sheet>]) -> Vec<Vec<SlicerSnap>> {
             s.slicers
                 .iter()
                 .map(|sl| {
-                    let (source, selection) = match &sl.source {
-                        SlicerSource::Table { table, column, selected } => (format!("{table}[{column}]"), selection_text(selected.as_ref())),
-                        SlicerSource::Pivot { pivots, field, .. } => {
-                            let names: Vec<String> = pivots.iter().map(|p| format!("{}!{}", quote_sheet(&p.sheet), p.name)).collect();
-                            let chosen: Vec<String> =
-                                pivots.iter().zip(&names).map(|(p, n)| format!("{n} {}", pivot_selection(&p.sheet, &p.name, field))).collect();
-                            (format!("PivotTables {} field {field}", names.join(", ")), chosen.join("; "))
+                    let binding = match &sl.source {
+                        SlicerSource::Table { table, column, selected } => {
+                            SlicerBinding::Table { table: table.clone(), column: column.clone(), selected: selected.as_deref().map(selected_items) }
                         }
+                        SlicerSource::Pivot { pivots, field, .. } => SlicerBinding::Pivot {
+                            field: field.clone(),
+                            targets: pivots
+                                .iter()
+                                .map(|p| PivotTarget {
+                                    sheet: p.sheet.clone(),
+                                    name: p.name.clone(),
+                                    selection: pivot_selection(&p.sheet, &p.name, field),
+                                })
+                                .collect(),
+                        },
                     };
-                    SlicerSnap { name: sl.name.clone(), source, selection }
+                    SlicerSnap { name: sl.name.clone(), anchor: sl.anchor.cell, binding }
                 })
                 .collect()
         })
         .collect()
 }
 
-fn criterion_text(c: Option<&FilterCriterion>) -> String {
-    c.map_or_else(|| "(none)".to_string(), |c| format!("{c:?}"))
+fn json<T: serde::Serialize + ?Sized>(value: &T) -> String {
+    serde_json::to_string(value).unwrap_or_default()
 }
 
-/// Compares criteria by the sheet column they filter (`start_col` + the offset they are stored
-/// under), reporting each at that column's cell in `header_row`.
+fn selection_text(selected: Option<&[String]>) -> String {
+    selected.map_or_else(|| "all".into(), json)
+}
+
+fn color_text(color: Color) -> String {
+    match color {
+        Color::Auto => "automatic".into(),
+        Color::Rgb(rgb) => format!("#{rgb:06X}"),
+        Color::Theme(slot, tint) => format!("theme slot {slot}, tint {tint}‰"),
+    }
+}
+
+fn criterion_text(c: &FilterCriterion) -> String {
+    match c {
+        FilterCriterion::Values { values, blanks, identities } => {
+            let mut text = format!("values {}", json(values));
+            if *blanks {
+                text.push_str(" including blanks");
+            }
+            if !identities.is_empty() {
+                text.push_str("; exact items ");
+                text.push_str(&json(identities));
+            }
+            text
+        }
+        FilterCriterion::Custom { a: (op, value), b, and } => {
+            let mut text = format!("custom {op} {}", json(value));
+            if let Some((op, value)) = b {
+                text.push_str(&format!(" {} {op} {}", if *and { "and" } else { "or" }, json(value)));
+            }
+            text
+        }
+        FilterCriterion::Top10 { bottom, percent, count } => {
+            format!("{} {count}{}", if *bottom { "bottom" } else { "top" }, if *percent { "%" } else { " items" })
+        }
+        FilterCriterion::AboveAverage(above) => if *above { "above average" } else { "below average" }.into(),
+        FilterCriterion::FillColor(color) => format!("fill color {}", color_text(*color)),
+        FilterCriterion::FontColor(color) => format!("font color {}", color_text(*color)),
+        FilterCriterion::AutomaticFontColor => "font color explicitly automatic".into(),
+        FilterCriterion::Icon { set, id } => match id {
+            Some(id) => format!("icon {id} in {}", json(set)),
+            None => format!("no icon in {}", json(set)),
+        },
+    }
+}
+
+fn criteria_text(cs: &[(u64, &FilterCriterion)]) -> String {
+    if cs.is_empty() { "(none)".into() } else { cs.iter().map(|(_, c)| criterion_text(c)).collect::<Vec<_>>().join("; ") }
+}
+
+/// Compare by worksheet column, retaining every stored criterion even for repeated offsets.
 fn diff_criteria(
     d: &mut Diffs,
     at: &dyn Fn(CellRef) -> String,
-    header_row: u32,
-    (start_a, ca): (u32, &[(u32, FilterCriterion)]),
-    (start_b, cb): (u32, &[(u32, FilterCriterion)]),
+    (a, ca): (CellRef, &[(u32, FilterCriterion)]),
+    (b, cb): (CellRef, &[(u32, FilterCriterion)]),
 ) {
-    fn by_col(start: u32, cs: &[(u32, FilterCriterion)]) -> BTreeMap<u32, &FilterCriterion> {
-        cs.iter().map(|(off, c)| (start.saturating_add(*off), c)).collect()
+    if a.col == b.col && ca == cb {
+        return;
     }
-    let (ma, mb) = (by_col(start_a, ca), by_col(start_b, cb));
-    for &col in ma.keys().chain(mb.keys().filter(|k| !ma.contains_key(k))) {
-        let (x, y) = (ma.get(&col).copied(), mb.get(&col).copied());
+    fn by_col(start: u32, cs: &[(u32, FilterCriterion)]) -> Vec<(u64, &FilterCriterion)> {
+        let mut out: Vec<_> = cs.iter().map(|(off, c)| (u64::from(start) + u64::from(*off), c)).collect();
+        out.sort_by_key(|(col, _)| *col);
+        out
+    }
+    let (ma, mb) = (by_col(a.col, ca), by_col(b.col, cb));
+    let (mut ia, mut ib) = (ma.chunk_by(|x, y| x.0 == y.0).peekable(), mb.chunk_by(|x, y| x.0 == y.0).peekable());
+    loop {
+        let col = match (ia.peek(), ib.peek()) {
+            (None, None) => break,
+            (Some(x), Some(y)) => x[0].0.min(y[0].0),
+            (Some(x), None) | (None, Some(x)) => x[0].0,
+        };
+        let x = ia.next_if(|x| x[0].0 == col).unwrap_or_default();
+        let y = ib.next_if(|y| y[0].0 == col).unwrap_or_default();
         if x != y {
-            d.push(|| format!("{}: {} → {}", at(CellRef::new(header_row, col)), criterion_text(x), criterion_text(y)));
+            let header = if x.is_empty() { b } else { a };
+            d.push(|| {
+                let at = u32::try_from(col).map_or_else(|_| format!("{} (column {})", at(header), col + 1), |c| at(CellRef::new(header.row, c)));
+                format!("{at}: {} → {}", criteria_text(x), criteria_text(y))
+            });
         }
     }
 }
 
-fn autofilter_text(af: Option<&AutoFilter>) -> String {
-    match af {
-        None => "(none)".to_string(),
-        Some(af) if af.criteria.is_empty() => format!("AutoFilter {}", af.range.a1()),
-        Some(af) => format!("AutoFilter {} with {} criteria", af.range.a1(), af.criteria.len()),
+fn autofilter_text(af: &AutoFilter) -> String {
+    match af.criteria.len() {
+        0 => format!("AutoFilter {}", af.range.a1()),
+        1 => format!("AutoFilter {} (1 filter entry)", af.range.a1()),
+        n => format!("AutoFilter {} ({n} filter entries)", af.range.a1()),
     }
 }
 
-/// `filters` for one pair of sheets; `name` is the quoted sheet name. Tables pair by name, as
-/// the `tables` category identifies them (table names ignore case, as in Excel); a table on one
-/// side only is the `tables` category's difference.
+/// `filters` for one pair of sheets. The gating `tables` category compares the table inventory
+/// (including stored name spelling); here we pair by case-insensitive table name.
 pub(super) fn diff_filters(d: &mut Diffs, name: &str, a: &FilterSnap, sb: &Sheet) {
     let at = |c: CellRef| format!("{name}!{}", c.a1());
     match (&a.autofilter, &sb.autofilter) {
         (None, None) => {}
         (Some(x), Some(y)) => {
             if x.range != y.range {
-                d.push(|| format!("{name}: AutoFilter {} → {}", x.range.a1(), y.range.a1()));
+                d.push(|| format!("{name}!{}: AutoFilter {} → AutoFilter {}", x.range.start.a1(), x.range.a1(), y.range.a1()));
             }
-            diff_criteria(d, &at, x.range.start.row, (x.range.start.col, &x.criteria), (y.range.start.col, &y.criteria));
+            diff_criteria(d, &at, (x.range.start, &x.criteria), (y.range.start, &y.criteria));
         }
-        (x, y) => d.push(|| format!("{name}: {} → {}", autofilter_text(x.as_ref()), autofilter_text(y.as_ref()))),
+        (Some(x), None) => d.push(|| format!("{name}!{}: {} → (none)", x.range.start.a1(), autofilter_text(x))),
+        (None, Some(y)) => d.push(|| format!("{name}!{}: (none) → {}", y.range.start.a1(), autofilter_text(y))),
     }
     for TableFilter { name: table, range, criteria } in &a.tables {
         let lower = table.to_lowercase();
         let Some(tb) = sb.tables.iter().find(|t| t.name.to_lowercase() == lower) else { continue };
         let at = |c: CellRef| format!("{name}!{} ({table})", c.a1());
-        diff_criteria(d, &at, range.start.row, (range.start.col, criteria), (tb.range.start.col, &tb.filter));
+        diff_criteria(d, &at, (range.start, criteria), (tb.range.start, &tb.filter));
+    }
+}
+
+impl SlicerBinding {
+    fn same_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Table { table: a, column: x, .. }, Self::Table { table: b, column: y, .. }) => a == b && x == y,
+            (Self::Pivot { field: x, targets: a }, Self::Pivot { field: y, targets: b }) => {
+                x.eq_ignore_ascii_case(y)
+                    && a.len() == b.len()
+                    && a.iter().all(|p| p.partner(b).is_some())
+                    && b.iter().all(|p| p.partner(a).is_some())
+            }
+            _ => false,
+        }
+    }
+
+    fn description(&self) -> String {
+        match self {
+            Self::Table { table, column, .. } => format!("{table}[{column}]"),
+            Self::Pivot { field, targets } => {
+                let names = targets.iter().map(PivotTarget::reference).collect::<Vec<_>>().join(", ");
+                format!("PivotTables {names} field {field}")
+            }
+        }
+    }
+}
+
+impl PivotTarget {
+    fn partner<'a>(&self, targets: &'a [Self]) -> Option<&'a Self> {
+        targets.iter().find(|p| self.sheet.eq_ignore_ascii_case(&p.sheet) && self.name.eq_ignore_ascii_case(&p.name))
+    }
+
+    fn reference(&self) -> String {
+        format!("{}!{}", quote_sheet(&self.sheet), self.name)
+    }
+
+    fn selection_text(&self) -> String {
+        let selected = match &self.selection {
+            PivotSelection::Missing => "(missing PivotTable)".into(),
+            PivotSelection::All => "all".into(),
+            PivotSelection::Items(group, items) => {
+                let level = match group {
+                    PivotDateGroup::None => "",
+                    PivotDateGroup::Years => "years ",
+                    PivotDateGroup::Quarters => "quarters ",
+                    PivotDateGroup::Months => "months ",
+                    PivotDateGroup::Days => "days ",
+                };
+                format!("{level}{}", json(items))
+            }
+        };
+        format!("{} {selected}", self.reference())
     }
 }
 
 /// `slicers` for one pair of sheets: slicers pair by name.
 pub(super) fn diff_slicers(d: &mut Diffs, name: &str, a: &[SlicerSnap], b: &[SlicerSnap]) {
-    let find = |list: &'_ [SlicerSnap], n: &str| list.iter().position(|s| s.name == n);
+    let find = |list: &[SlicerSnap], n: &str| list.iter().position(|s| s.name == n);
+    let at = |s: &SlicerSnap, suffix: &str| format!("{name}!{} (slicer {}{suffix})", s.anchor.a1(), s.name);
     for x in a {
-        match find(b, &x.name) {
-            None => d.push(|| format!("{name}: lost slicer {} ({}, selected {})", x.name, x.source, x.selection)),
-            Some(j) => {
-                let y = &b[j];
-                if x.source != y.source {
-                    d.push(|| format!("{name}: slicer {} source: {} → {}", x.name, x.source, y.source));
-                }
-                if x.selection != y.selection {
-                    d.push(|| format!("{name}: slicer {} selection: {} → {}", x.name, x.selection, y.selection));
+        let Some(j) = find(b, &x.name) else {
+            d.push(|| format!("{}: {} → (none)", at(x, ""), x.binding.description()));
+            continue;
+        };
+        let y = &b[j];
+        if !x.binding.same_source(&y.binding) {
+            d.push(|| format!("{}: {} → {}", at(x, " source"), x.binding.description(), y.binding.description()));
+        }
+        match (&x.binding, &y.binding) {
+            (SlicerBinding::Table { selected: a, .. }, SlicerBinding::Table { selected: b, .. }) if a != b => {
+                d.push(|| format!("{}: {} → {}", at(x, " selection"), selection_text(a.as_deref()), selection_text(b.as_deref())));
+            }
+            (SlicerBinding::Pivot { targets: a, .. }, SlicerBinding::Pivot { targets: b, .. }) => {
+                for pa in a {
+                    if let Some(pb) = pa.partner(b)
+                        && pa.selection != pb.selection
+                    {
+                        d.push(|| format!("{}: {} → {}", at(x, " selection"), pa.selection_text(), pb.selection_text()));
+                    }
                 }
             }
+            _ => {}
         }
     }
     for y in b.iter().filter(|y| find(a, &y.name).is_none()) {
-        d.push(|| format!("{name}: gained slicer {} ({}, selected {})", y.name, y.source, y.selection));
+        d.push(|| format!("{}: (none) → {}", at(y, ""), y.binding.description()));
     }
 }
 
@@ -185,7 +343,11 @@ pub(super) fn diff_hidden_lines(d: &mut Diffs, name: &str, sa: &Sheet, sb: &Shee
             d.push(|| {
                 // Written out rather than through `RangeRef::a1`, which can't tell every row from
                 // every column.
-                let lines = if rows { format!("{}:{}", first + 1, last + 1) } else { format!("{}:{}", col_to_letters(first), col_to_letters(last)) };
+                let lines = if rows {
+                    format!("{}:{}", u64::from(first) + 1, u64::from(last) + 1)
+                } else {
+                    format!("{}:{}", col_to_letters(first), col_to_letters(last))
+                };
                 format!("{name}!{lines}: {} → {}", line_state_text(x), line_state_text(y))
             });
         };
