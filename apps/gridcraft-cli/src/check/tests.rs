@@ -1404,10 +1404,16 @@ fn pivot_slicer_compares_each_targets_cache_field_selection() {
     let mut b = a.clone();
     let sh = b.sheet_mut(0).unwrap();
     sh.pivots[1].name = "SECOND".into();
+    assert!(slicers(&b).is_empty());
+    let sh = b.sheet_mut(0).unwrap();
     if let SlicerSource::Pivot { pivots, .. } = &mut sh.slicers[0].source {
         pivots.reverse();
     }
-    assert!(slicers(&b).is_empty());
+    assert_eq!(slicers(&b), [r#"Sheet1!A1 (slicer Region primary selection): Sheet1!First all → Sheet1!Second months ["Jan"]"#]);
+    let sh = b.sheet_mut(0).unwrap();
+    if let SlicerSource::Pivot { pivots, .. } = &mut sh.slicers[0].source {
+        pivots.reverse();
+    }
     b.sheet_mut(0).unwrap().pivots[1].filters[1].selected = None;
     assert_eq!(slicers(&b), [r#"Sheet1!A1 (slicer Region selection): Sheet1!Second months ["Jan"] → Sheet1!Second all"#]);
     b.sheet_mut(0).unwrap().pivots.pop();

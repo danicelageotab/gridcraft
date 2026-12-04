@@ -254,8 +254,12 @@ impl SlicerBinding {
 }
 
 impl PivotTarget {
+    fn same_target(&self, other: &Self) -> bool {
+        self.sheet.eq_ignore_ascii_case(&other.sheet) && self.name.eq_ignore_ascii_case(&other.name)
+    }
+
     fn partner<'a>(&self, targets: &'a [Self]) -> Option<&'a Self> {
-        targets.iter().find(|p| self.sheet.eq_ignore_ascii_case(&p.sheet) && self.name.eq_ignore_ascii_case(&p.name))
+        targets.iter().find(|p| self.same_target(p))
     }
 
     fn reference(&self) -> String {
@@ -305,6 +309,17 @@ pub(super) fn diff_slicers(d: &mut Diffs, name: &str, a: &[SlicerSnap], b: &[Sli
                     {
                         d.push(|| format!("{}: {} → {}", at(x, " selection"), pa.selection_text(), pb.selection_text()));
                     }
+                }
+                // The slicer's tiles use the first connected PivotTable that exists. Reordering
+                // otherwise identical bindings matters when that changes the displayed selection.
+                fn primary(targets: &[PivotTarget]) -> Option<&PivotTarget> {
+                    targets.iter().find(|p| p.selection != PivotSelection::Missing)
+                }
+                if let (Some(pa), Some(pb)) = (primary(a), primary(b))
+                    && !pa.same_target(pb)
+                    && pa.selection != pb.selection
+                {
+                    d.push(|| format!("{}: {} → {}", at(x, " primary selection"), pa.selection_text(), pb.selection_text()));
                 }
             }
             _ => {}
