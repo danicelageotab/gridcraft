@@ -475,18 +475,21 @@ fn xlsb_sheet_names_the_format_forbids_are_repaired_and_references_follow() {
     brt_name.extend(u32::MAX.to_le_bytes());
     wb_records.extend(record(39, &brt_name));
     wb_records.extend(record(132, &[]));
-    let mut fmla = 0u32.to_le_bytes().to_vec();
-    fmla.extend([0; 4]);
-    fmla.extend(42.0f64.to_le_bytes());
-    fmla.extend([0; 2]);
-    fmla.extend((ref3d.len() as u32).to_le_bytes());
-    fmla.extend(&ref3d);
-    fmla.extend(0u32.to_le_bytes());
+    let fmla = |col: u32, ixti: u16| {
+        let mut data = col.to_le_bytes().to_vec();
+        data.extend([0; 4]);
+        data.extend(42.0f64.to_le_bytes());
+        data.extend([0; 2]);
+        data.extend((ref3d.len() as u32).to_le_bytes());
+        data.push(ref3d[0]);
+        data.extend(ixti.to_le_bytes());
+        data.extend(&ref3d[3..]);
+        data.extend(0u32.to_le_bytes());
+        record(9, &data)
+    };
     let mut data = row(0);
-    data.extend(record(9, &fmla));
-    fmla[0] = 1; // Next cell, column B.
-    fmla[19] = 1; // XTI index in PtgRef3d.
-    data.extend(record(9, &fmla));
+    data.extend(fmla(0, 0));
+    data.extend(fmla(1, 1));
 
     let bytes = package(&wb_records, &worksheet(&data, &[]), &sst(), ROOT, RELS, TYPES);
     let (wb, report) = read_xlsb(&bytes).unwrap();
