@@ -287,6 +287,15 @@ pub fn compute(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Result<Out
 /// holds other data. Returns the written area.
 pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Result<RangeRef, String> {
     let pt = wb.sheet(sheet).and_then(|s| s.pivots.get(idx)).cloned().ok_or("There's no such PivotTable.")?;
+    // A refresh would drop what GridCraft can't compute and change the report: it keeps Excel's.
+    if let Some(why) = pt.import.unrefreshable {
+        let sheet_name = wb.sheet(sheet).map(|s| s.name.as_str()).unwrap_or_default();
+        return Err(format!(
+            "PivotTable \"{}\" on sheet \"{sheet_name}\" can't be refreshed here: {}, so a refresh would change its report. It keeps the values Excel saved.",
+            pt.name,
+            why.describe()
+        ));
+    }
     let out = compute(wb, &pt, sheet)?;
     let h = out.height().max(1);
     let w = out.width.max(1);

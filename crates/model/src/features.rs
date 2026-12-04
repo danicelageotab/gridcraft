@@ -13,7 +13,7 @@ pub use pivot::{
     Binding, BindingKind, PIVOT_INDEXER, PivotCacheId, PivotCalcField, PivotColRole, PivotCustomStyle, PivotDataCell, PivotDateGroup, PivotField,
     PivotFilter, PivotFunc, PivotImport, PivotIndexError, PivotIndexer, PivotItemRef, PivotLabelFilter, PivotLabelOp, PivotLayout, PivotLookup,
     PivotRowRole, PivotScopeItem, PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions, PivotTable,
-    PivotValue, SourceBinding, WorksheetSourceAttrs, X14CacheId, pivot_key,
+    PivotUnrefreshable, PivotValue, PivotValueFilter, PivotValueOp, SourceBinding, WorksheetSourceAttrs, X14CacheId, pivot_key,
 };
 pub use print::{EditRange, HfPage, LineInfo, Orientation, PageOrder, PrintSettings, SheetProtection, password_hash};
 

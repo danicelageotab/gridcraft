@@ -217,6 +217,51 @@ pub struct PivotLabelFilter {
     pub description: Option<String>,
 }
 
+/// How a value filter tests an item's value (Value Filters and Top 10).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PivotValueOp {
+    #[default]
+    Equal,
+    NotEqual,
+    GreaterThan,
+    GreaterThanOrEqual,
+    LessThan,
+    LessThanOrEqual,
+    /// `value` to `value2`, both included.
+    Between,
+    NotBetween,
+    /// Top 10 by items: the `value` largest (smallest when `bottom`) items, ties at the cut kept.
+    Count,
+    /// Top 10 by percent: the fewest largest (smallest) items whose values add up to `value` % of
+    /// their group's total.
+    Percent,
+    /// Top 10 by sum: the fewest largest (smallest) items whose values add up to `value`.
+    Sum,
+}
+
+/// A value filter on a Rows or Columns field: on refresh, each item of the field is tested on
+/// its total of one value field, within its parent item (across the whole other axis); the
+/// records of the items that fail count in no total. An item whose value isn't a number fails.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PivotValueFilter {
+    /// The field's source column.
+    pub source_col: String,
+    /// The name of the value field whose totals are tested.
+    pub value_field: String,
+    pub op: PivotValueOp,
+    pub value: f64,
+    /// The second bound of `Between` and `NotBetween`.
+    pub value2: Option<f64>,
+    /// Top 10: the smallest items instead of the largest.
+    pub bottom: bool,
+    /// The file's filter id, evaluation order, name and description, written back as they were.
+    pub id: Option<u32>,
+    pub eval_order: Option<i32>,
+    pub name: Option<String>,
+    pub description: Option<String>,
+}
+
 /// A PivotTable: its definition plus where its output was last written. The output itself is
 /// static cell values and styles on the sheet, rewritten on every refresh.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -236,6 +281,9 @@ pub struct PivotTable {
     /// Label filters on Rows and Columns fields.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub label_filters: Vec<PivotLabelFilter>,
+    /// Value and Top 10 filters on Rows and Columns fields, applied after the label filters.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub value_filters: Vec<PivotValueFilter>,
     /// A refresh widens the report's columns to fit its labels (Autofit column widths on update).
     pub autofit_on_update: bool,
     /// PivotTable Options › Data › Enable show details: Show Details lists a value cell's
@@ -348,6 +396,29 @@ pub struct PivotImport {
     /// The file has parts of the PivotTable GridCraft can't model (the reader warned about
     /// them), so a refresh would not give the report the file shows.
     pub losses: bool,
+    /// The file has a part GridCraft can't compute that a refresh would drop, changing the
+    /// report: the PivotTable is not refreshed, and a save keeps it as the file had it.
+    pub unrefreshable: Option<PivotUnrefreshable>,
+}
+
+/// What keeps a PivotTable read from a file from being refreshed ([`PivotImport::unrefreshable`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PivotUnrefreshable {
+    /// Calculated items (`<calculatedItems>`).
+    CalculatedItems,
+    /// A filter GridCraft can't apply: a date filter, or a label or value filter on a grouped
+    /// field or a field in neither Rows nor Columns.
+    Filter,
+}
+
+impl PivotUnrefreshable {
+    /// Why the PivotTable isn't refreshed, as a clause for a message.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::CalculatedItems => "GridCraft can't compute its calculated items",
+            Self::Filter => "GridCraft can't apply one of its filters",
+        }
+    }
 }
 
 impl PartialEq for PivotImport {
@@ -774,6 +845,7 @@ impl Default for PivotTable {
             values: vec![],
             filters: vec![],
             label_filters: vec![],
+            value_filters: vec![],
             autofit_on_update: true,
             layout: PivotLayout::Compact,
             enable_show_details: true,

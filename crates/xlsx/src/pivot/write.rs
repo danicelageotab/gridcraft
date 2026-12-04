@@ -6,8 +6,8 @@ use super::{
     CT_PIVOT_CACHE_DEF, CT_PIVOT_CACHE_REC, CT_PIVOT_TABLE, CellRef, DateSystem, EXT_GC_DATA_FIELD, EXT_X14_CACHE_ID, EXT_X14_DATA_FIELD,
     EXT_X14_FIELD, EXT_X14_TABLE, EXT_XPDL_TABLE, HashMap, Key, LABEL_FILTERS, MAX_ITEMS, MAX_RECORD_CELLS, MAX_SOURCE_CELLS, MONTHS, NS_GC, NS_MAIN,
     NS_REL, NS_X14, NS_XPDL, Out, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLabelOp, PivotLayout, PivotShowAs, PivotSort, PivotTable,
-    PivotValue, RangeRef, Rels, VALUES_FIELD, Value, Workbook, XML_DECL, datetime_from_serial, esc_attr, func_caption, func_name, group_by_name,
-    group_caption, iso, key, label, mdy, same,
+    PivotValue, PivotValueOp, RangeRef, Rels, VALUE_FILTERS, VALUES_FIELD, Value, Workbook, XML_DECL, datetime_from_serial, esc_attr, func_caption,
+    func_name, group_by_name, group_caption, iso, key, label, mdy, number_to_text, same,
 };
 use gridcraft_model::{FoundSource, NumFmt, PivotSource, SavedSource};
 
@@ -1525,7 +1525,8 @@ fn table_xml(pt: &PivotTable, name: &str, cache_id: u32, c: &Cache, axis_map: &[
     if !pt.grand_totals_rows {
         s.push_str(" colGrandTotals=\"0\"");
     }
-    s.push_str(" multipleFieldFilters=\"0\"");
+    // A field with two or more filters needs the table to allow that, or the file asks for less.
+    s.push_str(if several_filters_on_a_field(pt) { " multipleFieldFilters=\"1\"" } else { " multipleFieldFilters=\"0\"" });
     if pt.classic_layout {
         s.push_str(" gridDropZones=\"1\"");
     }
@@ -1594,7 +1595,7 @@ fn table_xml(pt: &PivotTable, name: &str, cache_id: u32, c: &Cache, axis_map: &[
         u8::from(o.show_col_stripes),
         u8::from(o.show_last_column),
     );
-    write_label_filters(&mut s, pt, axis_map);
+    write_filters(&mut s, pt, axis_map, &vals);
     let overridden = pt.rows.iter().chain(&pt.columns).zip(axis_map).any(|(f, i)| i.is_some() && f.subtotal.is_some_and(|own| own != pt.subtotals));
     if !pt.show_values_row || overridden {
         s.push_str("<extLst>");
@@ -1614,40 +1615,62 @@ fn table_xml(pt: &PivotTable, name: &str, cache_id: u32, c: &Cache, axis_map: &[
     s
 }
 
-/// The PivotTable's label filters (`<filters>`, ECMA-376 §18.10.1.33), each with the AutoFilter
-/// form of its condition that the schema asks for. A filter on a field no longer in Rows or
-/// Columns isn't written: it filters nothing.
-fn write_label_filters(s: &mut String, pt: &PivotTable, axis_map: &[Option<usize>]) {
-    let mut next_id = pt.label_filters.iter().filter_map(|f| f.id).max().unwrap_or(0);
-    let mut open = false;
-    for f in &pt.label_filters {
-        let at = pt.rows.iter().chain(&pt.columns).position(|a| a.date_group == PivotDateGroup::None && same(&a.source_col, &f.source_col));
-        let Some(fld) = at.and_then(|p| axis_map.get(p).copied().flatten()) else { continue };
-        let Some((ty, _)) = LABEL_FILTERS.iter().find(|(_, op)| *op == f.op) else { continue };
-        if !open {
-            s.push_str("<filters>");
-            open = true;
-        }
-        let id = f.id.unwrap_or_else(|| {
+/// Whether a field of the PivotTable has more than one filter (`multipleFieldFilters`).
+fn several_filters_on_a_field(pt: &PivotTable) -> bool {
+    let fields: Vec<&str> =
+        pt.label_filters.iter().map(|f| f.source_col.as_str()).chain(pt.value_filters.iter().map(|f| f.source_col.as_str())).collect();
+    fields.iter().enumerate().any(|(i, a)| fields.iter().skip(i + 1).any(|b| same(a, b)))
+}
+
+/// The PivotTable's label, value and Top 10 filters (`<filters>`, ECMA-376 §18.10.1.33), each with
+/// the AutoFilter form of its condition that the schema asks for; a value filter's `iMeasureFld`
+/// is its value field's place among `vals`, the written data fields. A filter on a field no longer
+/// in Rows or Columns, or testing a value field no longer there, isn't written: it filters nothing.
+fn write_filters(s: &mut String, pt: &PivotTable, axis_map: &[Option<usize>], vals: &[(usize, &PivotValue)]) {
+    let mut next_id = pt.label_filters.iter().filter_map(|f| f.id).chain(pt.value_filters.iter().filter_map(|f| f.id)).max().unwrap_or(0);
+    let mut id_of = |id: Option<u32>| {
+        id.unwrap_or_else(|| {
             next_id += 1;
             next_id
-        });
-        let _ = write!(s, "<filter fld=\"{fld}\" type=\"{ty}\" evalOrder=\"{}\" id=\"{id}\"", f.eval_order.unwrap_or(-1));
-        if let Some(n) = &f.name {
+        })
+    };
+    let fld_of = |col: &str| {
+        let at = pt.rows.iter().chain(&pt.columns).position(|a| a.date_group == PivotDateGroup::None && same(&a.source_col, col));
+        at.and_then(|p| axis_map.get(p).copied().flatten())
+    };
+    let before = s.len();
+    let head = |s: &mut String, fld: usize, ty: &str, eval_order: Option<i32>, id: u32, name: &Option<String>, description: &Option<String>| {
+        if s.len() == before {
+            s.push_str("<filters>");
+        }
+        let _ = write!(s, "<filter fld=\"{fld}\" type=\"{ty}\" evalOrder=\"{}\" id=\"{id}\"", eval_order.unwrap_or(-1));
+        if let Some(n) = name {
             let _ = write!(s, " name=\"{}\"", esc_attr(n));
         }
-        if let Some(d) = &f.description {
+        if let Some(d) = description {
             let _ = write!(s, " description=\"{}\"", esc_attr(d));
         }
+    };
+    let custom = |op: &str, val: &str| {
+        if op.is_empty() { format!("<customFilter val=\"{val}\"/>") } else { format!("<customFilter operator=\"{op}\" val=\"{val}\"/>") }
+    };
+    let condition = |s: &mut String, and: bool, conditions: &str| {
+        let and = if and { " and=\"1\"" } else { "" };
+        let _ = write!(
+            s,
+            "><autoFilter ref=\"A1\"><filterColumn colId=\"0\"><customFilters{and}>{conditions}</customFilters></filterColumn></autoFilter></filter>"
+        );
+    };
+    for f in &pt.label_filters {
+        let Some(fld) = fld_of(&f.source_col) else { continue };
+        let Some((ty, _)) = LABEL_FILTERS.iter().find(|(_, op)| *op == f.op) else { continue };
+        head(s, fld, ty, f.eval_order, id_of(f.id), &f.name, &f.description);
         let v1 = esc_attr(&f.value);
         let v2 = esc_attr(f.value2.as_deref().unwrap_or_default());
         let _ = write!(s, " stringValue1=\"{v1}\"");
         if f.value2.is_some() {
             let _ = write!(s, " stringValue2=\"{v2}\"");
         }
-        let custom = |op: &str, val: &str| {
-            if op.is_empty() { format!("<customFilter val=\"{val}\"/>") } else { format!("<customFilter operator=\"{op}\" val=\"{val}\"/>") }
-        };
         let (and, conditions) = match f.op {
             PivotLabelOp::Equal => (false, custom("", &v1)),
             PivotLabelOp::NotEqual => (false, custom("notEqual", &v1)),
@@ -1664,13 +1687,45 @@ fn write_label_filters(s: &mut String, pt: &PivotTable, axis_map: &[Option<usize
             PivotLabelOp::Between => (true, custom("greaterThanOrEqual", &v1) + &custom("lessThanOrEqual", &v2)),
             PivotLabelOp::NotBetween => (false, custom("lessThan", &v1) + &custom("greaterThan", &v2)),
         };
-        let and = if and { " and=\"1\"" } else { "" };
-        let _ = write!(
-            s,
-            "><autoFilter ref=\"A1\"><filterColumn colId=\"0\"><customFilters{and}>{conditions}</customFilters></filterColumn></autoFilter></filter>"
-        );
+        condition(s, and, &conditions);
     }
-    if open {
+    for f in &pt.value_filters {
+        let Some(fld) = fld_of(&f.source_col) else { continue };
+        let Some(measure) = vals.iter().position(|(_, v)| same(&v.name, &f.value_field)) else { continue };
+        let Some((ty, _)) = VALUE_FILTERS.iter().find(|(_, op)| *op == f.op) else { continue };
+        head(s, fld, ty, f.eval_order, id_of(f.id), &f.name, &f.description);
+        let _ = write!(s, " iMeasureFld=\"{measure}\"");
+        let v1 = number_to_text(f.value);
+        let v2 = number_to_text(f.value2.unwrap_or_default());
+        let top10 = |s: &mut String, percent: bool| {
+            let top = if f.bottom { " top=\"0\"" } else { "" };
+            let percent = if percent { " percent=\"1\"" } else { "" };
+            let _ = write!(
+                s,
+                "><autoFilter ref=\"A1\"><filterColumn colId=\"0\"><top10{top}{percent} val=\"{v1}\"/></filterColumn></autoFilter></filter>"
+            );
+        };
+        let (and, conditions) = match f.op {
+            PivotValueOp::Count | PivotValueOp::Sum => {
+                top10(s, false);
+                continue;
+            }
+            PivotValueOp::Percent => {
+                top10(s, true);
+                continue;
+            }
+            PivotValueOp::Equal => (false, custom("", &v1)),
+            PivotValueOp::NotEqual => (false, custom("notEqual", &v1)),
+            PivotValueOp::GreaterThan => (false, custom("greaterThan", &v1)),
+            PivotValueOp::GreaterThanOrEqual => (false, custom("greaterThanOrEqual", &v1)),
+            PivotValueOp::LessThan => (false, custom("lessThan", &v1)),
+            PivotValueOp::LessThanOrEqual => (false, custom("lessThanOrEqual", &v1)),
+            PivotValueOp::Between => (true, custom("greaterThanOrEqual", &v1) + &custom("lessThanOrEqual", &v2)),
+            PivotValueOp::NotBetween => (false, custom("lessThan", &v1) + &custom("greaterThan", &v2)),
+        };
+        condition(s, and, &conditions);
+    }
+    if s.len() > before {
         s.push_str("</filters>");
     }
 }

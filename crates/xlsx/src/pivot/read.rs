@@ -6,9 +6,10 @@ use super::{
     CUSTOM_SUBTOTALS, CellRef, Ctx, DateSystem, EXT_GC_DATA_FIELD, EXT_X14_FIELD, EXT_X14_TABLE, EXT_XPDL_TABLE, El, HashMap, IoError, LABEL_FILTERS,
     MAX_FIELDS, PivotCalcField, PivotColRole, PivotCustomStyle, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLabelFilter, PivotLabelOp,
     PivotLayout, PivotRowRole, PivotScopeItem, PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions,
-    PivotTable, PivotValue, RangeRef, VALUES_FIELD, abs_range, func_caption, func_from, number_to_text, quote_sheet, same, serial_from_iso_ymd,
+    PivotTable, PivotValue, PivotValueFilter, PivotValueOp, RangeRef, VALUE_FILTERS, VALUES_FIELD, abs_range, func_caption, func_from,
+    number_to_text, quote_sheet, same, serial_from_iso_ymd,
 };
-use gridcraft_model::{NumFmt, WorksheetSourceAttrs};
+use gridcraft_model::{NumFmt, PivotUnrefreshable, WorksheetSourceAttrs};
 use std::collections::HashSet;
 
 /// Cap on custom `<tableStyle>` definitions and elements read from `styles.xml`.
@@ -85,6 +86,9 @@ struct CacheIn {
     refresh_on_load: bool,
     /// Reading the cache raised a warning: something its PivotTables use isn't modelled.
     lossy: bool,
+    /// The cache definition has calculated items (`<calculatedItems>`), which GridCraft doesn't
+    /// compute.
+    calculated_items: bool,
 }
 
 /// Source parts of a PivotTable read from an XLSX sheet, used to preserve raw pivot XML
@@ -425,6 +429,7 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &Hash
         attrs,
         refresh_on_load: x.flag("refreshOnLoad", false),
         lossy: cx.warn_count > warned,
+        calculated_items: x.child("calculatedItems").is_some(),
     })
 }
 
@@ -516,7 +521,7 @@ pub fn read_pivots(
         let warned = cx.warn_count;
         if let Some(mut pt) = read_table(cx, &x, &cache, caches.next_id) {
             let losses = cache.lossy || cx.warn_count > warned;
-            pt.import = gridcraft_model::PivotImport { refresh_on_load: cache.refresh_on_load, losses };
+            pt.import = gridcraft_model::PivotImport { refresh_on_load: cache.refresh_on_load, losses, unrefreshable: pt.import.unrefreshable };
             if cache.refresh_on_load && losses {
                 cx.warn(format!(
                     "PivotTable \"{}\" on sheet \"{sheet_name}\" is set to refresh when the file opens, but it uses something GridCraft can't compute (see the other warnings): it shows the result Excel last saved, not refreshed",
@@ -528,10 +533,11 @@ pub fn read_pivots(
             }
             caches.next_id = caches.next_id.saturating_add(1);
             // A PivotTable that asks for a refresh on open but uses something GridCraft can't model
-            // (a Top 10, value or date filter, a calculated item) is kept with its parts too, so a
-            // save gives back what Excel wrote, not a rebuild without that part that the next open
-            // would refresh over Excel's report.
-            if cache.keep_parts || (cache.refresh_on_load && losses) {
+            // (a date filter, a calculated item) is kept with its parts too, so a save gives back
+            // what Excel wrote, not a rebuild without that part that the next open would refresh
+            // over Excel's report. So is one a refresh would change (it isn't refreshed), whether
+            // or not it asks for one: a rebuild would drop its calculated items or filter.
+            if cache.keep_parts || (cache.refresh_on_load && losses) || pt.import.unrefreshable.is_some() {
                 // The kept parts go back with it ([`crate::passthrough`]); only a PivotTable kept
                 // without them is checked for a source that doesn't resolve on import.
                 cx.pivot_parts.push(crate::pivot::PivotPartsIn { pivot: pt.id, table_part: rel.target.clone(), cache_part: cache_part.clone() });
@@ -625,44 +631,96 @@ fn field_ref(cx: &mut Ctx<'_>, cache: &CacheIn, i: usize) -> Option<(String, Piv
     }
 }
 
-/// The label filters (`<filters>`, ECMA-376 §18.10.1.33) of a PivotTable on its Rows and Columns
-/// fields. Value, Top 10 and date filters aren't modelled, nor a filter on a field in no axis or on
-/// a grouped one: each such filter is a warning, so the PivotTable counts as read with losses.
-fn read_label_filters(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, table: &str, row_x: &[i64], col_x: &[i64]) -> Vec<PivotLabelFilter> {
-    let mut out = Vec::new();
+/// The label, value and Top 10 filters (`<filters>`, ECMA-376 §18.10.1.33) of a PivotTable on its
+/// Rows and Columns fields, read into `pt` (whose value fields are read: `data_value` maps each
+/// `dataFields` position, which a value filter's `iMeasureFld` names, to one of them). Date
+/// filters aren't modelled, nor a filter on a field in no axis or on a grouped one: each such
+/// filter is a warning, and its PivotTable can't be refreshed (a refresh would drop the filter),
+/// which the result says.
+fn read_filters(
+    cx: &mut Ctx<'_>,
+    x: &El,
+    cache: &CacheIn,
+    pt: &mut PivotTable,
+    (row_x, col_x): (&[i64], &[i64]),
+    data_value: &[Option<usize>],
+) -> Option<PivotUnrefreshable> {
+    let mut unrefreshable = None;
+    let table = pt.name.clone();
     for f in x.child("filters").into_iter().flat_map(|fs| fs.kids("filter")) {
         let ty = f.attr("type").unwrap_or_default();
-        let Some(op) = LABEL_FILTERS.iter().find(|(t, _)| *t == ty).map(|(_, op)| *op) else {
-            cx.warn(format!("PivotTable \"{table}\": its \"{ty}\" filter is not supported (only label filters are), so it is ignored"));
-            continue;
+        let label = LABEL_FILTERS.iter().find(|(t, _)| *t == ty).map(|(_, op)| *op);
+        let value = VALUE_FILTERS.iter().find(|(t, _)| *t == ty).map(|(_, op)| *op);
+        let mut skip = |cx: &mut Ctx<'_>, why: String| {
+            cx.warn(format!("PivotTable \"{table}\": {why}, so the PivotTable can't be refreshed here"));
+            unrefreshable = Some(PivotUnrefreshable::Filter);
         };
+        if label.is_none() && value.is_none() {
+            skip(cx, format!("its \"{ty}\" filter is not supported"));
+            continue;
+        }
+        // A grouped cache field's items aren't the source values a filter is tested on here.
         let field = f
             .attr_i64("fld")
             .filter(|i| row_x.contains(i) || col_x.contains(i))
             .and_then(|i| usize::try_from(i).ok())
+            .filter(|i| cache.fields.get(*i).is_some_and(|cf| cf.group.is_none()))
             .and_then(|i| field_ref(cx, cache, i));
         let Some((source_col, PivotDateGroup::None)) = field else {
-            cx.warn(format!("PivotTable \"{table}\": a label filter on a field outside Rows and Columns, or on a grouped field, is not supported, so it is ignored"));
+            skip(cx, "a filter on a field outside Rows and Columns, or on a grouped field, is not supported".into());
             continue;
         };
-        let value2 = f.attr("stringValue2").map(str::to_string);
-        let between = matches!(op, PivotLabelOp::Between | PivotLabelOp::NotBetween);
-        let Some(value) = f.attr("stringValue1").filter(|_| !between || value2.is_some()) else {
-            cx.warn(format!("PivotTable \"{table}\": a \"{ty}\" filter without its value is ignored"));
+        let id = f.attr_u32("id");
+        let eval_order = f.attr_i64("evalOrder").and_then(|v| i32::try_from(v).ok());
+        let name = f.attr("name").map(str::to_string);
+        let description = f.attr("description").map(str::to_string);
+        if let Some(op) = label {
+            let value2 = f.attr("stringValue2").map(str::to_string);
+            let between = matches!(op, PivotLabelOp::Between | PivotLabelOp::NotBetween);
+            let Some(value) = f.attr("stringValue1").filter(|_| !between || value2.is_some()) else {
+                skip(cx, format!("a \"{ty}\" filter has no value"));
+                continue;
+            };
+            let value2 = value2.filter(|_| between);
+            pt.label_filters.push(PivotLabelFilter { source_col, op, value: value.to_string(), value2, id, eval_order, name, description });
+            continue;
+        }
+        let Some(op) = value else { continue };
+        let measure = usize::try_from(f.attr_i64("iMeasureFld").unwrap_or(0)).ok();
+        let Some(value_field) = measure.and_then(|m| data_value.get(m).copied().flatten()).and_then(|v| pt.values.get(v)).map(|v| v.name.clone())
+        else {
+            skip(cx, format!("a \"{ty}\" filter tests a value field the PivotTable doesn't have"));
             continue;
         };
-        out.push(PivotLabelFilter {
-            source_col,
-            op,
-            value: value.to_string(),
-            value2: value2.filter(|_| between),
-            id: f.attr_u32("id"),
-            eval_order: f.attr_i64("evalOrder").and_then(|v| i32::try_from(v).ok()),
-            name: f.attr("name").map(str::to_string),
-            description: f.attr("description").map(str::to_string),
-        });
+        let column = f.path(&["autoFilter", "filterColumn"]);
+        let top10 = matches!(op, PivotValueOp::Count | PivotValueOp::Percent | PivotValueOp::Sum);
+        let between = matches!(op, PivotValueOp::Between | PivotValueOp::NotBetween);
+        // The test's values: the AutoFilter form's (`top10 val`, or each `customFilter val`),
+        // else the filter's own `stringValue1` and `stringValue2`.
+        let (numbers, bottom) = if top10 {
+            let t = column.and_then(|c| c.child("top10"));
+            (t.and_then(|t| t.attr_f64("val")).into_iter().collect::<Vec<_>>(), t.is_some_and(|t| !t.flag("top", true)))
+        } else {
+            let custom: Vec<f64> = column
+                .and_then(|c| c.child("customFilters"))
+                .into_iter()
+                .flat_map(|c| c.kids("customFilter"))
+                .filter_map(|c| c.attr("val")?.trim().parse::<f64>().ok())
+                .collect();
+            let own = || ["stringValue1", "stringValue2"].iter().filter_map(|a| f.attr(a)?.trim().parse::<f64>().ok()).collect();
+            (if custom.is_empty() { own() } else { custom }, false)
+        };
+        let (Some(&value), value2) = (numbers.first(), numbers.get(1).copied().filter(|_| between)) else {
+            skip(cx, format!("a \"{ty}\" filter has no value"));
+            continue;
+        };
+        if (between && value2.is_none()) || !value.is_finite() || value2.is_some_and(|v| !v.is_finite()) {
+            skip(cx, format!("a \"{ty}\" filter has no value"));
+            continue;
+        }
+        pt.value_filters.push(PivotValueFilter { source_col, value_field, op, value, value2, bottom, id, eval_order, name, description });
     }
-    out
+    unrefreshable
 }
 
 fn read_table_options(x: &El, first_axis: Option<&El>, pt: &mut PivotTable) {
@@ -735,10 +793,13 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
     let first_axis = row_x.iter().chain(col_x.iter()).find(|i| **i >= 0).and_then(|i| pf(*i as usize));
     read_table_options(x, first_axis, &mut pt);
     pt.autofit_on_update = x.flag("useAutoFormatting", false);
-    if x.child("calculatedItems").is_some() {
-        cx.warn(format!("PivotTable \"{}\": calculated items are not supported", pt.name));
+    // Calculated items (defined in the cache) aren't computed here: a refresh would drop them and
+    // change every total, so the PivotTable isn't refreshed, and a save keeps them as the file had
+    // them.
+    if cache.calculated_items {
+        cx.warn(format!("PivotTable \"{}\": calculated items are not supported, so the PivotTable can't be refreshed here", pt.name));
+        pt.import.unrefreshable = Some(PivotUnrefreshable::CalculatedItems);
     }
-    pt.label_filters = read_label_filters(cx, x, cache, &pt.name, &row_x, &col_x);
 
     let mut filters: Vec<PivotFilter> = Vec::new();
 
@@ -901,6 +962,10 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
             }
             pt.values.push(PivotValue { source_col: f.name.clone(), func, name, show_as, number_format });
         }
+    }
+    // Filters on Rows and Columns fields; a value filter names one of the value fields just read.
+    if let Some(why) = read_filters(cx, x, cache, &mut pt, (&row_x, &col_x), &data_value) {
+        pt.import.unrefreshable = pt.import.unrefreshable.or(Some(why));
     }
     // Sort scopes: each reference must name an item of a field on the other axis.
     let n_rows = pt.rows.len();
