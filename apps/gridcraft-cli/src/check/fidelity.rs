@@ -1,3 +1,4 @@
+use super::filtering::{FilterSnap, SlicerSnap, diff_filters, diff_hidden_lines, diff_slicers, slicer_snaps};
 use super::package::validate_package;
 use super::rels::{lost_relationships, relationship_tree};
 use super::{
@@ -214,7 +215,7 @@ pub fn diff_workbooks(a: &Workbook, b: &Workbook, opts: &Options) -> Vec<Categor
 struct SheetSnap {
     raw_name: String,
     cells: Vec<(CellRef, Value, gridcraft_engine::model::StyleId, Option<std::sync::Arc<gridcraft_engine::model::Formula>>)>,
-    // Retain only the line metadata, not the original grid, for B-only records.
+    // Retain only the line metadata, not the original grid, for B-only records and `hiddenLines`.
     inherited: Sheet,
     merges: BTreeSet<String>,
     tables: BTreeSet<String>,
@@ -224,6 +225,8 @@ struct SheetSnap {
     comments: usize,
     hyperlinks: usize,
     pivots: usize,
+    filters: FilterSnap,
+    slicers: Vec<SlicerSnap>,
 }
 
 struct WorkbookSnap {
@@ -264,12 +267,13 @@ fn sheet_chart_list(s: &Sheet) -> Vec<String> {
 impl WorkbookSnap {
     fn from_workbook(mut wb: Workbook) -> Self {
         let names = workbook_name_set(&wb, true);
+        let mut slicers = slicer_snaps(&wb).into_iter();
         let styles = std::mem::take(&mut wb.styles);
         let raw_sheets = std::mem::take(&mut wb.sheets);
         drop(wb);
         let mut sheets = Vec::with_capacity(raw_sheets.len());
         for sh_arc in raw_sheets {
-            let sh = std::sync::Arc::unwrap_or_clone(sh_arc);
+            let mut sh = std::sync::Arc::unwrap_or_clone(sh_arc);
             let merges = sheet_merge_set(&sh);
             let tables = sheet_table_set(&sh);
             let cond_formats = cond_format_list(&sh);
@@ -279,6 +283,7 @@ impl WorkbookSnap {
             let hyperlinks = sh.hyperlinks.len();
             let pivots = pivot_count(&sh);
             let raw_name = sh.name.clone();
+            let filters = FilterSnap::take(&mut sh);
             let mut cells = Vec::with_capacity(sh.cells.len());
             for (c, cell) in sh.cells.iter() {
                 cells.push((c, as_cached(cell.value.scalar()), cell.style, cell.formula.clone()));
@@ -286,7 +291,21 @@ impl WorkbookSnap {
             let mut inherited = Sheet::new("");
             inherited.rows = sh.rows;
             inherited.cols = sh.cols;
-            sheets.push(SheetSnap { raw_name, cells, inherited, merges, tables, cond_formats, validations, charts, comments, hyperlinks, pivots });
+            sheets.push(SheetSnap {
+                raw_name,
+                cells,
+                inherited,
+                merges,
+                tables,
+                cond_formats,
+                validations,
+                charts,
+                comments,
+                hyperlinks,
+                pivots,
+                filters,
+                slicers: slicers.next().unwrap_or_default(),
+            });
         }
         Self { styles, names, sheets }
     }
@@ -348,7 +367,8 @@ fn diff_line_number_formats(
     }
 }
 
-/// The gating categories, then the non-gating ones (`formulaSpelling`).
+/// The gating categories, then the non-gating ones (`formulaSpelling`, `filters`, `slicers`,
+/// `hiddenLines`).
 fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> (Vec<Category>, Vec<Category>) {
     let m = opts.max_report;
     let mut sheets = Diffs::new("sheets", m);
@@ -363,6 +383,7 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
     b.preserved = None;
     b.vba_project = None;
     let styles_a = a.styles;
+    let slicers_b = slicer_snaps(&b);
     let styles_b = std::mem::take(&mut b.styles);
     let mut sheets_b: Vec<Option<std::sync::Arc<Sheet>>> = std::mem::take(&mut b.sheets).into_iter().map(Some).collect();
     drop(b);
@@ -379,9 +400,14 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
     let mut pivots = Diffs::new("pivots", m);
     // Not gating: the formula is the same, only its imported formula-bar spelling is not.
     let mut spelling = Diffs::new("formulaSpelling", m);
+    // Not gating (yet): what decides which rows show.
+    let mut filters = Diffs::new("filters", m);
+    let mut slicers = Diffs::new("slicers", m);
+    let mut hidden_lines = Diffs::new("hiddenLines", m);
 
     for (sa, partner) in a.sheets.into_iter().zip(pairs) {
-        let Some(sb_arc) = partner.and_then(|j| sheets_b.get_mut(j)).and_then(Option::take) else { continue };
+        let Some(j) = partner else { continue };
+        let Some(sb_arc) = sheets_b.get_mut(j).and_then(Option::take) else { continue };
         let mut pair_cache = HashMap::new();
         let sb = std::sync::Arc::unwrap_or_clone(sb_arc);
         let headers = table_headers(&sb);
@@ -471,6 +497,9 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
         diff_count(&mut comments, &name, sa.comments, sb.comments.len());
         diff_count(&mut hyperlinks, &name, sa.hyperlinks, sb.hyperlinks.len());
         diff_count(&mut pivots, &name, sa.pivots, pivot_count(&sb));
+        diff_filters(&mut filters, &name, &sa.filters, &sb);
+        diff_slicers(&mut slicers, &name, &sa.slicers, slicers_b.get(j).map_or(&[], Vec::as_slice));
+        diff_hidden_lines(&mut hidden_lines, &name, &sa.inherited, &sb);
     }
     let gating = vec![
         sheets.done(),
@@ -487,5 +516,5 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
         hyperlinks.done(),
         pivots.done(),
     ];
-    (gating, vec![spelling.done()])
+    (gating, vec![spelling.done(), filters.done(), slicers.done(), hidden_lines.done()])
 }
