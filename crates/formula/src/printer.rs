@@ -9,6 +9,10 @@ use crate::ast::{Anchor, BinOp, Expr, RefKind, Reference, SheetSel, StructItem, 
 use gridcraft_core::sheet_needs_quotes as core_sheet_needs_quotes;
 /// Whether a sheet name needs quotes, preserving the unquoted `[n]` workbook prefix form.
 pub fn needs_quotes(name: &str) -> bool {
+    if name.is_empty() {
+        // A defined name's `!A1` (the sheet of the formula using it).
+        return false;
+    }
     match book_prefix(name) {
         Some((_, "")) => false,
         Some((_, sheet)) => core_sheet_needs_quotes(sheet),

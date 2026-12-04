@@ -715,6 +715,18 @@ fn frequency_prob() {
 }
 
 #[test]
+fn frequency_counts_a_blank_bin_as_zero() {
+    let bins = rf(arr(vec![vec![Value::text("label")], vec![Value::Empty], vec![Value::Empty]]));
+    let frequency = ev("FREQUENCY", vec![c(&[-2.0, 0.0, 3.0]), bins]);
+    assert_eq!(rows_of(&frequency), vec![vec![nv(2.0)], vec![nv(0.0)], vec![nv(1.0)]]);
+}
+
+#[test]
+fn average_distinguishes_omitted_arguments_from_blank_cells() {
+    close(ev("AVERAGE", vec![n(4.0), n(2.0), empty(), rf(Value::Empty)]), 2.0);
+}
+
+#[test]
 fn normal() {
     close_tol(ev("NORM.DIST", vec![n(42.0), n(40.0), n(1.5), b(true)]), 0.9087888, D7);
     close_tol(ev("NORM.DIST", vec![n(42.0), n(40.0), n(1.5), b(false)]), 0.10934005, D7);

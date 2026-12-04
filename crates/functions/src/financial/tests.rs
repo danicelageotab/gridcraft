@@ -283,6 +283,9 @@ fn cash_flows() {
     close_tol(ev("IRR", vec![rf(col(&[-70000.0, 12000.0, 15000.0, 18000.0, 21000.0, 26000.0]))]), 0.086630948, 1e-7);
     close_tol(ev("IRR", vec![rf(col(&[-70000.0, 12000.0, 15000.0])), n(-0.1)]), -0.44350694, 1e-7);
     is_err(ev("IRR", vec![rf(col(&[1.0, 2.0]))]), CellError::Num);
+    // An error among the values is #VALUE! (Excel's cached result in a public test workbook).
+    let with_ref = arr(vec![vec![nv(-6295.0)], vec![Value::Error(CellError::Ref)], vec![nv(4_177_441.0)]]);
+    is_err(ev("IRR", vec![rf(with_ref)]), CellError::Value);
     let vals = col(&[-10000.0, 2750.0, 4250.0, 3250.0, 2750.0]);
     let dates = col(&[39448.0, 39508.0, 39751.0, 39859.0, 39904.0]);
     close_tol(ev("XNPV", vec![n(0.09), rf(vals.clone()), rf(dates.clone())]), 2086.647602, 1e-9);

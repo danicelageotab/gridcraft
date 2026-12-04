@@ -518,9 +518,25 @@ pub(super) fn avedev(v: &[f64]) -> R<f64> {
     Ok(v.iter().map(|x| (x - m).abs()).sum::<f64>() / v.len() as f64)
 }
 
+/// Blank cells among the bins count as zero (Excel's cached FREQUENCY in two public workbooks).
+/// Blank cells and text among the data are ignored, and so is text among the bins.
 pub(super) fn frequency(a: &[Arg], _: C) -> R<Value> {
     let data = arg_nums(a, 0)?;
-    let bins = arg_nums(a, 1)?;
+    let bins = match &arg(a, 1)?.value {
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.data.len());
+            for v in arr.iter() {
+                match v {
+                    Value::Number(n) => out.push(*n),
+                    Value::Empty => out.push(0.0),
+                    Value::Error(e) => return Err(*e),
+                    _ => {}
+                }
+            }
+            out
+        }
+        v => array_numbers(v)?,
+    };
     if bins.is_empty() {
         return col_value(vec![data.len() as f64]);
     }

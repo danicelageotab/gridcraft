@@ -517,6 +517,106 @@ fn sheet_error_and_whole_row_columns() {
     assert_eq!(t.num("A4"), 2.0);
 }
 
+/// Excel's cached results in public test workbooks: whole rows that end short of the sheet's
+/// bottom keep their height past the data (`ROW($1:$175)` lines up with `$B$2:$B$176`), and ROW
+/// or COLUMN of an array of values passes each error through and is #VALUE! elsewhere.
+#[test]
+fn bounded_whole_rows_and_row_column_of_values() {
+    let mut t = T::new();
+    t.set("B2", "x");
+    t.set("D1", "=ROWS(ROW($1:$175))");
+    t.set("D2", "=ROWS($2:$176)");
+    t.set("D3", "=SUM(--(($B$2:$B$176=\"x\")*ROW($1:$175)>0))");
+    t.set("A10", "=NA()");
+    t.set("B10", "5");
+    t.set("C10", "=NA()");
+    t.set("D10", "=MATCH(3,ERROR.TYPE(COLUMN(IF(A10:C10<>\"~N/A\",A10:C10))),0)");
+    t.set("D11", "=ERROR.TYPE(ROW({1,2}))");
+    assert_eq!((t.num("D1"), t.num("D2"), t.num("D3")), (175.0, 175.0, 1.0));
+    assert_eq!(t.num("D10"), 2.0);
+    assert_eq!(t.num("D11"), 3.0);
+}
+
+#[test]
+fn whole_column_coordinate_and_value_reads_keep_distinct_shapes() {
+    let mut t = T::new();
+    t.set("A11", "1");
+    t.set("D1", "=ROWS(A:C+0)");
+    t.set("D2", "=COLUMNS(A:C+0)");
+    t.set("D3", "=COLUMNS(COLUMN(A:C))");
+    assert_eq!((t.num("D1"), t.num("D2"), t.num("D3")), (11.0, 3.0, 3.0));
+    for spill in ["A1", "A4"] {
+        let mut t = T::new();
+        t.set(spill, "=SEQUENCE(4200)");
+        t.set("D1", "1");
+        t.set("E2", "=MAX(ROW(D:D))");
+        t.set("F2", "=COLUMNS(D:IZ+0)");
+        t.set("G2", "=ROWS(D:IZ+0)");
+        t.set("B2", "=ROWS(ROW(200:374))");
+        t.set("C2", "=COLUMNS(COLUMN(D:IZ))");
+        t.calc.recalc_all(&mut t.wb);
+        assert_eq!((t.num("B2"), t.num("C2"), t.num("F2")), (175.0, 257.0, 4.0), "spill at {spill}");
+        assert_eq!(t.num("E2"), t.num("G2"), "spill at {spill}");
+    }
+}
+
+#[test]
+fn bang_reference_in_a_local_name_uses_the_formula_sheet() {
+    use gridcraft_model::{DefinedName, Sheet};
+    let mut t = T::new();
+    t.wb.sheets.push(std::sync::Arc::new(Sheet::new("Other")));
+    t.wb.names.push(DefinedName {
+        name: "LocalValue".into(),
+        scope: Some(1),
+        formula: "!$A$1+Other!$A$2".into(),
+        comment: String::new(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
+    t.wb.sheet_mut(1).unwrap().cells.set(c("A1"), Cell::value(Value::Number(99.0)));
+    t.wb.sheet_mut(1).unwrap().cells.set(c("A2"), Cell::value(Value::Number(1.0)));
+    t.set("A1", "10");
+    t.set("B1", "=Other!LocalValue");
+    assert_eq!(t.num("B1"), 11.0);
+    t.set("A1", "20");
+    assert_eq!(t.num("B1"), 21.0);
+}
+
+#[test]
+fn iferror_and_ifna_replace_corresponding_array_members() {
+    let mut t = T::new();
+    t.set("A1", "=NA()");
+    t.set("A2", "=1/0");
+    t.set("C1", "=IFERROR(A1:A2,{10;20})");
+    t.set("D1", "=IFERROR({#N/A;#DIV/0!},{30;40})");
+    t.set("E1", "=IFNA({#N/A;#N/A;#DIV/0!},{50;60;70})");
+    assert_eq!((t.num("C1"), t.num("C2"), t.num("D1"), t.num("D2"), t.num("E1"), t.num("E2")), (10.0, 20.0, 30.0, 40.0, 50.0, 60.0));
+    assert_eq!(t.get("E3"), Value::Error(CellError::Div0));
+}
+
+#[test]
+fn measured_excel_scalar_and_coordinate_results() {
+    let mut t = T::new();
+    t.set("A1", "=AVERAGE(4,2,)");
+    t.set("A2", "=IFERROR(ERROR.TYPE(HYPERLINK(NA(),\"Click\")),0)");
+    t.set("A3", "=IFERROR(ERROR.TYPE(IRR({-1,#REF!,2})),0)");
+    t.set("A4", "=IFERROR(ERROR.TYPE(COLUMN(IF({TRUE,TRUE},{#N/A,2}))),0)");
+    assert_eq!((t.num("A1"), t.num("A2"), t.num("A3"), t.num("A4"), t.num("B4")), (2.0, 7.0, 3.0, 7.0, 3.0));
+}
+
+/// Excel's cached result in a public test workbook: `AVERAGE(F2,…,F11,)` over eight cells is
+/// their sum divided by nine, on the folded path too.
+#[test]
+fn average_counts_an_omitted_argument() {
+    let mut t = T::new();
+    t.set("A1", "4");
+    t.set("A2", "2");
+    t.set("B1", "=AVERAGE(A1,A2,)");
+    t.set("B2", "=AVERAGE(A1:A2,)");
+    assert_eq!((t.num("B1"), t.num("B2")), (2.0, 2.0));
+}
+
 #[test]
 fn arrays_that_spill_as_before_do_not_requeue_their_dependents() {
     // Two arrays that each read the other's spill area, and a formula reading both spills.
@@ -896,6 +996,27 @@ fn dde_and_ole_links_read_saved_items_and_keep_other_values() {
     assert_eq!((t.num("A1"), t.num("A2")), (85.33, 170.66));
     assert_eq!([t.num("A3"), t.num("A4"), t.num("A5")], [3.0, 4.0, 5.0]);
     assert!((t.num("A6") - 89.33).abs() < 1e-9, "{}", t.num("A6"));
+}
+
+#[test]
+fn array_formula_over_an_unsaved_dde_item_keeps_every_saved_value() {
+    use gridcraft_model::ExternalBook;
+    let mut t = T::new();
+    // Excel's cached results in a public test workbook: `{=[2]!'0#CN: 2 16 5 14'}` entered over
+    // DX4:DX17, with a DDE item saved without values, shows #REF! in every cell of the range, and
+    // `=VALUE(DX5)` beside it is #REF!.
+    t.wb.external_books = vec![ExternalBook { opaque: true, ..Default::default() }].into();
+    let mut cse = Formula::new("=[1]!'0#CN: 2 16 5 14'");
+    cse.array = gridcraft_core::RangeRef::parse("A1:A3");
+    let r = Value::Error(CellError::Ref);
+    let sh = t.wb.sheet_mut(0).unwrap();
+    sh.cells.set(c("A1"), Cell { value: r.clone(), ..Cell::formula(cse) });
+    // The reader keeps the cached values of the other cells of an array over a link here.
+    sh.spill.insert(c("A2"), r.clone());
+    sh.spill.insert(c("A3"), r.clone());
+    sh.cells.set(c("B2"), Cell { value: r.clone(), ..Cell::formula(Formula::new("=VALUE(A2)")) });
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!([t.get("A1"), t.get("A2"), t.get("A3"), t.get("B2")], [r.clone(), r.clone(), r.clone(), r]);
 }
 
 #[test]

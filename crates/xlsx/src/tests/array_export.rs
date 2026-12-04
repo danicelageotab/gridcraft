@@ -558,6 +558,39 @@ fn legacy_external_range_names_intersect_only_in_value_positions() {
 }
 
 #[test]
+fn linked_array_members_keep_their_saved_values_on_import_and_export() {
+    let body = r##"<sheetData><row r="1"><c r="A1" t="e"><f t="array" ref="A1:A3">[1]!'Item'</f><v>#REF!</v></c></row>
+        <row r="2"><c r="A2" t="e"><v>#REF!</v></c></row><row r="3"><c r="A3"><v>17</v></c></row></sheetData>"##;
+    let link = r#"<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><ddeLink ddeService="Test" ddeTopic="Test"><ddeItems><ddeItem name="Item"/></ddeItems></ddeLink></externalLink>"#;
+    let bytes = super::minimal(
+        body,
+        &[("xl/externalLinks/externalLink1.xml", link)],
+        r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink" Target="externalLinks/externalLink1.xml"/>"#,
+        r#"<externalReferences><externalReference r:id="rId2"/></externalReferences>"#,
+    );
+    let (wb, _) = read_xlsx(&bytes).unwrap();
+    let exported = write_xlsx(&wb).unwrap();
+    let (reopened, _) = read_xlsx(&exported).unwrap();
+    for b in [&wb, &reopened] {
+        let s = b.sheet(0).unwrap();
+        assert_eq!(s.value(at("A2")), Value::Error(gridcraft_core::CellError::Ref));
+        assert_eq!(s.value(at("A3")), Value::Number(17.0));
+    }
+}
+
+#[test]
+fn bang_reference_in_a_defined_name_roundtrips() {
+    let text = r#"REPLACE(CELL("filename",!A1),1,1,"")"#;
+    let names = format!(r#"<definedNames><definedName name="FileName">{text}</definedName></definedNames>"#);
+    let (wb, _) = read_xlsx(&super::minimal("<sheetData/>", &[], "", &names)).unwrap();
+    assert_eq!(gridcraft_formula::print(&gridcraft_formula::parse_name(&wb.names[0].formula).unwrap()), text);
+    assert!(gridcraft_formula::parse("!A1").is_err());
+    let saved = write_xlsx(&wb).unwrap();
+    let xml = Package::open(&saved).unwrap().read_xml("xl/workbook.xml").unwrap().unwrap();
+    assert_eq!(xml.child("definedNames").unwrap().child("definedName").unwrap().text, text);
+}
+
+#[test]
 fn unreadable_external_name_ignores_same_named_host_range() {
     let body = r#"<sheetData><row r="2"><c r="B2"><f>[1]!Rates</f><v>17</v></c><c r="C2"><f>Rates</f><v>0</v></c><c r="D2"><f>[18446744073709551616]!Rates</f><v>0</v></c></row></sheetData>"#;
     // The link contains a definition but no saved sheet data. The host range is unrelated, also

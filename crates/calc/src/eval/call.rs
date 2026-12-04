@@ -229,9 +229,7 @@ impl<'h> Evaluator<'h> {
             Ev::V(Value::Error(error)) if catches(*error) => self.eval(&args[1]),
             Ev::V(Value::Array(array)) if array.data.iter().any(|item| item.as_error().is_some_and(catches)) => {
                 let alternate = self.arg_val(args, 1).unwrap_or_default();
-                let data =
-                    array.data.iter().map(|item| if item.as_error().is_some_and(catches) { alternate.scalar() } else { item.clone() }).collect();
-                Ev::V(Array::new(array.rows, array.cols, data).map(Value::from).unwrap_or(Value::Error(CellError::Value)))
+                Ev::V(replace_errors(array, &alternate, catches))
             }
             Ev::R(_) => self.if_error_reference(value.clone(), args, catches),
             _ => value,
@@ -243,14 +241,35 @@ impl<'h> Evaluator<'h> {
             Value::Error(error) if catches(error) => self.eval(&args[1]),
             Value::Array(ref array) if array.data.iter().any(|item| item.as_error().is_some_and(catches)) => {
                 let alternate = self.arg_val(args, 1).unwrap_or_default();
-                let data =
-                    array.data.iter().map(|item| if item.as_error().is_some_and(catches) { alternate.scalar() } else { item.clone() }).collect();
-                Ev::V(Array::new(array.rows, array.cols, data).map(Value::from).unwrap_or(Value::Error(CellError::Value)))
+                Ev::V(replace_errors(array, &alternate, catches))
             }
             _ => value,
         }
     }
+}
 
+/// IFERROR's (IFNA's) result over an array: each error it catches gives way to the alternate's
+/// value at the same position, an array alternate broadcast over the array as an operator's
+/// operands are (Excel's cached result in a public test workbook: `{=IFERROR(G5:G8/0,F5:F8)}`
+/// over four rows shows F5, F6, F7 and F8).
+fn replace_errors(array: &Array, alternate: &Value, catches: impl Fn(CellError) -> bool) -> Value {
+    let cols = array.cols.max(1);
+    let data = array
+        .data
+        .iter()
+        .enumerate()
+        .map(|(i, item)| match item.as_error() {
+            Some(e) if catches(e) => match alternate {
+                Value::Array(a) => a.get_broadcast(i / cols, i % cols),
+                v => v.clone(),
+            },
+            _ => item.clone(),
+        })
+        .collect();
+    Array::new(array.rows, array.cols, data).map(Value::from).unwrap_or(Value::Error(CellError::Value))
+}
+
+impl Evaluator<'_> {
     fn choose_call(&mut self, args: &[Expr]) -> Ev {
         if args.len() < 2 {
             return err(CellError::Value);
@@ -306,10 +325,18 @@ impl<'h> Evaluator<'h> {
         let areas = match self.eval(&args[0]) {
             Ev::R(areas) => areas,
             Ev::V(Value::Error(error)) => return err(error),
+            // An array of values (not a reference) gives an array of the same shape: each error
+            // passes through and every other value is #VALUE! (Excel's cached results in a public
+            // test workbook: `MATCH(3,ERROR.TYPE(COLUMN(IF(A3:C3<>"~N/A",A3:C3))),0)` with
+            // A3:C3 holding #N/A, a number and #N/A is 2).
+            Ev::V(Value::Array(array)) => {
+                let data = array.data.iter().map(|v| Value::Error(v.as_error().unwrap_or(CellError::Value))).collect();
+                return Ev::V(Array::new(array.rows, array.cols, data).map(Value::from).unwrap_or(Value::Error(CellError::Value)));
+            }
             _ => return err(CellError::Value),
         };
         let Some(area) = areas.first() else { return err(CellError::Ref) };
-        let range = self.trim_lines(area);
+        let range = self.trim_lines(area, is_row);
         if is_row {
             let values: Vec<Value> = (range.start.row..=range.end.row).map(|row| Value::number(row as f64 + 1.0)).collect();
             if values.len() == 1 { Ev::V(values.into_iter().next().unwrap_or_default()) } else { Ev::V(Array::column(values).into()) }
@@ -490,7 +517,8 @@ impl<'h> Evaluator<'h> {
         let mut direct_error = None;
         let mut first_error = None;
         for a in args {
-            let mut ev = self.eval(a);
+            // An omitted argument is a 0 that counts (see AVERAGE in gridcraft-functions).
+            let mut ev = if kind == Agg::Average && matches!(a, Expr::Missing) { Ev::V(Value::Number(0.0)) } else { self.eval(a) };
             // A literal text argument contributes zero on transition sheets.
             if self.transition && kind == Agg::Average && matches!(ev, Ev::V(Value::Text(_))) {
                 let mut literal = a;

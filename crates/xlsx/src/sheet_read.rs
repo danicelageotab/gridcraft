@@ -77,9 +77,9 @@ pub(super) struct RowState {
     col_templates: HashMap<u32, ColTemplate>,
     /// Reusable text buffer for shifted-formula fast-match comparisons.
     scratch: String,
-    /// Dynamic-array spill ranges and legacy array ranges: cached values inside them (other than
-    /// the anchor) are not stored, so the formula can fill them again.
-    dynamic: Vec<RangeRef>,
+    /// Dynamic and legacy array ranges. The flag marks linked formulas whose member caches
+    /// must be available to recalculation if the linked inputs cannot be read.
+    dynamic: Vec<(RangeRef, bool)>,
     /// Cells inside the ranges above, for a cap before a pathological sheet proves it itself.
     dynamic_cells: u64,
     /// Row-membership checks served so far, for the work cap above.
@@ -93,12 +93,12 @@ pub(super) struct RowState {
 /// result). Charges every scanned range against one work budget, then gives up consulting the
 /// ranges at all: the worst kind of file may then import a few cached spill values, but it
 /// never stalls the whole import.
-fn dynamic_range(st: &mut RowState, pos: CellRef) -> Option<RangeRef> {
+fn dynamic_range(st: &mut RowState, pos: CellRef) -> Option<(RangeRef, bool)> {
     if st.dynamic_checks > MAX_DYNAMIC_CHECKS || st.dynamic.is_empty() {
         return None;
     }
     let ranges = st.dynamic.len();
-    let hit = st.dynamic.iter().find(|r| r.contains(pos) && r.start != pos).copied();
+    let hit = st.dynamic.iter().find(|(r, _)| r.contains(pos) && r.start != pos).copied();
     st.dynamic_checks = st.dynamic_checks.saturating_add(ranges as u64);
     hit
 }
@@ -107,8 +107,8 @@ fn dynamic_range(st: &mut RowState, pos: CellRef) -> Option<RangeRef> {
 /// formula fills them again. Repeated identical anchors (a damaged or hostile sheet may repeat
 /// the same record) are recorded once, and count and area are capped: every later cell inside
 /// known range territory pays a scan proportional to what is recorded here.
-fn push_dynamic(st: &mut RowState, range: RangeRef) {
-    if st.dynamic.contains(&range) {
+fn push_dynamic(st: &mut RowState, range: RangeRef, formula: &Formula) {
+    if st.dynamic.iter().any(|(r, _)| *r == range) {
         return;
     }
     let cells = range.count();
@@ -116,7 +116,7 @@ fn push_dynamic(st: &mut RowState, range: RangeRef) {
         return;
     }
     st.dynamic_cells = st.dynamic_cells.saturating_add(cells);
-    st.dynamic.push(range);
+    st.dynamic.push((range, crate::external::reads_linked(formula)));
 }
 
 /// Forgets the range anchored at `pos` (a Python cell whose code the file doesn't hold, which
@@ -128,7 +128,7 @@ fn forget_dynamic(st: &mut RowState, pos: CellRef) {
         return;
     }
     st.dynamic_checks = st.dynamic_checks.saturating_add(st.dynamic.len() as u64);
-    if let Some(i) = st.dynamic.iter().rposition(|r| r.start == pos) {
+    if let Some(i) = st.dynamic.iter().rposition(|(r, _)| r.start == pos) {
         st.dynamic.remove(i);
     }
 }
@@ -141,9 +141,9 @@ fn record_python_spill(st: &mut RowState, sheet: &mut Sheet, pos: CellRef) {
         return;
     }
     st.dynamic_checks = st.dynamic_checks.saturating_add(st.dynamic.len() as u64);
-    let Some(r) = st.dynamic.iter().rev().find(|r| r.start == pos).copied() else { return };
+    let Some((r, _)) = st.dynamic.iter().rev().find(|(r, _)| r.start == pos) else { return };
     if r.count() > 1 && r.count() <= gridcraft_model::python::MAX_RESULT_CELLS as u64 {
-        sheet.spill_ranges.insert(pos, r);
+        sheet.spill_ranges.insert(pos, *r);
     }
 }
 
@@ -585,9 +585,9 @@ pub(super) fn apply_streamed_cell(
         cx.legacy_formulas.push(pos);
     }
     let spilled_from = if formula.is_none() && py.is_none() && !st.shared_copy_refused { dynamic_range(st, pos) } else { None };
-    let python_anchor = spilled_from.is_some_and(|r| sheet.cells.get(r.start).is_some_and(|a| a.py.is_some()));
+    let python_anchor = spilled_from.is_some_and(|(r, _)| sheet.cells.get(r.start).is_some_and(|a| a.py.is_some()));
     let value = match spilled_from {
-        Some(r) if python_anchor && r.count() <= gridcraft_model::python::MAX_RESULT_CELLS as u64 => {
+        Some((r, _)) if python_anchor && r.count() <= gridcraft_model::python::MAX_RESULT_CELLS as u64 => {
             if !value.is_empty() {
                 sheet.spill.insert(pos, value);
             }
@@ -595,12 +595,17 @@ pub(super) fn apply_streamed_cell(
             Value::Empty
         }
         Some(_) if python_anchor => value,
+        Some((_, true)) => {
+            if !value.is_empty() {
+                sheet.spill.insert(pos, value);
+            }
+            Value::Empty
+        }
         Some(_) => Value::Empty,
         None => value,
     };
-    if dynamic
-        && formula.as_ref().is_some_and(|f| f.array.is_none())
-        && let Some(r) = st.dynamic.last().filter(|r| r.start == pos)
+    if let Some((r, linked)) = st.dynamic.last().filter(|(r, _)| r.start == pos)
+        && formula.as_ref().is_some_and(|f| (dynamic && f.array.is_none()) || (*linked && f.array == Some(*r)))
     {
         sheet.spill_ranges.insert(pos, *r);
     }
@@ -836,7 +841,7 @@ fn read_streamed_formula_text(
             let mut fm = parse_or_dedup_formula(st, pos, text);
             let range = f.range.unwrap_or(RangeRef::cell(pos));
             if !range.is_single() {
-                push_dynamic(st, range);
+                push_dynamic(st, range, &fm);
             }
             if !dynamic {
                 fm.array = Some(range);

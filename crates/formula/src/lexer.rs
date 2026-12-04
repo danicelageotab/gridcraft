@@ -335,6 +335,11 @@ pub fn tokenize_locale(src: &str, locale: crate::FormulaLocale) -> Result<Vec<To
             '#' => {
                 i = error_literal(src, &chars, i, start, &mut out)?;
             }
+            '!' if starts_range_end(ch(i + 1)) => {
+                // `!A1` in a defined name: the sheet of the formula that uses the name.
+                push(&mut out, Tok::Sheet(String::new(), None), i + 1);
+                i += 1;
+            }
             '[' if external_sheet_end(&chars, i).is_some() => {
                 // Sheet (or sheet range) in a linked workbook, unquoted: `[1]Prices!B2`,
                 // `[1]Jan:Dec!B2` (`'[1]My Prices'!B2` is lexed as a quoted sheet name).

@@ -69,9 +69,9 @@ enum Param {
     Array,
     /// The parameter is evaluated like the call itself (IF's and CHOOSE's results).
     Pass,
-    /// A value read from the top-left cell of a reference, never intersected (T: Excel caches
-    /// `T(H12:J12)` as T of H12 in a formula outside columns H:J). The function lifts over the
-    /// cells, so the legacy result is the top-left one.
+    /// A value read from the top-left cell of a reference, never intersected (T and N: Excel
+    /// caches `T(H12:J12)` as T of H12, and `N('Sheet'!T2:U2)` as N of T2, in formulas outside
+    /// those columns). The function lifts over the cells, so the legacy result is the top-left one.
     First,
     /// An array parameter of a dynamic-array-era function: whether Excel evaluates a legacy
     /// formula there as an array is not established, so such formulas are written as dynamic.
@@ -1055,8 +1055,7 @@ fn param(name: &str, i: usize, functions: FunctionInfo) -> Param {
         "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS" | "ISREF" | "ISFORMULA" | "FORMULATEXT" | "SHEET" | "SHEETS" | "TRIMRANGE"
         | "ANCHORARRAY" => Param::Ref,
         "CELL" | "GETPIVOTDATA" if i == 1 => Param::Ref,
-        "T" => Param::First,
-        "N" if i == 0 => Param::Value,
+        "T" | "N" => Param::First,
         "FILTER" | "SORT" | "SORTBY" | "UNIQUE" | "VSTACK" | "HSTACK" | "TOROW" | "TOCOL" | "WRAPROWS" | "WRAPCOLS" | "TAKE" | "DROP"
         | "CHOOSEROWS" | "CHOOSECOLS" | "EXPAND" | "GROUPBY" | "PIVOTBY"
             if !scalar_arg(name, i) =>

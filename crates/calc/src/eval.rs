@@ -35,11 +35,8 @@ use special::{external_name, external_sheet, linked_definition_readable, linked_
 pub const MAX_CELLS: u64 = 16_000_000;
 /// References up to this many cells (one whole row) are always read at their full size.
 const FULL_SIZE_CELLS: u64 = 16_384;
-/// Bounded references up to this many cells (one column's worth) are read at their full size too, as
-/// Excel does, so their shape lines up with the arrays next to them (`D3:AZ400*B3:B400` is 398 by
-/// 49 even when the data ends at column F) and their blanks count. References that run to the edge
-/// of the sheet (`A:A`, `A2:A1048576`, several whole rows) and larger blocks stop at the sheet's used
-/// range, so that formulas over them stay fast.
+/// Bounded references up to this many cells (one column's worth) keep their full shape, as when
+/// `D3:AZ400*B3:B400` is 398 by 49 even when the data ends at column F.
 const FULL_SIZE_BOUNDED_CELLS: u64 = 1_048_576;
 const MAX_DEPTH: usize = 400;
 /// Areas in a linked workbook (`[2]Prices!A:A`) have sheet numbers from here up, so that they stay
@@ -254,6 +251,8 @@ pub trait Host {
 pub struct Evaluator<'h> {
     pub host: &'h mut dyn Host,
     pub sheet: usize,
+    /// The formula's own sheet, even while evaluating a sheet-scoped name.
+    formula_sheet: usize,
     pub at: CellRef,
     /// The formula's own worksheet has transition formula evaluation on. Fixed at construction:
     /// `sheet` moves to a defined name's scope while the name is evaluated, but the setting
@@ -334,6 +333,7 @@ impl Ctx for FnCtx<'_, '_> {
         let mut ev = Evaluator {
             host: &mut *self.ev.host,
             sheet: area.sheet,
+            formula_sheet: area.sheet,
             at,
             transition,
             legacy_array,
@@ -386,6 +386,7 @@ impl<'h> Evaluator<'h> {
         Evaluator {
             host,
             sheet,
+            formula_sheet: sheet,
             at,
             transition,
             legacy_array: false,
@@ -450,6 +451,8 @@ impl<'h> Evaluator<'h> {
         let wb = self.host.workbook();
         match s {
             SheetSel::Current => Ok(vec![self.sheet]),
+            // `!A1` in a defined name: the sheet of the formula that uses the name.
+            SheetSel::Named(n) if n.is_empty() => Ok(vec![self.formula_sheet]),
             SheetSel::Named(n) => wb.sheet_index(n).map(|i| vec![i]).ok_or(CellError::Ref),
             SheetSel::Span(a, b) => {
                 let (i, j) = (wb.sheet_index(a).ok_or(CellError::Ref)?, wb.sheet_index(b).ok_or(CellError::Ref)?);
@@ -593,9 +596,8 @@ impl<'h> Evaluator<'h> {
 
     /// Dereferences: one cell → its value; a block → an array; several areas → `#VALUE!`.
     ///
-    /// Blocks up to `FULL_SIZE_CELLS` keep their full shape, as do those up to
-    /// `FULL_SIZE_BOUNDED_CELLS` that don't reach the last row or column. Other blocks are trimmed
-    /// to the used range before they're read. An array over `MAX_CELLS` returns `#NUM!`.
+    /// Small blocks and modest bounded blocks keep their full shape. Other blocks are trimmed
+    /// by [`Self::read_range`] before they're read. An array over `MAX_CELLS` returns `#NUM!`.
     pub fn deref(&mut self, ev: Ev) -> Value {
         match ev {
             Ev::V(v) => v,
@@ -628,8 +630,7 @@ impl<'h> Evaluator<'h> {
         Array::new(h, w, data).map(Value::from).unwrap_or(Value::Error(CellError::Value))
     }
 
-    /// The block that reading `a` gives: `a` itself, or when it is large (or runs to the sheet's
-    /// edge) the part inside the sheet's used range.
+    /// The block that reading `a` gives: the full reference or the part inside the used range.
     pub(crate) fn read_range(&mut self, a: &Area) -> RangeRef {
         let cells = u64::from(a.range.height()) * u64::from(a.range.width());
         // `A:A`, `1:1` and `A2:A1048576` run to the edge of the sheet: they stand for "the rest of

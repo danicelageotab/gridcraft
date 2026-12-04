@@ -13,10 +13,13 @@ fn search_len(area: &Area, keys: &Area, vertical: bool) -> usize {
 }
 
 impl<'h> Evaluator<'h> {
-    /// Whole-line ROW/COLUMN arrays follow value reads so that `(7:7<>"")*COLUMN(7:7)` lines
-    /// up. A single whole row keeps its full width, as in Excel's cached `MAX(COLUMN(7:7))`.
-    pub(super) fn trim_lines(&mut self, a: &Area) -> RangeRef {
-        if a.range.is_full_cols() || a.range.is_full_rows() { self.read_range(a) } else { a.range }
+    /// Whole-line coordinates follow value reads only when the requested axis reaches the grid
+    /// edge, so `(7:7<>"")*COLUMN(7:7)` lines up. A bounded axis such as `ROW(1:175)` has
+    /// exactly the requested coordinates regardless of the perpendicular used extent.
+    pub(super) fn trim_lines(&mut self, a: &Area, is_row: bool) -> RangeRef {
+        let line = a.range.is_full_cols() || a.range.is_full_rows();
+        let axis_at_edge = if is_row { a.range.end.row == MAX_ROWS - 1 } else { a.range.end.col == MAX_COLS - 1 };
+        if line && axis_at_edge { self.read_range(a) } else { a.range }
     }
     pub(super) fn offset(&mut self, args: &[Expr]) -> Ev {
         self.host.note_volatile();
