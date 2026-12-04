@@ -688,7 +688,7 @@ fn normal_density_distinguishes_underflow_from_an_unrepresentable_result() {
     // Excel's cached NORMDIST(220,106.77495671865321,3.0108603179153022,FALSE)
     // in a public test workbook is #NUM!, not a subnormal density.
     let mean = 106.77495671865321;
-    let sd = 3.0108603179153022;
+    let sd = 3.010_860_317_915_302;
     let density = |name, x| ev(name, vec![n(x), n(mean), n(sd), b(false)]);
     for name in ["NORMDIST", "NORM.DIST"] {
         assert!(density(name, 219.0).as_f64().is_some_and(f64::is_normal));
