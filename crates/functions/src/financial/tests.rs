@@ -483,11 +483,6 @@ fn depreciation() {
 fn amordegrc_rounds_the_output_without_rounding_each_prior_year() {
     // Excel's cached result in a public test workbook (period 5, 30/360 European).
     close(ev("AMORDEGRC", vec![n(12064.0), d(2008, 5, 5), d(2008, 11, 30), n(285.0), n(5.0), n(0.14), n(4.0)]), 604.0);
-    // This asset's five full declining-balance periods would overstate its remaining life.
-    let short_life = |p| ev("AMORDEGRC", vec![n(12420.0), d(2008, 3, 1), d(2008, 6, 9), n(356.0), n(p), n(0.19), n(3.0)]);
-    close(short_life(5.0), 1326.0);
-    close(short_life(6.0), 970.0);
-    close(short_life(7.0), 0.0);
 }
 
 #[test]

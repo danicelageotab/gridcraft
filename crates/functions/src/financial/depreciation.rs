@@ -156,22 +156,11 @@ pub(super) fn amordegrc(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
         return num_val(dep);
     }
     book -= dep;
-    // Excel uses a 50% rate in the penultimate period and writes off the rest in the last.
-    let last = life.ceil();
-    if period > last {
-        return num_val(0.0);
-    }
     let mut rest = book - salvage;
     let mut n = 1.0;
     while n <= period {
         // Preserve the unrounded balance between full years; round the reported depreciation.
-        dep = if n == last {
-            book - salvage
-        } else if n == last - 1.0 {
-            book * 0.5
-        } else {
-            r * book
-        };
+        dep = r * book;
         rest -= dep;
         if rest < 0.0 {
             // The two final periods split what remains; afterwards nothing is left.
