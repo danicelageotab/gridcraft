@@ -939,7 +939,7 @@ fn xls_duplicate_sheet_names_are_refused() {
 
 /// A sheet the file stores as `History` opens and saves under that name: Excel reserves it when a
 /// person names a sheet, but [MS-XLS] BoundSheet8 doesn't forbid it. Naming a sheet `History` in
-/// GridCraft is still refused, as are stored names the format itself forbids.
+/// GridCraft is still refused.
 #[test]
 fn xls_sheet_stored_as_history_keeps_its_name() {
     let file = |name: &str| {
@@ -954,7 +954,51 @@ fn xls_sheet_stored_as_history_keeps_its_name() {
     let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
     assert_eq!(back.sheets[0].name, "History");
     assert_eq!(v(&back, 0, "A1"), Value::Number(7.0));
-    assert!(read_xls(&file("a/b")).is_err());
+}
+
+/// Sheet names [MS-XLS] 2.4.28 BoundSheet8 forbids are repaired as the XLSX and ODS readers repair
+/// them, with their warning, apart from the names kept as stored; the formula and defined name
+/// that refer to a repaired sheet follow it, and the workbook saves and reopens as repaired.
+#[test]
+fn xls_sheet_names_the_format_forbids_are_repaired_and_references_follow() {
+    let long = "L".repeat(34);
+    let names = ["Sheet1", "a/b", "[Sheet1]", "'x'", long.as_str()];
+    let boundsheet = |pos: u32, name: &str| rec(0x0085, &cat(&[&pos.to_le_bytes(), &[0, 0, name.len() as u8, 0], name.as_bytes()]));
+    // Lbl "Rate" = 'a/b'!$A$1 (PtgRef3d through XTI 1).
+    let rate = cat(&[&[0x3A], &1u16.to_le_bytes(), &u16s(&[0, 0])]);
+    let lbl = rec(0x0018, &cat(&[&u16s(&[0]), &[0, 4], &u16s(&[rate.len() as u16, 0, 0]), &[0; 4], &[0], b"Rate", &rate]));
+    let globals = |pos: &[u32]| {
+        let mut g = bof(0x0005);
+        for (&p, name) in pos.iter().zip(names) {
+            g.extend(boundsheet(p, name));
+        }
+        g.extend(rec(0x01AE, &u16s(&[names.len() as u16, 0x0401])));
+        g.extend(rec(0x0017, &cat(&[&u16s(&[2]), &u16s(&[0, 0, 0]), &u16s(&[0, 1, 1])])));
+        g.extend(&lbl);
+        g.extend(eof());
+        g
+    };
+    // Sheet1!A1 = 'a/b'!A1 (PtgRef3d through XTI 1, relative).
+    let ref3d = cat(&[&[0x5A], &1u16.to_le_bytes(), &u16s(&[0, 0xC000])]);
+    let mut sheets = vec![cat(&[&bof(0x0010), &formula(0, 0, num(7.0), &ref3d), &eof()])];
+    sheets.push(cat(&[&bof(0x0010), &rec(0x0203, &cat(&[&cell(0, 0, 0), &7.0f64.to_le_bytes()])), &eof()]));
+    sheets.extend(std::iter::repeat_n(cat(&[&bof(0x0010), &eof()]), names.len() - 2));
+    let mut pos = vec![globals(&[0; 5]).len() as u32];
+    for s in &sheets[..sheets.len() - 1] {
+        pos.push(pos[pos.len() - 1] + s.len() as u32);
+    }
+    let file = compound("Workbook", &cat(&[&globals(&pos), &sheets.concat()]));
+
+    let (wb, report) = read_xls(&file).unwrap();
+    let read: Vec<&str> = wb.sheets.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(read, ["Sheet1", "ab", "Sheet1 (2)", "x", &long[..31]]);
+    assert_eq!(report.warnings.iter().filter(|w| *w == crate::import_rules::RENAMED).count(), 1, "{:?}", report.warnings);
+    assert_eq!(ftext(&wb, "A1").as_deref(), Some("ab!A1"));
+    assert_eq!((wb.names[0].name.as_str(), wb.names[0].formula.as_str()), ("Rate", "ab!$A$1"));
+    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    assert_eq!(back.sheets[1].name, "ab");
+    assert_eq!(ftext(&back, "A1").as_deref(), Some("ab!A1"));
+    assert_eq!(v(&back, 1, "A1"), Value::Number(7.0));
 }
 
 /// A one-sheet (`Sheet1`) workbook with workbook-scope names `names` (Lbl 1, 2, … in order) and

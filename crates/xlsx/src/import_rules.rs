@@ -106,6 +106,38 @@ pub(crate) fn excel_names<'a>(written: impl Iterator<Item = &'a str> + Clone, ne
     renamed
 }
 
+/// The names the `.xls` and XLSB readers give the worksheets a file stores as `stored` (each with
+/// its index among the file's sheets), in order. A name the file formats allow
+/// ([`Workbook::check_read_sheet_name`]) is kept as stored, `History` included. A name they forbid
+/// (a character of `: \ / ? * [ ]`, an apostrophe at either end, blank, over 31 characters) is
+/// repaired by [`readable_sheet_name`], apart from every kept name, and [`RENAMED`] is said once.
+/// Two kept names that are the same are refused. `wb` holds no sheet yet.
+pub(crate) fn stored_sheet_names(wb: &Workbook, stored: &[(usize, &str)], report: &mut ReadReport) -> Result<Vec<String>, String> {
+    let allowed: Vec<bool> = stored.iter().map(|&(_, name)| wb.check_read_sheet_name(name, None).is_ok()).collect();
+    let mut names = crate::read::SheetNames::default();
+    let mut kept = HashSet::new();
+    for (&(_, name), _) in stored.iter().zip(&allowed).filter(|(_, ok)| **ok) {
+        if !kept.insert(name.to_ascii_lowercase()) {
+            return Err("That name is already taken. Try a different one.".into());
+        }
+        names.insert(name);
+    }
+    if allowed.contains(&false) {
+        report.warn(RENAMED);
+    }
+    Ok(stored.iter().zip(&allowed).map(|(&(i, name), &ok)| if ok { name.to_owned() } else { readable_sheet_name(&mut names, name, i) }).collect())
+}
+
+/// Points every reference the workbook holds (cells, defined names, conditional formats, data
+/// validations) at the sheets [`stored_sheet_names`] renamed: `renames` pairs each stored name
+/// with its new one. No new name is any stored one, so the renames don't chain.
+pub(crate) fn follow_sheet_renames(wb: &mut Workbook, renames: &[(&str, &str)]) {
+    if renames.is_empty() {
+        return;
+    }
+    wb.rewrite_references(&|_, e| renames.iter().fold(e, |e, &(old, new)| gridcraft_formula::adjust::rename_sheet(e, old, new)));
+}
+
 /// A workbook whose file holds no worksheet to show (a chart-only workbook, which Excel opens)
 /// gets one empty sheet and a warning, as when an XLSX has none, instead of failing to open.
 pub(crate) fn ensure_a_sheet(wb: &mut Workbook, report: &mut ReadReport) {

@@ -105,16 +105,10 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
     let styles: Vec<StyleId> = book.formats.iter().map(|f| wb.styles.intern(style_of(f))).collect();
     wb.cell_styles = book.cell_styles.iter().map(|(name, f)| (name.clone(), style_of(f))).collect();
 
-    let mut names: Vec<&str> = Vec::new();
-    for s in &book.sheets {
-        wb.check_read_sheet_name(&s.name, None).map_err(invalid)?;
-        if names.iter().any(|n| n.eq_ignore_ascii_case(&s.name)) {
-            return Err(invalid("That name is already taken. Try a different one."));
-        }
-        names.push(&s.name);
-    }
+    let stored: Vec<(usize, &str)> = book.sheets.iter().map(|s| s.name.as_str()).enumerate().collect();
+    let sheet_names = crate::import_rules::stored_sheet_names(&wb, &stored, &mut report).map_err(invalid)?;
     let mut unparsed = false;
-    for s in &book.sheets {
+    for (s, name) in book.sheets.iter().zip(&sheet_names) {
         // Report rules craft-xls kept that the adapter cannot represent. craft-xls already warns
         // about records it could not decode.
         for (dropped, skipped) in [
@@ -125,7 +119,8 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
                 report.warn(warning(&skipped));
             }
         }
-        let sheet = sheet_of(s, &styles, &book.names, &mut unparsed);
+        let mut sheet = sheet_of(s, &styles, &book.names, &mut unparsed);
+        sheet.name.clone_from(name);
         wb.sheets.push(Arc::new(sheet));
     }
     if unparsed {
@@ -148,6 +143,9 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
             legacy_grid,
         });
     }
+    let renames: Vec<(&str, &str)> =
+        book.sheets.iter().zip(&sheet_names).filter(|(s, name)| s.name != **name).map(|(s, name)| (s.name.as_str(), name.as_str())).collect();
+    crate::import_rules::follow_sheet_renames(&mut wb, &renames);
     // Every .xls formula is a legacy (pre-dynamic-array) one: read with Excel's implicit `@`, like
     // an .xlsx formula without `cm`. Ctrl+Shift+Enter arrays are read as they are.
     let legacy = wb.sheets.iter().enumerate().map(|(si, s)| (si, legacy_cells(s))).collect();
