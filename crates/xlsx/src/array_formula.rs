@@ -581,12 +581,14 @@ impl<'a> Legacy<'a> {
             self.inserted += 1;
             (at(e), Kind::Scalar)
         } else if ctx == Ctx::Value && kind == Kind::Array && single_arg {
-            // Several values where IF, IFERROR or IFNA take one: the top-left value, as implicit
-            // intersection gives for an array (Microsoft support, "Implicit intersection
-            // operator: @"). Excel's cached results in a public test workbook: the legacy
+            // Several values where IF, IFERROR or IFNA take one, in a call that itself stands
+            // where one value is expected: the top-left value, as implicit intersection gives for
+            // an array (Microsoft support, "Implicit intersection operator: @"). Excel's cached
+            // results in a public test workbook: the legacy
             // `AVERAGE(ABS(IF((FREQUENCY(E34:E40,E34:E40)-1)>0,1)))` is 1 where FREQUENCY's first
             // count is above 1, and `AVERAGE(ABS(IF((FREQUENCY(…)-1)>0,1)+FREQUENCY(…)))` adds
-            // that one value to each of FREQUENCY's eight counts.
+            // that one value to each of FREQUENCY's eight counts, while the IF directly in
+            // AVERAGE or SUM (`AVERAGE(IF(FREQUENCY(…)>0,1,0))`) evaluates the whole array.
             self.inserted += 1;
             (at(e), Kind::Scalar)
         } else {
@@ -817,7 +819,7 @@ impl<'a> Legacy<'a> {
                 operand = x;
             }
             self.union_arg = arg_ctx == Ctx::Value && matches!(operand, Expr::Binary(BinOp::Union, ..));
-            self.single_arg = arg_ctx == Ctx::Value && param == Param::Single;
+            self.single_arg = ctx == Ctx::Value && arg_ctx == Ctx::Value && param == Param::Single;
             let (arg, kind) = self.expr(arg, sheet, arg_ctx, depth);
             // A value parameter given several values evaluates the function once per value.
             lifted |= match param {

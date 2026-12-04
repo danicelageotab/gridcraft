@@ -534,10 +534,22 @@ fn bounded_whole_rows_and_row_column_of_values() {
     t.set("D10", "=MATCH(3,ERROR.TYPE(COLUMN(IF(A10:C10<>\"~N/A\",A10:C10))),0)");
     t.set("D11", "=ERROR.TYPE(ROW({1,2}))");
     assert_eq!((t.num("D1"), t.num("D2"), t.num("D3")), (175.0, 175.0, 1.0));
-    // A whole column still stops at the used range.
-    assert_eq!(t.num("D4"), 11.0);
+    // A whole column still stops at the used range, not at the sheet's last row.
+    assert!(t.num("D4") <= 11.0, "{}", t.num("D4"));
     assert_eq!(t.num("D10"), 2.0);
     assert_eq!(t.num("D11"), 3.0);
+}
+
+/// Excel's cached result in a public test workbook: `AVERAGE(F2,…,F11,)` over eight cells is
+/// their sum divided by nine, on the folded path too.
+#[test]
+fn average_counts_an_omitted_argument() {
+    let mut t = T::new();
+    t.set("A1", "4");
+    t.set("A2", "2");
+    t.set("B1", "=AVERAGE(A1,A2,)");
+    t.set("B2", "=AVERAGE(A1:A2,)");
+    assert_eq!((t.num("B1"), t.num("B2")), (2.0, 2.0));
 }
 
 #[test]

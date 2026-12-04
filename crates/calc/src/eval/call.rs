@@ -517,7 +517,8 @@ impl Evaluator<'_> {
         let mut direct_error = None;
         let mut first_error = None;
         for a in args {
-            let mut ev = self.eval(a);
+            // An omitted argument is a 0 that counts (see AVERAGE in gridcraft-functions).
+            let mut ev = if kind == Agg::Average && matches!(a, Expr::Missing) { Ev::V(Value::Number(0.0)) } else { self.eval(a) };
             // A literal text argument contributes zero on transition sheets.
             if self.transition && kind == Agg::Average && matches!(ev, Ev::V(Value::Text(_))) {
                 let mut literal = a;

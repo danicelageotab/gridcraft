@@ -648,10 +648,7 @@ impl<'h> Evaluator<'h> {
         // `ROW($1:$175)` up with `$B$2:$B$176` past the data's last row), while small enough.
         let kept = RangeRef::new(
             trimmed.start,
-            CellRef::new(
-                if rows_to_edge { trimmed.end.row } else { a.range.end.row },
-                if cols_to_edge { trimmed.end.col } else { a.range.end.col },
-            ),
+            CellRef::new(if rows_to_edge { trimmed.end.row } else { a.range.end.row }, if cols_to_edge { trimmed.end.col } else { a.range.end.col }),
         );
         if u64::from(kept.height()) * u64::from(kept.width()) <= FULL_SIZE_BOUNDED_CELLS { kept } else { trimmed }
     }
