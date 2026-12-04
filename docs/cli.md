@@ -553,7 +553,8 @@ reads apart from "not checked":
 - `slicers`: each slicer, paired by name: what it filters and what is selected. PivotTable slicer selections are
   compared at the slicer field's cache grouping for each connected PivotTable. Item order doesn't matter. Selection
   labels match as in the slicer: table items ignore surrounding spaces and Unicode case, and PivotTable items
-  ignore ASCII case only. A connection reorder can change the selection shown when its PivotTables disagree.
+  ignore ASCII case for display labels but match the plain-number fallback exactly. A connection reorder can change
+  the selection shown when its PivotTables disagree.
   Example: `Sheet1!A1 (slicer Region selection): Sheet1!PT ["East"] → Sheet1!PT all`.
 - `hiddenLines`: hidden rows and columns, with their outline level and collapsed state. Only the rows and columns the
   workbook stores are compared (the grid is not expanded), and consecutive lines with the same change are one range,

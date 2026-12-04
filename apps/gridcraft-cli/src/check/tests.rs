@@ -1387,6 +1387,12 @@ fn slicers_compare_binding_and_selection_by_name() {
         category_examples(&east, &table_selection(&["Éast", "Wést"]), &["slicers"]),
         [[r#"Sheet1!A1 (slicer Amount selection): ["Éast"] → ["Wést","Éast"]"#]]
     );
+    for labels in [["East", "EAST "], ["EAST ", "East"]] {
+        let east = table_selection(&labels);
+        assert_eq!(category_examples(&east, &a, &["slicers"]), [[r#"Sheet1!A1 (slicer Amount selection): ["EAST "] → ["1"]"#]]);
+        assert_eq!(category_examples(&east, &all, &["slicers"]), [[r#"Sheet1!A1 (slicer Amount selection): ["EAST "] → all"#]]);
+        assert_eq!(category_examples(&all, &east, &["slicers"]), [[r#"Sheet1!A1 (slicer Amount selection): all → ["EAST "]"#]]);
+    }
 
     respelled.sheet_mut(0).unwrap().pivots[0].filters[0].selected = Some(vec!["EAST".into()]);
     assert!(slicers(&respelled).is_empty());
@@ -1473,6 +1479,60 @@ fn pivot_slicer_compares_each_targets_cache_field_selection() {
         pivots.reverse();
     }
     assert_eq!(category_examples(&agree, &reordered, &["slicers"]), [Vec::<String>::new()]);
+}
+
+#[test]
+fn pivot_slicer_reports_numeric_selection_changed_by_cache_rebuild() {
+    use gridcraft_engine::core::RangeRef;
+    use gridcraft_engine::model::{Anchor, NumFmt, PivotField, PivotFilter, PivotTable, Slicer, SlicerPivot, SlicerSource, StyleId};
+    let mut wb = book(&[("A1", "Amount", Value::text("Amount")), ("A2", "1E+20", n(1e20)), ("A3", "2E+20", n(2e20))]);
+    let fixed = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new("0"));
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.set_style(CellRef::parse("A2").unwrap(), fixed);
+    sh.set_style(CellRef::parse("A3").unwrap(), fixed);
+    sh.pivots.push(PivotTable {
+        name: "PT".into(),
+        source: "Sheet1!$A$1:$A$3".into(),
+        anchor: CellRef::parse("D1").unwrap(),
+        last_range: RangeRef::parse("D1:D3"),
+        rows: vec![PivotField { source_col: "Amount".into(), ..Default::default() }],
+        filters: vec![PivotFilter { source_col: "Amount".into(), selected: Some(vec!["1E+20".into()]), ..Default::default() }],
+        ..Default::default()
+    });
+    sh.slicers.push(Slicer {
+        id: 1,
+        source: SlicerSource::Pivot {
+            pivots: vec![SlicerPivot { sheet: "Sheet1".into(), name: "PT".into() }],
+            field: "Amount".into(),
+            sort: Default::default(),
+            cross_filter: Default::default(),
+            show_missing: true,
+        },
+        caption: "Amount".into(),
+        anchor: Anchor { cell: CellRef::parse("H1").unwrap(), width: 120.0, height: 150.0, ..Default::default() },
+        columns: 1,
+        name: "Amount".into(),
+        style: String::new(),
+        row_height: None,
+        imported_cache: Default::default(),
+    });
+    let bytes = gridcraft_engine::io::save_bytes(&wb, "t.xlsx").unwrap();
+    let source = patched(&bytes, "xl/pivotCache/pivotCacheDefinition1.xml", r#"<n v="1E20"/>"#, r#"<s v="1e+20"/>"#);
+    let wb = gridcraft_engine::io::open_bytes("t.xlsx", &source).unwrap().0;
+    assert_eq!(wb.sheets[0].pivots[0].filters[0].selected.as_deref().unwrap(), ["1e+20"]);
+    let tiles = |wb: &Workbook| {
+        gridcraft_engine::pivot::slicer_tiles(wb, &wb.sheets[0].pivots[0], 0, "Amount", Default::default(), Default::default())
+            .into_iter()
+            .map(|t| (t.key, t.selected))
+            .collect::<Vec<_>>()
+    };
+    assert!(tiles(&wb).contains(&("1E+20".into(), false)));
+    let written = gridcraft_engine::io::save_bytes(&wb, "t.xlsx").unwrap();
+    let saved = gridcraft_engine::io::open_bytes("t.xlsx", &written).unwrap().0;
+    assert!(tiles(&saved).contains(&("1E+20".into(), true)));
+    let rt = fidelity::round_trip_owned(wb, &source, "t.xlsx", &Options::default());
+    let slicers = rt.non_gating.iter().find(|c| c.name == "slicers").unwrap();
+    assert_eq!(slicers.examples, [r#"Sheet1!H1 (slicer Amount selection): Sheet1!PT ["1e+20"] → Sheet1!PT ["1E+20"]"#]);
 }
 
 #[test]

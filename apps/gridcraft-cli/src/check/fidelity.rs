@@ -267,10 +267,10 @@ fn sheet_chart_list(s: &Sheet) -> Vec<String> {
 impl WorkbookSnap {
     fn from_workbook(mut wb: Workbook) -> Self {
         let names = workbook_name_set(&wb, true);
+        let mut slicers = slicer_snaps(&wb).into_iter();
         let styles = std::mem::take(&mut wb.styles);
         let raw_sheets = std::mem::take(&mut wb.sheets);
         drop(wb);
-        let mut slicers = slicer_snaps(&raw_sheets).into_iter();
         let mut sheets = Vec::with_capacity(raw_sheets.len());
         for sh_arc in raw_sheets {
             let mut sh = std::sync::Arc::unwrap_or_clone(sh_arc);
@@ -383,8 +383,8 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
     b.preserved = None;
     b.vba_project = None;
     let styles_a = a.styles;
+    let slicers_b = slicer_snaps(&b);
     let styles_b = std::mem::take(&mut b.styles);
-    let slicers_b = slicer_snaps(&b.sheets);
     let mut sheets_b: Vec<Option<std::sync::Arc<Sheet>>> = std::mem::take(&mut b.sheets).into_iter().map(Some).collect();
     drop(b);
     let mut values = Diffs::new("values", m);
