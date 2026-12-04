@@ -1,4 +1,4 @@
-use super::items::{Acc, ByValue, FieldItems, build_tree, collect_siblings, date_flags, selects};
+use super::items::{Acc, ByValue, FieldItems, build_tree, collect_siblings, date_flags, label_passes, selects};
 use super::output::{
     AggMap, CellKind, ColKind, ColSpec, Ctx, Grid, Line, LineKind, Output, RowKind, ValSrc, caption, data_cols_exceed_sheet, flatten_cols,
 };
@@ -82,6 +82,8 @@ struct AggregateInput<'a> {
     filter_fmts: &'a [NumFmt],
     /// Each filter's selected Unicode-lowercase labels, so each record can probe by key.
     filter_sets: &'a [Option<HashSet<String>>],
+    /// Label filters, with the source column, date grouping and number format of their field.
+    label_filters: &'a [(usize, &'a gridcraft_model::PivotLabelFilter, PivotDateGroup, &'a NumFmt)],
     col_collapsed: &'a [HashSet<String>],
     row_fmts: &'a [NumFmt],
     col_fmts: &'a [NumFmt],
@@ -117,6 +119,11 @@ fn aggregate_record(
             if !selects(selected, input.wb, value, *group, fmt.display_code(input.wb.region)) {
                 return Ok(());
             }
+        }
+    }
+    for (c, filter, group, fmt) in input.label_filters {
+        if !label_passes(filter, input.wb, rec.get(*c).unwrap_or(&Value::Empty), *group, fmt.display_code(input.wb.region)) {
+            return Ok(());
         }
     }
     if input.empty {
@@ -604,6 +611,16 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
     let col_fmts: Vec<_> = cols.iter().map(|(c, f)| field_fmt(*c, f)).collect();
     let row_dates: Vec<Vec<bool>> = rows.iter().map(|(c, f)| date_flags(wb, src, *c, f.date_group)).collect();
     let col_dates: Vec<Vec<bool>> = cols.iter().map(|(c, f)| date_flags(wb, src, *c, f.date_group)).collect();
+    // A label filter on a field no longer in Rows or Columns filters nothing.
+    let label_filters: Vec<_> = pt
+        .label_filters
+        .iter()
+        .filter_map(|lf| {
+            let c = src.col(&lf.source_col)?;
+            let ((_, f), fmt) = rows.iter().zip(&row_fmts).chain(cols.iter().zip(&col_fmts)).find(|((fc, _), _)| *fc == c)?;
+            Some((c, lf, f.date_group, fmt))
+        })
+        .collect();
     let aggregate = aggregate_source(
         AggregateInput {
             wb,
@@ -616,6 +633,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
             filters: &filters,
             filter_fmts: &filter_fmts,
             filter_sets: &filter_sets,
+            label_filters: &label_filters,
             col_collapsed: &col_collapsed,
             row_fmts: &row_fmts,
             col_fmts: &col_fmts,

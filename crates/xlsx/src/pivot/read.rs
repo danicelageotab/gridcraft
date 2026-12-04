@@ -3,10 +3,10 @@ use gridcraft_model::{PivotDataCell, PivotItemRef, pivot_key};
 use std::sync::Arc;
 
 use super::{
-    CUSTOM_SUBTOTALS, CellRef, Ctx, DateSystem, EXT_GC_DATA_FIELD, EXT_X14_FIELD, EXT_X14_TABLE, EXT_XPDL_TABLE, El, HashMap, IoError, MAX_FIELDS,
-    PivotCalcField, PivotColRole, PivotCustomStyle, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLayout, PivotRowRole, PivotScopeItem,
-    PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions, PivotTable, PivotValue, RangeRef, VALUES_FIELD,
-    abs_range, func_caption, func_from, number_to_text, quote_sheet, same, serial_from_iso_ymd,
+    CUSTOM_SUBTOTALS, CellRef, Ctx, DateSystem, EXT_GC_DATA_FIELD, EXT_X14_FIELD, EXT_X14_TABLE, EXT_XPDL_TABLE, El, HashMap, IoError, LABEL_FILTERS,
+    MAX_FIELDS, PivotCalcField, PivotColRole, PivotCustomStyle, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLabelFilter, PivotLabelOp,
+    PivotLayout, PivotRowRole, PivotScopeItem, PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions,
+    PivotTable, PivotValue, RangeRef, VALUES_FIELD, abs_range, func_caption, func_from, number_to_text, quote_sheet, same, serial_from_iso_ymd,
 };
 use gridcraft_model::{NumFmt, WorksheetSourceAttrs};
 use std::collections::HashSet;
@@ -81,6 +81,10 @@ struct CacheIn {
     keep_parts: bool,
     /// The `worksheetSource` attributes of a source that is a name of this workbook, as read.
     attrs: Option<WorksheetSourceAttrs>,
+    /// The cache asks for its PivotTables to be refreshed when the file opens (`refreshOnLoad`).
+    refresh_on_load: bool,
+    /// Reading the cache raised a warning: something its PivotTables use isn't modelled.
+    lossy: bool,
 }
 
 /// Source parts of a PivotTable read from an XLSX sheet, used to preserve raw pivot XML
@@ -281,6 +285,7 @@ fn item_label_val_el(e: &El, sys: DateSystem) -> (String, Value) {
 }
 
 fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &HashMap<u32, bool>) -> Option<CacheIn> {
+    let warned = cx.warn_count;
     // A cache that can't be read loses its PivotTable: say so instead of dropping it silently.
     // An oversized cache is refused before it inflates, so warning and opening the rest is safe.
     let x = match cx.optional_xml(part) {
@@ -409,7 +414,18 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &Hash
             reference: w.attr("ref").map(str::to_owned),
         })
     });
-    Some(CacheIn { id: 0, source, external_source: false, fields, slicer_id, kept: None, keep_parts, attrs })
+    Some(CacheIn {
+        id: 0,
+        source,
+        external_source: false,
+        fields,
+        slicer_id,
+        kept: None,
+        keep_parts,
+        attrs,
+        refresh_on_load: x.flag("refreshOnLoad", false),
+        lossy: cx.warn_count > warned,
+    })
 }
 
 /// Binds the source of every PivotTable read to the defined name or table it stands for
@@ -497,7 +513,16 @@ pub fn read_pivots(
             out.external.push(ExternalPivot { rel_id: rel.id.clone(), cache_part, source });
             continue;
         }
+        let warned = cx.warn_count;
         if let Some(mut pt) = read_table(cx, &x, &cache, caches.next_id) {
+            let losses = cache.lossy || cx.warn_count > warned;
+            pt.import = gridcraft_model::PivotImport { refresh_on_load: cache.refresh_on_load, losses };
+            if cache.refresh_on_load && losses {
+                cx.warn(format!(
+                    "PivotTable \"{}\" on sheet \"{sheet_name}\" is set to refresh when the file opens, but it uses something GridCraft can't compute (see the other warnings): it shows the result Excel last saved, not refreshed",
+                    pt.name
+                ));
+            }
             if !pt.style.is_empty() {
                 pt.custom_style = PivotCustomStyle(caches.custom_style(cx, &pt.style));
             }
@@ -596,6 +621,46 @@ fn field_ref(cx: &mut Ctx<'_>, cache: &CacheIn, i: usize) -> Option<(String, Piv
     }
 }
 
+/// The label filters (`<filters>`, ECMA-376 §18.10.1.33) of a PivotTable on its Rows and Columns
+/// fields. Value, Top 10 and date filters aren't modelled, nor a filter on a field in no axis or on
+/// a grouped one: each such filter is a warning, so the PivotTable counts as read with losses.
+fn read_label_filters(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, table: &str, row_x: &[i64], col_x: &[i64]) -> Vec<PivotLabelFilter> {
+    let mut out = Vec::new();
+    for f in x.child("filters").into_iter().flat_map(|fs| fs.kids("filter")) {
+        let ty = f.attr("type").unwrap_or_default();
+        let Some(op) = LABEL_FILTERS.iter().find(|(t, _)| *t == ty).map(|(_, op)| *op) else {
+            cx.warn(format!("PivotTable \"{table}\": its \"{ty}\" filter is not supported (only label filters are), so it is ignored"));
+            continue;
+        };
+        let field = f
+            .attr_i64("fld")
+            .filter(|i| row_x.contains(i) || col_x.contains(i))
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| field_ref(cx, cache, i));
+        let Some((source_col, PivotDateGroup::None)) = field else {
+            cx.warn(format!("PivotTable \"{table}\": a label filter on a field outside Rows and Columns, or on a grouped field, is not supported, so it is ignored"));
+            continue;
+        };
+        let value2 = f.attr("stringValue2").map(str::to_string);
+        let between = matches!(op, PivotLabelOp::Between | PivotLabelOp::NotBetween);
+        let Some(value) = f.attr("stringValue1").filter(|_| !between || value2.is_some()) else {
+            cx.warn(format!("PivotTable \"{table}\": a \"{ty}\" filter without its value is ignored"));
+            continue;
+        };
+        out.push(PivotLabelFilter {
+            source_col,
+            op,
+            value: value.to_string(),
+            value2: value2.filter(|_| between),
+            id: f.attr_u32("id"),
+            eval_order: f.attr_i64("evalOrder").and_then(|v| i32::try_from(v).ok()),
+            name: f.attr("name").map(str::to_string),
+            description: f.attr("description").map(str::to_string),
+        });
+    }
+    out
+}
+
 fn read_table_options(x: &El, first_axis: Option<&El>, pt: &mut PivotTable) {
     let (compact, outline) = match first_axis {
         Some(f) => (f.flag("compact", true), f.flag("outline", true)),
@@ -665,9 +730,11 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
     // Layout from the first axis field (pivotField defaults: compact and outline on).
     let first_axis = row_x.iter().chain(col_x.iter()).find(|i| **i >= 0).and_then(|i| pf(*i as usize));
     read_table_options(x, first_axis, &mut pt);
-    if x.child("calculatedItems").is_some() || x.path(&["filters", "filter"]).is_some() {
-        cx.warn(format!("PivotTable \"{}\": calculated items and label/value filters are not supported", pt.name));
+    pt.autofit_on_update = x.flag("useAutoFormatting", false);
+    if x.child("calculatedItems").is_some() {
+        cx.warn(format!("PivotTable \"{}\": calculated items are not supported", pt.name));
     }
+    pt.label_filters = read_label_filters(cx, x, cache, &pt.name, &row_x, &col_x);
 
     let mut filters: Vec<PivotFilter> = Vec::new();
 

@@ -193,6 +193,45 @@ pub(super) fn selects(sel: &HashSet<String>, wb: &Workbook, v: &Value, group: Pi
     sel.contains(&item_label_key(wb, v, group, fmt))
 }
 
+/// Whether a source value's item passes a label filter. The item's label is what the report
+/// shows (numbers in the field's format); text compares without case, with `*`, `?` and `~` for
+/// the equal, begins, ends and contains tests, and in Excel's text order for the others. An item
+/// that is a number compares as a number with a value that reads as one.
+pub(super) fn label_passes(f: &gridcraft_model::PivotLabelFilter, wb: &Workbook, v: &Value, group: PivotDateGroup, fmt: &str) -> bool {
+    use gridcraft_model::PivotLabelOp as Op;
+    let label = item_label(wb, v, group, fmt);
+    let num = match v.scalar() {
+        Value::Number(n) if group == PivotDateGroup::None => Some(n),
+        _ => None,
+    };
+    let operand_num = |o: &str| num.zip(o.trim().parse::<f64>().ok());
+    let cmp = |o: &str| match operand_num(o) {
+        Some((n, o)) => n.total_cmp(&o),
+        None => gridcraft_core::compare_text(&label, o),
+    };
+    let lower = label.to_lowercase();
+    let like = |pat: &str| crate::cmd::edit::wildcard(&lower, &pat.to_lowercase());
+    let v1 = f.value.as_str();
+    let between = || f.value2.as_deref().is_some_and(|v2| cmp(v1).is_ge() && cmp(v2).is_le());
+    let equal = || operand_num(v1).is_some_and(|(n, o)| n == o) || like(v1);
+    match f.op {
+        Op::Equal => equal(),
+        Op::NotEqual => !equal(),
+        Op::BeginsWith => like(&format!("{v1}*")),
+        Op::NotBeginsWith => !like(&format!("{v1}*")),
+        Op::EndsWith => like(&format!("*{v1}")),
+        Op::NotEndsWith => !like(&format!("*{v1}")),
+        Op::Contains => like(&format!("*{v1}*")),
+        Op::NotContains => !like(&format!("*{v1}*")),
+        Op::GreaterThan => cmp(v1) == Ordering::Greater,
+        Op::GreaterThanOrEqual => cmp(v1) != Ordering::Less,
+        Op::LessThan => cmp(v1) == Ordering::Less,
+        Op::LessThanOrEqual => cmp(v1) != Ordering::Greater,
+        Op::Between => between(),
+        Op::NotBetween => !between(),
+    }
+}
+
 /// A slicer tile: one item of a PivotTable field.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SlicerTile {

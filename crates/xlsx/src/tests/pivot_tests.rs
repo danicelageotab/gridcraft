@@ -3988,3 +3988,98 @@ fn preserved_unresolved_local_pivot_remaps_dxf_and_num_fmt_ids_on_save() {
         .expect("saved pivotCacheDefinition cacheField numFmtId");
     assert_eq!(cache_fmt_id, saved_fmt_id, "pivotCacheDefinition <cacheField numFmtId> must match saved styles.xml <numFmts>");
 }
+
+/// A PivotTable on `Data!A1:B4` (K: text, V: numbers) whose cache asks for a refresh on open when
+/// `refresh_on_load`, with `filters` as its `<filters>` children.
+fn filtered_pivot(filters: &str, refresh_on_load: bool) -> Vec<u8> {
+    let rows: String = [("K", "V"), ("alpha", "1"), ("alpine", "2"), ("beta", "3")]
+        .iter()
+        .enumerate()
+        .map(|(i, (k, v))| {
+            let r = i + 1;
+            let v = if i == 0 { format!(r#"<c r="B{r}" t="inlineStr"><is><t>{v}</t></is></c>"#) } else { format!(r#"<c r="B{r}"><v>{v}</v></c>"#) };
+            format!(r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>{k}</t></is></c>{v}</row>"#)
+        })
+        .collect();
+    let refresh = if refresh_on_load { r#" refreshOnLoad="1""# } else { "" };
+    let cache = format!(
+        r#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"{refresh} recordCount="3"><cacheSource type="worksheet"><worksheetSource ref="A1:B4" sheet="Data"/></cacheSource><cacheFields count="2"><cacheField name="K"><sharedItems><s v="alpha"/><s v="alpine"/><s v="beta"/></sharedItems></cacheField><cacheField name="V"><sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" containsInteger="1" minValue="1" maxValue="3"/></cacheField></cacheFields></pivotCacheDefinition>"#
+    );
+    let filters = if filters.is_empty() { String::new() } else { format!("<filters>{filters}</filters>") };
+    let table = format!(
+        r#"<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="P" cacheId="1" dataCaption="Values"><location ref="D1:E5" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/><pivotFields count="2"><pivotField axis="axisRow" showAll="0"><items count="4"><item x="0"/><item x="1"/><item x="2"/><item t="default"/></items></pivotField><pivotField dataField="1" showAll="0"/></pivotFields><rowFields count="1"><field x="0"/></rowFields><dataFields count="1"><dataField name="Sum of V" fld="1"/></dataFields><pivotTableStyleInfo name="PivotStyleLight16" showRowHeaders="1" showColHeaders="1"/>{filters}</pivotTableDefinition>"#
+    );
+    let sheet = format!("<sheetData>{rows}</sheetData>");
+    minimal(
+        &sheet,
+        &[
+            ("xl/worksheets/_rels/sheet1.xml.rels", PT_RELS),
+            ("xl/pivotTables/pivotTable1.xml", &table),
+            ("xl/pivotTables/_rels/pivotTable1.xml.rels", PT_CACHE_RELS),
+            ("xl/pivotCache/pivotCacheDefinition1.xml", &cache),
+        ],
+        "",
+        "",
+    )
+}
+
+fn label_filter_xml(id: u32, ty: &str, v1: &str, v2: Option<&str>) -> String {
+    let v2 = v2.map(|v| format!(r#" stringValue2="{v}""#)).unwrap_or_default();
+    format!(
+        r#"<filter fld="0" type="{ty}" evalOrder="-1" id="{id}" name="N{id}" stringValue1="{v1}"{v2}><autoFilter ref="A1"><filterColumn colId="0"><customFilters><customFilter val="{v1}"/></customFilters></filterColumn></autoFilter></filter>"#
+    )
+}
+
+/// GEOAPP-1850: label filters (`captionEqual` and the rest of the caption family) are read into
+/// the model, not dropped with a warning, and a PivotTable rebuilt on save writes them back.
+#[test]
+fn label_filters_are_read_and_written_back() {
+    let filters = [
+        label_filter_xml(1, "captionEqual", "ALPHA", None),
+        label_filter_xml(2, "captionBeginsWith", "al?", None),
+        label_filter_xml(3, "captionNotBetween", "b", Some("c")),
+    ]
+    .concat();
+    let (wb, report) = read_xlsx(&filtered_pivot(&filters, true)).unwrap();
+    assert!(!report.warnings.iter().any(|w| w.contains("PivotTable")), "{:?}", report.warnings);
+    let pt = &wb.sheet(0).unwrap().pivots[0];
+    let ops: Vec<_> = pt.label_filters.iter().map(|f| (f.source_col.as_str(), f.op, f.value.as_str(), f.value2.as_deref())).collect();
+    assert_eq!(
+        ops,
+        [("K", PivotLabelOp::Equal, "ALPHA", None), ("K", PivotLabelOp::BeginsWith, "al?", None), ("K", PivotLabelOp::NotBetween, "b", Some("c"))]
+    );
+    assert!(pt.import.refresh_on_load && !pt.import.losses);
+    // No `useAutoFormatting`: a refresh keeps the column widths.
+    assert!(!pt.autofit_on_update);
+
+    // The writer rebuilds this PivotTable (its source is a range): the filters go back in the
+    // schema's place, after the style info, and read back the same.
+    let bytes = write_xlsx(&wb).unwrap();
+    let table = String::from_utf8(unzip(&bytes)["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+    let (style, filters_at) = (table.find("<pivotTableStyleInfo").unwrap(), table.find("<filters>").unwrap());
+    assert!(style < filters_at, "{table}");
+    assert!(!table.contains("useAutoFormatting"), "{table}");
+    let (back, report) = read_xlsx(&bytes).unwrap();
+    assert!(!report.warnings.iter().any(|w| w.contains("PivotTable")), "{:?}", report.warnings);
+    let again = &back.sheet(0).unwrap().pivots[0];
+    assert_eq!(again.label_filters, pt.label_filters);
+    assert_eq!(again.autofit_on_update, pt.autofit_on_update);
+}
+
+/// GEOAPP-1850: a filter GridCraft doesn't model (Top 10 here) still warns, and marks the
+/// PivotTable as read with losses; one whose cache asks for a refresh on open also says, naming
+/// it, that it shows the result Excel saved.
+#[test]
+fn unsupported_filter_marks_the_pivot_read_with_losses() {
+    let top10 = r#"<filter fld="0" type="count" evalOrder="-1" id="1" iMeasureFld="0"><autoFilter ref="A1"><filterColumn colId="0"><top10 val="1" filterVal="1"/></filterColumn></autoFilter></filter>"#;
+    for refresh_on_load in [true, false] {
+        let (wb, report) = read_xlsx(&filtered_pivot(top10, refresh_on_load)).unwrap();
+        let pt = &wb.sheet(0).unwrap().pivots[0];
+        assert!(pt.import.losses && pt.label_filters.is_empty());
+        assert!(report.warnings.iter().any(|w| w.contains("\"count\" filter is not supported")), "{:?}", report.warnings);
+        let stale = report.warnings.iter().any(|w| w.contains("PivotTable \"P\" on sheet \"Data\"") && w.contains("Excel last saved"));
+        assert_eq!(stale, refresh_on_load, "{:?}", report.warnings);
+    }
+    let (wb, _) = read_xlsx(&filtered_pivot("", true)).unwrap();
+    assert!(!wb.sheet(0).unwrap().pivots[0].import.losses);
+}

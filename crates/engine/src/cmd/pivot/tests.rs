@@ -1339,7 +1339,7 @@ fn getpivotdata_reads_the_displayed_report() {
     s.execute("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
     s.execute("cell.set", json!({"cell": "E2", "input": "1100"})).unwrap();
     let wb = (*s.doc().unwrap().wb).clone();
-    let (back, _) = gridcraft_xlsx::read_xlsx(&gridcraft_xlsx::write_xlsx(&wb).unwrap()).unwrap();
+    let back = saved_without_refresh_on_open(&wb);
     s.add_document(crate::DocState::new(back, None, "Reopened".into(), crate::Trust::FromFile));
     s.execute("sheet.activate", json!({"sheet": "Sheet2"})).unwrap();
     let r = pt(&s).last_range.unwrap();
@@ -1360,9 +1360,21 @@ fn region_sales(s: &mut Session, region: &str) -> Value {
     val(s, "K1")
 }
 
+/// `wb` saved and read back as from a file that doesn't ask for a refresh on open (GridCraft's
+/// own files do, and opening one refreshes its PivotTables), so the reports stay as saved.
+fn saved_without_refresh_on_open(wb: &gridcraft_model::Workbook) -> gridcraft_model::Workbook {
+    let (mut back, _) = gridcraft_xlsx::read_xlsx(&gridcraft_xlsx::write_xlsx(wb).unwrap()).unwrap();
+    for sh in &mut back.sheets {
+        for pt in &mut std::sync::Arc::make_mut(sh).pivots {
+            pt.import.refresh_on_load = false;
+        }
+    }
+    back
+}
+
 fn reopen(s: &mut Session) {
     let wb = (*s.doc().unwrap().wb).clone();
-    let (back, _) = gridcraft_xlsx::read_xlsx(&gridcraft_xlsx::write_xlsx(&wb).unwrap()).unwrap();
+    let back = saved_without_refresh_on_open(&wb);
     s.add_document(crate::DocState::new(back, None, "Reopened".into(), crate::Trust::FromFile));
     s.execute("sheet.activate", json!({"sheet": "Sheet2"})).unwrap();
 }
