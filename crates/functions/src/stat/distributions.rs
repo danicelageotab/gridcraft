@@ -47,22 +47,18 @@ fn t_inverse_mass(t: f64, v: f64, density_at_zero: f64, central: bool) -> f64 {
     }
 }
 
-/// ln P(T > t) for t ≥ 0. Below the beta fraction's pivot the tail is linear in its prefactor,
-/// so the prefactor stays in logs and tails beyond the subnormal range keep full precision.
-fn t_upper_ln(t: f64, v: f64, density_at_zero: f64) -> f64 {
+/// ln P(T > t) for t ≥ 2 and 1 ≤ v < 10⁶. Here the beta argument is below its
+/// fraction's pivot and the tail is linear in the prefactor, which stays in logs.
+fn t_upper_ln(t: f64, v: f64, ln_density_at_zero: f64) -> f64 {
     let t2 = t * t;
     let x = v / (v + t2);
     let a = v / 2.0;
-    if t2 >= 3.0 * v / (v + 2.0) && x < (a + 1.0) / (a + 2.5) {
-        let ln_front = density_at_zero.ln() + t.ln() - 0.5 * (v + 1.0) * (t2 / v).ln_1p();
-        ln_front + (0.5 * reg_inc_beta_front(x, a, 0.5, 1.0)).ln()
-    } else {
-        t_inverse_mass(t, v, density_at_zero, false).ln()
-    }
+    let ln_front = ln_density_at_zero + t.ln() - 0.5 * (v + 1.0) * (t2 / v).ln_1p();
+    ln_front + (0.5 * reg_inc_beta_front(x, a, 0.5, 1.0)).ln()
 }
 
-/// t ≥ 0 with P(T > t) = q = p / tails, q in [0, 0.5]. Taking `p` and `tails` apart keeps
-/// `ln q` exact where halving the smallest subnormal probability rounds q to zero.
+/// t ≥ 0 with P(T > t) = q = p / tails. Keeping `p` and `tails` separate avoids
+/// rounding q to zero before taking its logarithm.
 fn t_inv_upper(p: f64, tails: f64, v: f64) -> f64 {
     let q = p / tails;
     if q >= 0.5 {
@@ -111,7 +107,10 @@ fn t_inv_upper(p: f64, tails: f64, v: f64) -> f64 {
         // Compare in logs: below about 1e-310 a subnormal tail's rounding (5e-324 absolute)
         // exceeds the rounding of ln q.
         let ln_q = p.ln() - tails.ln();
-        return invert(|t| t_upper_ln(t, v, density_at_zero) - ln_q, 0.0, 0.0, 1.0, 1e60);
+        let ln_density_at_zero = density_at_zero.ln();
+        // The tail at t = 2 is far larger than q for every supported v, and
+        // t² ≥ 4 stays safely above the beta switch at 3v/(v+2) < 3.
+        return invert(|t| t_upper_ln(t, v, ln_density_at_zero) - ln_q, 0.0, 2.0, 4.0, 1e60);
     }
     invert(|t| t_inverse_mass(t, v, density_at_zero, false), q, 0.0, 1.0, 1e60)
 }

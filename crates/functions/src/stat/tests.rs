@@ -864,6 +864,16 @@ fn t_inverse_keeps_subnormal_probabilities_on_both_paths() {
     ] {
         close_tol(ev(name, vec![n(tiny), n(v)]), expected, 1e-13);
     }
+    // Reference quantiles for 100 df, also reached by a fractional df that truncates to 100.
+    for alpha in [tiny, 2e-310_f64.next_down(), 2e-310, 2e-310_f64.next_up()] {
+        let (one_tail, two_tail) =
+            if alpha == tiny { (16_559.999_468_166_71, 16_675.183_414_853_465) } else { (12_105.641_175_361_64, 12_189.842_625_222_84) };
+        close_tol(ev("T.INV", vec![n(alpha), n(100.9)]), -one_tail, 1e-13);
+        for name in ["T.INV.2T", "TINV"] {
+            close_tol(ev(name, vec![n(alpha), n(100.9)]), two_tail, 1e-13);
+        }
+        close_tol(ev("CONFIDENCE.T", vec![n(alpha), n(1.0), n(101.0)]), two_tail / 101.0_f64.sqrt(), 1e-13);
+    }
 }
 
 #[test]
