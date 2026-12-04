@@ -1535,6 +1535,85 @@ fn pivot_slicer_reports_numeric_selection_changed_by_cache_rebuild() {
     assert_eq!(slicers.examples, [r#"Sheet1!H1 (slicer Amount selection): Sheet1!PT ["1e+20"] → Sheet1!PT ["1E+20"]"#]);
 }
 
+/// Over a field mixing numbers (shown with and without their exponent) and text that spells
+/// one of them, two selections are reported as different exactly when they light different tiles.
+#[test]
+fn pivot_slicer_selection_differs_exactly_when_the_tiles_do() {
+    use gridcraft_engine::model::{NumFmt, PivotField, PivotFilter, PivotTable, Slicer, SlicerPivot, SlicerSource, StyleId};
+    let book_with = |fixed: bool| {
+        let mut wb = book(&[
+            ("A1", "Amount", Value::text("Amount")),
+            ("A2", "1E+20", n(1e20)),
+            ("A3", "2E+20", n(2e20)),
+            ("A4", "'1e+20", Value::text("1e+20")),
+            ("A5", "'2E+20", Value::text("2E+20")),
+        ]);
+        if fixed {
+            let style = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new("0"));
+            let sh = wb.sheet_mut(0).unwrap();
+            sh.set_style(CellRef::parse("A2").unwrap(), style);
+            sh.set_style(CellRef::parse("A3").unwrap(), style);
+        }
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.pivots.push(PivotTable {
+            name: "PT".into(),
+            source: "Sheet1!$A$1:$A$5".into(),
+            anchor: CellRef::parse("D1").unwrap(),
+            rows: vec![PivotField { source_col: "Amount".into(), ..Default::default() }],
+            filters: vec![PivotFilter { source_col: "Amount".into(), selected: None, ..Default::default() }],
+            ..Default::default()
+        });
+        sh.slicers.push(Slicer {
+            id: 1,
+            source: SlicerSource::Pivot {
+                pivots: vec![SlicerPivot { sheet: "Sheet1".into(), name: "PT".into() }],
+                field: "Amount".into(),
+                sort: Default::default(),
+                cross_filter: Default::default(),
+                show_missing: true,
+            },
+            caption: "Amount".into(),
+            anchor: Default::default(),
+            columns: 1,
+            name: "Amount".into(),
+            style: String::new(),
+            row_height: None,
+            imported_cache: Default::default(),
+        });
+        wb
+    };
+    let selections: [&[&str]; 7] = [&["1E+20"], &["1e+20"], &["1E+20", "1e+20"], &["2E+20"], &["2e+20"], &["1e+20", "2e+20"], &["1E+20", "2E+20"]];
+    let mut reported_pairs = Vec::new();
+    for fixed in [false, true] {
+        let select = |items: &[&str]| {
+            let mut wb = book_with(fixed);
+            wb.sheet_mut(0).unwrap().pivots[0].filters[0].selected = Some(items.iter().map(|s| s.to_string()).collect());
+            wb
+        };
+        let lit = |wb: &Workbook| {
+            gridcraft_engine::pivot::slicer_tiles(wb, &wb.sheets[0].pivots[0], 0, "Amount", Default::default(), Default::default())
+                .into_iter()
+                .map(|t| (t.key, t.selected))
+                .collect::<Vec<_>>()
+        };
+        for x in selections {
+            for y in selections {
+                let (a, b) = (select(x), select(y));
+                let reported = !category_examples(&a, &b, &["slicers"])[0].is_empty();
+                assert_eq!(reported, lit(&a) != lit(&b), "fixed {fixed}: {x:?} vs {y:?}: {:?} / {:?}", lit(&a), lit(&b));
+                if reported {
+                    reported_pairs.push((fixed, x, y));
+                }
+            }
+        }
+    }
+    // Not vacuous: a case-only respelling is a change where only the exact number key selects
+    // the tile (fixed format), and none where the shown label already does (General).
+    let (upper, lower): (&[&str], &[&str]) = (&["1E+20"], &["1e+20"]);
+    assert!(reported_pairs.contains(&(true, upper, lower)));
+    assert!(!reported_pairs.contains(&(false, upper, lower)));
+}
+
 #[test]
 fn filter_diff_keeps_multiple_stored_criteria_at_one_column() {
     use gridcraft_engine::model::FilterCriterion;
