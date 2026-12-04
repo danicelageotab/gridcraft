@@ -8169,6 +8169,27 @@ fn encrypted_workbooks_open_with_their_password() {
     assert!(!journal.contains(PW), "the password never reaches the journal");
 }
 
+/// A workbook Excel encrypted with its default password ([MS-XLSB] 2.4.311 notes; [MS-OFFCRYPTO]
+/// 2.4.1 note) opens without asking, Agile and Standard alike; another password is still asked for.
+#[test]
+fn workbooks_encrypted_with_the_default_password_open_without_asking() {
+    let mut src = s();
+    src.execute("cell.set", json!({"cell": "A1", "input": "42"})).unwrap();
+    let xlsx = crate::io::save_bytes(&src.doc().unwrap().wb, "book.xlsx").unwrap();
+    let default = gridcraft_xlsx::DEFAULT_PASSWORD;
+    for file in [gridcraft_xlsx::testing::encrypt_workbook(&xlsx, default), gridcraft_xlsx::testing::encrypt_workbook_standard(&xlsx, default)] {
+        let mut s = Session::new();
+        let r = s.execute("file.open", json!({"name": "Protected.xlsx", "base64": crate::io::base64_encode(&file)})).unwrap();
+        assert_eq!(r["warnings"][0], crate::io::DEFAULT_PASSWORD_NOTICE);
+        assert_eq!(v(&s, "A1"), Value::Number(42.0));
+        // Save never replaces the encrypted original, and the notice stays out of message boxes.
+        assert_eq!(s.doc().unwrap().path, None);
+        assert!(!s.take_ui_requests().iter().any(|r| matches!(r, crate::UiRequest::Message(_))));
+    }
+    let err = crate::io::open_bytes("Secret.xlsx", &encrypted_book("synthetic-pw-5523")).unwrap_err().to_string();
+    assert!(err.contains(crate::io::PASSWORD_REQUIRED), "{err}");
+}
+
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn a_decrypted_workbook_never_overwrites_its_encrypted_original() {

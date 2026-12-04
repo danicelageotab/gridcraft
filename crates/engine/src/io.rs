@@ -61,6 +61,10 @@ pub const MODIFY_PASSWORD_REQUIRED: &str = "is reserved by its author. Enter the
 pub const WRONG_PASSWORD: &str = "The password is incorrect.";
 /// The first open warning of a workbook decrypted with its password.
 pub const DECRYPTED_NOTICE: &str = "This workbook was password-protected. GridCraft saves it without the password.";
+/// The first open warning of a workbook decrypted with Excel's default password
+/// ([`gridcraft_xlsx::DEFAULT_PASSWORD`]), which opens without asking for one.
+pub const DEFAULT_PASSWORD_NOTICE: &str =
+    "This workbook was encrypted with Excel's default password, so it opened without asking for one. GridCraft saves it without encryption.";
 
 /// Parses a file's bytes into a workbook. `name` picks the format by extension when the bytes
 /// don't say. An encrypted workbook needs [`open_bytes_with_password`].
@@ -85,17 +89,25 @@ pub fn open_bytes_with(name: &str, bytes: &[u8], password: Option<&str>, csv_as_
     }
     // A scheme no password opens is said straight away, rather than after asking for one.
     let decrypt_error = |e: gridcraft_xlsx::DecryptError| EngineError::Other(decrypt_message(name, e));
-    let Some(password) = password else {
-        gridcraft_xlsx::check_encryption(bytes).map_err(decrypt_error)?;
-        return Err(EngineError::Other(format!("'{name}' {PASSWORD_REQUIRED}")));
+    let (plain, notice) = match password {
+        Some(password) => (gridcraft_xlsx::decrypt(bytes, password).map_err(decrypt_error)?, DECRYPTED_NOTICE),
+        None => {
+            gridcraft_xlsx::check_encryption(bytes).map_err(decrypt_error)?;
+            // A workbook Excel encrypted with its default password (one protected against changes
+            // with no password to open) opens without asking, as in Excel; any other is asked for.
+            match gridcraft_xlsx::decrypt(bytes, gridcraft_xlsx::DEFAULT_PASSWORD) {
+                Ok(plain) => (plain, DEFAULT_PASSWORD_NOTICE),
+                Err(gridcraft_xlsx::DecryptError::WrongPassword) => return Err(EngineError::Other(format!("'{name}' {PASSWORD_REQUIRED}"))),
+                Err(e) => return Err(decrypt_error(e)),
+            }
+        }
     };
-    let plain = gridcraft_xlsx::decrypt(bytes, password).map_err(decrypt_error)?;
     if gridcraft_xlsx::sniff(&plain) == gridcraft_xlsx::Format::Encrypted {
         return Err(EngineError::Other(format!("We can't open '{name}': the encrypted file is damaged (it holds another encrypted file).")));
     }
     let (mut wb, mut warnings) = open_plain(name, &plain, csv_as_text)?;
     fit_imported_rows(&mut wb);
-    warnings.insert(0, DECRYPTED_NOTICE.into());
+    warnings.insert(0, notice.into());
     Ok((wb, warnings))
 }
 
