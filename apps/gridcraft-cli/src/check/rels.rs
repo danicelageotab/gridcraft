@@ -255,6 +255,8 @@ pub(super) fn relationship_tree(bytes: &[u8], limits: Limits) -> Result<RelTree,
     // budgeted as a whole, the relationship parts included: many large rels parts would
     // otherwise each spend a full per-part allowance.
     let mut budget = limits.bytes;
+    // Opportunistic proof of non-use; a large or unreadable sheet is not proof.
+    let mut index_budget = limits.bytes.min(64 * 1024 * 1024);
     let mut verdicts: HashMap<(usize, &'static str), bool> = HashMap::new();
     let mut work = limits.relationships;
     let mut parsed: HashMap<String, Vec<Rel>> = HashMap::new();
@@ -320,6 +322,29 @@ pub(super) fn relationship_tree(bytes: &[u8], limits: Limits) -> Result<RelTree,
             }
             let resolved = (!rel.external).then(|| resolve_target(&src_dir, &rel.target).to_ascii_lowercase());
             let key = fold_kind(&rel.kind);
+            // Part 1 §12.3.15 specifies the shared string table holds the strings used on
+            // worksheets; §12.3.10 and §18.3.1.4 bind metadata through cm/vm. If no listed sheet
+            // uses any index, rebuilding an empty SST or omitting metadata loses no cell data.
+            let indexes = match key.as_str() {
+                "sharedstrings" => Some("uses-shared-strings"),
+                "sheetmetadata" => Some("uses-cell-metadata"),
+                _ => None,
+            };
+            if in_workbook
+                && resolved.is_some()
+                && let Some(indexes) = indexes
+                && sheets.keys().all(|id| {
+                    let Some(sheet) = rels.iter().find(|r| &r.id == id && !r.external && SHEET_KINDS.contains(&fold_kind(&r.kind).as_str())) else {
+                        return false;
+                    };
+                    let target = resolve_target(&src_dir, &sheet.target).to_ascii_lowercase();
+                    let mut parts = entries(&target).peekable();
+                    parts.peek().is_some()
+                        && parts.all(|(i, _)| holds_something(&mut zip, *i, indexes, &mut verdicts, &mut index_budget) == Some(false))
+                })
+            {
+                continue;
+            }
             let cache = key == "pivotcachedefinition";
             let refreshing = if let Some(target) = &resolved {
                 let (nonempty, refreshing) = target_content(&mut zip, entries(target), &rel.kind, cache, &mut verdicts, &mut budget)?;

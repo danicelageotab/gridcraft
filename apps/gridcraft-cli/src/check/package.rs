@@ -316,6 +316,8 @@ pub(super) fn holds_something(
         "comments" => "comment",
         "vmldrawing" => "shape",
         "refreshonload" => "refreshonload",
+        "uses-shared-strings" => "uses-shared-strings",
+        "uses-cell-metadata" => "uses-cell-metadata",
         _ => "any",
     };
     if let Some(v) = verdicts.get(&(index, marker)) {
@@ -362,6 +364,8 @@ fn has_content(mut input: impl std::io::BufRead, marker: &str) -> bool {
         return marker != "refreshonload";
     }
     let mut reader = quick_xml::Reader::from_reader(input);
+    let uses_sheet_indexes = matches!(marker, "uses-shared-strings" | "uses-cell-metadata");
+    let mut depth = 0usize;
     let wanted: Option<&'static [u8]> = match marker {
         "comment" => Some(b"comment"),
         "shape" => Some(b"shape"),
@@ -371,6 +375,36 @@ fn has_content(mut input: impl std::io::BufRead, marker: &str) -> bool {
     let mut in_root = false;
     loop {
         match reader.read_event_into(&mut buf) {
+            Ok(event @ (Event::Start(_) | Event::Empty(_))) if uses_sheet_indexes => {
+                let e = match event {
+                    Event::Start(e) => {
+                        depth += 1;
+                        e
+                    }
+                    Event::Empty(e) => e,
+                    _ => return true,
+                };
+                let name = e.local_name();
+                if !in_root {
+                    if !matches!(name.as_ref(), b"worksheet" | b"chartsheet" | b"dialogsheet" | b"macrosheet") {
+                        return true;
+                    }
+                    in_root = true;
+                }
+                if name.as_ref() == b"c" {
+                    for attr in e.attributes() {
+                        let Ok(attr) = attr else { return true };
+                        let key = attr.key.as_ref();
+                        if (marker == "uses-shared-strings"
+                            && key == b"t"
+                            && attr.normalized_value(quick_xml::XmlVersion::Explicit1_0).map_or(true, |v| v == "s"))
+                            || (marker == "uses-cell-metadata" && matches!(key, b"cm" | b"vm"))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
                 if marker == "refreshonload" {
                     return e
@@ -388,7 +422,11 @@ fn has_content(mut input: impl std::io::BufRead, marker: &str) -> bool {
                 }
                 in_root = true;
             }
-            Ok(Event::Eof) => return false,
+            Ok(Event::End(_)) if uses_sheet_indexes => {
+                let Some(next) = depth.checked_sub(1) else { return true };
+                depth = next;
+            }
+            Ok(Event::Eof) => return uses_sheet_indexes && (!in_root || depth != 0),
             Ok(_) => {}
             Err(_) => return marker != "refreshonload",
         }

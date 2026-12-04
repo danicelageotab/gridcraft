@@ -12,7 +12,7 @@ use gridcraft_model::{
 };
 
 use crate::tables::{INDEXED, builtin_format, builtin_id};
-use crate::xml::{El, esc_attr, num};
+use crate::xml::{El, decode_xstring, encode_xstring, esc_attr, num};
 
 // ---------------------------------------------------------------- reading
 
@@ -416,7 +416,7 @@ pub fn read_styles(root: &El, checkboxes: &[bool], faces: &SchemeFaces) -> Style
     if let Some(n) = root.child("numFmts") {
         for f in n.kids("numFmt") {
             if let (Some(id), Some(code)) = (f.attr_u32("numFmtId"), f.attr("formatCode")) {
-                fmts.insert(id, code.to_string());
+                fmts.insert(id, decode_xstring(code));
             }
         }
     }
@@ -514,7 +514,7 @@ fn read_dxf<'a>(x: &'a El, palette: &[u32], fmts: &HashMap<u32, NumFmt>, inline_
         if let Some(builtin) = builtin {
             s.num_fmt = builtin;
         } else if let Some(code) = code {
-            s.num_fmt = inline_fmts.entry(code).or_insert_with(|| NumFmt::new(code)).clone();
+            s.num_fmt = inline_fmts.entry(code).or_insert_with(|| NumFmt::new(&decode_xstring(code))).clone();
         } else if let Some(id) = id {
             s.num_fmt = num_fmt_code(id, fmts);
         }
@@ -617,6 +617,12 @@ fn font_xml(f: &Font, dxf: Option<&DxfStated>, scheme: Option<&str>) -> String {
         if stated.name || f.name != def.name || f.stored_name.is_some() {
             let name = if scheme.is_some() { stored_name } else { &f.name };
             let _ = write!(s, "<name val=\"{}\"/>", esc_attr(name));
+        }
+        if let Some(family) = f.family {
+            let _ = write!(s, "<family val=\"{family}\"/>");
+        }
+        if let Some(charset) = f.charset {
+            let _ = write!(s, "<charset val=\"{charset}\"/>");
         }
         if let Some(sc) = scheme {
             let _ = write!(s, "<scheme val=\"{}\"/>", esc_attr(sc));
@@ -891,7 +897,7 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
             s.push_str("<numFmt numFmtId=\"0\" formatCode=\"\"/>");
         }
         for (id, code) in &nf.custom {
-            let _ = write!(s, "<numFmt numFmtId=\"{id}\" formatCode=\"{}\"/>", esc_attr(code));
+            let _ = write!(s, "<numFmt numFmtId=\"{id}\" formatCode=\"{}\"/>", esc_attr(&encode_xstring(code)));
         }
         s.push_str("</numFmts>");
     }
@@ -945,6 +951,8 @@ pub fn dxf_xml(tag: &str, d: &Style, nf: &mut NumFmts, theme: &gridcraft_model::
         || d.font.vert != VertAlign::Baseline
         || d.font.size != def.font.size
         || d.font.name != def.font.name
+        || d.font.family.is_some()
+        || d.font.charset.is_some()
         || d.dxf_stated.bold
         || d.dxf_stated.italic
         || d.dxf_stated.strike
@@ -961,7 +969,7 @@ pub fn dxf_xml(tag: &str, d: &Style, nf: &mut NumFmts, theme: &gridcraft_model::
     }
     if d.num_fmt != def.num_fmt || d.dxf_stated.num_fmt {
         let id = nf.style_id(&d.num_fmt);
-        let _ = write!(dx, "<numFmt numFmtId=\"{id}\" formatCode=\"{}\"/>", esc_attr(d.num_fmt.as_str()));
+        let _ = write!(dx, "<numFmt numFmtId=\"{id}\" formatCode=\"{}\"/>", esc_attr(&encode_xstring(d.num_fmt.as_str())));
     }
     if d.fill != def.fill {
         dx.push_str(&fill_xml(&d.fill, true));

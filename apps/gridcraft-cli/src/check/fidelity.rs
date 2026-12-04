@@ -244,7 +244,9 @@ fn workbook_name_set(wb: &Workbook, project_to_xlsx: bool) -> BTreeSet<String> {
             // that saved form is what the round trip must read back.
             let saved =
                 (project_to_xlsx && n.legacy_grid).then(|| gridcraft_engine::formula::adjust::legacy_name_text_for_xlsx(&n.formula)).flatten();
-            format!("{scope}{}={}", n.name, saved.as_deref().unwrap_or(&n.formula))
+            // ECMA-376 Part 1 §18.17.2.5: names are not case-sensitive. Keep the formula in
+            // the key so conflicting definitions of the same name still show as a loss.
+            format!("{scope}{}={}", n.name.to_ascii_lowercase(), saved.as_deref().unwrap_or(&n.formula))
         })
         .collect()
 }

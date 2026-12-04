@@ -15,17 +15,18 @@ use gridcraft_model::{DrawingRef, PreservedObjectLink, PreservedObjectLinks};
 impl KeptReader {
     /// Keeps the hyperlinks of the sheet's pictures and shapes (`found` while its drawing was read).
     pub(super) fn drawing_content(&mut self, cx: &mut Ctx<'_>, name: &str, found: crate::drawing::DrawingKeptIn, p: &mut Preserved) {
-        self.object_links(cx, name, found.links, p);
+        self.object_links(cx, name, found.links.into_iter().map(|link| (link, false)).chain(found.hd_photos.into_iter().map(|link| (link, true))), p);
     }
 
     /// Keeps each hyperlink element of the sheet's pictures and shapes on its own: one whose
     /// relationship is missing is dropped with a warning, not the object's other link.
-    fn object_links(&mut self, cx: &mut Ctx<'_>, name: &str, found: Vec<ObjectLinkIn>, p: &mut Preserved) {
+    fn object_links(&mut self, cx: &mut Ctx<'_>, name: &str, found: impl Iterator<Item = (ObjectLinkIn, bool)>, p: &mut Preserved) {
         let mut kept = PreservedObjectLinks::default();
         // A sheet has one drawing; its relationships are read once.
         let mut drawing_rels: HashMap<String, Vec<PreservedRel>> = HashMap::new();
         let mut seen = HashSet::new();
-        for link in found {
+        for (link, hd_photo) in found {
+            let label = if hd_photo { "the HD Photo editing layer" } else { "the hyperlink of a drawing object" };
             let rels = match drawing_rels.get(&link.drawing_part) {
                 Some(r) => r,
                 None => {
@@ -35,14 +36,21 @@ impl KeptReader {
             };
             let wanted: Option<Vec<PreservedRel>> = link.rel_ids.iter().map(|id| rels.iter().find(|r| r.id == *id).cloned()).collect();
             let Some(wanted) = wanted else {
-                cx.warn(format!("sheet \"{name}\": the hyperlink of a picture or shape was dropped: the drawing has no relationship for it"));
+                cx.warn(format!("sheet \"{name}\": {label} was dropped: the drawing has no relationship for it"));
                 continue;
             };
+            let charge = if hd_photo { link.xml.len() } else { 0 };
+            if charge > self.budget || (hd_photo && wanted.iter().any(|r| r.external || super::kind(&r.rel_type) != "hdphoto")) {
+                cx.warn(format!("sheet \"{name}\": {label} was dropped: invalid relationship or size limit"));
+                continue;
+            }
+            self.budget -= charge;
             // A link to a place in the workbook (`#Sheet1!A1`) names no part.
             let parts: Vec<PreservedRel> = wanted.iter().filter(|r| !r.target.starts_with('#')).cloned().collect();
             let mut q = Preserved::default();
             if let Err(why) = self.keep(cx, &mut q, &parts, &mut seen) {
-                cx.warn(format!("sheet \"{name}\": the hyperlink of a picture or shape was dropped: {why}"));
+                self.budget += charge;
+                cx.warn(format!("sheet \"{name}\": {label} was dropped: {why}"));
                 continue;
             }
             kept.parts.extend(q.parts);
@@ -95,16 +103,17 @@ impl DrawingKept<'_> {
     /// read with, however that was edited (no other object can take its id: see
     /// [`gridcraft_model::Workbook::free_object_ids`]). Each link goes on its own; one that leads
     /// to a place no longer in the workbook is left out, and the save says so.
-    pub fn links(
+    pub fn attachments(
         &self,
         wb: &Workbook,
         (si, sheet): (usize, &Sheet),
         objects: impl Iterator<Item = DrawingRef>,
         drawing_rels: &mut Rels,
         out: &mut Out,
-    ) -> HashMap<u32, String> {
+    ) -> (HashMap<u32, String>, HashMap<u32, String>) {
         let mut found: HashMap<u32, String> = HashMap::new();
-        let Some(kept) = self.links else { return found };
+        let mut blips: HashMap<u32, String> = HashMap::new();
+        let Some(kept) = self.links else { return (found, blips) };
         let objects: HashSet<DrawingRef> = objects.collect();
         let mut live: Vec<(&PreservedObjectLink, Vec<String>)> = vec![];
         for link in kept.links.iter().filter(|l| objects.contains(&l.object)) {
@@ -128,7 +137,7 @@ impl DrawingKept<'_> {
             live.push((link, used));
         }
         if live.is_empty() {
-            return found;
+            return (found, blips);
         }
         let names: NameMap = if kept.parts.is_empty() {
             NameMap::new()
@@ -157,11 +166,11 @@ impl DrawingKept<'_> {
             let (DrawingRef::Image(id) | DrawingRef::Shape(id) | DrawingRef::Chart(id) | DrawingRef::Slicer(id) | DrawingRef::Group(id)) =
                 link.object;
             if let Some(xml) = remap(&link.xml, &ids) {
-                // Click before hover, as read (CT_NonVisualDrawingProps).
-                found.entry(id).or_default().push_str(&xml);
+                let slot = if link.xml.starts_with("<a:ext ") { &mut blips } else { &mut found };
+                slot.entry(id).or_default().push_str(&xml);
             }
         }
-        found
+        (found, blips)
     }
 }
 

@@ -680,23 +680,19 @@ fn write_sheet_drawing_rel(
     let objects = objs.iter().filter_map(|o| match o {
         Obj::Image(i, _) => Some(DrawingRef::Image(i.id)),
         Obj::Shape(s) => Some(DrawingRef::Shape(s.id)),
+        Obj::Chart(ch, _) => Some(DrawingRef::Chart(ch.id)),
         _ => None,
     });
-    let links = drawn.links(wb, (si, sheet), objects, &mut drels, out);
+    let (links, mut blips) = drawn.attachments(wb, (si, sheet), objects, &mut drels, out);
+    crate::passthrough::attach_svg_blips(sheet, images.iter().map(|i| i.id), &mut drels, &mut blips, out);
     out.part(
         &format!("xl/drawings/drawing{dn}.xml"),
         Some(CT_DRAWING),
-        crate::drawing::write_drawing(sheet, &wb.theme, &objs, &links, &stand_ins, &proxies).into_bytes(),
+        crate::drawing::write_drawing(sheet, &wb.theme, &objs, (&links, &blips), &stand_ins, &proxies).into_bytes(),
     );
     if !drels.is_empty() {
         out.part(&format!("xl/drawings/_rels/drawing{dn}.xml.rels"), None, drels.xml().into_bytes());
     }
-    // The relationship ids the pictures were written with (control stand-ins may come first).
-    let written = objs.iter().filter_map(|o| match o {
-        Obj::Image(i, rid) => Some((i.id, rid.as_str())),
-        _ => None,
-    });
-    crate::passthrough::attach_svg_blips(sheet, dn, written, out);
     Some(rels.add("drawing", &format!("../drawings/drawing{dn}.xml")))
 }
 

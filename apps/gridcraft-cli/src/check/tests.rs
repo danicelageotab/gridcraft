@@ -1877,6 +1877,24 @@ fn projected_name_comparison_detects_missing_and_changed_names() {
 }
 
 #[test]
+fn roundtrip_name_aliases_fold_only_with_the_same_formula_and_scope() {
+    let mut wb = Workbook::new();
+    define(&mut wb, "Rate", None, "123");
+    let mut alternate = wb.names[0].clone();
+    alternate.name = "RATE".into();
+    wb.names.push(alternate);
+    let saved = gridcraft_engine::io::save_bytes(&wb, "test.xlsx").unwrap();
+    let (back, _) = gridcraft_engine::io::open_bytes("test.xlsx", &saved).unwrap();
+    let diffs = |source| diff_workbooks(source, &back, &Options::default()).into_iter().find(|c| c.name == "names").unwrap().diffs;
+    assert_eq!(diffs(&wb), 0);
+    wb.names[1].formula = "456".into();
+    assert_eq!(diffs(&wb), 1);
+    wb.names[1].formula = wb.names[0].formula.clone();
+    wb.names[1].scope = Some(0);
+    assert_eq!(diffs(&wb), 1);
+}
+
+#[test]
 fn diff_detects_lost_features() {
     let mut a = book(&[("A1", "2", n(2.0)), ("B1", "=A1*3", n(6.0))]);
     a.sheet_mut(0).unwrap().merges.push(gridcraft_engine::core::RangeRef::parse("C1:D2").unwrap());
@@ -2257,9 +2275,9 @@ fn strict_and_transitional_relationship_names_are_one_kind() {
 }
 
 #[test]
-fn rebuilt_parts_other_than_the_calc_chain_still_report_losses() {
-    let pkg = |rebuilt: bool, made_up: bool| {
-        let mut rels = Vec::new();
+fn implicit_tables_only_count_when_referenced_by_a_sheet() {
+    let pkg = |rebuilt: bool, made_up: bool, cells: &str| {
+        let mut rels = vec![("rId4", "worksheet", "worksheets/sheet1.xml")];
         if made_up {
             rels.push(("rId1", "madeUp", "madeUp.xml"));
         }
@@ -2268,7 +2286,11 @@ fn rebuilt_parts_other_than_the_calc_chain_still_report_losses() {
         }
         let mut parts = vec![
             part("_rels/.rels", rels_part(&[("rId1", "officeDocument", "xl/workbook.xml")])),
-            part("xl/workbook.xml", "<workbook><sheets/></workbook>"),
+            part(
+                "xl/workbook.xml",
+                r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" r:id="rId4"/></sheets></workbook>"#,
+            ),
+            part("xl/worksheets/sheet1.xml", format!("<worksheet><sheetData><row>{cells}</row></sheetData></worksheet>")),
             part("xl/_rels/workbook.xml.rels", rels_part(&rels)),
             part("xl/madeUp.xml", "<madeUp><item/></madeUp>"),
         ];
@@ -2279,9 +2301,11 @@ fn rebuilt_parts_other_than_the_calc_chain_still_report_losses() {
         zip_owned(&parts)
     };
     let losses = ["lost relationship sharedStrings in workbook", "lost relationship sheetMetadata in workbook"];
-    assert_eq!(lost(&pkg(true, false), &pkg(false, false)), losses);
-    assert_eq!(lost(&pkg(false, false), &pkg(true, false)), Vec::<String>::new());
-    assert_eq!(lost(&pkg(true, true), &pkg(false, false)), ["lost relationship madeUp in workbook", losses[0], losses[1]]);
+    let used = r#"<c r="A1" t="s" vm="1"><v>0</v></c>"#;
+    let empty = pkg(false, false, "");
+    assert_eq!(lost(&pkg(true, false, used), &empty), losses);
+    assert!(lost(&pkg(true, false, ""), &empty).is_empty());
+    assert_eq!(lost(&pkg(true, true, used), &empty), ["lost relationship madeUp in workbook", losses[0], losses[1]]);
 }
 
 #[test]

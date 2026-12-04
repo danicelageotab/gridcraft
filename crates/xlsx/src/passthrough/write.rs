@@ -1068,39 +1068,6 @@ pub(super) fn sheet_owned_parts(p: &Preserved) -> Vec<PreservedPart> {
     p.parts.iter().filter(|q| keep.contains(&normalize(&q.name))).cloned().collect()
 }
 
-fn parse_rels_bytes(bytes: &[u8]) -> Vec<(String, String, String, bool)> {
-    let Ok(root) = xml::parse(bytes) else { return Vec::new() };
-    root.kids("Relationship")
-        .filter_map(|r| {
-            let id = r.attr("Id")?.to_string();
-            let ty = r.attr("Type")?.to_string();
-            let target = r.attr("Target")?.to_string();
-            let ext = r.attr("TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("external"));
-            Some((id, ty, target, ext))
-        })
-        .collect()
-}
-
-fn format_rels_xml(items: &[(String, String, String, bool)]) -> String {
-    let mut s = format!("{XML_DECL}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
-    for (id, ty, target, ext) in items {
-        let _ = write!(
-            s,
-            "<Relationship Id=\"{}\" Type=\"{}\" Target=\"{}\"{}/>",
-            esc_attr(id),
-            esc_attr(ty),
-            esc_attr(target),
-            if *ext { " TargetMode=\"External\"" } else { "" }
-        );
-    }
-    s.push_str("</Relationships>");
-    s
-}
-
-fn next_rid_num(items: &[(String, String, String, bool)]) -> u32 {
-    items.iter().filter_map(|(id, _, _, _)| id.strip_prefix("rId").and_then(|n| n.parse::<u32>().ok())).max().unwrap_or(0).saturating_add(1)
-}
-
 fn write_user_shapes_subparts(parts: &[&PreservedPart], out: &mut Out) -> NameMap {
     let mut names = NameMap::new();
     let mut non_media = Vec::new();
@@ -1130,55 +1097,25 @@ fn write_user_shapes_subparts(parts: &[&PreservedPart], out: &mut Out) -> NameMa
     names
 }
 
-/// Adds the kept SVG companions of the pictures written in drawing `drawing_num`; `images` gives
-/// each written picture's id with the relationship id its `<a:blip>` was written with.
-pub(crate) fn attach_svg_blips<'r>(sheet: &Sheet, drawing_num: u32, images: impl Iterator<Item = (u32, &'r str)>, out: &mut Out) {
+/// Adds a kept SVG fallback to the same blip extension list as any editing layers.
+pub(crate) fn attach_svg_blips(sheet: &Sheet, images: impl Iterator<Item = u32>, rels: &mut Rels, blips: &mut HashMap<u32, String>, out: &mut Out) {
     let Some(p) = sheet.preserved.as_deref() else { return };
     let svg_map: HashMap<u32, &str> =
         p.elements.iter().filter(|e| e.slot == SLOT_DRAWING_SVG_BLIP).filter_map(|e| parse_svg_blip_meta(&e.xml)).collect();
     if svg_map.is_empty() {
         return;
     }
-    let drawing_part = format!("xl/drawings/drawing{drawing_num}.xml");
-    let drels_part = format!("xl/drawings/_rels/drawing{drawing_num}.xml.rels");
-    let mut rel_items = out.part_mut(&drels_part).map(|b| parse_rels_bytes(b)).unwrap_or_default();
-    let mut next_rid = next_rid_num(&rel_items);
-    let mut rels_changed = false;
-    let mut svg_patches: Vec<(String, String)> = Vec::new();
-    for (img_id, img_rid) in images {
+    for img_id in images {
         let Some(&target) = svg_map.get(&img_id) else { continue };
         let key = normalize(target);
         let Some(svg_part) = p.parts.iter().find(|q| normalize(&q.name) == key) else { continue };
         out.default_type("svg", "image/svg+xml");
         let file = out.image_part("svg", &svg_part.data);
-        let svg_rid = format!("rId{next_rid}");
-        next_rid = next_rid.saturating_add(1);
-        rel_items.push((svg_rid.clone(), format!("{NS_REL}/image"), format!("../media/{file}"), false));
-        svg_patches.push((img_rid.to_string(), svg_rid));
-        rels_changed = true;
-    }
-    if rels_changed {
-        let xml_bytes = format_rels_xml(&rel_items).into_bytes();
-        if let Some(slot) = out.part_mut(&drels_part) {
-            *slot = xml_bytes;
-        } else if !rel_items.is_empty() {
-            out.part(&drels_part, None, xml_bytes);
-        }
-    }
-    if !svg_patches.is_empty()
-        && let Some(bytes) = out.part_mut(&drawing_part)
-        && let Ok(mut xml) = String::from_utf8(std::mem::take(bytes))
-    {
-        for (img_rid, svg_rid) in svg_patches {
-            let needle = format!("<a:blip r:embed=\"{img_rid}\"/>");
-            let replacement = format!(
-                "<a:blip r:embed=\"{img_rid}\"><a:extLst><a:ext uri=\"{SVG_BLIP_EXT_URI}\"><asvg:svgBlip xmlns:asvg=\"{NS_ASVG}\" r:embed=\"{svg_rid}\"/></a:ext></a:extLst></a:blip>"
-            );
-            if let Some(pos) = xml.find(&needle) {
-                xml.replace_range(pos..pos + needle.len(), &replacement);
-            }
-        }
-        *bytes = xml.into_bytes();
+        let rid = rels.add("image", &format!("../media/{file}"));
+        let _ = write!(
+            blips.entry(img_id).or_default(),
+            "<a:ext uri=\"{SVG_BLIP_EXT_URI}\"><asvg:svgBlip xmlns:asvg=\"{NS_ASVG}\" r:embed=\"{rid}\"/></a:ext>"
+        );
     }
 }
 

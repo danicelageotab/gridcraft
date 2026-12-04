@@ -255,7 +255,9 @@ fn read_shared_strings(cx: &mut Ctx<'_>, wb_rels: &[Rel]) -> Result<(), IoError>
                 let rich_texts = &mut cx.rich_texts;
                 let mut phonetics = Vec::new();
                 let mut dropped = 0usize;
-                let res = xml::parse_streaming(&b, &["si"], &mut |si| {
+                // The early SpreadsheetML namespace used sstItem, as shown in the shared
+                // string part example in ECMA-376 Part 1 §12.3.15. The final schema uses si.
+                let res = xml::parse_streaming(&b, &["si", "sstItem"], &mut |si| {
                     if sst.len() >= MAX_STRINGS {
                         return Err(IoError::TooLarge(format!("the workbook has more than {MAX_STRINGS} shared strings")));
                     }
@@ -440,6 +442,7 @@ fn read_defined_names(wb: &mut Workbook, wb_xml: &El, file_to_model: &[Option<us
                 None => None,
             };
             let text = d.text.trim();
+            let name = xml::decode_xstring(name);
             let lname = name.to_ascii_lowercase();
             if is_special_defined_name(&lname) {
                 if lname.starts_with("_xlchart.") {
@@ -458,7 +461,7 @@ fn read_defined_names(wb: &mut Workbook, wb_xml: &El, file_to_model: &[Option<us
                 continue;
             }
             wb.names.push(DefinedName {
-                name: name.to_string(),
+                name,
                 scope,
                 formula: crate::fmla::from_file(text),
                 comment: d.attr("comment").unwrap_or("").to_string(),

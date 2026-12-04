@@ -36,6 +36,18 @@ fn regional_date_builtins_roundtrip_as_ids_not_codes() {
     assert_ids(&read_xlsx(&bytes).unwrap().0);
 }
 
+#[test]
+fn cell_number_format_roundtrips_an_escaped_nul() {
+    let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="0.00E+00;\_x0000_"/></numFmts><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="164"/></cellXfs></styleSheet>"#;
+    let body = r#"<sheetData><row r="1"><c r="A1" s="1"><v>2</v></c></row></sheetData>"#;
+    let rel = r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#;
+    let (wb, _) = read_xlsx(&minimal(body, &[("xl/styles.xml", styles)], rel, "")).unwrap();
+    let code = |wb: &gridcraft_model::Workbook| wb.styles.get(wb.sheets[0].style_id(at("A1"))).num_fmt.clone();
+    assert!(code(&wb).as_str().ends_with('\0'));
+    let (back, _) = read_xlsx(&crate::write_xlsx(&wb).unwrap()).unwrap();
+    assert_eq!(code(&wb), code(&back));
+}
+
 /// craft-xls reports an XLS cell format as its code only; its spelling of built-in 14 is the
 /// built-in short date, which XLSX saves by ID (as before formats kept their IDs), not as a
 /// custom code.
@@ -364,7 +376,7 @@ fn dxf_font_and_parts_stated_at_their_defaults_survive_save() {
         r#"<dxf><font><b val="0"/><i val="0"/><strike val="0"/><u val="none"/><sz val="11"/><name val="Calibri"/><scheme val="minor"/></font></dxf>"#,
         r#"<dxf><protection locked="1" hidden="0"/></dxf>"#,
         r#"<dxf><font><b/></font><protection locked="0" hidden="1"/></dxf>"#,
-        r#"<dxf><font><sz val="9"/><name val="Arial"/></font></dxf>"#,
+        r#"<dxf><font><sz val="9"/><name val="Arial"/><family val="3"/><charset val="1"/></font><numFmt numFmtId="164" formatCode="0.00E+00;\_x0000_"/></dxf>"#,
     );
     let styles = format!(
         r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -388,6 +400,29 @@ fn dxf_font_and_parts_stated_at_their_defaults_survive_save() {
     let st = String::from_utf8(st).unwrap();
     let written = st.split_once("<dxfs").and_then(|(_, r)| r.split_once("</dxfs>")).map(|(d, _)| d);
     assert_eq!(written, Some(format!(r#" count="4">{dxfs}"#).as_str()));
+    let (again, _) = read_xlsx(&out).unwrap();
+    for (before, after) in wb.sheets[0].cond_formats.iter().zip(&again.sheets[0].cond_formats) {
+        assert_eq!(before.rule, after.rule);
+    }
+}
+
+#[test]
+fn defined_name_xstring_roundtrip_keeps_controls_and_literal_escapes() {
+    let (mut wb, _) = read_xlsx(&minimal("<sheetData/>", &[], "", "")).unwrap();
+    for name in ["A\u{15}\0B", "Keep_x0041_"] {
+        wb.names.push(gridcraft_model::DefinedName {
+            name: name.into(),
+            formula: "1".into(),
+            scope: None,
+            comment: String::new(),
+            hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
+        });
+    }
+    let saved = crate::write_xlsx(&wb).unwrap();
+    let (back, _) = read_xlsx(&saved).unwrap();
+    assert_eq!(wb.names.iter().map(|n| &n.name).collect::<Vec<_>>(), back.names.iter().map(|n| &n.name).collect::<Vec<_>>());
 }
 
 /// Differential fonts that turn outlined letters on, or state them off (alone, or after strike),
@@ -491,6 +526,19 @@ fn strict_namespace_and_shared_strings() {
     assert_eq!(s.value(at("B1")), Value::text("ab\rc"));
     assert_eq!(s.value(at("C1")), Value::Empty);
     assert!(rep.warnings.iter().any(|w| w.contains("shared strings")));
+}
+
+#[test]
+fn early_shared_string_items_are_rewritten_without_losing_cell_text() {
+    let rel = r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>"#;
+    let table = r#"<sst xmlns="http://schemas.microsoft.com/office/excel/2006/2"><sstItem><t>legacy text</t></sstItem></sst>"#;
+    let body = r#"<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData>"#;
+    let source = minimal(body, &[("xl/sharedStrings.xml", table)], rel, "");
+    let (wb, report) = read_xlsx(&source).unwrap();
+    let text = Value::text("legacy text");
+    assert_eq!(wb.sheets[0].value(at("A1")), text, "{:?}", report.warnings);
+    let (back, _) = read_xlsx(&crate::write_xlsx(&wb).unwrap()).unwrap();
+    assert_eq!(back.sheets[0].value(at("A1")), wb.sheets[0].value(at("A1")));
 }
 
 #[test]

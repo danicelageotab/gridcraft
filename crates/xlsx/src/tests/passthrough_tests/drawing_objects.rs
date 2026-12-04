@@ -397,6 +397,52 @@ fn picture_and_shape_hyperlinks_survive_a_round_trip() {
 }
 
 #[test]
+fn chart_frame_hyperlink_keeps_its_target() {
+    let (source, _) = chart_package();
+    let mut u = Unpacked::new(&source);
+    let drawing = written_drawing(&u);
+    let target = "https://example.com/chart";
+    let changed = u.text(&drawing).replace(r#"name="Chart 1"/>"#, r#"name="Chart 1"><a:hlinkClick r:id="rId9"/></xdr:cNvPr>"#);
+    u.parts.insert(drawing, changed.into_bytes());
+    u.parts.insert(
+        "xl/drawings/_rels/drawing1.xml.rels".into(),
+        rels(&[("rId1", "chart", "../charts/chart1.xml"), ("rId9", "hyperlink", target)]).into_bytes(),
+    );
+    let parts: Vec<_> = u.parts.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
+    let (wb, _) = read_xlsx(&make_zip(&parts)).unwrap();
+    let saved = Unpacked::new(&write_xlsx(&wb).unwrap());
+    assert_eq!(link_of(&saved, &written_drawing(&saved), r#"name="Chart 1""#), Some((target.into(), true)));
+}
+
+#[test]
+fn hd_photo_layer_survives_with_its_picture_and_disappears_without_it() {
+    let src = anchor(
+        1,
+        r#"<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="2" name="Photo"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId1"><a:extLst><a:ext uri="{BEBA8EAE-BF5A-486C-A8C5-ECC9F3942E4B}"><a14:imgProps xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"><a14:imgLayer r:embed="rId3"><a14:imgEffect><a14:saturation sat="300000"/></a14:imgEffect></a14:imgLayer></a14:imgProps></a:ext></a:extLst></a:blip><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr/></xdr:pic>"#,
+    );
+    let data = b"synthetic editing layer, not decoded as an image";
+    let source = package(
+        &src,
+        &[("rId1", "image", "../media/base.png"), ("rId3", "hdphoto", "../media/original.wdp")],
+        &[("xl/media/base.png", PNG), ("xl/media/original.wdp", data)],
+        &[("xl/media/original.wdp", "hdphoto")],
+    );
+    let (wb, _) = read_xlsx(&source).unwrap();
+    let (mut again, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    let second = Unpacked::new(&write_xlsx(&again).unwrap());
+    let drawing = written_drawing(&second);
+    let markup = second.text(&drawing);
+    let rid = attr_of(&markup, "a14:imgLayer", "r:embed");
+    let (_, kind, path, external) = second.rels(&drawing).into_iter().find(|r| r.0 == rid).unwrap();
+    assert!(kind.ends_with("/hdphoto") && !external);
+    assert_eq!(second.parts[&path], data);
+    assert!(markup.contains("a14:saturation"));
+    Arc::make_mut(&mut again.sheets[0]).images.clear();
+    let gone = Unpacked::new(&write_xlsx(&again).unwrap());
+    assert!(!gone.parts.values().any(|part| part.as_slice() == data));
+}
+
+#[test]
 fn a_deleted_picture_takes_its_hyperlink_with_it() {
     let (mut wb, _) = read_xlsx(&linked_package()).unwrap();
     Arc::make_mut(&mut wb.sheets[0]).images.clear();
