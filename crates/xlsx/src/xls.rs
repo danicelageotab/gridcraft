@@ -190,10 +190,31 @@ fn check_sheet_qualifiers(book: &x::Workbook, ambiguous: &crate::import_rules::A
             }
         }
         for f in s.print_area.iter().chain(&s.print_titles) {
-            ambiguous.check(f)?;
+            // The print setting holds coordinates on the Lbl's owner, not formula text.
+            // Only exempt a direct reference (or union) whose qualifier confirms that owner.
+            if !print_refs_owner(f, &s.name) {
+                ambiguous.check(f)?;
+            }
         }
     }
     Ok(())
+}
+
+fn print_refs_owner(text: &str, owner: &str) -> bool {
+    use gridcraft_formula::{BinOp, Expr, SheetSel, parse_name};
+
+    let Ok(expr) = parse_name(text) else { return false };
+    let mut pending = vec![&expr];
+    while let Some(e) = pending.pop() {
+        match e {
+            Expr::Ref(r) if matches!(&r.sheet, SheetSel::Named(name) if name.eq_ignore_ascii_case(owner)) => {}
+            Expr::Ref(r) if r.sheet == SheetSel::Current => {}
+            Expr::Binary(BinOp::Union, left, right) => pending.extend([left.as_ref(), right.as_ref()]),
+            Expr::Paren(inner) => pending.push(inner),
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// The cells holding a formula that is not a Ctrl+Shift+Enter array.

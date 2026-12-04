@@ -1049,6 +1049,49 @@ fn xls_rejects_a_real_3d_span_that_aliases_a_stored_sheet_name() {
     assert_eq!(wb.sheets[2].name, "1Data");
     assert_eq!(ftext(&wb, "A1"), None);
     assert_eq!(v(&wb, 0, "A1"), Value::Number(7.0));
+    let (wb, _) = read_xls(&make(".csv]Name[1]", &local)).unwrap();
+    assert_eq!(wb.sheets[2].name, ".csvName1");
+    assert_eq!(ftext(&wb, "A1").as_deref(), Some("'.csvName1'!$A$1"));
+}
+
+#[test]
+fn xls_owner_local_print_names_do_not_trigger_the_qualifier_guard() {
+    let make = |name: &str, other: Option<&str>, cell_formula| {
+        let mut sheet = bof(0x0010);
+        if cell_formula {
+            sheet.extend(formula(0, 0, num(7.0), &[0x3A, 0, 0, 1, 0, 1, 0]));
+        }
+        sheet.extend(eof());
+        let globals = |mut pos: u32| {
+            let mut g = bof(0x0005);
+            for name in std::iter::once(name).chain(other) {
+                g.extend(rec(0x0085, &cat(&[&pos.to_le_bytes(), &[0, 0, name.len() as u8, 0], name.as_bytes()])));
+                pos += sheet.len() as u32;
+            }
+            let target = u16::from(other.is_some());
+            g.extend(rec(0x01AE, &u16s(&[1 + target, 0x0401])));
+            g.extend(rec(0x0017, &u16s(&[1, 0, target, target])));
+            for (id, bounds) in [(6, [0, 1, 0, 1]), (7, [1, 2, 0, 0xFF])] {
+                let f = cat(&[&[0x3B], &0u16.to_le_bytes(), &u16s(&bounds)]);
+                g.extend(rec(0x0018, &cat(&[&u16s(&[0x0020]), &[0, 1], &u16s(&[f.len() as u16, 0, 1]), &[0; 4], &[0, id], &f])));
+            }
+            g.extend(eof());
+            g
+        };
+        compound("Workbook", &cat(&[&globals(globals(0).len() as u32), &sheet, if other.is_some() { &sheet } else { &[] }]))
+    };
+    let (wb, report) = read_xls(&make("[1]Data", None, false)).unwrap();
+    assert_eq!(wb.sheets[0].name, "1Data");
+    assert!(report.warnings.iter().any(|w| w == crate::import_rules::RENAMED));
+    let (rt, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    for w in [&wb, &rt] {
+        assert_eq!(w.sheets[0].print.print_area, RangeRef::parse("A1:B2"));
+        assert_eq!(w.sheets[0].print.title_rows, Some((1, 2)));
+    }
+    for bytes in [make("[1]Data", None, true), make("Host", Some("[1]Data"), false)] {
+        let err = read_xls(&bytes).unwrap_err().to_string();
+        assert!(err.contains("ambiguous sheet qualifier") && err.contains("[1]Data"), "{err}");
+    }
 }
 
 /// A one-sheet (`Sheet1`) workbook with workbook-scope names `names` (Lbl 1, 2, … in order) and

@@ -148,7 +148,10 @@ impl<'a> AmbiguousQualifiers<'a> {
     pub(crate) fn new(names: impl Iterator<Item = &'a str>) -> Self {
         Self(
             names
-                .filter(|n| n.is_empty() || n.contains(':') || n.split_once('[').is_some_and(|(_, right)| right.contains(']')))
+                .filter(|n| {
+                    let book = n.strip_prefix('[').and_then(|rest| rest.split_once(']')).map(|(book, _)| book);
+                    n.is_empty() || n.contains(':') || book.is_some_and(|book| !book.is_empty() && book.bytes().all(|b| b.is_ascii_digit()))
+                })
                 .map(|n| (n.to_ascii_lowercase(), n))
                 .collect(),
         )
@@ -259,11 +262,11 @@ impl<'a> AmbiguousQualifiers<'a> {
 #[cfg(test)]
 #[test]
 fn binary_qualifier_guard_distinguishes_formulas_from_literals_and_ranges() {
-    let guard = AmbiguousQualifiers::new(["A1:Data", "a:b", "[1]Data", "O'Brien:a", ""].into_iter());
+    let guard = AmbiguousQualifiers::new(["A1:Data", "a:b", "[1]Data", "O'Brien:a", "", ".csv]Name[1]"].into_iter());
     for text in ["SUM(A:B!A1)", "'[1]DATA'!A1", "[1]Data!A1", "'O''Brien:a:c'!A1", "''!A1"] {
         assert!(guard.check(text).is_err(), "{text}");
     }
-    for text in ["\"a:b!A1\"", "Table[[a:b!A1],[Q4]]", "[2]Data!A1", "Data!A1:Data!A2", "#REF!"] {
+    for text in ["\"a:b!A1\"", "Table[[a:b!A1],[Q4]]", "[2]Data!A1", "Data!A1:Data!A2", "#REF!", "'.csv]Name[1]'!A1"] {
         assert!(guard.check(text).is_ok(), "{text}");
     }
 }
