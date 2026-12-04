@@ -18,6 +18,11 @@ const STRICT_DIAGRAM: &str = "http://purl.oclc.org/ooxml/drawingml/diagram";
 const DSP: &str = "http://schemas.microsoft.com/office/drawing/2008/diagram";
 const DIAGRAM_DRAWING: &str = "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing";
 
+pub(super) const NAMES: craft_xml::Canonical<'static> = craft_xml::Canonical {
+    element: Some(&|n| (n.uri == STRICT_DIAGRAM).then_some("dgm")),
+    ..craft_xlsx::ns::CANONICAL
+};
+
 /// The original element selected by the worksheet anchor reader. Only used to locate the byte
 /// span; the parsed placement and its semantics still come from craft-xlsx.
 pub(super) fn source_anchor(e: &El) -> Option<&El> {
@@ -39,7 +44,7 @@ fn kind<'a>(e: &'a El, external_images: &HashSet<&str>) -> Option<Kind<'a>> {
         "xdr:graphicFrame" => {
             let gd = e.path(&["a:graphic", "a:graphicData"])?;
             matches!(gd.attr("uri"), Some(DIAGRAM | STRICT_DIAGRAM)).then_some(())?;
-            gd.child("dgm:relIds").or_else(|| (gd.attr("uri") == Some(STRICT_DIAGRAM)).then(|| gd.child("?:relIds")).flatten()).map(Kind::Diagram)
+            gd.child("dgm:relIds").map(Kind::Diagram)
         }
         "xdr:pic" => {
             let blip = e.path(&["xdr:blipFill", "a:blip"])?;
@@ -82,6 +87,10 @@ impl<'a> Reader<'a> {
             return Err("the package has no readable content types".into());
         }
         let xml = self.fragments.remove(&std::ptr::from_ref(e)).ok_or("its XML is damaged or too large")?;
+        let nonvisual = if matches!(object, Kind::Diagram(_)) { "xdr:nvGraphicFramePr" } else { "xdr:nvPicPr" };
+        if e.path(&[nonvisual, "xdr:cNvPr"]).and_then(|p| p.attr("id")).is_none() {
+            return Err("its nonvisual properties have no object ID".into());
+        }
         let rels = self
             .rels
             .get_or_insert_with(|| {
