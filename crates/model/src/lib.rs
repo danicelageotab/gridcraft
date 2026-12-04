@@ -33,13 +33,14 @@ pub use features::*;
 pub use geometry::{Geometry, SavedSheetGeometry};
 pub use group::{DrawingGroup, DrawingRef, GroupFile, GroupFileMember, MAX_GROUP_DEPTH, ObjectRect, rotates};
 pub use group_projection::{ChildTransform, GroupProjection, group_child_box, group_quarter_turn, group_unturned_box};
+pub use line_follow::FloatingRef;
 pub use macros::*;
 pub use password::PasswordHash;
 pub use pivot_source::{FoundSource, PivotSource, SavedSource};
 pub use preserved::{
-    Preserved, PreservedCellMeta, PreservedChart, PreservedControlProxies, PreservedIndex, PreservedIndexed, PreservedMetadata, PreservedName,
-    PreservedNoteFill, PreservedNoteFills, PreservedObjectLink, PreservedObjectLinks, PreservedPart, PreservedPivot, PreservedRel, PreservedSheet,
-    PreservedSheetKind, PreservedTable, PreservedTableColumn, PreservedTheme, PreservedXml,
+    OpaqueDrawing, OpaqueDrawingParts, Preserved, PreservedCellMeta, PreservedChart, PreservedControlProxies, PreservedIndex, PreservedIndexed,
+    PreservedMetadata, PreservedName, PreservedNoteFill, PreservedNoteFills, PreservedObjectLink, PreservedObjectLinks, PreservedPart,
+    PreservedPivot, PreservedRel, PreservedSheet, PreservedSheetKind, PreservedTable, PreservedTableColumn, PreservedTheme, PreservedXml,
 };
 pub use python::{PyCode, PyOutput};
 pub use rich::{FontScheme, RichId, RichText, RichTexts, RunColor, RunColorSource, RunFont, TextRun};

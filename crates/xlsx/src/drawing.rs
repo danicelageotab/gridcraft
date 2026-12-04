@@ -25,6 +25,8 @@ use crate::tables::EMU_PER_PX;
 use crate::xml::{El, esc, esc_attr};
 
 mod ink;
+mod opaque;
+pub(crate) use opaque::finish_opaque_ids;
 
 /// What the drawings of the sheet being read hold that the model doesn't, noted for pass-through
 /// (`passthrough::KeptReader::sheet` keeps the parts behind it).
@@ -215,25 +217,28 @@ fn child_transform(xf: Option<&El>) -> Option<ChildTransform> {
 
 /// The objects among `children`, resolving markup-compatibility blocks to their first choice
 /// holding a frame (chartex charts), else the fallback.
-fn drawing_objects(children: &[El]) -> Vec<&El> {
-    children
-        .iter()
-        .flat_map(|o| match o.name.as_str() {
-            "AlternateContent" => o
-                .child("Choice")
-                .filter(|c| {
-                    // Office Math is taken only when the box holds one equation that
-                    // converts: otherwise the fallback (a picture or text from the writer)
-                    // keeps everything visible.
-                    c.child("graphicFrame").is_some()
-                        || c.child("sp").and_then(|sp| sp.child("txBody")).and_then(crate::omml::equation_source).is_some()
-                })
-                .or_else(|| o.child("Fallback"))
-                .map(|c| c.children.iter().collect())
-                .unwrap_or_default(),
-            _ => vec![o],
-        })
-        .collect()
+fn drawing_objects<'a, 'b>(children: &'a [El], sources: impl Iterator<Item = &'b craft_xml::El>) -> Vec<(&'a El, &'b craft_xml::El)> {
+    let mut out = Vec::new();
+    for (o, source) in children.iter().zip(sources) {
+        if o.name != "AlternateContent" {
+            out.push((o, source));
+            continue;
+        }
+        let ix = o
+            .children
+            .iter()
+            .position(|c| c.name == "Choice")
+            .filter(|&i| {
+                let c = &o.children[i];
+                // An Office Math choice must convert; otherwise use its visible fallback.
+                c.child("graphicFrame").is_some() || c.child("sp").and_then(|sp| sp.child("txBody")).and_then(crate::omml::equation_source).is_some()
+            })
+            .or_else(|| o.children.iter().position(|c| c.name == "Fallback"));
+        if let Some((branch, raw)) = ix.and_then(|i| Some((o.children.get(i)?, source.elements().nth(i)?))) {
+            out.extend(branch.children.iter().zip(raw.elements()));
+        }
+    }
+    out
 }
 
 /// The original XML of a drawing's opaque control stand-ins, not editable GridCraft shapes.
@@ -244,7 +249,13 @@ pub struct KeptProxies {
 }
 
 /// Reads the drawing, separating modeled objects from their legacy control stand-ins.
-pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, controls: &mut crate::controls::ReadControls, sheet: &mut Sheet) -> Result<(), IoError> {
+pub fn read_drawing(
+    cx: &mut Ctx<'_>,
+    kept: &mut crate::passthrough::KeptReader,
+    part: &str,
+    controls: &mut crate::controls::ReadControls,
+    sheet: &mut Sheet,
+) -> Result<(), IoError> {
     let Some(bytes) = cx.pkg.read(part)? else {
         cx.warn(format!("missing part {part}"));
         return Ok(());
@@ -265,9 +276,11 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, controls: &mut crate::controls
     };
     let mut retained = HashSet::new();
     let rels = cx.pkg.rels(part)?;
+    let mut kept_objects = opaque::Reader::new(kept, part, &bytes, &root, &rels, opts);
     let mut n = 0;
-    for (i, item) in CraftDrawing::read(&root).items.into_iter().enumerate() {
+    for (i, (item, source)) in CraftDrawing::read(&root).items.into_iter().zip(root.elements()).enumerate() {
         let alternate;
+        let branch;
         let anchors = match &item {
             CraftItem::Anchor(a) => std::slice::from_ref(a),
             CraftItem::Other(e) if e.name == "mc:AlternateContent" => {
@@ -277,7 +290,15 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, controls: &mut crate::controls
             CraftItem::Other(_) => continue,
         };
         let mut opaque = 0;
-        for craft_a in anchors {
+        let sources = if matches!(item, CraftItem::Anchor(_)) {
+            branch = None;
+            Some(source).into_iter()
+        } else {
+            branch = source.child("mc:Choice").or_else(|| source.child("mc:Fallback"));
+            None.into_iter()
+        };
+        let sources = sources.chain(branch.into_iter().flat_map(|e| e.elements()).filter(|e| opaque::source_anchor(e).is_some()));
+        for (craft_a, source) in anchors.iter().zip(sources) {
             n += 1;
             if let Some(id) = proxy_number(craft_a, controls) {
                 opaque += usize::from(!controls.modelled.contains(&id));
@@ -287,8 +308,9 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, controls: &mut crate::controls
             let anchor = placement.anchor(sheet);
             let place = Place { anchor, frame: sheet.anchor_rect(&anchor), parent: None };
             let obj_el = from_craft_el(&craft_a.object);
-            for obj in drawing_objects(std::slice::from_ref(&obj_el)) {
-                if let Some(reference) = read_object(cx, (part, n), &rels, sheet, obj, place, 0)? {
+            let Some(source_obj) = opaque::source_anchor(source) else { continue };
+            for (obj, source) in drawing_objects(std::slice::from_ref(&obj_el), std::iter::once(source_obj)) {
+                if let Some(reference) = read_object(cx, &mut kept_objects, n, sheet, (obj, source), place, 0)? {
                     sheet.drawing_files.insert(reference, DrawingFile { anchor, placement: placement.clone() });
                     sheet.drawing_order.insert(reference, n);
                     if matches!(reference, DrawingRef::Image(_)) && craft_a.object.name == "xdr:pic" {
@@ -351,14 +373,25 @@ fn note_hd_photo(cx: &mut Ctx<'_>, part: &str, pic: &craft_xml::El, object: Draw
 
 fn read_object(
     cx: &mut Ctx<'_>,
-    location: (&str, usize),
-    rels: &[Rel],
+    kept: &mut opaque::Reader<'_>,
+    n: usize,
     sheet: &mut Sheet,
-    obj: &El,
+    (obj, source): (&El, &craft_xml::El),
     place: Place,
     depth: usize,
 ) -> Result<Option<DrawingRef>, IoError> {
-    let reference = read_object_inner(cx, location, rels, sheet, obj, place, depth)?;
+    let part = kept.owner;
+    let reference = if let Some(result) = kept.object(cx, source, sheet, place.anchor) {
+        match result {
+            Ok(id) => Some(DrawingRef::Opaque(id)),
+            Err(why) => {
+                cx.warn(format!("a drawing object was skipped ({part}, object {n}): {why}"));
+                None
+            }
+        }
+    } else {
+        read_object_inner(cx, kept, n, sheet, (obj, source), place, depth)?
+    };
     // An object's name is kept even when its nonvisual ID is the placeholder 0: the writer then
     // gives it a fresh ID, but macros and the Selection Pane still find it by name.
     if let Some(r) = reference
@@ -412,14 +445,15 @@ pub fn preserved_ids(xml: &str) -> impl Iterator<Item = usize> + '_ {
 /// supported are dropped with their own warning.
 fn read_object_inner(
     cx: &mut Ctx<'_>,
-    (part, n): (&str, usize),
-    rels: &[Rel],
+    kept: &mut opaque::Reader<'_>,
+    n: usize,
     sheet: &mut Sheet,
-    obj: &El,
+    (obj, source): (&El, &craft_xml::El),
     place: Place,
     depth: usize,
 ) -> Result<Option<DrawingRef>, IoError> {
     let anchor = place.anchor;
+    let (part, rels) = (kept.owner, kept.model_rels);
     match obj.name.as_str() {
         "pic" => {
             let Some(blip) = obj.path(&["blipFill", "blip"]) else { return Ok(None) };
@@ -539,7 +573,7 @@ fn read_object_inner(
             let mut file_complete = true;
             let mut member_rotations = Vec::new();
             let mut members = Vec::new();
-            for child in drawing_objects(&obj.children) {
+            for (child, source) in drawing_objects(&obj.children, source.elements()) {
                 if !matches!(child.name.as_str(), "pic" | "graphicFrame" | "sp" | "cxnSp" | "grpSp" | "AlternateContent") {
                     continue;
                 }
@@ -551,7 +585,7 @@ fn read_object_inner(
                 let box_in_parent = if nested { group_unturned_box(frame, xfrm_rot(cxf)) } else { transform.map_or(frame, ChildTransform::leaf_box) };
                 let rect = map.project(box_in_parent);
                 let place = Place { anchor: sheet.rect_anchor(rect, anchor.mode), frame, parent: Some(map) };
-                let Some(m) = read_object(cx, (part, n), rels, sheet, child, place, depth + 1)? else {
+                let Some(m) = read_object(cx, kept, n, sheet, (child, source), place, depth + 1)? else {
                     file_complete = false;
                     continue;
                 };
@@ -1247,6 +1281,7 @@ pub enum Obj<'a> {
     Shape(&'a Shape),
     /// A slicer and its (unique) name.
     Slicer(&'a gridcraft_model::Slicer, String),
+    Opaque(&'a gridcraft_model::OpaqueDrawing),
 }
 
 impl Obj<'_> {
@@ -1256,6 +1291,7 @@ impl Obj<'_> {
             Obj::Chart(o, _) => &o.anchor,
             Obj::Shape(o) => &o.anchor,
             Obj::Slicer(o, _) => &o.anchor,
+            Obj::Opaque(o) => &o.anchor,
         }
     }
 
@@ -1265,6 +1301,7 @@ impl Obj<'_> {
             Obj::Chart(o, _) => DrawingRef::Chart(o.id),
             Obj::Shape(o) => DrawingRef::Shape(o.id),
             Obj::Slicer(o, _) => DrawingRef::Slicer(o.id),
+            Obj::Opaque(o) => DrawingRef::Opaque(o.id),
         }
     }
 }
@@ -1575,7 +1612,11 @@ pub fn write_drawing(
         let start = out.s.len();
         let transform =
             ChildTransform { off: (0, 0), ext: (emu(a.width.max(0.0) as f64), emu(a.height.max(0.0) as f64)), rotation: rot, flip: (false, false) };
-        write_obj(&mut out.s, theme, o, id, name, transform, blips);
+        if let Obj::Opaque(o) = o {
+            opaque::write(&mut out.s, o, id, None);
+        } else {
+            write_obj(&mut out.s, theme, o, id, name, transform, blips);
+        }
         link_into(&mut out.s, start, o, links);
         out.s.push_str("<xdr:clientData/>");
         out.s.push_str(close);
@@ -1629,6 +1670,7 @@ fn write_obj(s: &mut String, theme: &Theme, o: &Obj<'_>, id: usize, name: Option
         None => format!("{prefix} {}", id - 1),
     };
     match o {
+        Obj::Opaque(o) => opaque::write(s, o, id, Some(transform)),
         Obj::Image(img, rid) => {
             let _ = write!(
                 s,

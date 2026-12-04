@@ -237,7 +237,7 @@ fn object_param(s: &Session, p: &Json, cmd: &str) -> Result<(usize, Option<ObjRe
     let d = s.doc()?;
     let sheet = d.wb.active_sheet();
     if kind_str == "group" {
-        if !d.wb.sheet(sheet).is_some_and(|sh| sh.drawing_group(id).is_some()) {
+        if !d.wb.sheet(sheet).is_some_and(|sh| sh.group_anchor(id).is_some()) {
             return Err(bad(cmd, "no such object"));
         }
         return Ok((sheet, None, kind_str, id));

@@ -4,11 +4,16 @@ use super::*;
 /// are renamed, so that one rule decides what each kind is). `Ok(vec![])` when it has none; an
 /// error when the rels part is damaged or too large (its part then can't be kept faithfully).
 pub(super) fn raw_rels(cx: &mut Ctx<'_>, part: &str) -> Result<Vec<PreservedRel>, String> {
-    raw_rels_marked(cx, part).map(|(rels, _)| rels)
+    raw_rels_marked(cx, part, false).map(|(rels, _)| rels)
+}
+
+/// Drawing objects preserve fragment-only hyperlinks as internal, local targets, not ZIP parts.
+pub(crate) fn raw_drawing_rels(cx: &mut Ctx<'_>, part: &str) -> Result<Vec<PreservedRel>, String> {
+    raw_rels_marked(cx, part, true).map(|(rels, _)| rels)
 }
 
 /// [`raw_rels`], and whether any of the types was a Strict one.
-fn raw_rels_marked(cx: &mut Ctx<'_>, part: &str) -> Result<(Vec<PreservedRel>, bool), String> {
+fn raw_rels_marked(cx: &mut Ctx<'_>, part: &str, exact: bool) -> Result<(Vec<PreservedRel>, bool), String> {
     let name = rels_part_name(part);
     let bytes = match cx.pkg.read_limited(&name, MAX_META) {
         Ok(Some(b)) => b,
@@ -25,12 +30,14 @@ fn raw_rels_marked(cx: &mut Ctx<'_>, part: &str) -> Result<(Vec<PreservedRel>, b
         }
         let (Some(id), Some(target)) = (r.attr("Id").filter(|s| !s.is_empty()), r.attr("Target").filter(|s| !s.is_empty())) else { continue };
         let external = r.attr("TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
-        let rel_type = strict::rel_type(r.attr("Type").unwrap_or(""));
+        let original_type = r.attr("Type").unwrap_or("");
+        let rel_type = strict::rel_type(original_type);
         strict |= matches!(rel_type, Cow::Owned(_));
+        let local_link = exact && target.starts_with('#') && kind(original_type) == "hyperlink";
         out.push(PreservedRel {
             id: id.to_string(),
-            rel_type: rel_type.into_owned(),
-            target: if external { target.to_string() } else { package::resolve(dir, target) },
+            rel_type: if exact { original_type.to_string() } else { rel_type.into_owned() },
+            target: if external || local_link { target.to_string() } else { package::resolve(dir, target) },
             external,
         });
     }
@@ -123,7 +130,7 @@ enum RawIndex {
 /// The attributes of the start tag `tag` (`<c r="A1" s="2">`): each one's name as written, the
 /// byte range of its value (quotes excluded) and of the whole attribute with the white space before
 /// it. Stops at the first one that isn't well formed.
-pub(super) fn attribute_spans(tag: &str) -> Vec<(&str, std::ops::Range<usize>, std::ops::Range<usize>)> {
+pub(crate) fn attribute_spans(tag: &str) -> Vec<(&str, std::ops::Range<usize>, std::ops::Range<usize>)> {
     let b = tag.as_bytes();
     let at = |i: usize| b.get(i).copied();
     let name_end = |c: u8| c.is_ascii_whitespace() || matches!(c, b'=' | b'>' | b'/');
@@ -297,7 +304,7 @@ impl KeptReader {
             pivot_caches: vec![],
         };
         // A Strict package's kept parts are written as Transitional, like the rest.
-        k.strict = raw_rels_marked(cx, "").is_ok_and(|(_, strict)| strict);
+        k.strict = raw_rels_marked(cx, "", false).is_ok_and(|(_, strict)| strict);
         match cx.pkg.read_limited("[Content_Types].xml", MAX_META).ok().flatten().and_then(|b| xml::parse(&b).ok()) {
             Some(types) => {
                 for d in types.kids("Default") {
@@ -340,7 +347,19 @@ impl KeptReader {
     /// The parts reachable from `root` that aren't in `seen` yet. Fails (and keeps nothing) when the
     /// graph reaches rewritten content, a missing or damaged part, or a size limit.
     fn closure(&mut self, cx: &mut Ctx<'_>, root: &PreservedRel, seen: &HashSet<String>, through: &[&str]) -> Result<Vec<PreservedPart>, String> {
-        if root.external {
+        self.closure_with(cx, root, seen, through, None)
+    }
+
+    fn closure_with(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        root: &PreservedRel,
+        seen: &HashSet<String>,
+        through: &[&str],
+        drawing: Option<&str>,
+    ) -> Result<Vec<PreservedPart>, String> {
+        let terminal = |r: &PreservedRel| r.external || (drawing.is_some() && r.target.starts_with('#') && kind(&r.rel_type) == "hyperlink");
+        if terminal(root) {
             return Ok(vec![]);
         }
         let blocked = |r: &PreservedRel| rewritten(r) && !through.iter().any(|k| k.eq_ignore_ascii_case(kind(&r.rel_type)));
@@ -355,6 +374,9 @@ impl KeptReader {
             let key = normalize(&name);
             if seen.contains(&key) || !local.insert(key) {
                 continue;
+            }
+            if drawing.is_some_and(|owner| key.eq_ignore_ascii_case(owner)) {
+                return Err("it refers to its rewritten drawing".into());
             }
             if depth > MAX_CHAIN {
                 return Err("its relationships are nested too deeply".into());
@@ -372,19 +394,25 @@ impl KeptReader {
                 Err(IoError::Zip(why)) => return Err(format!("it can't be read ({why})")),
                 Err(e) => return Err(e.to_string()),
             };
-            let data = self.kept_bytes(&name, &content_type, data)?;
+            let data = if drawing.is_some() { data } else { self.kept_bytes(&name, &content_type, data)? };
             bytes = bytes.saturating_add(data.len());
             if bytes > self.budget {
                 return Err("it is too large".into());
             }
-            let rels = raw_rels(cx, &name)?;
-            for r in rels.iter().filter(|r| !r.external) {
+            let rels = if drawing.is_some() { raw_drawing_rels(cx, &name)? } else { raw_rels(cx, &name)? };
+            if drawing.is_some() {
+                bytes = bytes.saturating_add(rels.iter().map(|r| r.id.len() + r.rel_type.len() + r.target.len()).sum::<usize>());
+                if bytes > self.budget {
+                    return Err("it is too large".into());
+                }
+            }
+            for r in rels.iter().filter(|r| !terminal(r)) {
                 if blocked(r) {
                     return Err(format!("it refers to {}", kind(&r.rel_type)));
                 }
                 queue.push_back((r.target.clone(), depth + 1));
             }
-            let (dxfs, num_fmts) = if content_type == CT_PIVOT_TABLE || content_type == CT_PIVOT_CACHE_DEF {
+            let (dxfs, num_fmts) = if drawing.is_none() && (content_type == CT_PIVOT_TABLE || content_type == CT_PIVOT_CACHE_DEF) {
                 style_refs(cx, &data).ok_or_else(|| format!("{name} is damaged"))?
             } else {
                 (vec![], vec![])
@@ -394,6 +422,25 @@ impl KeptReader {
         self.budget = self.budget.saturating_sub(bytes);
         self.parts_left = self.parts_left.saturating_sub(parts.len());
         Ok(parts)
+    }
+
+    pub(crate) fn opaque_drawing_part(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        drawing: &str,
+        root: &PreservedRel,
+        seen: &HashSet<String>,
+    ) -> Result<Vec<PreservedPart>, String> {
+        self.closure_with(cx, root, seen, &["image"], Some(drawing))
+    }
+
+    pub(crate) fn opaque_drawing_budget(&self) -> usize {
+        self.budget
+    }
+
+    pub(crate) fn charge_opaque_drawing(&mut self, bytes: usize) -> Result<(), String> {
+        self.budget = self.budget.checked_sub(bytes).ok_or("it is too large")?;
+        Ok(())
     }
 
     /// Keeps a set of relationships (all or nothing) and the parts behind them.

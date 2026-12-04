@@ -872,20 +872,65 @@ fn drawing_with_picture_and_chart() {
     assert_eq!(sp.anchor.mode, gridcraft_model::AnchorMode::Absolute);
 }
 
+const DIAGRAM_DATA: &str = r#"<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram"><dgm:extLst><dgm:ext uri="test"><dsp:dataModelExt relId='rId1' /></dgm:ext></dgm:extLst></dgm:dataModel>"#;
+const DIAGRAM_PAYLOAD: &str = r#"<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" r:dm='rId9' r:lo='rId10' r:qs='rId11' r:cs='rId12' /></a:graphicData>"#;
+const DIAGRAM_CACHE: &str = r#"<dsp:drawing xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dsp:spTree><dsp:pic r:embed="rId1"/></dsp:spTree></dsp:drawing>"#;
+
+fn diagram_fixture(drawing: &str, chart: Option<&str>) -> Vec<u8> {
+    let drawing = drawing.replace("DIAGRAM_PAYLOAD", DIAGRAM_PAYLOAD);
+    let model = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2007/relationships/diagramDrawing" Target="../diagrams/cache.xml"/>
+        <Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData" Target="../diagrams/data.xml"/>
+        <Relationship Id="rId10" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramLayout" Target="../diagrams/layout.xml"/>
+        <Relationship Id="rId11" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramQuickStyle" Target="../diagrams/style.xml"/>
+        <Relationship Id="rId12" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramColors" Target="../diagrams/colors.xml"/>"#;
+    let others = if chart.is_some() {
+        r#"<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/>"#
+    } else {
+        ""
+    };
+    let drels = format!("{model}{others}</Relationships>");
+    let cache_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="image.xml"/></Relationships>"#;
+    let data_rels = r##"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="location" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="#Data!A1"/></Relationships>"##;
+    let srels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#;
+    let mut parts: Vec<(&str, &str)> = vec![
+        ("xl/worksheets/_rels/sheet1.xml.rels", srels),
+        ("xl/drawings/drawing1.xml", &drawing),
+        ("xl/drawings/_rels/drawing1.xml.rels", &drels),
+        ("xl/diagrams/data.xml", DIAGRAM_DATA),
+        ("xl/diagrams/layout.xml", "<layout/>"),
+        ("xl/diagrams/style.xml", "<style/>"),
+        ("xl/diagrams/colors.xml", "<colors/>"),
+        ("xl/diagrams/cache.xml", DIAGRAM_CACHE),
+        ("xl/diagrams/_rels/cache.xml.rels", cache_rels),
+        ("xl/diagrams/_rels/data.xml.rels", data_rels),
+        ("xl/diagrams/image.xml", "cached image bytes"),
+    ];
+    if let Some(chart) = chart {
+        parts.extend([("xl/charts/chart1.xml", chart), ("xl/media/image1.png", "fake image data")]);
+    }
+    minimal(r#"<sheetData/><drawing r:id="rId1"/>"#, &parts, "", "")
+}
+
+fn drawing_part(pkg: &mut crate::package::Package<'_>) -> String {
+    let wb = pkg.rels("").unwrap().into_iter().find(|r| r.kind == "officeDocument").unwrap().target;
+    let sh = pkg.rels(&wb).unwrap().into_iter().find(|r| r.kind == "worksheet").unwrap().target;
+    pkg.rels(&sh).unwrap().into_iter().find(|r| r.kind == "drawing").unwrap().target
+}
+
 #[test]
 fn grouped_objects_import_as_groups_through_nested_group_transforms() {
     // Columns are 64 px and rows 20 px. The anchor spans B2:F12 (x 64, y 20, 256 × 200 px). The
     // outer group's child box (offset 100,50 px, extent 512 × 400 px) fills it at half scale; the
     // nested group sits at child 356,250 (256 × 200) → sheet 192,120 (128 × 100) and maps its own
-    // child box (0,0, 1280 × 1000 px) at a further tenth. The SmartArt frame at the back of the
-    // outer group isn't supported and is dropped.
+    // child box (0,0, 1280 × 1000 px) at a further tenth. The opaque diagram is at the back.
     let drawing = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
       <xdr:twoCellAnchor editAs="oneCell"><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>11</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
         <xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="2" name="Outer"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>
           <xdr:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2438400" cy="1905000"/><a:chOff x="952500" y="476250"/><a:chExt cx="4876800" cy="3810000"/></a:xfrm></xdr:grpSpPr>
           <xdr:graphicFrame><xdr:nvGraphicFramePr><xdr:cNvPr id="7" name="D"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="952500" y="476250"/><a:ext cx="952500" cy="952500"/></xdr:xfrm>
-            <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" r:dm="rId9"/></a:graphicData></a:graphic></xdr:graphicFrame>
-          <xdr:pic><xdr:nvPicPr><xdr:cNvPr id="3" name="P" descr="banner"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId1"/></xdr:blipFill>
+            <a:graphic>DIAGRAM_PAYLOAD</a:graphic></xdr:graphicFrame>
+          <xdr:pic><xdr:nvPicPr><xdr:cNvPr id="3" name="P" descr="banner"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId3"/></xdr:blipFill>
             <xdr:spPr><a:xfrm><a:off x="1333500" y="952500"/><a:ext cx="1219200" cy="762000"/></a:xfrm></xdr:spPr></xdr:pic>
           <xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="4" name="Inner"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>
             <xdr:grpSpPr><a:xfrm><a:off x="3390900" y="2381250"/><a:ext cx="2438400" cy="1905000"/><a:chOff x="0" y="0"/><a:chExt cx="12192000" cy="9525000"/></a:xfrm></xdr:grpSpPr>
@@ -897,25 +942,12 @@ fn grouped_objects_import_as_groups_through_nested_group_transforms() {
         </xdr:grpSp><xdr:clientData/></xdr:twoCellAnchor>
     </xdr:wsDr>"#;
     let chart = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:val><c:numRef><c:f>Data!$A$1:$A$3</c:f></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
-    let drels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/></Relationships>"#;
-    let srels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#;
-    let bytes = minimal(
-        r#"<sheetData/><drawing r:id="rId1"/>"#,
-        &[
-            ("xl/worksheets/_rels/sheet1.xml.rels", srels),
-            ("xl/drawings/drawing1.xml", drawing),
-            ("xl/drawings/_rels/drawing1.xml.rels", drels),
-            ("xl/charts/chart1.xml", chart),
-            ("xl/media/image1.png", "fake image data"),
-        ],
-        "",
-        "",
-    );
-    let (wb, rep) = read_xlsx(&bytes).unwrap();
+    let (wb, rep) = read_xlsx(&diagram_fixture(drawing, Some(chart))).unwrap();
     let s = wb.sheet(0).unwrap();
-    // Only the dropped SmartArt frame is reported.
-    let drawing_warnings: Vec<&String> = rep.warnings.iter().filter(|w| w.contains("skipped") || w.contains("group")).collect();
-    assert_eq!(drawing_warnings, vec!["an embedded object (SmartArt, OLE…) was skipped (xl/drawings/drawing1.xml, object 1)"]);
+    assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    assert_eq!(s.opaque_drawings.len(), 1);
+    assert_eq!(s.opaque_drawings[0].anchor.cell, at("B2"));
+    assert!(s.object_ref(s.opaque_drawings[0].id).is_none());
     let near = |a: f32, b: f32| (a - b).abs() < 0.01;
     assert_eq!(s.images.len(), 1);
     let img = &s.images[0].anchor;
@@ -933,13 +965,12 @@ fn grouped_objects_import_as_groups_through_nested_group_transforms() {
     assert_eq!((sp.cell, s.shapes[0].text.as_str()), (at("D7"), "Label"));
     assert!(near(sp.dx, 0.0) && near(sp.dy, 0.0) && near(sp.width, 64.0) && near(sp.height, 25.0), "{sp:?}");
 
-    // The grouping is kept: the outer group holds the picture and the nested group (back to
-    // front), which holds the chart and the text box, each with its own box and child space.
+    // The outer group holds the diagram, picture and nested group in drawing order.
     let structure = |s: &gridcraft_model::Sheet| {
         let outer = s.groups.iter().find(|g| g.name == "Outer").unwrap().clone();
         let inner = s.groups.iter().find(|g| g.name == "Inner").unwrap().clone();
         assert_eq!(s.groups.len(), 2);
-        assert_eq!(outer.members, vec![DrawingRef::Image(s.images[0].id), DrawingRef::Group(inner.id)]);
+        assert_eq!(outer.members, vec![DrawingRef::Opaque(s.opaque_drawings[0].id), DrawingRef::Image(s.images[0].id), DrawingRef::Group(inner.id)]);
         assert_eq!(inner.members, vec![DrawingRef::Chart(s.charts[0].id), DrawingRef::Shape(s.shapes[0].id)]);
         assert_eq!((outer.anchor.mode, inner.anchor.mode), (AnchorMode::MoveOnly, AnchorMode::MoveOnly));
         assert_eq!(s.outer_group(DrawingRef::Shape(s.shapes[0].id)), Some(outer.id));
@@ -953,10 +984,10 @@ fn grouped_objects_import_as_groups_through_nested_group_transforms() {
     assert!(near(inner.anchor.width, 128.0) && near(inner.anchor.height, 100.0), "{:?}", inner.anchor);
     assert_eq!((inner.child_offset, inner.child_extent), ((0, 0), (12192000, 9525000)));
 
-    // Saved: one anchor holding the outer grpSp, its members in order and in the file's child
-    // coordinate spaces (the dropped SmartArt frame shrinks the outer group to its members' box).
+    // The diagram's graph, original payload and group geometry survive repeated saves.
     let saved = crate::write_xlsx(&wb).unwrap();
     assert_saved_group_drawing(&saved);
+    assert_diagram_graph(&saved);
     // Reopened: the same groups and members in the same places.
     let (back, rep) = read_xlsx(&saved).unwrap();
     assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
@@ -968,23 +999,25 @@ fn grouped_objects_import_as_groups_through_nested_group_transforms() {
     assert!(same(&b.images[0].anchor, img), "{:?}", b.images[0].anchor);
     assert!(same(&b.charts[0].anchor, ch), "{:?}", b.charts[0].anchor);
     assert!(same(&b.shapes[0].anchor, sp), "{:?}", b.shapes[0].anchor);
-    // The outer group now spans its members (B3+20,5 → 204 × 150 px) at the file's half scale.
-    assert_eq!(bo.anchor.cell, at("B3"));
-    assert!(near(bo.anchor.width, 204.0) && near(bo.anchor.height, 150.0), "{:?}", bo.anchor);
-    let close = |(a, b): (i64, i64), (c, d): (i64, i64)| (a - c).abs() <= 2 && (b - d).abs() <= 2;
-    assert!(close(bo.child_offset, (1333500, 952500)) && close(bo.child_extent, (3886200, 2857500)), "{:?}", (bo.child_offset, bo.child_extent));
+    assert!(same(&b.opaque_drawings[0].anchor, &s.opaque_drawings[0].anchor));
+    assert!(same(&bo.anchor, &outer.anchor));
+    assert_eq!((bo.child_offset, bo.child_extent), (outer.child_offset, outer.child_extent));
+    let again = crate::write_xlsx(&back).unwrap();
+    assert_saved_group_drawing(&again);
+    assert_diagram_graph(&again);
 }
 
 fn assert_saved_group_drawing(saved: &[u8]) {
     let mut pkg = crate::package::Package::open(saved).unwrap();
-    let x = pkg.read_xml("xl/drawings/drawing1.xml").unwrap().unwrap();
+    let drawing = drawing_part(&mut pkg);
+    let x = pkg.read_xml(&drawing).unwrap().unwrap();
     assert_eq!(x.children.len(), 1);
     let anchor = &x.children[0];
     assert_eq!(anchor.attr("editAs"), Some("oneCell"));
     let g = anchor.child("grpSp").unwrap();
     assert_eq!(g.path(&["nvGrpSpPr", "cNvPr"]).and_then(|c| c.attr("name")), Some("Outer"));
     let kinds = |g: &crate::xml::El| g.children.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
-    assert_eq!(kinds(g), vec!["nvGrpSpPr", "grpSpPr", "pic", "grpSp"]);
+    assert_eq!(kinds(g), vec!["nvGrpSpPr", "grpSpPr", "graphicFrame", "pic", "grpSp"]);
     let pair = |e: Option<&crate::xml::El>, a: &str, b: &str| e.map(|e| (e.attr_i64(a).unwrap(), e.attr_i64(b).unwrap())).unwrap();
     let close = |(a, b): (i64, i64), (c, d): (i64, i64)| (a - c).abs() <= 2 && (b - d).abs() <= 2;
     let pic_xf = g.path(&["pic", "spPr", "xfrm"]);
@@ -997,6 +1030,78 @@ fn assert_saved_group_drawing(saved: &[u8]) {
     assert!(close(pair(ch_xf.and_then(|x| x.child("ext")), "cx", "cy"), (6096000, 4762500)));
     let sp_xf = ig.path(&["sp", "spPr", "xfrm"]);
     assert!(close(pair(sp_xf.and_then(|x| x.child("off")), "x", "y"), (0, 0)));
+}
+
+fn assert_diagram_graph(saved: &[u8]) {
+    let mut pkg = crate::package::Package::open(saved).unwrap();
+    let drawing = drawing_part(&mut pkg);
+    let xml = String::from_utf8(pkg.read(&drawing).unwrap().unwrap()).unwrap();
+    assert!(xml.contains(DIAGRAM_PAYLOAD));
+    let rels = pkg.rels(&drawing).unwrap();
+    let want = |id: &str, kind: &str| {
+        let mut selected = rels.iter().filter(|r| r.id == id);
+        let r = selected.next().unwrap();
+        assert_eq!(r.kind, kind);
+        assert!(!r.external && selected.next().is_none());
+        r.target.as_str()
+    };
+    let data = want("rId9", "diagramData");
+    let cache = want("rId1", "diagramDrawing");
+    assert_eq!(pkg.read(data).unwrap().unwrap(), DIAGRAM_DATA.as_bytes());
+    assert_eq!(pkg.read(cache).unwrap().unwrap(), DIAGRAM_CACHE.as_bytes());
+    for (id, kind, expected) in
+        [("rId10", "diagramLayout", "<layout/>"), ("rId11", "diagramQuickStyle", "<style/>"), ("rId12", "diagramColors", "<colors/>")]
+    {
+        assert_eq!(pkg.read(want(id, kind)).unwrap().unwrap(), expected.as_bytes());
+    }
+    let cache_rels = pkg.rels(cache).unwrap();
+    let image = cache_rels.iter().find(|r| r.id == "rId1" && r.kind == "image").unwrap();
+    assert_eq!(pkg.read(&image.target).unwrap().unwrap(), b"cached image bytes");
+    let model_image = rels.iter().find(|r| r.kind == "image").unwrap();
+    assert_ne!(model_image.id, "rId1");
+    assert!(xml.contains(&format!("r:embed=\"{}\"", model_image.id)));
+    let (dir, name) = crate::package::split_dir(data);
+    let data_rels = pkg.read_xml(&format!("{dir}/_rels/{name}.rels")).unwrap().unwrap();
+    let local = data_rels.child("Relationship").unwrap();
+    assert_eq!(local.attr("Target"), Some("#Data!A1"));
+    assert!(local.attr("TargetMode").is_none());
+}
+
+#[test]
+fn link_only_picture_keeps_qualified_payload_and_external_target() {
+    // Exercise inherited namespace bindings, escaped target text and a non-rId identifier.
+    let pic = r#"<p:pic macro=''><p:nvPicPr><p:cNvPr id='12' name='Link'/><p:cNvPicPr/></p:nvPicPr><p:blipFill><a:blip q:link='external-image' /><!-- untouched --></p:blipFill><p:spPr/></p:pic>"#;
+    let drawing = format!(
+        r#"<p:wsDr xmlns:p="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:oneCellAnchor xmlns:q="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:from><p:col>2</p:col><p:colOff>10</p:colOff><p:row>4</p:row><p:rowOff>30</p:rowOff></p:from><p:ext cx="12345" cy="56789"/>{pic}<p:clientData/></p:oneCellAnchor></p:wsDr>"#
+    );
+    let srels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/source.xml"/></Relationships>"#;
+    let drels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="external-image" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="https://example.invalid/a?x=1&amp;y=%20" TargetMode="External"/></Relationships>"#;
+    let input = minimal(
+        r#"<sheetData/><drawing r:id="rId1"/>"#,
+        &[("xl/worksheets/_rels/sheet1.xml.rels", srels), ("xl/drawings/source.xml", &drawing), ("xl/drawings/_rels/source.xml.rels", drels)],
+        "",
+        "",
+    );
+    let (wb, rep) = read_xlsx(&input).unwrap();
+    assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    let s = wb.sheet(0).unwrap();
+    assert!(s.images.is_empty());
+    let o = &s.opaque_drawings[0];
+    assert_eq!(o.anchor.cell, at("C5"));
+    assert_eq!(o.anchor.mode, AnchorMode::MoveOnly);
+    assert!(o.package.parts.is_empty());
+    let saved = crate::write_xlsx(&wb).unwrap();
+    let mut pkg = crate::package::Package::open(&saved).unwrap();
+    let name = drawing_part(&mut pkg);
+    let xml = String::from_utf8(pkg.read(&name).unwrap().unwrap()).unwrap();
+    assert!(xml.contains(pic.split_once(" macro").unwrap().1));
+    let rels = pkg.rels(&name).unwrap();
+    assert_eq!(rels.len(), 1);
+    assert_eq!((rels[0].id.as_str(), rels[0].target.as_str(), rels[0].external), ("external-image", "https://example.invalid/a?x=1&y=%20", true));
+    let (back, rep) = read_xlsx(&saved).unwrap();
+    let s = back.sheet(0).unwrap();
+    assert!(rep.warnings.is_empty() && s.images.is_empty());
+    assert_eq!(s.opaque_drawings[0].anchor, o.anchor);
 }
 
 #[test]
@@ -1370,30 +1475,31 @@ fn sp_named<'a>(g: &'a crate::xml::El, text: &str) -> &'a crate::xml::El {
 }
 
 #[test]
-fn a_rotated_group_keeps_its_box_when_a_member_is_dropped() {
-    // A group turned a quarter over B2:F12 (x 64, y 20, 256 × 200 px in sheet space)
-    // holds a SmartArt frame in its left half (dropped) and rectangle A in its right half. It
-    // turns about the centre of its own box, so saving it with the box around A alone would
-    // move A in Excel: the group's box and child box are kept.
+fn a_rotated_group_keeps_the_diagram_and_its_transform() {
+    // A group turned a quarter over B2:F12 holds a kept diagram at the left and a rectangle
+    // at the right. Both must stay in the group's child coordinate space on save and move.
     let drawing = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
       <xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>11</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
         <xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="2" name="Turned"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>
           <xdr:grpSpPr><a:xfrm rot="5400000"><a:off x="609600" y="190500"/><a:ext cx="2438400" cy="1905000"/><a:chOff x="0" y="0"/><a:chExt cx="2438400" cy="1905000"/></a:xfrm></xdr:grpSpPr>
           <xdr:graphicFrame><xdr:nvGraphicFramePr><xdr:cNvPr id="3" name="D"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="1219200" cy="1905000"/></xdr:xfrm>
-            <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" r:dm="rId9"/></a:graphicData></a:graphic></xdr:graphicFrame>
+            <a:graphic>DIAGRAM_PAYLOAD</a:graphic></xdr:graphicFrame>
           <xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="4" name="R"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="1219200" y="0"/><a:ext cx="1219200" cy="952500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr><xdr:txBody><a:bodyPr/><a:p><a:r><a:t>A</a:t></a:r></a:p></xdr:txBody></xdr:sp>
         </xdr:grpSp><xdr:clientData/></xdr:twoCellAnchor>
     </xdr:wsDr>"#;
-    let (mut wb, _) = read_xlsx(&with_drawing(drawing)).unwrap();
+    let (mut wb, _) = read_xlsx(&diagram_fixture(drawing, None)).unwrap();
     let saved_group = |wb: &gridcraft_model::Workbook| {
         let saved = crate::write_xlsx(wb).unwrap();
         let mut pkg = crate::package::Package::open(&saved).unwrap();
-        let x = pkg.read_xml("xl/drawings/drawing1.xml").unwrap().unwrap();
+        let drawing = drawing_part(&mut pkg);
+        let x = pkg.read_xml(&drawing).unwrap().unwrap();
         let anchor = x.children[0].clone();
         let g = anchor.child("grpSp").unwrap().clone();
         let xf = g.path(&["grpSpPr", "xfrm"]).unwrap().clone();
         assert_eq!(xf.attr("rot"), Some("5400000"));
         let a = xfrm_at(sp_named(&g, "A").path(&["spPr", "xfrm"]).unwrap(), "off");
+        let diagram = g.child("graphicFrame").unwrap();
+        assert!(close_emu(xfrm_at(diagram.child("xfrm").unwrap(), "off"), (0, 0)));
         let from = anchor.child("from").unwrap().clone();
         let num = |n: &str| from.child(n).unwrap().text.parse::<i64>().unwrap();
         (
@@ -1407,7 +1513,7 @@ fn a_rotated_group_keeps_its_box_when_a_member_is_dropped() {
     };
     let (from, off, ext, ch_off, ch_ext, a) = saved_group(&wb);
     assert_eq!(from, (1, 0, 1, 0));
-    assert!(close_emu(off, (876300, -76200)) && close_emu(ext, (2438400, 1905000)), "{off:?} {ext:?}");
+    assert!(close_emu(off, (609600, 190500)) && close_emu(ext, (2438400, 1905000)), "{off:?} {ext:?}");
     assert!(close_emu(ch_off, (0, 0)) && close_emu(ch_ext, (2438400, 1905000)), "{ch_off:?} {ch_ext:?}");
     assert!(close_emu(a, (1219200, 0)), "{a:?}");
 

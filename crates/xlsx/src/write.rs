@@ -34,12 +34,30 @@ pub const NS_THREADED: &str = "http://schemas.microsoft.com/office/spreadsheetml
 #[derive(Default)]
 pub struct Rels {
     items: Vec<(String, String, String, bool)>,
+    kept_ids: std::collections::HashSet<String>,
+    next: usize,
 }
 
 impl Rels {
+    fn next_id(&mut self) -> String {
+        loop {
+            self.next += 1;
+            let id = format!("rId{}", self.next);
+            if !self.kept_ids.contains(&id) {
+                return id;
+            }
+        }
+    }
+
+    /// Reserve and emit a relationship named by retained XML before generating other IDs.
+    pub fn add_kept(&mut self, id: &str, ty: &str, target: String, external: bool) {
+        self.kept_ids.insert(id.to_string());
+        self.items.push((id.to_string(), esc_attr(ty), target, external));
+    }
+
     /// Adds a relationship of type `kind` (last segment, e.g. `worksheet`); returns its id.
     pub fn add(&mut self, kind: &str, target: &str) -> String {
-        let id = format!("rId{}", self.items.len() + 1);
+        let id = self.next_id();
         let ty = match kind {
             "core-properties" => "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties".to_string(),
             // The VBA project relationship lives in the Microsoft-documented namespace, not the
@@ -51,19 +69,19 @@ impl Rels {
         id
     }
     pub fn add_external(&mut self, kind: &str, target: &str) -> String {
-        let id = format!("rId{}", self.items.len() + 1);
+        let id = self.next_id();
         self.items.push((id.clone(), format!("{NS_REL}/{kind}"), target.to_string(), true));
         id
     }
     /// Adds a Microsoft extension relationship with its complete namespace URI.
     pub fn add_uri(&mut self, ty: &str, target: &str) -> String {
-        let id = format!("rId{}", self.items.len() + 1);
+        let id = self.next_id();
         self.items.push((id.clone(), ty.to_string(), target.to_string(), false));
         id
     }
     /// Adds a relationship with its complete type URI, internal or external (kept content).
     pub fn add_raw(&mut self, ty: &str, target: &str, external: bool) -> String {
-        let id = format!("rId{}", self.items.len() + 1);
+        let id = self.next_id();
         self.items.push((id.clone(), crate::xml::esc_attr(ty), target.to_string(), external));
         id
     }
@@ -75,7 +93,8 @@ impl Rels {
         for (id, ty, target, ext) in &self.items {
             let _ = write!(
                 s,
-                "<Relationship Id=\"{id}\" Type=\"{ty}\" Target=\"{}\"{}/>",
+                "<Relationship Id=\"{}\" Type=\"{ty}\" Target=\"{}\"{}/>",
+                esc_attr(id),
                 esc_attr(target),
                 if *ext { " TargetMode=\"External\"" } else { "" }
             );

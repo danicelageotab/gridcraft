@@ -217,7 +217,12 @@ fn to_range_ref(r: craft_xlsx::Range) -> RangeRef {
 
 /// Reads the sheet part `part`, with the VML shape numbers of the form controls read into the
 /// model (pass-through keeps the other controls).
-pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, crate::controls::ReadControls), IoError> {
+pub fn read_sheet(
+    cx: &mut Ctx<'_>,
+    kept: &mut crate::passthrough::KeptReader,
+    part: &str,
+    name: &str,
+) -> Result<(Sheet, crate::controls::ReadControls), IoError> {
     let Some(bytes) = cx.pkg.read_required(part)? else {
         return Err(IoError::Format(format!("missing part {part}")));
     };
@@ -253,7 +258,7 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
         && let Some(rel) = rels.iter().find(|r| r.id == id)
     {
         let target = rel.target.clone();
-        crate::drawing::read_drawing(cx, &target, &mut read_controls, &mut sheet)?;
+        crate::drawing::read_drawing(cx, kept, &target, &mut read_controls, &mut sheet)?;
     }
 
     // Build a minimal CraftSheetPart shell (table_parts + legacy_drawing + rels) for tables/comments/note shapes.

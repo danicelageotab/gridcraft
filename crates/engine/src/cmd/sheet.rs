@@ -410,7 +410,7 @@ pub(crate) fn follow_line_changes(
     old: &gridcraft_model::Workbook,
     wb: &mut gridcraft_model::Workbook,
     restructured: &[u64],
-    placed: &[(u64, gridcraft_model::ObjRef)],
+    placed: &[(u64, gridcraft_model::FloatingRef)],
 ) {
     for si in 0..wb.sheets.len() {
         let Some(after) = wb.sheets.get(si).filter(|sh| sh.object_anchors().next().is_some()) else { continue };
@@ -426,7 +426,7 @@ pub(crate) fn follow_line_changes(
         }
         let before = Arc::clone(before);
         let Some(sh) = wb.sheet_mut(si) else { continue };
-        let mine: std::collections::HashSet<gridcraft_model::ObjRef> = placed.iter().filter(|(s, _)| *s == uid).map(|&(_, o)| o).collect();
+        let mine: std::collections::HashSet<_> = placed.iter().filter(|(s, _)| *s == uid).map(|&(_, o)| o).collect();
         sh.follow_line_sizes(&before, &|o| mine.contains(&o));
     }
 }
@@ -764,6 +764,7 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
                 .map(|o| &mut o.anchor)
                 .chain(sh.images.iter_mut().map(|o| &mut o.anchor))
                 .chain(sh.shapes.iter_mut().map(|o| &mut o.anchor))
+                .chain(sh.opaque_drawings.iter_mut().map(|o| &mut o.anchor))
                 .chain(sh.groups.iter_mut().map(|g| &mut g.anchor))
             {
                 if object.mode != AnchorMode::Absolute && (moved_from..moved_from + count).contains(&object.cell.col) {
