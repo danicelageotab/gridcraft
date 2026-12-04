@@ -18,10 +18,8 @@ const STRICT_DIAGRAM: &str = "http://purl.oclc.org/ooxml/drawingml/diagram";
 const DSP: &str = "http://schemas.microsoft.com/office/drawing/2008/diagram";
 const DIAGRAM_DRAWING: &str = "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing";
 
-pub(super) const NAMES: craft_xml::Canonical<'static> = craft_xml::Canonical {
-    element: Some(&|n| (n.uri == STRICT_DIAGRAM).then_some("dgm")),
-    ..craft_xlsx::ns::CANONICAL
-};
+pub(super) const NAMES: craft_xml::Canonical<'static> =
+    craft_xml::Canonical { element: Some(&|n| (n.uri == STRICT_DIAGRAM).then_some("dgm")), ..craft_xlsx::ns::CANONICAL };
 
 /// The original element selected by the worksheet anchor reader. Only used to locate the byte
 /// span; the parsed placement and its semantics still come from craft-xlsx.
