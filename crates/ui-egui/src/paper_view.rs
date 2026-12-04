@@ -130,10 +130,11 @@ pub(crate) struct PagePaintInput<'a> {
     pub(crate) selection: &'a gridcraft_engine::Selection,
     pub(crate) outline: Rect,
     pub(crate) tokens: &'a Tokens,
+    pub(crate) pivot_buttons: &'a grid::pivot_buttons::Buttons<'a>,
 }
 
 pub(crate) fn paint_pages(input: PagePaintInput<'_>, cf: &mut CfCache) -> Vec<grid::PaneQuad> {
-    let PagePaintInput { app, painter: p, geo, workbook: wb, sheet_index: si, sheet: sh, selection: sel, outline, tokens: t } = input;
+    let PagePaintInput { app, painter: p, geo, workbook: wb, sheet_index: si, sheet: sh, selection: sel, outline, tokens: t, pivot_buttons } = input;
     let mut quads = Vec::new();
     let Some(pg) = geo.paper.clone() else { return quads };
     p.rect_filled(geo.cells, 0.0, t.desk);
@@ -173,6 +174,7 @@ pub(crate) fn paint_pages(input: PagePaintInput<'_>, cf: &mut CfCache) -> Vec<gr
             cols,
             cf,
             tokens: t,
+            pivot_buttons,
             active_row,
         });
         if !pg.is_data_page(i, j) {
@@ -559,12 +561,14 @@ pub(crate) fn paint_rulers(app: &SheetApp, p: &Painter, outer: Rect, geo: &Geo, 
         return;
     }
     let metric = metric(app);
-    // Screen points per inch along each axis (matching PageGrid's per-axis col/row layout scale).
-    let inch_for = |horizontal: bool| pt_per_unit(&pg, horizontal).map_or(96.0 / pg.scale.clamp(0.1, 4.0), |k| (72.0 / k) as f32) * geo.z;
-    let unit_for = |horizontal: bool| {
-        let inch = inch_for(horizontal);
-        if metric { inch / 2.54 } else { inch }
+    // Screen points per ruler unit and label interval, computed once per axis. Each inch is
+    // 72 points of paper, converted using the same layout scale as the margin handles.
+    let scale_of = |horizontal: bool| {
+        let inch = pt_per_unit(&pg, horizontal).map_or(96.0 / pg.scale.clamp(0.1, 4.0), |k| (72.0 / k) as f32) * geo.z;
+        let unit = if metric { inch / 2.54 } else { inch };
+        (unit, ((22.0 / unit).ceil() as usize).max(1))
     };
+    let (h_scale, v_scale) = (scale_of(true), scale_of(false));
     let minor = if metric { 2.0 } else { 4.0 };
     let font = theme::ui_font(9.5);
     let (hr, vr) = ruler_rects(outer, geo);
@@ -577,8 +581,6 @@ pub(crate) fn paint_rulers(app: &SheetApp, p: &Painter, outer: Rect, geo: &Geo, 
     let [ml, mr, mt, mb, mh, mf] = pg.margins;
     // One ruler span per page: margins shaded, the printable part light, ticks from the margin.
     let span = |p: &Painter, from: f32, to: f32, m0: f32, m1: f32, horizontal: bool, area: Rect| {
-        let unit = unit_for(horizontal);
-        let label_every = ((22.0 / unit).ceil() as usize).max(1);
         let band = |a: f32, b: f32| {
             if horizontal {
                 let (a, b) = (mx(a), mx(b));
@@ -590,6 +592,7 @@ pub(crate) fn paint_rulers(app: &SheetApp, p: &Painter, outer: Rect, geo: &Geo, 
         let pc = p.with_clip_rect(area);
         pc.rect_filled(band(from, to), 0.0, t.header_sel_bg);
         pc.rect_filled(band(m0, m1), 0.0, t.header_bg);
+        let (unit, label_every) = if horizontal { h_scale } else { v_scale };
         if unit < 2.0 {
             return;
         }
@@ -762,7 +765,9 @@ pub(crate) fn with_dragged_margin(app: &mut SheetApp, wb: &Workbook, si: usize, 
     g
 }
 
-/// Points per layout unit along the horizontal or vertical axis of the grid.
+/// Points per layout unit of the grid along the page's width (`horizontal`) or height: paper size
+/// over the layout page size. The axes differ when rows convert to points at another rate than
+/// columns (the sheet's row pixel-to-point ratio).
 fn pt_per_unit(pg: &PageGrid, horizontal: bool) -> Option<f64> {
     let k = if horizontal { f64::from(pg.paper_pt.0) / pg.page_w } else { f64::from(pg.paper_pt.1) / pg.page_h };
     (k.is_finite() && k > 0.0).then_some(k)

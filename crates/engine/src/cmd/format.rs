@@ -251,11 +251,10 @@ pub(crate) fn apply_style(s: &mut Session, p: &Json, f: impl Fn(&mut Style)) -> 
         // that flips `locked` from the format permission would authorize content edits that
         // the password should still gate, so those flags may not change (Excel keeps that
         // checkbox disabled while the sheet is protected).
-        const FLAG_GUARD: &str = "You can't change cell protection on a protected sheet. Unprotect it first.";
         macro_rules! guard_flags {
             ($old:expr, $new:expr) => {
                 if guarded && cx.wb.styles.get($old).protection != cx.wb.styles.get($new).protection {
-                    return Err(EngineError::Other(FLAG_GUARD.into()));
+                    return Err(EngineError::Other(super::PROTECTION_FLAGS.into()));
                 }
             };
         }
@@ -344,6 +343,9 @@ fn font_name(s: &mut Session, p: &Json) -> Result<Json> {
     let Some(name) = str_param(p, "name").map(str::to_string) else { return Err(bad("home.fontName", "missing `name`")) };
     apply_style(s, p, |st| {
         st.font.name = name.clone();
+        st.font.stored_name = None;
+        st.font.major = false;
+        st.font.minor = false;
         st.font.charset = None;
         st.font.family = None;
     })
@@ -549,8 +551,13 @@ fn format_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let _: Style = serde_json::from_value(merged).map_err(|e| bad("home.formatCells", e.to_string()))?;
     apply_style(s, p, |st| {
         if let Ok(cur) = serde_json::to_value(&*st)
-            && let Ok(new) = serde_json::from_value::<Style>(merge_json(cur, &patch))
+            && let Ok(mut new) = serde_json::from_value::<Style>(merge_json(cur, &patch))
         {
+            if new.font.name != st.font.name {
+                new.font.stored_name = None;
+                new.font.major = false;
+                new.font.minor = false;
+            }
             *st = new;
         }
     })?;
@@ -647,6 +654,9 @@ fn merge(s: &mut Session, p: &Json, how: &str) -> Result<Json> {
     if how != "unmerge" && s.doc()?.wb.sheet(sheet).is_some_and(|sh| sh.tables.iter().any(|t| ranges.iter().any(|r| t.range.intersects(r)))) {
         return Err(EngineError::Other("You can't merge cells in a table.".into()));
     }
+    if how != "unmerge" {
+        super::edit::check_pivot_writes(s.doc()?.wb.sheet(sheet), ranges.iter().copied())?;
+    }
     edit(s, |cx| {
         let mut touched = Vec::new();
         // Areas whose merging changes: a merged cell blocks a dynamic array's spill.
@@ -666,8 +676,13 @@ fn merge(s: &mut Session, p: &Json, how: &str) -> Result<Json> {
                             let others: Vec<CellRef> = sh.cells.iter_range(m).map(|(c, _)| c).filter(|c| *c != m.start).collect();
                             for c in others {
                                 if let Some(mut cell) = sh.cells.get(c).cloned() {
+                                    let was_blank = cell.is_blank();
                                     cell.clear_content();
-                                    sh.set_cell(c, cell);
+                                    if cell.is_blank() && !was_blank {
+                                        sh.remove_cell(c);
+                                    } else {
+                                        sh.set_cell(c, cell);
+                                    }
                                 }
                                 touched.push((sheet, c));
                             }
@@ -683,8 +698,13 @@ fn merge(s: &mut Session, p: &Json, how: &str) -> Result<Json> {
                         let others: Vec<CellRef> = sh.cells.iter_range(*r).map(|(c, _)| c).filter(|c| *c != r.start).collect();
                         for c in others {
                             if let Some(mut cell) = sh.cells.get(c).cloned() {
+                                let was_blank = cell.is_blank();
                                 cell.clear_content();
-                                sh.set_cell(c, cell);
+                                if cell.is_blank() && !was_blank {
+                                    sh.remove_cell(c);
+                                } else {
+                                    sh.set_cell(c, cell);
+                                }
                             }
                             touched.push((sheet, c));
                         }
@@ -734,19 +754,31 @@ pub fn format_code_for(name: &str) -> &str {
     }
 }
 
+/// Number format selected by a named category, not a user-authored literal code.
+pub fn category_num_fmt(name: &str) -> NumFmt {
+    if name == "Short Date" {
+        NumFmt::Builtin { builtin: gridcraft_core::region::RegionalDateFormat::ShortDate }
+    } else {
+        NumFmt::new(format_code_for(name))
+    }
+}
+
 fn number_format(s: &mut Session, p: &Json) -> Result<Json> {
-    let code = str_param(p, "code")
-        .map(str::to_string)
-        .or_else(|| str_param(p, "format").map(|f| format_code_for(f).to_string()))
-        .ok_or_else(|| bad("home.numberFormat", "missing `format` or `code`"))?;
-    set_fmt(s, p, &code)
+    if let Some(code) = str_param(p, "code") {
+        return set_fmt(s, p, code);
+    }
+    let name = str_param(p, "format").ok_or_else(|| bad("home.numberFormat", "missing `format` or `code`"))?;
+    apply_num_fmt(s, p, category_num_fmt(name))
 }
 
 /// How many stored cells [`widen_for_numbers`] looks at in one command.
 const MAX_WIDEN_CELLS: usize = 1_000_000;
 
 fn set_fmt(s: &mut Session, p: &Json, code: &str) -> Result<Json> {
-    let nf = NumFmt::new(code);
+    apply_num_fmt(s, p, NumFmt::new(code))
+}
+
+fn apply_num_fmt(s: &mut Session, p: &Json, nf: NumFmt) -> Result<Json> {
     apply_style(s, p, |st| st.num_fmt = nf.clone())?;
     widen_for_numbers(s, p)
 }
@@ -917,6 +949,7 @@ mod sizes;
 use cell_styles::cell_style;
 pub use cell_styles::{CELL_STYLE_NAMES, builtin_cell_style};
 use sizes::{EXACT_TEXT_WIDTHS, autofit_cols, autofit_rows, col_width, default_width, hide, row_height};
+pub(crate) use sizes::{MAC_WRAP_INSET_PT, mac_wrap_face, mac_wrap_width};
 pub use sizes::{approx_text_width, chars_to_points};
 
 #[cfg(test)]

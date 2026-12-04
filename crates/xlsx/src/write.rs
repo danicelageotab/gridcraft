@@ -22,6 +22,7 @@ pub const CT_CHART: &str = "application/vnd.openxmlformats-officedocument.drawin
 pub const CT_TABLE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml";
 pub const CT_COMMENTS: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml";
 pub const CT_VBA: &str = "application/vnd.ms-office.vbaProject";
+pub const CT_THEME: &str = "application/vnd.openxmlformats-officedocument.theme+xml";
 pub const CT_THREADED_COMMENTS: &str = "application/vnd.ms-excel.threadedcomments+xml";
 pub const CT_PERSONS: &str = "application/vnd.ms-excel.person+xml";
 pub const REL_THREADED_COMMENT: &str = "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment";
@@ -84,11 +85,18 @@ impl Rels {
     }
 }
 
-/// Shared string table being built.
+/// Shared string table being built: one entry per text, plus one per other reading of a text
+/// that some cells carry (`Sheet::phonetic_cells`) and one per formatted runs of a text
+/// (`Cell::rich`).
 #[derive(Default)]
 pub struct Sst {
-    list: Vec<std::sync::Arc<str>>,
+    /// Text, the reading the entry names (`None`: the text's first, `Workbook::phonetics`), and
+    /// its runs in `Workbook::rich_texts`.
+    list: Vec<(std::sync::Arc<str>, Option<Option<u32>>, gridcraft_model::RichId)>,
     map: HashMap<std::sync::Arc<str>, u32>,
+    named: HashMap<(std::sync::Arc<str>, Option<u32>), u32>,
+    /// Rich entries by runs and reading; the runs spell the text.
+    rich: HashMap<(gridcraft_model::RichId, Option<Option<u32>>), u32>,
     pub count: u64,
 }
 
@@ -100,8 +108,34 @@ impl Sst {
         }
         let i = self.list.len() as u32;
         let rc: std::sync::Arc<str> = std::sync::Arc::from(s);
-        self.list.push(std::sync::Arc::clone(&rc));
+        self.list.push((std::sync::Arc::clone(&rc), None, gridcraft_model::RichId::NONE));
         self.map.insert(rc, i);
+        i
+    }
+
+    /// The entry of `s` with reading `reading` (an index into `Workbook::phonetics`, or none).
+    pub fn index_with(&mut self, s: &str, reading: Option<u32>) -> u32 {
+        self.count += 1;
+        let key: (std::sync::Arc<str>, Option<u32>) = (std::sync::Arc::from(s), reading);
+        if let Some(&i) = self.named.get(&key) {
+            return i;
+        }
+        let i = self.list.len() as u32;
+        self.list.push((std::sync::Arc::clone(&key.0), Some(reading), gridcraft_model::RichId::NONE));
+        self.named.insert(key, i);
+        i
+    }
+
+    /// The entry of `s` written as the runs `rich`, with the reading a cell names (as for
+    /// [`Sst::index_with`]) or its text's first.
+    pub fn index_rich(&mut self, s: &str, rich: gridcraft_model::RichId, reading: Option<Option<u32>>) -> u32 {
+        self.count += 1;
+        if let Some(&i) = self.rich.get(&(rich, reading)) {
+            return i;
+        }
+        let i = self.list.len() as u32;
+        self.list.push((std::sync::Arc::from(s), reading, rich));
+        self.rich.insert((rich, reading), i);
         i
     }
 }
@@ -112,7 +146,6 @@ pub struct Out {
     /// Large worksheet parts compressed immediately as they are produced so only one sheet's
     /// uncompressed XML lives in RAM at a time (critical for 32-bit WASM heap limits).
     staged_sheets: Option<zip::ZipWriter<std::io::Cursor<Vec<u8>>>>,
-    staged_names: Vec<String>,
     overrides: Vec<(String, String)>,
     defaults: BTreeMap<String, String>,
     pub dxfs: Vec<Style>,
@@ -151,11 +184,21 @@ pub struct Out {
     pub(crate) names: crate::array_formula::NameCache,
     /// Expansion charge of shared formulas emitted so far, across worksheets.
     pub(crate) shared_formula_bytes: u64,
+    /// What the save left out of the file, once each ([`crate::WriteReport`]).
+    pub warnings: Vec<String>,
     /// The code of the Python cells written so far, in order: script `i` of the Python part.
     pub python_scripts: Vec<String>,
 }
 
 impl Out {
+    /// Notes something the file is written without.
+    pub fn warn(&mut self, w: impl Into<String>) {
+        let w = w.into();
+        if !self.warnings.contains(&w) {
+            self.warnings.push(w);
+        }
+    }
+
     pub fn part(&mut self, name: &str, content_type: Option<&str>, data: Vec<u8>) {
         if let Some(ct) = content_type {
             self.overrides.push((format!("/{name}"), ct.to_string()));
@@ -180,9 +223,7 @@ impl Out {
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .last_modified_time(zip::DateTime::default());
-        if writer.start_file(name, opts).is_ok() && std::io::Write::write_all(writer, &data).is_ok() {
-            self.staged_names.push(name.to_string());
-        } else {
+        if writer.start_file(name, opts).is_err() || std::io::Write::write_all(writer, &data).is_err() {
             self.parts.push((name.to_string(), data));
         }
     }
@@ -211,9 +252,6 @@ impl Out {
     }
     pub fn part_mut(&mut self, name: &str) -> Option<&mut Vec<u8>> {
         self.parts.iter_mut().find(|(n, _)| n == name).map(|(_, data)| data)
-    }
-    pub fn has_part(&self, name: &str) -> bool {
-        self.parts.iter().any(|(n, _)| n == name) || self.staged_names.iter().any(|n| n == name)
     }
 }
 
@@ -295,7 +333,7 @@ fn append_file_sharing(w: &mut String, wb: &Workbook) {
 }
 
 pub fn write_xlsx(wb: &Workbook, kind: XlsxKind, functions: FunctionInfo) -> Result<Vec<u8>, IoError> {
-    write_xlsx_named_with(wb, kind, None, functions)
+    write_xlsx_named_with(wb, kind, None, functions).map(|(bytes, _)| bytes)
 }
 
 /// The `<workbookView>` attributes beyond `activeTab`: the window's display settings
@@ -320,24 +358,107 @@ fn workbook_view_attrs(wb: &Workbook) -> String {
     attrs
 }
 
+/// A written package and what it was written without.
+type Written = (Vec<u8>, crate::WriteReport);
+
 /// Writes the workbook for the file `book_name` (a bare file name). A PivotChart is bound to its
 /// PivotTable in Excel only when its link starts with the workbook in brackets.
-fn validate_xlsx_workbook(wb: &Workbook) -> Result<(), IoError> {
+pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&str>, functions: FunctionInfo) -> Result<Written, IoError> {
+    let mut repaired = std::borrow::Cow::Borrowed(wb);
+    let mut renames = Vec::new();
+    crate::table_names::repair(&mut repaired, crate::chartex::generated_names(wb), &mut renames);
+    crate::table_names::reconcile_xlsx_names(&mut repaired);
+    // Names read from an `.xls` workbook, converted once for the file: both attempts below write
+    // this one projection.
+    let legacy = crate::export_names::prepare(repaired.as_ref(), functions);
+    let wb = legacy.wb.as_ref();
+    // The workbook's kept cell and value metadata is written when it fits what GridCraft writes
+    // with it. Its dynamic-array formulas are marked `cm="1"`, an entry the kept part may lack:
+    // the workbook is then written again without the kept metadata.
+    let (bytes, mut report) = match write_package(wb, kind, book_name, functions, true)? {
+        Some(written) => written,
+        None => {
+            let (bytes, mut report) =
+                write_package(wb, kind, book_name, functions, false)?.ok_or_else(|| IoError::Format("the workbook could not be written".into()))?;
+            report
+                .warnings
+                .insert(0, "The cell and value metadata kept from the file did not fit the dynamic-array formulas and was left out.".into());
+            (bytes, report)
+        }
+    };
+    report.warnings.extend(renames);
+    // What the `.xls` names' conversion can change comes first, so a notice that shows only the
+    // first warning shows it.
+    if let Some(notice) = legacy.notice {
+        report.warnings.insert(0, notice);
+    }
+    Ok((bytes, report))
+}
+
+/// The `<calcPr>` element: the calculation mode, iteration and precision settings, and a full
+/// recalculation on load when the written formulas have no saved results (`needs_calc`).
+fn calc_pr(calc: &CalcSettings, needs_calc: bool) -> String {
+    let mut w = String::from("<calcPr calcId=\"191029\"");
+    match calc.mode {
+        CalcMode::Automatic => {}
+        CalcMode::Manual => w.push_str(" calcMode=\"manual\""),
+        CalcMode::AutomaticExceptTables => w.push_str(" calcMode=\"autoNoTable\""),
+    }
+    // CT_CalcPr defaults: iterate off, 100 iterations, 0.001 maximum change. The limits are kept
+    // while iteration is off, as Options keeps them.
+    if calc.iterative {
+        w.push_str(" iterate=\"1\"");
+    }
+    if calc.iterative || calc.max_iterations != CalcSettings::DEFAULT_ITERATIONS {
+        let _ = write!(w, " iterateCount=\"{}\"", calc.max_iterations);
+    }
+    if calc.iterative || calc.max_change != CalcSettings::DEFAULT_CHANGE {
+        let _ = write!(w, " iterateDelta=\"{}\"", crate::xml::num(calc.max_change));
+    }
+    if calc.precision_as_displayed {
+        w.push_str(" fullPrecision=\"0\"");
+    }
+    if calc.r1c1 {
+        w.push_str(" refMode=\"R1C1\"");
+    }
+    if needs_calc {
+        w.push_str(" fullCalcOnLoad=\"1\"");
+    }
+    w.push_str("/>");
+    w
+}
+
+/// [`write_xlsx_named_with`] with or without (`keep_metadata`) the kept cell and value metadata.
+/// `None` when it can't be written next to the dynamic-array formulas.
+fn write_package(
+    wb: &Workbook,
+    kind: XlsxKind,
+    book_name: Option<&str>,
+    functions: FunctionInfo,
+    keep_metadata: bool,
+) -> Result<Option<Written>, IoError> {
     if wb.sheets.is_empty() {
         return Err(IoError::Format("a workbook needs at least one sheet".into()));
     }
     if wb.sheets.iter().any(|sheet| sheet.cell_pictures.keys().any(|c| sheet.cell(*c).is_some_and(|cell| cell.formula.is_some()))) {
         return Err(IoError::Format("a static cell picture cannot also contain a formula".into()));
     }
-    check_sheet_names(wb)
-}
-
-pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&str>, functions: FunctionInfo) -> Result<Vec<u8>, IoError> {
-    validate_xlsx_workbook(wb)?;
+    check_sheet_names(wb)?;
+    let table_names = crate::sheet_write::table_names(wb);
+    let mut warnings = vec![];
+    let mut slicers = crate::slicer::SlicerWriter::new(wb, &table_names, &mut warnings);
+    let defined_names = defined_names_to_write(wb, &mut warnings);
+    let mut catalog = pivot_catalog(wb, &table_names, &defined_names, &slicers);
+    while let Some(projection) = &catalog {
+        if !slicers.prune_targets(wb, projection) {
+            slicers.finish_plan(wb, projection);
+            break;
+        }
+        catalog = pivot_catalog(wb, &table_names, &defined_names, &slicers);
+    }
     let mut out = Out {
         parts: vec![],
         staged_sheets: None,
-        staged_names: vec![],
         overrides: vec![],
         defaults: BTreeMap::new(),
         dxfs: vec![],
@@ -360,14 +481,16 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
         dynamic_arrays: false,
         needs_calc: false,
         cell_pictures: Default::default(),
-        slicers: crate::slicer::SlicerWriter::new(wb),
+        slicers,
         kept: Default::default(),
         functions,
         names: Default::default(),
         shared_formula_bytes: 0,
+        warnings,
         python_scripts: vec![],
     };
     out.kept.reserve_vml_blocks(wb);
+    out.kept.use_metadata(wb, keep_metadata, kind.is_macro_enabled());
     out.default_type("rels", "application/vnd.openxmlformats-package.relationships+xml");
     out.default_type("xml", "application/xml");
 
@@ -379,8 +502,10 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
     };
 
     let mut wb_rels = Rels::default();
-    let (sheets_xml, kept, pivots, sheet_ids) = write_sheets(wb, &mut out, active, &mut wb_rels);
-    let names = write_defined_names(wb, &kept, &out.chart_names, &out.slicers);
+    let (sheets_xml, kept, mut pivots, sheet_ids) =
+        write_sheets(wb, (&table_names, catalog.as_ref()), &mut out, active, &mut wb_rels, kind.is_macro_enabled());
+    let chart_renames = pivots.assign_names(wb);
+    let names = write_defined_names(wb, &defined_names, &kept, &out.chart_names, &out.slicers);
     let pivots_xml = pivots.workbook_xml(&mut wb_rels);
     let slicer_ext = std::mem::take(&mut out.slicers).finish(wb, &sheet_ids, &pivots, &mut out, &mut wb_rels);
 
@@ -395,7 +520,7 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
     }
     let (styles, fmt_ids) = crate::styles::write_styles(wb, &out.dxfs, &extra_fmts, std::mem::take(&mut out.num_fmts));
     let fmt_id = |code: &str| crate::tables::builtin_id(code).or_else(|| fmt_ids.get(code).copied());
-    pivots.finish(wb, &mut out, &fmt_id);
+    pivots.finish(wb, &mut out, &|fmt| fmt.builtin_id().or_else(|| fmt_id(fmt.as_str())));
     crate::passthrough::finish_style_ids(&mut out, &fmt_id);
     out.part("xl/styles.xml", Some("application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"), styles.into_bytes());
     wb_rels.add("styles", "styles.xml");
@@ -410,34 +535,36 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
         out.part(fpb::PART, Some(fpb::CONTENT_TYPE), fpb::checkbox_part().into_bytes());
         wb_rels.add_uri(fpb::REL, "featurePropertyBag/featurePropertyBag.xml");
     }
-    out.part(
-        "xl/theme/theme1.xml",
-        Some("application/vnd.openxmlformats-officedocument.theme+xml"),
-        crate::theme::write_theme(&wb.theme).into_bytes(),
-    );
+    // The theme part: as the file had it while the theme is unchanged, otherwise from the model.
+    const THEME_PART: &str = "xl/theme/theme1.xml";
+    if !crate::passthrough::write_theme(wb, THEME_PART, CT_THEME, &mut out) {
+        out.part(THEME_PART, Some(CT_THEME), crate::theme::write_theme(&wb.theme).into_bytes());
+    }
     wb_rels.add("theme", "theme/theme1.xml");
-    // Phonetic (furigana) data is kept per string text: the table below holds each text once, so
-    // the runs of the entry with that text are written next to it (`Workbook::phonetics`).
+    // Phonetic (furigana) data: an entry takes the first reading of its text
+    // (`Workbook::phonetics`), or the one it names (`Sheet::phonetic_cells`).
     out.sst.map = HashMap::new();
+    out.sst.named = HashMap::new();
+    out.sst.rich = HashMap::new();
     let sst_list = std::mem::take(&mut out.sst.list);
-    let phonetics: HashMap<&str, &PhoneticString> = wb.phonetics.iter().map(|p| (p.text.as_str(), p)).collect();
+    let mut phonetics: HashMap<&str, &PhoneticString> = HashMap::new();
+    for p in &wb.phonetics {
+        phonetics.entry(p.text.as_str()).or_insert(p);
+    }
     let mut sst = format!("{XML_DECL}<sst xmlns=\"{NS_MAIN}\" count=\"{}\" uniqueCount=\"{}\">", out.sst.count, sst_list.len());
-    for t in sst_list {
-        let _ = write!(sst, "<si>{}</si>", crate::xml::si_body(&t, phonetics.get(t.as_ref()).copied()));
+    for (t, named, rich) in sst_list {
+        let reading = match named {
+            None => phonetics.get(t.as_ref()).copied(),
+            Some(i) => i.and_then(|i| wb.phonetics.get(i as usize)),
+        };
+        let _ = write!(sst, "<si>{}</si>", crate::xml::si_body(&t, wb.rich_texts.get(rich), reading));
     }
     drop(phonetics);
     sst.push_str("</sst>");
     out.part("xl/sharedStrings.xml", Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"), sst.into_bytes());
     wb_rels.add("sharedStrings", "sharedStrings.xml");
-    if !out.cell_pictures.is_empty() {
-        crate::richdata::write(&mut out, &mut wb_rels)?;
-    } else if out.dynamic_arrays {
-        out.part(
-            "xl/metadata.xml",
-            Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"),
-            METADATA.as_bytes().to_vec(),
-        );
-        wb_rels.add("sheetMetadata", "metadata.xml");
+    if !write_cell_metadata(wb, &mut out, &mut wb_rels)? {
+        return Ok(None);
     }
     if !out.persons.is_empty() {
         let mut x = format!("{XML_DECL}<personList xmlns=\"{NS_THREADED}\" xmlns:x=\"{NS_MAIN}\">");
@@ -475,7 +602,21 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
         let _ = write!(ct, "<Override PartName=\"{}\" ContentType=\"{}\"/>", esc_attr(part), esc_attr(t));
     }
     ct.push_str("</Types>");
+    // Rebind modeled and kept Chart parts, including those on opaque chart sheets. Only
+    // worksheet XML can have been staged already; drawings and chart children stay intact.
+    if !chart_renames.is_empty() {
+        let chart_parts: std::collections::HashSet<&str> =
+            out.overrides.iter().filter(|(_, ty)| ty == CT_CHART).filter_map(|(part, _)| part.strip_prefix('/')).collect();
+        for (name, data) in &mut out.parts {
+            if chart_parts.contains(name.as_str()) {
+                let rename = |sheet: &str, pivot: &str| chart_renames.get(&(wb.sheet_index(sheet)?, pivot.to_lowercase())).map(String::as_str);
+                let _ = crate::chart::rebind_pivot_source(data, &out.book_name, rename);
+            }
+        }
+    }
+    let warnings = std::mem::take(&mut out.warnings);
     finish_zip_parts(ct.as_bytes(), std::mem::take(&mut out.parts), out.staged_sheets.take())
+        .map(|bytes| Some((bytes, crate::WriteReport { warnings })))
 }
 
 fn part_rank(name: &str) -> u8 {
@@ -539,6 +680,29 @@ fn finish_zip_parts(
     zip.finish()
 }
 
+/// Writes the workbook's cell and value metadata: GridCraft's own for its cell pictures, the kept
+/// metadata of the file (decided by `KeptOut::use_metadata`), or the dynamic-array flag alone.
+/// `false` when the kept metadata can't sit next to the dynamic-array formulas written.
+fn write_cell_metadata(wb: &Workbook, out: &mut Out, wb_rels: &mut Rels) -> Result<bool, IoError> {
+    if !out.cell_pictures.is_empty() {
+        crate::richdata::write(out, wb_rels)?;
+        crate::passthrough::write_rich_types(wb, wb_rels, out);
+    } else if out.kept.metadata() {
+        if out.dynamic_arrays && !crate::passthrough::metadata_fits_dynamic_arrays(wb) {
+            return Ok(false);
+        }
+        crate::passthrough::write_metadata(wb, wb_rels, out);
+    } else if out.dynamic_arrays {
+        out.part(
+            "xl/metadata.xml",
+            Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"),
+            METADATA.as_bytes().to_vec(),
+        );
+        wb_rels.add("sheetMetadata", "metadata.xml");
+    }
+    Ok(true)
+}
+
 struct WorkbookHeader<'a> {
     wb: &'a Workbook,
     active: usize,
@@ -584,34 +748,9 @@ fn write_workbook_xml(
     if !names.is_empty() {
         let _ = write!(w, "<definedNames>{names}</definedNames>");
     }
-    w.push_str("<calcPr calcId=\"191029\"");
-    match wb.calc.mode {
-        CalcMode::Automatic => {}
-        CalcMode::Manual => w.push_str(" calcMode=\"manual\""),
-        CalcMode::AutomaticExceptTables => w.push_str(" calcMode=\"autoNoTable\""),
-    }
-    // CT_CalcPr defaults: iterate off, 100 iterations, 0.001 maximum change. The limits are kept
-    // while iteration is off, as Options keeps them.
-    let calc = &wb.calc;
-    if calc.iterative {
-        w.push_str(" iterate=\"1\"");
-    }
-    if calc.iterative || calc.max_iterations != CalcSettings::DEFAULT_ITERATIONS {
-        let _ = write!(w, " iterateCount=\"{}\"", calc.max_iterations);
-    }
-    if calc.iterative || calc.max_change != CalcSettings::DEFAULT_CHANGE {
-        let _ = write!(w, " iterateDelta=\"{}\"", crate::xml::num(calc.max_change));
-    }
-    if wb.calc.precision_as_displayed {
-        w.push_str(" fullPrecision=\"0\"");
-    }
-    if wb.calc.r1c1 {
-        w.push_str(" refMode=\"R1C1\"");
-    }
-    if needs_calc {
-        w.push_str(" fullCalcOnLoad=\"1\"");
-    }
-    w.push_str("/>");
+    w.push_str(&calc_pr(&wb.calc, needs_calc));
+    // The kept custom views (View › Custom Views) follow the calculation properties.
+    w.push_str(&crate::passthrough::workbook_elements(wb, crate::passthrough::SLOT_CUSTOM_WORKBOOK_VIEWS));
     w.push_str(pivots_xml);
     let exts = crate::passthrough::workbook_elements(wb, "ext");
     if !slicer_ext.is_empty() || !exts.is_empty() {
@@ -623,12 +762,15 @@ fn write_workbook_xml(
 
 fn write_sheets(
     wb: &Workbook,
+    (table_names, catalog): (&[Vec<Option<String>>], Option<&Workbook>),
     out: &mut Out,
     active: usize,
     wb_rels: &mut Rels,
+    macros: bool,
 ) -> (String, crate::passthrough::WorkbookKept, crate::pivot::PivotWriter, Vec<usize>) {
-    // Kept content first: the chart sheets among the worksheets need their relationship ids.
-    let kept = crate::passthrough::write_workbook(wb, wb_rels, out);
+    // Kept content first: the chart, dialog and macro sheets among the worksheets need their
+    // relationship ids. Macro sheets only go into a macro-enabled package, like the VBA project.
+    let kept = crate::passthrough::write_workbook(wb, wb_rels, out, macros);
     let mut pivots = crate::pivot::PivotWriter::new(kept.pivot_cache_ids(), kept.pivot_cache_entries());
     let mut sheets_xml = String::new();
     let mut sheet_ids = Vec::with_capacity(wb.sheets.len());
@@ -636,13 +778,10 @@ fn write_sheets(
     let mut ids = crate::passthrough::SheetIds::new(wb, &kept);
     for (i, sheet) in wb.sheets.iter().enumerate() {
         sheets_xml.push_str(&kept.sheet_entries(i, false, &mut ids));
-        let drawing_before = out.drawings;
-        let chart_before = out.charts;
-        let (xml, mut rels) = crate::sheet_write::write_sheet(wb, i, i == active, out);
-        if out.drawings > drawing_before {
-            crate::passthrough::attach_sheet_drawing_companions(sheet, out.drawings, chart_before, out);
+        let (xml, mut rels) = crate::sheet_write::write_sheet(wb, i, i == active, &table_names[i], out);
+        if let Some(catalog) = catalog {
+            pivots.add_sheet(wb, catalog, i, out, &mut rels);
         }
-        pivots.add_sheet(wb, i, out, &mut rels);
         let name = format!("xl/worksheets/sheet{}.xml", i + 1);
         out.worksheet_part(&name, CT_WORKSHEET, xml.into_bytes());
         if !rels.is_empty() {
@@ -665,25 +804,89 @@ fn write_sheets(
     (sheets_xml, kept, pivots, sheet_ids)
 }
 
+/// The defined names written as such: one per name and scope.
+fn defined_names_to_write<'a>(wb: &'a Workbook, warnings: &mut Vec<String>) -> Vec<&'a gridcraft_model::DefinedName> {
+    let mut seen = std::collections::HashSet::new();
+    wb.names
+        .iter()
+        .filter(|n| {
+            if n.name.is_empty() || n.scope.is_some_and(|sc| sc >= wb.sheets.len()) {
+                return false;
+            }
+            if seen.insert((n.name.to_ascii_lowercase(), n.scope)) {
+                return true;
+            }
+            let w = "Defined names that differ only in case from an earlier one in the same scope were left out.";
+            if !warnings.iter().any(|s| s == w) {
+                warnings.push(w.into());
+            }
+            false
+        })
+        .collect()
+}
+
+/// A small projection of the definitions native import will see, with the original identities.
+/// Never use this workbook as the source of data to build a cache.
+fn pivot_catalog(
+    wb: &Workbook,
+    table_names: &[Vec<Option<String>>],
+    names: &[&gridcraft_model::DefinedName],
+    slicers: &crate::slicer::SlicerWriter,
+) -> Option<Workbook> {
+    if !wb.sheets.iter().any(|s| !s.pivots.is_empty()) {
+        return None;
+    }
+    let mut catalog = Workbook::new();
+    catalog.sheets = wb
+        .sheets
+        .iter()
+        .zip(table_names)
+        .map(|(s, names)| {
+            let mut sheet = gridcraft_model::Sheet::new(&s.name);
+            sheet.tables = s
+                .tables
+                .iter()
+                .zip(names)
+                .filter_map(|(tb, name)| {
+                    let mut tb = tb.clone();
+                    tb.name.clone_from(name.as_ref()?);
+                    Some(tb)
+                })
+                .collect();
+            std::sync::Arc::new(sheet)
+        })
+        .collect();
+    catalog.names = names
+        .iter()
+        .filter(|n| !crate::read::is_special_defined_name(&n.name.to_ascii_lowercase()))
+        .map(|&n| {
+            let mut n = n.clone();
+            n.formula = crate::fmla::from_file(crate::fmla::text_to_file(&n.formula).trim());
+            n
+        })
+        .chain(slicers.new_marker_names().map(|name| gridcraft_model::DefinedName {
+            name: name.into(),
+            formula: "#N/A".into(),
+            scope: None,
+            hidden: false,
+            comment: String::new(),
+            uid: Default::default(),
+            legacy_grid: false,
+        }))
+        .collect();
+    Some(catalog)
+}
+
 fn write_defined_names(
     wb: &Workbook,
+    defined_names: &[&gridcraft_model::DefinedName],
     kept: &crate::passthrough::WorkbookKept,
     chart_names: &[String],
     slicers: &crate::slicer::SlicerWriter,
 ) -> String {
     // Defined names, then print areas and titles.
     let mut names = String::new();
-    let mut seen = std::collections::HashSet::new();
-    for n in &wb.names {
-        // A slicer cache's name is written with its cache.
-        if n.name.is_empty() || (n.scope.is_none() && slicers.is_cache_name(&n.name)) || !seen.insert((n.name.to_ascii_lowercase(), n.scope)) {
-            continue;
-        }
-        if let Some(sc) = n.scope
-            && sc >= wb.sheets.len()
-        {
-            continue;
-        }
+    for n in defined_names {
         let _ = write!(names, "<definedName name=\"{}\"", esc_attr(&n.name));
         if let Some(sc) = n.scope {
             let _ = write!(names, " localSheetId=\"{}\"", kept.file_index(sc));
@@ -733,6 +936,8 @@ fn write_defined_names(
     }
 
     names.push_str(&slicers.defined_names());
+    // The names scoped to the kept chart, dialog and macro sheets.
+    names.push_str(&kept.names);
     names
 }
 
@@ -761,6 +966,7 @@ fn write_doc_props(wb: &Workbook, out: &mut Out) {
             let _ = write!(core, "<{tag} xsi:type=\"dcterms:W3CDTF\">{}</{tag}>", esc(v));
         }
     }
+    core.push_str(&crate::passthrough::workbook_elements(wb, crate::passthrough::SLOT_CORE_PROPERTIES));
     core.push_str("</cp:coreProperties>");
     out.part("docProps/core.xml", Some("application/vnd.openxmlformats-package.core-properties+xml"), core.into_bytes());
     let mut app = String::from(XML_DECL);
@@ -768,6 +974,7 @@ fn write_doc_props(wb: &Workbook, out: &mut Out) {
     if !company.is_empty() {
         let _ = write!(app, "<Company>{}</Company>", esc(&company));
     }
+    app.push_str(&crate::passthrough::workbook_elements(wb, crate::passthrough::SLOT_EXTENDED_PROPERTIES));
     app.push_str("</Properties>");
     out.part("docProps/app.xml", Some("application/vnd.openxmlformats-officedocument.extended-properties+xml"), app.into_bytes());
 }
@@ -776,5 +983,5 @@ fn write_doc_props(wb: &Workbook, out: &mut Out) {
 const METADATA: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<metadata xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:xda=\"http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray\"><metadataTypes count=\"1\"><metadataType name=\"XLDAPR\" minSupportedVersion=\"120000\" copy=\"1\" pasteAll=\"1\" pasteValues=\"1\" merge=\"1\" splitFirst=\"1\" rowColShift=\"1\" clearFormats=\"1\" clearComments=\"1\" assign=\"1\" coerce=\"1\" cellMeta=\"1\"/></metadataTypes><futureMetadata name=\"XLDAPR\" count=\"1\"><bk><extLst><ext uri=\"{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}\"><xda:dynamicArrayProperties fDynamic=\"1\" fCollapsed=\"0\"/></ext></extLst></bk></futureMetadata><cellMetadata count=\"1\"><bk><rc t=\"1\" v=\"0\"/></bk></cellMetadata></metadata>";
 /// Writes a workbook with a caller-supplied file name and the default function facts.
 pub fn write_xlsx_named(wb: &Workbook, kind: XlsxKind, book_name: Option<&str>) -> Result<Vec<u8>, IoError> {
-    write_xlsx_named_with(wb, kind, book_name, FunctionInfo::default())
+    write_xlsx_named_with(wb, kind, book_name, FunctionInfo::default()).map(|(bytes, _)| bytes)
 }

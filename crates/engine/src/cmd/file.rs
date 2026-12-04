@@ -12,12 +12,12 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(noundo "file.new", "New Workbook", ["File"], Some("Cmd+N"), "{sample?: \"budget\"|\"sales\"|\"grades\"}", always, new_workbook),
         cmd!(noundo "file.open", "Open…", ["File"], Some("Cmd+O"), "{path} | {name, base64}, plus {password} for a password-protected workbook, {modifyPassword} for one with a password to modify (or {readOnly: true} to open it without; Save then asks for a new file), and {csvAsText?: bool} to keep every csv/tsv/txt field as text, with no number or date conversion (xlsx, xlsm, xls import, xlsb and ods data import, csv, tsv, txt, json)", always, open),
-        cmd!(noundo "file.save", "Save", ["File"], Some("Cmd+S"), "{path?} (xlsx by default; .csv/.tsv/.json/.html/.pdf by extension) → {path, bytes, warnings?: what the format could not keep}", has_doc, |s, p| losses::reported(s, "file.save", p, save)),
-        cmd!(noundo "file.saveAs", "Save As…", ["File"], Some("Cmd+Shift+S"), "{path} (.xlsx, .csv, .tsv, .json, .html, or .pdf: a PDF of the active sheet) → {path, bytes, warnings?: what the format could not keep}", has_doc, |s, p| losses::reported(s, "file.saveAs", p, save_as)),
-        cmd!(query "file.saveBytes", "Encode Workbook", [], None, "{format?: xlsx|csv|tsv|json|html} → {base64, warnings?: what the format could not keep}", has_doc, |s, p| losses::reported_bytes(s, p, save_bytes)),
+        cmd!(noundo "file.save", "Save", ["File"], Some("Cmd+S"), "{path?, region?} (xlsx by default; .csv/.tsv/.json/.html/.pdf by extension; `region` overrides the data export region) → {path, bytes, warnings?}", has_doc, |s, p| losses::reported(s, "file.save", p, save)),
+        cmd!(noundo "file.saveAs", "Save As…", ["File"], Some("Cmd+Shift+S"), "{path?, region?} (.xlsx, .csv, .tsv, .json, .html, or .pdf: a PDF of the active sheet; `region` overrides the data export region) → {path, bytes, warnings?}", has_doc, |s, p| losses::reported(s, "file.saveAs", p, save_as)),
+        cmd!(query "file.saveBytes", "Encode Workbook", [], None, "{format?: xlsx|csv|tsv|json|html, region?} → {name, base64, bytes, warnings?}", has_doc, |s, p| losses::reported_bytes(s, p, save_bytes)),
         cmd!(noundo "file.close", "Close", ["File"], Some("Cmd+W"), "{force?: bool, document?: bool} (closes the active window, or with `document` the workbook and all its windows; the workbook closes with its last window)", has_doc, close),
-        cmd!(noundo "file.exportCsv", "Export as CSV", ["File", "Export"], None, "{path, sheet?, values?: bool} → {path, bytes}: writes the cells as displayed, like Excel's Save As CSV; `values: true` writes raw values instead (full-precision numbers, ISO 8601 dates and times, TRUE/FALSE)", has_doc, |s, p| export(s, p, "csv")),
-        cmd!(noundo "file.exportHtml", "Save as Web Page", ["File", "Export"], None, "{path}", has_doc, |s, p| export(s, p, "html")),
+        cmd!(noundo "file.exportCsv", "Export as CSV", ["File", "Export"], None, "{path, sheet?, region?, values?: bool} → {path, bytes}: writes formatted cell text; `values: true` writes raw values instead (full-precision numbers, ISO 8601 dates and times, TRUE/FALSE)", has_doc, |s, p| export(s, p, "csv")),
+        cmd!(noundo "file.exportHtml", "Save as Web Page", ["File", "Export"], None, "{path, region?}", has_doc, |s, p| export(s, p, "html")),
         cmd!("file.properties", "Properties", ["File"], None, "{title?, subject?, author?, company?, keywords?, description?}", has_doc, properties),
         cmd!(
             query "file.options",
@@ -37,7 +37,8 @@ pub fn specs() -> Vec<CommandSpec> {
 fn new_workbook(s: &mut Session, p: &Json) -> Result<Json> {
     let i = match str_param(p, "sample") {
         Some(name) => {
-            let wb = crate::sample::build(name).ok_or_else(|| bad("file.new", format!("unknown sample `{name}`")))?;
+            let mut wb = crate::sample::build(name).ok_or_else(|| bad("file.new", format!("unknown sample `{name}`")))?;
+            s.apply_region(&mut wb);
             let title = crate::sample::title(name);
             s.add_document(DocState::new(wb, None, title, crate::Trust::Local))
         }
@@ -63,6 +64,7 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
     };
     let encrypted = gridcraft_xlsx::sniff(&bytes) == gridcraft_xlsx::Format::Encrypted;
     let (mut wb, warnings) = crate::io::open_bytes_with(&name, &bytes, str_param(p, "password"), bool_param(p, "csvAsText").unwrap_or(false))?;
+    s.apply_region(&mut wb);
     // A password to modify: the right one or a read-only open, or the workbook doesn't open.
     let mut read_only = false;
     if let Some(hash) = wb.write_reservation.as_ref().and_then(|r| r.password.as_ref()) {
@@ -158,14 +160,15 @@ fn save(s: &mut Session, p: &Json) -> Result<Json> {
     if std::path::Path::new(&path).extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
         return super::print::export_pdf(s, &json!({"path": path}));
     }
+    let region = export_region(s, p)?;
     let d = s.doc_mut()?;
     // Relative paths to linked workbooks are rewritten for the new folder.
     let kind = save_kind(d, &path);
     let rebased = crate::io::source_dir(&path).and_then(|f| gridcraft_xlsx::rebase_links(&d.wb, &f));
     let wb = rebased.as_ref().unwrap_or(&d.wb);
-    let bytes = match kind {
-        Some(kind) => crate::io::save_bytes_as(wb, &path, kind)?,
-        None => crate::io::save_bytes(wb, &path)?,
+    let (bytes, warnings) = match kind {
+        Some(kind) => crate::io::save_bytes_reported_in(wb, &path, kind, region)?,
+        None => crate::io::save_bytes_for_path_in(wb, &path, region)?,
     };
     crate::io::write_file(&path, &bytes)?;
     // Only a field the user was not told about yet raises the notice: a known path is no proof,
@@ -190,7 +193,11 @@ fn save(s: &mut Session, p: &Json) -> Result<Json> {
     if distinct_notice {
         s.ui_requests.push(crate::UiRequest::Message(DISTINCT_COUNT_NOTICE.into()));
     }
-    Ok(json!({"path": path, "bytes": bytes.len()}))
+    if warnings.is_empty() {
+        Ok(json!({"path": path, "bytes": bytes.len()}))
+    } else {
+        Ok(json!({"path": path, "bytes": bytes.len(), "warnings": warnings}))
+    }
 }
 
 /// The format saving `d` at `path` writes: the document's own file keeps the format its content
@@ -232,11 +239,15 @@ fn save_bytes(s: &mut Session, p: &Json) -> Result<Json> {
     let d = s.doc()?;
     let name = format!("{}.{fmt}", std::path::Path::new(&d.display_title()).file_stem().and_then(|x| x.to_str()).unwrap_or("Book"));
     // The file name goes into a PivotChart's link to its PivotTable.
-    let bytes = crate::io::save_bytes(&d.wb, &name)?;
+    let (bytes, warnings) = crate::io::save_bytes_for_path_in(&d.wb, &name, export_region(s, p)?)?;
     if fmt == "xlsx" && !distinct_count_fields(&d.wb).is_empty() {
         s.ui_requests.push(crate::UiRequest::Message(DISTINCT_COUNT_NOTICE.into()));
     }
-    Ok(json!({"name": name, "base64": crate::io::base64_encode(&bytes), "bytes": bytes.len()}))
+    let mut result = json!({"name": name, "base64": crate::io::base64_encode(&bytes), "bytes": bytes.len()});
+    if !warnings.is_empty() {
+        result["warnings"] = json!(warnings);
+    }
+    Ok(result)
 }
 
 /// File › Close closes the active window; the workbook closes with its last window.
@@ -260,18 +271,32 @@ fn close(s: &mut Session, p: &Json) -> Result<Json> {
     Ok(json!({"closed": true}))
 }
 
+fn export_region(s: &Session, p: &Json) -> Result<&'static gridcraft_core::Region> {
+    match str_param(p, "region") {
+        Some(tag) => gridcraft_core::region::find(tag).ok_or_else(|| bad("file.export", format!("unsupported region `{tag}`"))),
+        None => Ok(s.export_region()),
+    }
+}
+
 fn export(s: &mut Session, p: &Json, ext: &str) -> Result<Json> {
     let path = str_param(p, "path").ok_or_else(|| bad("file.export", "missing `path`"))?.to_string();
     let d = s.doc()?;
-    let wb = (*d.wb).clone();
+    let region = export_region(s, p)?;
+    let mut active = None;
     if p.get("sheet").is_some() {
-        wb.set_active_sheet(target_sheet(s, p)?);
+        let sheet = target_sheet(s, p)?;
+        if sheet != d.wb.active_sheet() {
+            let wb = (*d.wb).clone();
+            wb.set_active_sheet(sheet);
+            active = Some(wb);
+        }
     }
+    let wb = active.as_ref().unwrap_or(&d.wb);
     let target = if path.ends_with(&format!(".{ext}")) { path.clone() } else { format!("{path}.{ext}") };
     let bytes = if ext == "csv" && bool_param(p, "values").unwrap_or(false) {
-        crate::io::csv_values_bytes(&wb)?
+        crate::io::csv_values_bytes(wb)?
     } else {
-        crate::io::save_bytes(&wb, &target)?
+        crate::io::save_bytes_for_path_in(wb, &target, region)?.0
     };
     crate::io::write_file(&target, &bytes)?;
     Ok(json!({"path": target, "bytes": bytes.len()}))

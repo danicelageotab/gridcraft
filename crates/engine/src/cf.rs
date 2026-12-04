@@ -856,7 +856,18 @@ impl CfCache {
     /// Effective number format code of `c`, honouring matching conditional formatting `<dxf><numFmt>`
     /// overrides. Zero overhead when no conditional formatting rule covering `c` specifies a `numFmt`.
     pub fn effective_num_fmt<'a>(&mut self, wb: &'a Workbook, sheet: usize, sh: &'a Sheet, c: CellRef) -> std::borrow::Cow<'a, str> {
-        let base = wb.styles.get(sh.style_id(c)).num_fmt.as_str();
+        self.effective_num_fmt_in(wb, sheet, sh, c, wb.region)
+    }
+
+    pub(crate) fn effective_num_fmt_in<'a>(
+        &mut self,
+        wb: &'a Workbook,
+        sheet: usize,
+        sh: &'a Sheet,
+        c: CellRef,
+        region: &gridcraft_core::Region,
+    ) -> std::borrow::Cow<'a, str> {
+        let base = wb.styles.get(sh.style_id(c)).num_fmt.display_code(region);
         if sh.cond_formats.is_empty() {
             return std::borrow::Cow::Borrowed(base);
         }
@@ -878,7 +889,10 @@ impl CfCache {
             && let Some(st) = l.style
             && style_sets_num_fmt(&st)
         {
-            return std::borrow::Cow::Owned(st.num_fmt.as_str().to_string());
+            return match st.num_fmt {
+                gridcraft_model::NumFmt::Builtin { builtin } => std::borrow::Cow::Borrowed(builtin.pattern(region)),
+                gridcraft_model::NumFmt::Code(code) => std::borrow::Cow::Owned(code.to_string()),
+            };
         }
         std::borrow::Cow::Borrowed(base)
     }
@@ -898,7 +912,8 @@ pub(crate) fn has_num_fmt_rule(sh: &Sheet, c: CellRef) -> bool {
 }
 
 /// Adds the parts `lower` sets that `style` leaves unset (differential styles: default parts
-/// are unset).
+/// are unset). A font part `style` states at its default (an automatic colour, `u val="none"`,
+/// a bold, italic or strike turned off) is set, and keeps `lower`'s out.
 fn layer_under(style: &mut Style, lower: &Style) {
     if style.align.reading_order.is_none() {
         style.align.reading_order = lower.align.reading_order;
@@ -906,14 +921,23 @@ fn layer_under(style: &mut Style, lower: &Style) {
     if style.fill.pattern == PatternType::None {
         style.fill = lower.fill;
     }
-    if style.font.color == Color::Auto {
-        style.font.color = lower.font.color;
+    let (font, stated) = (&mut style.font, &mut style.dxf_stated);
+    if font.color == Color::Auto && !stated.color {
+        font.color = lower.font.color;
+        stated.color = lower.dxf_stated.color;
     }
-    style.font.bold |= lower.font.bold;
-    style.font.italic |= lower.font.italic;
-    style.font.strike |= lower.font.strike;
-    if style.font.underline == Underline::None {
-        style.font.underline = lower.font.underline;
+    for (on, off, lower_on, lower_off) in [
+        (&mut font.bold, &mut stated.bold, lower.font.bold, lower.dxf_stated.bold),
+        (&mut font.italic, &mut stated.italic, lower.font.italic, lower.dxf_stated.italic),
+        (&mut font.strike, &mut stated.strike, lower.font.strike, lower.dxf_stated.strike),
+    ] {
+        if !*on && !*off {
+            (*on, *off) = (lower_on, lower_off);
+        }
+    }
+    if font.underline == Underline::None && !stated.underline {
+        font.underline = lower.font.underline;
+        stated.underline = lower.dxf_stated.underline;
     }
     let b = &mut style.borders;
     for (dst, src) in [
@@ -974,6 +998,45 @@ mod tests {
                 assert_eq!(serde_json::to_value(style.align).unwrap()["reading_order"], expected);
             }
         }
+    }
+
+    /// Where two matching rules state the same font part, the higher priority's wins even when it
+    /// states the default: an automatic colour, `u val="none"`, a bold, italic or strike off.
+    #[test]
+    fn a_higher_rule_stating_font_defaults_keeps_a_lower_rules_parts_out() {
+        let mut lower = Style::default();
+        lower.font.color = Color::rgb(200, 30, 40);
+        lower.font.underline = Underline::Single;
+        (lower.font.bold, lower.font.italic, lower.font.strike) = (true, true, true);
+        let mut higher = Style::default();
+        let st = &mut higher.dxf_stated;
+        (st.color, st.underline, st.bold, st.italic, st.strike) = (true, true, true, true, true);
+        let mut wb = Workbook::new();
+        let sh = wb.sheet_mut(0).unwrap();
+        let c = CellRef::new(0, 0);
+        sh.set_value(c, Value::Number(5.0));
+        let first = Style { fill: gridcraft_model::Fill::solid(Color::rgb(30, 40, 50)), ..Style::default() };
+        for (style, priority) in [(&lower, 3), (&higher, 2), (&first, 1)] {
+            let formula = if priority == 2 { "A1>0" } else { "TRUE" };
+            let rule = CfRule::Expression { formula: formula.into(), style: Box::new(style.clone()) };
+            sh.cond_formats.push(CondFormat { ranges: vec![RangeRef::cell(c)], priority, stop_if_true: false, rule });
+        }
+        let shown = |wb: &Workbook| CfCache::new().look(wb, 0, c).and_then(|l| l.style).unwrap();
+        let merged = shown(&wb);
+        assert_eq!(merged.fill, first.fill);
+        assert_eq!(merged.font, higher.font, "the middle rule's stated defaults keep the lowest rule's font out");
+        assert_eq!(merged.dxf_stated, higher.dxf_stated);
+
+        wb.sheet_mut(0).unwrap().cond_formats[2].stop_if_true = true;
+        assert_eq!(shown(&wb), first, "stopIfTrue prevents all lower-priority rules from supplying unstated parts");
+
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.cond_formats[2].stop_if_true = false;
+        sh.set_value(c, Value::Number(-5.0));
+        let merged = shown(&wb);
+        assert_eq!(merged.fill, first.fill);
+        assert_eq!(merged.font, lower.font, "a nonmatching middle rule does not block the lowest rule's font");
+        assert_eq!(merged.dxf_stated, lower.dxf_stated);
     }
 
     #[test]
@@ -1280,12 +1343,9 @@ mod tests {
     #[test]
     fn spatial_index_handles_interval_tree_single_cells_and_numfmt() {
         let mut wb = Workbook::new();
-        let mk_fill = |rgb: u32| Style {
-            fill: gridcraft_model::Fill { pattern: PatternType::Solid, fg: Color::Rgb(rgb), bg: Color::Auto },
-            ..Default::default()
-        };
+        let mk_fill = |rgb: u32| Style { fill: gridcraft_model::Fill::solid(Color::Rgb(rgb)), ..Default::default() };
         let mut num_style = mk_fill(0x112233);
-        num_style.num_fmt = gridcraft_model::NumFmt("0.00%".into());
+        num_style.num_fmt = gridcraft_model::NumFmt::new("0.00%");
         let sh = wb.sheet_mut(0).unwrap();
         for r in 0..40u32 {
             sh.set_value(CellRef::new(r, 0), Value::Number(r as f64));
@@ -1329,10 +1389,9 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_stats_rules_share_group_cache() {
+    fn duplicate_stats_rules_share_group_cache_and_cap_total_scan_budget() {
         let mut wb = Workbook::new();
-        let red_fill =
-            Style { fill: gridcraft_model::Fill { pattern: PatternType::Solid, fg: Color::Rgb(0xFF0000), bg: Color::Auto }, ..Default::default() };
+        let red_fill = Style { fill: gridcraft_model::Fill::solid(Color::Rgb(0xFF0000)), ..Default::default() };
         let sh = wb.sheet_mut(0).unwrap();
         for r in 0..100_000u32 {
             sh.set_value(CellRef::new(r, 0), Value::text(format!("k{}", r % 1000)));
@@ -1355,6 +1414,28 @@ mod tests {
         assert_eq!(scanned_count(), 100_000, "200 identical-sqref duplicate rules must scan A:A exactly once");
         let lay = crate::cmd::print::layout_sheet(&wb, 0, &crate::cmd::print::PrintOptions::default(), None).unwrap();
         let mut first_page = lay.clone();
+        first_page.pages.truncate(1);
+        let pdf = crate::cmd::print::render_pdf(&wb, &[first_page], "", "").unwrap();
+        assert_eq!(pdf.pages, 1);
+
+        // Distinct, overlapping ranges must also stay bounded through the grid and PDF paths.
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.cond_formats.clear();
+        for i in 0..200u32 {
+            sh.cond_formats.push(CondFormat {
+                ranges: vec![RangeRef::new(CellRef::new(i, 0), CellRef::new(99_999, 0))],
+                rule: CfRule::Duplicate { style: Box::new(red_fill.clone()) },
+                priority: i + 1,
+                stop_if_true: false,
+            });
+        }
+        reset_scanned();
+        let mut cache = CfCache::new();
+        let hit = cache.look(&wb, 0, CellRef::new(200, 0)).and_then(|l| l.style).expect("A201 duplicate fill");
+        assert_eq!(hit.fill.fg, Color::Rgb(0xFF0000));
+        let scanned_look = scanned_count();
+        assert!(scanned_look <= MAX_TOTAL_STATS_SCAN, "distinct overlapping stats rules exceeded per-cache scan budget: {scanned_look}");
+        let mut first_page = crate::cmd::print::layout_sheet(&wb, 0, &crate::cmd::print::PrintOptions::default(), None).unwrap();
         first_page.pages.truncate(1);
         let pdf = crate::cmd::print::render_pdf(&wb, &[first_page], "", "").unwrap();
         assert_eq!(pdf.pages, 1);

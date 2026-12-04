@@ -13,10 +13,9 @@ use gridcraft_model::{LineInfo, Sheet};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
-use super::{RowState, StreamedFormula, StreamedFormulaKind, apply_streamed_cell, charge_cells};
+use super::{MAX_COLUMN_ASSIGNMENTS, RowState, StreamedFormula, StreamedFormulaKind, apply_sheet_columns, apply_streamed_cell, charge_cells};
 use crate::IoError;
 use crate::read::Ctx;
-use crate::tables::pt_to_px;
 use crate::xml::{self, El, MAX_DEPTH, MAX_XML_NODES};
 
 #[inline]
@@ -273,11 +272,15 @@ impl CellAcc {
 
 pub(super) struct StreamResult {
     pub root: El,
+    pub has_trailing_col: bool,
     pub rows_read: u64,
     pub total_cells: u64,
     pub dropped: u64,
     pub dropped_cells: u64,
     pub damaged: Option<String>,
+    /// The stream reached the end of the worksheet with no element left open for recovery to
+    /// unwind and none left out after the root closed: `root` holds all of the sheet's metadata.
+    pub metadata_complete: bool,
 }
 
 fn parse_row_start(e: &BytesStart<'_>, next_row: &mut u32, cx: &Ctx<'_>, sheet: &mut Sheet) -> Option<u32> {
@@ -289,6 +292,7 @@ fn parse_row_start(e: &BytesStart<'_>, next_row: &mut u32, cx: &Ctx<'_>, sheet: 
     let mut collapsed = false;
     let mut style_id: Option<u32> = None;
     let mut custom_format = false;
+    let mut thick_edges = (false, false);
     for a in e.attributes().with_checks(false).flatten() {
         let value = a.value.as_bytes();
         match local_bytes(a.key.as_ref().as_bytes()) {
@@ -300,6 +304,8 @@ fn parse_row_start(e: &BytesStart<'_>, next_row: &mut u32, cx: &Ctx<'_>, sheet: 
             b"collapsed" => collapsed = parse_bool_bytes(value).unwrap_or(false),
             b"s" => style_id = parse_u32_bytes(value),
             b"customFormat" => custom_format = parse_bool_bytes(value).unwrap_or(false),
+            b"thickTop" => thick_edges.0 = parse_bool_bytes(value).unwrap_or(false),
+            b"thickBot" => thick_edges.1 = parse_bool_bytes(value).unwrap_or(false),
             _ => {}
         }
     }
@@ -310,11 +316,13 @@ fn parse_row_start(e: &BytesStart<'_>, next_row: &mut u32, cx: &Ctx<'_>, sheet: 
         None => return None,
     };
     *next_row = index + 1;
-    let mut info = LineInfo::default();
+    // The file's height is kept as it was saved; a sheet of custom geometry sizes only the rows
+    // set by hand from it, the others fit their contents.
+    let mut info = LineInfo { custom: custom_height, saved_size: ht.filter(|h| h.is_finite()), thick_edges, ..Default::default() };
     if let Some(ht) = ht {
-        info.custom = custom_height;
-        if info.custom || (pt_to_px(ht) - sheet.default_row_height).abs() > 0.5 {
-            info.size = Some(pt_to_px(ht));
+        let px = sheet.geometry.custom_height_px(ht);
+        if info.custom || (sheet.geometry == gridcraft_model::Geometry::Legacy && (px - sheet.default_row_height).abs() > 0.5) {
+            info.size = Some(px);
         }
     }
     info.hidden = hidden;
@@ -327,6 +335,14 @@ fn parse_row_start(e: &BytesStart<'_>, next_row: &mut u32, cx: &Ctx<'_>, sheet: 
         sheet.rows.insert(index, info);
     }
     Some(index)
+}
+
+/// Once row `r` is read: a `<row>` with nothing in it (no attribute, no cell) is retained for
+/// writeback and for fitting on a switched custom-default sheet (H5).
+fn keep_bare_row(sheet: &mut Sheet, r: u32) {
+    if !sheet.rows.contains_key(&r) && !sheet.row_has_cells(r) {
+        sheet.rows.insert(r, LineInfo { saved_element: true, ..Default::default() });
+    }
 }
 
 fn parse_cell_start(e: &BytesStart<'_>, row_idx: u32, next_col: &mut u32, acc: &mut CellAcc) -> bool {
@@ -392,7 +408,56 @@ fn parse_f_attrs(e: &BytesStart<'_>, acc: &mut CellAcc) {
     }
 }
 
-fn decode_cell_value(cx: &mut Ctx<'_>, acc: &CellAcc, val_buf: &str, is_buf: &str) -> Value {
+/// The parts of an inline string (`<is>`): each `<t>` or `<r>` child as a span of the raw text
+/// read, with the run's `<rPr>`.
+#[derive(Default)]
+struct InlineParts {
+    spans: Vec<(std::ops::Range<usize>, Option<El>)>,
+    start: usize,
+    rpr: Option<El>,
+    has_runs: bool,
+}
+
+impl InlineParts {
+    fn clear(&mut self) {
+        self.spans.clear();
+        self.rpr = None;
+        self.has_runs = false;
+    }
+
+    /// The runs of the string, or none when the string has no `<r>`.
+    fn runs(&self, raw: &str) -> Option<gridcraft_model::RichText> {
+        if !self.has_runs {
+            return None;
+        }
+        let runs = self
+            .spans
+            .iter()
+            .map(|(span, rpr)| gridcraft_model::TextRun {
+                text: xml::decode_xstring(raw.get(span.clone()).unwrap_or_default()),
+                font: rpr.as_ref().map(crate::rich_text::run_font),
+            })
+            .collect();
+        Some(gridcraft_model::RichText { runs })
+    }
+}
+
+/// A property of a run's `<rPr>` (`<b/>`, `<sz val="..."/>`, ...), read in an inline string.
+fn push_rpr_child(parts: &mut InlineParts, e: &BytesStart<'_>) {
+    if let Some(rpr) = &mut parts.rpr {
+        rpr.children.push(xml::start_el(e));
+    }
+}
+
+fn decode_cell_value(
+    cx: &mut Ctx<'_>,
+    sheet: &mut Sheet,
+    acc: &CellAcc,
+    val_buf: &str,
+    is_buf: &str,
+    parts: &InlineParts,
+    rich: &mut gridcraft_model::RichId,
+) -> Value {
     match acc.ty {
         CellType::Shared => {
             if !acc.has_v {
@@ -400,7 +465,15 @@ fn decode_cell_value(cx: &mut Ctx<'_>, acc: &CellAcc, val_buf: &str, is_buf: &st
             }
             match val_buf.trim().parse::<u32>() {
                 Ok(idx) => match cx.sst.get(idx as usize) {
-                    Some(s) => Value::Text(Arc::clone(s)),
+                    Some(s) => {
+                        if let (Some(&Some(reading)), Some(pos)) = (cx.si_phonetics.get(idx as usize), acc.pos) {
+                            sheet.phonetic_cells.insert(pos, reading);
+                        }
+                        if let Some(&id) = cx.sst_rich.get(idx as usize) {
+                            *rich = id;
+                        }
+                        Value::Text(Arc::clone(s))
+                    }
                     None => {
                         cx.warn("some cells refer to missing shared strings");
                         Value::Empty
@@ -434,7 +507,14 @@ fn decode_cell_value(cx: &mut Ctx<'_>, acc: &CellAcc, val_buf: &str, is_buf: &st
         }
         CellType::InlineStr => {
             if acc.has_is {
-                Value::Text(Arc::from(xml::decode_xstring(is_buf)))
+                let text = if let Some(runs) = parts.runs(is_buf) {
+                    let text = runs.text();
+                    *rich = cx.rich_texts.intern(runs);
+                    text
+                } else {
+                    xml::decode_xstring(is_buf)
+                };
+                Value::Text(Arc::from(text))
             } else if acc.has_v {
                 Value::Text(Arc::from(xml::decode_xstring(val_buf)))
             } else {
@@ -450,7 +530,9 @@ fn decode_cell_value(cx: &mut Ctx<'_>, acc: &CellAcc, val_buf: &str, is_buf: &st
         }
         CellType::Error => {
             if acc.has_v {
-                Value::Error(CellError::parse(val_buf.trim()).unwrap_or(CellError::Value))
+                // A rich error (value metadata naming an error type the cached code can't carry).
+                let rich = acc.vm.and_then(|vm| vm.checked_sub(1)).and_then(|i| cx.rich_errors.get(i as usize)).copied().flatten();
+                Value::Error(rich.unwrap_or_else(|| CellError::parse(val_buf.trim()).unwrap_or(CellError::Value)))
             } else {
                 Value::Empty
             }
@@ -488,8 +570,12 @@ struct SheetStreamer {
     val_buf: String,
     fmla_buf: String,
     is_buf: String,
+    is_parts: InlineParts,
     cell_acc: CellAcc,
     damaged: Option<String>,
+    /// An element completed after the root element had closed (a stray end tag closed the root
+    /// early) and was left out of `root`.
+    after_root: bool,
 }
 
 impl SheetStreamer {
@@ -511,8 +597,10 @@ impl SheetStreamer {
             val_buf: String::with_capacity(64),
             fmla_buf: String::with_capacity(128),
             is_buf: String::new(),
+            is_parts: InlineParts::default(),
             cell_acc: CellAcc::default(),
             damaged: None,
+            after_root: false,
         }
     }
 
@@ -521,14 +609,15 @@ impl SheetStreamer {
         charge_cells(cx, 1)?;
         self.total_cells += 1;
         let (vb, ib, fb) = if empty { ("", "", "") } else { (self.val_buf.as_str(), self.is_buf.as_str(), self.fmla_buf.as_str()) };
-        let value = decode_cell_value(cx, &self.cell_acc, vb, ib);
+        let mut rich = gridcraft_model::RichId::NONE;
+        let value = decode_cell_value(cx, sheet, &self.cell_acc, vb, ib, &self.is_parts, &mut rich);
         let formula = self.cell_acc.has_f.then_some(StreamedFormula {
             kind: self.cell_acc.f_kind,
             text: fb.trim(),
             shared_index: self.cell_acc.f_si,
             range: self.cell_acc.f_ref,
         });
-        apply_streamed_cell(cx, sheet, st, pos, self.cell_acc.style, value, formula, self.cell_acc.vm, self.cell_acc.cm);
+        apply_streamed_cell(cx, sheet, st, pos, self.cell_acc.style, value, formula, self.cell_acc.vm, self.cell_acc.cm, rich);
         Ok(())
     }
 
@@ -563,6 +652,7 @@ impl SheetStreamer {
                 self.val_buf.clear();
                 self.fmla_buf.clear();
                 self.is_buf.clear();
+                self.is_parts.clear();
                 if name == b"c" && self.sd_stack.first() == Some(&SdTag::Row) {
                     if let Some(r) = self.cur_row {
                         if !parse_cell_start(e, r, &mut self.next_col, &mut self.cell_acc) {
@@ -594,6 +684,7 @@ impl SheetStreamer {
                         b"is" => {
                             self.cell_acc.has_is = true;
                             self.is_buf.clear();
+                            self.is_parts.clear();
                             self.cell_acc.sub = CellSub::Is { in_t: false };
                         }
                         _ => self.cell_acc.sub = CellSub::Other,
@@ -604,6 +695,15 @@ impl SheetStreamer {
                 self.row_node_count += 1;
                 if let CellSub::Is { in_t } = &mut self.cell_acc.sub {
                     *in_t = matches!(self.sd_stack.get(3..), Some([SdTag::T] | [SdTag::R, SdTag::T]));
+                    match self.sd_stack.get(3..) {
+                        Some([SdTag::T | SdTag::R]) => {
+                            self.is_parts.start = self.is_buf.len();
+                            self.is_parts.rpr = None;
+                        }
+                        Some([SdTag::R, SdTag::Other(n)]) if n == b"rPr" => self.is_parts.rpr = Some(El { name: "rPr".into(), ..El::default() }),
+                        Some([SdTag::R, SdTag::Other(n), _]) if n == b"rPr" => push_rpr_child(&mut self.is_parts, e),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -616,7 +716,8 @@ impl SheetStreamer {
         match self.sd_stack.len() {
             0 => {
                 if name == b"row" {
-                    if parse_row_start(e, &mut self.next_row, cx, sheet).is_some() {
+                    if let Some(r) = parse_row_start(e, &mut self.next_row, cx, sheet) {
+                        keep_bare_row(sheet, r);
                         self.rows_read += 1;
                     } else {
                         self.dropped += 1;
@@ -656,6 +757,7 @@ impl SheetStreamer {
                         b"is" => {
                             self.cell_acc.has_is = true;
                             self.is_buf.clear();
+                            self.is_parts.clear();
                         }
                         _ => {}
                     }
@@ -663,18 +765,27 @@ impl SheetStreamer {
             }
             _ => {
                 self.row_node_count += 1;
+                if matches!(self.cell_acc.sub, CellSub::Is { .. }) {
+                    match self.sd_stack.get(3..) {
+                        Some([SdTag::R]) if name == b"rPr" => self.is_parts.rpr = Some(El { name: "rPr".into(), ..El::default() }),
+                        Some([SdTag::R, SdTag::Other(n)]) if n == b"rPr" => push_rpr_child(&mut self.is_parts, e),
+                        _ => {}
+                    }
+                }
             }
         }
         Ok(())
     }
 
     fn pop_sd_level(&mut self, cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState) -> Result<(), IoError> {
-        if self.sd_stack.pop().is_none() {
+        let Some(popped) = self.sd_stack.pop() else {
             return Ok(());
-        }
+        };
         match self.sd_stack.len() {
             0 => {
-                self.cur_row = None;
+                if let Some(r) = self.cur_row.take() {
+                    keep_bare_row(sheet, r);
+                }
             }
             1 => {
                 if self.cell_acc.pos.is_some() {
@@ -689,6 +800,14 @@ impl SheetStreamer {
             _ => {
                 if let CellSub::Is { in_t } = &mut self.cell_acc.sub {
                     *in_t = matches!(self.sd_stack.get(3..), Some([SdTag::T] | [SdTag::R, SdTag::T]));
+                    if self.sd_stack.len() == 3 && matches!(popped, SdTag::T | SdTag::R) {
+                        let p = &mut self.is_parts;
+                        let rpr = if popped == SdTag::R { p.rpr.take() } else { None };
+                        p.has_runs |= popped == SdTag::R;
+                        if popped == SdTag::R || p.start != self.is_buf.len() {
+                            p.spans.push((p.start..self.is_buf.len(), rpr));
+                        }
+                    }
                 }
             }
         }
@@ -712,6 +831,8 @@ impl SheetStreamer {
                     parent.children.push(el);
                 } else if self.root.is_none() {
                     self.root = Some(el);
+                } else {
+                    self.after_root = true;
                 }
             }
         }
@@ -733,7 +854,7 @@ impl SheetStreamer {
                 parent.children.push(el);
             }
             None if self.root.is_none() => self.root = Some(el),
-            None => {}
+            None => self.after_root = true,
         }
         true
     }
@@ -836,6 +957,9 @@ pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, 
     }
 
     let mut s = SheetStreamer::new();
+    let mut applied_children = 0;
+    let mut remaining_cols = MAX_COLUMN_ASSIGNMENTS;
+    let mut has_trailing_col = false;
     let mut buf = Vec::with_capacity(4096);
 
     loop {
@@ -886,11 +1010,23 @@ pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, 
                 }
                 _ => {}
             }
-        } else if !s.handle_meta_event(ev) {
-            break;
+        } else {
+            if !s.handle_meta_event(ev) {
+                break;
+            }
+            // In SpreadsheetML, <cols> precedes <sheetData>. Install the column defaults
+            // at this boundary so a blank can be classified without buffering the cells.
+            if s.in_sheet_data
+                && let Some(root) = s.stack.first()
+            {
+                let children = root.children.get(applied_children..).unwrap_or_default();
+                apply_sheet_columns(cx, root, children, &mut remaining_cols, sheet, &mut has_trailing_col)?;
+                applied_children = root.children.len();
+            }
         }
     }
 
+    let metadata_complete = s.damaged.is_none() && s.stack.is_empty() && !s.after_root;
     while let Some(el) = s.stack.pop() {
         match s.stack.last_mut() {
             Some(parent) => parent.children.push(el),
@@ -898,13 +1034,18 @@ pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, 
             None => {}
         }
     }
+    if let Some(root) = &s.root {
+        apply_sheet_columns(cx, root, root.children.get(applied_children..).unwrap_or_default(), &mut remaining_cols, sheet, &mut has_trailing_col)?;
+    }
 
     Ok(StreamResult {
         root: s.root.unwrap_or_default(),
+        has_trailing_col,
         rows_read: s.rows_read,
         total_cells: s.total_cells,
         dropped: s.dropped,
         dropped_cells: s.dropped_cells,
         damaged: s.damaged,
+        metadata_complete,
     })
 }

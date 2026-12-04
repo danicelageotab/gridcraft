@@ -3,6 +3,7 @@ use super::{
     AutoFilter, CellRef, EngineError, FilterCriterion, Json, Ordering, RangeRef, Result, Session, Sheet, Value, Workbook, bad, bool_param, col_param,
     data_target, edit, json,
 };
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 // ---------------------------------------------------------------- filter
@@ -33,44 +34,11 @@ pub(super) fn toggle_filter(s: &mut Session, p: &Json) -> Result<Json> {
         }
         return edit(s, |cx| {
             let sh = cx.sheet_mut(sheet)?;
-            let filtered: Vec<u32> = sh.rows.keys().copied().filter(|r| sh.is_row_filtered(*r)).collect();
-            let mut cleared = false;
-            if let Some(t) = sh.tables.iter_mut().find(|t| t.name == name) {
-                t.filter_button = !t.filter_button;
-                if !t.filter_button {
-                    t.filter.clear();
-                    // The sheet AutoFilter hosted on this table's header row is the table's filter too.
-                    cleared = sh.autofilter.as_ref().is_some_and(|af| af.range.start.row == t.range.start.row && af.range.intersects(&t.range));
-                }
-            }
-            if cleared {
-                sh.autofilter = None;
-                for r in filtered {
-                    if let Some(info) = sh.rows.get_mut(&r) {
-                        info.hidden = false;
-                    }
-                }
-                // Rows another table's criteria hide stay hidden: evaluate each such table's saved
-                // criteria through the live filter, then hide the union once (a later table would
-                // unhide what an earlier one excluded) and take the filter off again.
-                let others: Vec<(RangeRef, Vec<(u32, FilterCriterion)>)> =
-                    sh.tables.iter().filter(|t| !t.filter.is_empty()).map(|t| (t.range, t.filter.clone())).collect();
-                let mut excluded: std::collections::HashSet<u32> = std::collections::HashSet::new();
-                for (range, criteria) in others {
-                    if let Some(sh) = cx.wb.sheet_mut(sheet) {
-                        sh.autofilter = Some(AutoFilter { range, criteria });
-                    }
-                    apply_filter(&mut cx.wb, sheet);
-                    if let Some(sh) = cx.wb.sheet(sheet) {
-                        excluded.extend((range.start.row.saturating_add(1)..=range.end.row).filter(|r| sh.is_row_hidden(*r)));
-                    }
-                }
-                if let Some(sh) = cx.wb.sheet_mut(sheet) {
-                    sh.autofilter = None;
-                    for r in excluded {
-                        sh.rows.entry(r).or_default().hidden = true;
-                    }
-                }
+            let Some(i) = sh.tables.iter().position(|t| t.name == name) else { return Ok(Json::Null) };
+            let t = &mut sh.tables[i];
+            t.filter_button = !t.filter_button;
+            if !t.filter_button && clear_table_filter(sh, i) {
+                apply_filters(&mut cx.wb, sheet, Some(i), false);
                 cx.structural = true;
             }
             Ok(Json::Null)
@@ -79,14 +47,14 @@ pub(super) fn toggle_filter(s: &mut Session, p: &Json) -> Result<Json> {
     if has {
         return edit(s, |cx| {
             let sh = cx.sheet_mut(sheet)?;
-            // Reveal only rows the filter hid; rows hidden by hand or by a collapsed group stay hidden.
-            let filtered: Vec<u32> = sh.rows.keys().copied().filter(|r| sh.is_row_filtered(*r)).collect();
-            sh.autofilter = None;
-            for r in filtered {
-                if let Some(info) = sh.rows.get_mut(&r) {
-                    info.hidden = false;
-                }
+            // Only this worksheet filter is being removed. Other filters remain active.
+            if let Some(af) = &mut sh.autofilter
+                && !af.criteria.is_empty()
+            {
+                af.criteria.clear();
+                apply_filters(&mut cx.wb, sheet, None, true);
             }
+            cx.sheet_mut(sheet)?.autofilter = None;
             cx.structural = true;
             Ok(json!({"filter": false}))
         });
@@ -156,23 +124,40 @@ pub(super) fn filter_by(s: &mut Session, p: &Json) -> Result<Json> {
     let sheet = s.doc()?.wb.active_sheet();
     crate::cmd::refuse_unless_allowed(s, sheet, "Filtering", |p| p.autofilter)?;
     let Some(sh) = s.doc()?.wb.sheet(sheet) else { return Err(EngineError::NoDocument) };
-    let af = match &sh.autofilter {
-        Some(a) => a.clone(),
-        None => {
+    // Omission keeps the legacy install/proxy behavior. Null or empty explicitly targets the worksheet.
+    let (name, worksheet_only) = match p.get("table") {
+        None => (None, false),
+        Some(Json::Null) => (None, true),
+        Some(Json::String(name)) if name.trim().is_empty() => (None, true),
+        Some(Json::String(name)) => (Some(name.as_str()), false),
+        Some(_) => return Err(bad("data.filterBy", "`table` must be a name, null, or empty")),
+    };
+    let table = name
+        .map(|name| {
+            sh.tables
+                .iter()
+                .position(|t| t.name.eq_ignore_ascii_case(name) && t.filter_button && t.autofilter_range().is_some())
+                .ok_or_else(|| bad("data.filterBy", format!("no table named `{name}` with filter buttons on the active sheet")))
+        })
+        .transpose()?;
+    let range = match (table.and_then(|i| sh.tables.get(i)), &sh.autofilter) {
+        (Some(t), _) => t.range,
+        (None, Some(a)) => a.range,
+        (None, None) if worksheet_only => return Err(bad("data.filterBy", "no worksheet AutoFilter on the active sheet")),
+        (None, None) => {
             install_filter(s, &json!({}))?;
-            s.doc()?.wb.sheet(sheet).and_then(|sh| sh.autofilter.clone()).ok_or_else(|| EngineError::Other("no filter".into()))?
+            s.doc()?.wb.sheet(sheet).and_then(|sh| sh.autofilter.as_ref()).map(|af| af.range).ok_or_else(|| EngineError::Other("no filter".into()))?
         }
     };
-    let col = match col_param(p.get("column"), af.range.start.col) {
+    let col = match col_param(p.get("column"), range.start.col) {
         Some(c) => c,
         // A number too large to be a column is outside the filter range, not a missing parameter.
         None if p.get("column").is_some_and(|v| v.as_u64().is_some()) => return Err(bad("data.filterBy", "column outside the filter range")),
         None => return Err(bad("data.filterBy", "missing `column`")),
     };
-    if col < af.range.start.col || col > af.range.end.col {
+    let Some(off) = col.checked_sub(range.start.col).filter(|_| col <= range.end.col) else {
         return Err(bad("data.filterBy", "column outside the filter range"));
-    }
-    let off = col - af.range.start.col;
+    };
     let crit = if bool_param(p, "clear").unwrap_or(false) {
         None
     } else if let Some(vals) = p.get("values").and_then(Json::as_array) {
@@ -205,13 +190,19 @@ pub(super) fn filter_by(s: &mut Session, p: &Json) -> Result<Json> {
     };
     edit(s, |cx| {
         let sh = cx.sheet_mut(sheet)?;
-        if let Some(a) = sh.autofilter.as_mut() {
-            a.criteria.retain(|(o, _)| *o != off);
-            if let Some(c) = crit.clone() {
-                a.criteria.push((off, c));
-            }
+        let native =
+            table.or_else(|| if worksheet_only { None } else { sh.tables.iter().position(|t| !t.filter.is_empty() && t.matches_autofilter(range)) });
+        let criteria = if let Some(i) = native {
+            sh.adopt_table_autofilter(i);
+            &mut sh.tables.get_mut(i).ok_or_else(|| EngineError::Other("no table".into()))?.filter
+        } else {
+            &mut sh.autofilter.as_mut().ok_or_else(|| EngineError::Other("no filter".into()))?.criteria
+        };
+        criteria.retain(|(o, _)| *o != off);
+        if let Some(c) = crit {
+            criteria.push((off, c));
         }
-        apply_filter(&mut cx.wb, sheet);
+        apply_filters(&mut cx.wb, sheet, native, native.is_none());
         cx.structural = true;
         Ok(Json::Null)
     })?;
@@ -327,20 +318,10 @@ fn typed_value_token(v: &Value) -> String {
 }
 
 /// Non-hidden formula text of `c` (independent of whether `sh.show_formulas` is currently enabled).
-fn visible_formula_text<'a>(wb: &Workbook, sh: &'a Sheet, c: CellRef) -> Option<std::borrow::Cow<'a, str>> {
+/// Canonical text without `=`, as upstream GridCraft spells it, so saved identities stay interchangeable.
+fn visible_formula_text<'a>(wb: &Workbook, sh: &'a Sheet, c: CellRef) -> Option<Cow<'a, str>> {
     let f = sh.cell(c).and_then(|x| x.formula.as_ref())?;
     (!crate::display::formula_hidden(wb, sh, c)).then(|| f.text())
-}
-
-/// Mode-independent formatted display of `c`, honouring conditional formatting `<dxf><numFmt>` overrides.
-fn cell_shown_text(wb: &Workbook, sheet: Option<usize>, sh: &Sheet, c: CellRef, v: &Value, cf: &mut crate::cf::CfCache) -> String {
-    match sheet {
-        Some(si) => {
-            let eff_code = cf.effective_num_fmt(wb, si, sh, c);
-            crate::display::value_text_as(wb, v, &eff_code)
-        }
-        None => crate::display::value_text_as(wb, v, wb.styles.get(sh.style_id(c)).num_fmt.as_str()),
-    }
 }
 
 /// Mode-independent `<kind>:<val>:<eff_disp>` base key of a non-blank cell.
@@ -348,29 +329,47 @@ fn cell_shown_text(wb: &Workbook, sheet: Option<usize>, sh: &Sheet, c: CellRef, 
 /// Cells with distinct non-empty formatted displays (`42` vs `42.00`) stay distinct, whereas a cell
 /// whose custom format displays only whitespace falls back to its underlying value (`42`), keeping
 /// General `42` stable if later formatted as spaces.
-fn cell_base_token_from_shown(v: &Value, shown: &str) -> String {
+fn cell_base_token(v: &Value, shown: &str) -> String {
     let typed = typed_value_token(v);
     let eff = if shown.trim().is_empty() { filter_case_key(v.display().trim()) } else { filter_case_key(shown.trim()) };
     format!("{typed}:{}", pct_encode(&eff))
 }
 
-fn slicer_tile_text_from_shown(v: &Value, shown: &str) -> Option<String> {
-    let tile = if shown.trim().is_empty() { v.display().trim().to_string() } else { shown.trim().to_string() };
-    (!tile.is_empty()).then_some(tile)
+fn slicer_tile_text_from_shown(v: &Value, shown: &str) -> String {
+    if shown.trim().is_empty() { v.display().trim().to_string() } else { shown.trim().to_string() }
 }
 
-/// Slicer tile text for `c`: formatted value display (mode-independent of Show Formulas),
-/// falling back to the underlying value display only when a non-blank cell's formatted display is empty/whitespace.
-pub(crate) fn slicer_tile_text(wb: &Workbook, sheet: usize, sh: &Sheet, c: CellRef, cf: &mut crate::cf::CfCache) -> Option<String> {
-    let v = sh.value(c);
-    if filter_dropdown_blank(&v) {
+/// The formatted result a checklist or slicer identity names: the effective (conditional) number
+/// format in the default region, so identities saved by one display region (X79) select the same
+/// rows in another. Independent of Show Formulas.
+fn identity_text(wb: &Workbook, sheet: usize, sh: &Sheet, c: CellRef, v: &Value, cf: &mut crate::cf::CfCache) -> String {
+    let code = cf.effective_num_fmt_in(wb, sheet, sh, c, gridcraft_core::region::default_region());
+    crate::display::value_text_as(wb, v, &code)
+}
+
+/// A table slicer tile for `c` as `(key, label)`: the key is the region-independent formatted
+/// result its `s:` identity names, the label that result in the workbook's display region. A
+/// nonblank value whose number format shows nothing gets a tile for its underlying value.
+pub(crate) fn slicer_tile_text(wb: &Workbook, sheet: usize, sh: &Sheet, c: CellRef, cf: &mut crate::cf::CfCache) -> Option<(String, String)> {
+    let v = sh.value_ref(c)?;
+    if filter_dropdown_blank(v) {
         return None;
     }
-    let shown = cell_shown_text(wb, Some(sheet), sh, c, &v, cf);
-    slicer_tile_text_from_shown(&v, &shown)
+    let shown = identity_text(wb, sheet, sh, c, v, cf);
+    let key = slicer_tile_text_from_shown(v, &shown);
+    if key.is_empty() {
+        return None;
+    }
+    let label = if wb.region == gridcraft_core::region::default_region() {
+        key.clone()
+    } else {
+        let shown = crate::display::value_text_as(wb, v, &cf.effective_num_fmt(wb, sheet, sh, c));
+        slicer_tile_text_from_shown(v, &shown)
+    };
+    Some((key, label))
 }
 
-/// Encodes a slicer tile's display key as an identity token (`s:<encoded_tile>`).
+/// Encodes a tile key with the same spelling as the upstream XLSX checklist extension.
 pub(crate) fn slicer_identity_token(tile: &str) -> String {
     format!("s:{}", pct_encode(&tile.trim().to_lowercase()))
 }
@@ -378,14 +377,14 @@ pub(crate) fn slicer_identity_token(tile: &str) -> String {
 /// Canonical checklist identity for `c`: `"d:<base>"` when formulas and constants share a value
 /// group, `"f:<base>:<formula>"` / `"c:<base>"` when formulas are distinguished, or `"w:<base>:<ws>"`
 /// when disambiguating whitespace-formatted cells.
-fn cell_identity_token_from_base(wb: &Workbook, sh: &Sheet, c: CellRef, base: &str, shown: &str, split_formulas: bool, split_fmtws: bool) -> String {
+fn cell_identity_token(base: &str, shown: &str, formula: Option<&str>, split_formulas: bool, split_fmtws: bool) -> String {
     if split_fmtws && shown.trim().is_empty() {
         return format!("w:{base}:{}", pct_encode(&shown.to_ascii_lowercase()));
     }
     if !split_formulas {
         return format!("d:{base}");
     }
-    match visible_formula_text(wb, sh, c) {
+    match formula {
         Some(ft) => format!("f:{base}:{}", pct_encode(&ft.trim().to_ascii_lowercase())),
         None => format!("c:{base}"),
     }
@@ -398,13 +397,13 @@ fn id_splits_base(id: &str, base: &str) -> bool {
         || id.strip_prefix("f:").and_then(stored).is_some_and(|(_, tail)| tail.is_some())
 }
 
-/// Checks whether a non-blank cell matches any primary stored identity (`d:`, `c:`, `f:`, `w:`, `s:`).
+/// Checks whether a non-blank cell matches any primary checklist identity.
 fn row_matches_primary_identities(wb: &Workbook, sh: &Sheet, c: CellRef, v: &Value, shown: &str, identities: &[String]) -> bool {
-    let base = cell_base_token_from_shown(v, shown);
+    let base = cell_base_token(v, shown);
     // Stored bases are re-folded, so identities saved with ASCII-only folding match every row of their merged entry.
     let stored = |rest| normalized_identity_base(rest).filter(|(b, _)| *b == base).map(|(_, tail)| tail);
     let mut formula_enc: Option<Option<String>> = None;
-    let mut slicer_enc: Option<Option<String>> = None;
+    let mut slicer_enc: Option<String> = None;
     identities.iter().any(|id| {
         if let Some(rest) = id.strip_prefix("d:") {
             stored(rest) == Some(None)
@@ -425,209 +424,103 @@ fn row_matches_primary_identities(wb: &Workbook, sh: &Sheet, c: CellRef, v: &Val
             };
             shown.trim().is_empty() && pct_encode(&shown.to_ascii_lowercase()) == tail
         } else if let Some(rest) = id.strip_prefix("s:") {
-            slicer_enc.get_or_insert_with(|| slicer_tile_text_from_shown(v, shown).map(|t| pct_encode(&t.to_lowercase()))).as_deref() == Some(rest)
+            slicer_enc.get_or_insert_with(|| pct_encode(&slicer_tile_text_from_shown(v, shown).to_lowercase())).as_str() == rest
         } else {
             false
         }
     })
 }
 
-/// Header-and-data range covered by a table's own AutoFilter (excluding any totals row).
-fn table_filter_range(t: &gridcraft_model::Table) -> Option<RangeRef> {
-    if !t.header_row {
-        return None;
-    }
-    let end_row = t.range.end.row.checked_sub(u32::from(t.totals_row))?;
-    (end_row >= t.range.start.row).then(|| RangeRef::new(t.range.start, CellRef::new(end_row, t.range.end.col)))
+/// The filter's "(Blanks)" group: truly empty cells and zero-length text such as a `=""` result.
+fn filter_blank(v: &Value) -> bool {
+    v.is_empty() || matches!(v, Value::Text(t) if t.is_empty())
 }
 
-/// Precomputed per-criterion stats, blank flags, and lowercased value sets for evaluating a filter over rows.
-struct PreparedFilter<'a> {
-    range: RangeRef,
-    criteria: &'a [(u32, FilterCriterion)],
-    criterion_blanks: Vec<bool>,
-    criterion_values: HashMap<usize, HashSet<String>>,
-    col_stats: HashMap<usize, (Option<f64>, f64)>,
+/// Excel AutoFilter's (Blanks) selection also matches whitespace-only text.
+/// Do not use this for detecting genuinely empty cells elsewhere.
+pub(crate) fn filter_dropdown_blank(v: &Value) -> bool {
+    filter_blank(v) || matches!(v, Value::Text(t) if t.trim().is_empty())
 }
 
-impl<'a> PreparedFilter<'a> {
-    /// Precomputes blank flags, value lookup sets, Top10 thresholds, and column averages once before evaluating rows.
-    fn new(sh: &Sheet, af_range: RangeRef, criteria: &'a [(u32, FilterCriterion)]) -> Self {
-        let range = RangeRef::new(af_range.start, CellRef::new(af_range.end.row.min(gridcraft_core::MAX_ROWS - 1), af_range.end.col));
-        let criterion_blanks = criteria
-            .iter()
-            .map(|(_, c)| match c {
-                FilterCriterion::Values { values, blanks, .. } => values_include_blanks(values, *blanks),
-                _ => false,
-            })
-            .collect();
-        let criterion_values = criteria
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (_, c))| match c {
-                FilterCriterion::Values { values, .. } => Some((i, values.iter().map(|v| filter_case_key(v.trim())).collect())),
-                _ => None,
-            })
-            .collect();
-        let mut col_stats = HashMap::new();
-        for (i, (off, c)) in criteria.iter().enumerate() {
-            if matches!(c, FilterCriterion::Top10 { .. } | FilterCriterion::AboveAverage(_)) {
-                let Some(col) = range.start.col.checked_add(*off) else {
-                    continue;
-                };
-                let mut nums: Vec<f64> =
-                    (range.start.row.saturating_add(1)..=range.end.row).filter_map(|row| sh.value(CellRef::new(row, col)).as_f64()).collect();
-                let avg = if nums.is_empty() { 0.0 } else { nums.iter().sum::<f64>() / nums.len() as f64 };
-                let thr = match c {
-                    FilterCriterion::Top10 { bottom, percent, count } => {
-                        nums.sort_by(|a, b| if *bottom { a.partial_cmp(b) } else { b.partial_cmp(a) }.unwrap_or(Ordering::Equal));
-                        let k = if *percent { ((nums.len() as f64) * (*count as f64) / 100.0).ceil() as usize } else { *count as usize };
-                        let k = k.clamp(1, nums.len().max(1));
-                        nums.get(k - 1).copied()
-                    }
-                    _ => None,
-                };
-                col_stats.insert(i, (thr, avg));
-            }
-        }
-        Self { range, criteria, criterion_blanks, criterion_values, col_stats }
+/// Excel grows an AutoFilter range when a value is entered in the row right below it, in one of its columns (#2342).
+/// A table's own filter is left to the table, and a row typed after a blank row does not count.
+/// A formula counts before it is calculated: this runs inside the edit, ahead of the recalc.
+pub(crate) fn grow_autofilter(sh: &mut Sheet, at: CellRef) {
+    // The AutoFilter checks come first: they are cheap, and most sheets have none.
+    let Some(af) = sh.autofilter.as_ref() else { return };
+    let r = af.range;
+    if r.end.row.checked_add(1) != Some(at.row) || at.col < r.start.col || at.col > r.end.col || sh.tables.iter().any(|t| t.matches_autofilter(r)) {
+        return;
     }
-
-    /// Evaluates a single criterion `(i, off, crit)` on `row`.
-    #[allow(clippy::too_many_arguments)]
-    fn criterion_matches(
-        &self,
-        wb: &Workbook,
-        sheet: usize,
-        sh: &Sheet,
-        row: u32,
-        i: usize,
-        off: u32,
-        crit: &FilterCriterion,
-        pre_migration: bool,
-        icon_uses_hidden: bool,
-        cf: &mut crate::cf::CfCache,
-    ) -> bool {
-        let Some(col) = self.range.start.col.checked_add(off) else {
-            return true;
-        };
-        let c = CellRef::new(row, col);
-        let v = sh.value(c);
-        match crit {
-            FilterCriterion::Values { values, blanks, identities } => {
-                if pre_migration {
-                    if filter_blank(&v) {
-                        return *blanks;
-                    }
-                    if filter_dropdown_blank(&v) {
-                        let text = crate::display::cell_text_with_cf(wb, sheet, sh, c, cf);
-                        return *blanks || values.iter().any(|x| x.eq_ignore_ascii_case(&text));
-                    }
-                } else if filter_dropdown_blank(&v) {
-                    return self.criterion_blanks[i];
-                }
-                let shown = cell_shown_text(wb, Some(sheet), sh, c, &v, cf);
-                let mut has_primary = false;
-                for id in identities {
-                    if let Some(ws_enc) = id.strip_prefix("fmtws:") {
-                        if shown.trim().is_empty() && pct_encode(&shown.to_ascii_lowercase()) == ws_enc {
-                            return true;
-                        }
-                    } else {
-                        has_primary = true;
-                    }
-                }
-                if has_primary {
-                    row_matches_primary_identities(wb, sh, c, &v, &shown, identities)
-                } else {
-                    let text = if sh.show_formulas
-                        && let Some(ft) = visible_formula_text(wb, sh, c)
-                    {
-                        format!("={ft}")
-                    } else {
-                        shown
-                    };
-                    self.criterion_values
-                        .get(&i)
-                        .is_some_and(|set| set.contains(&filter_case_key(text.trim())) || set.contains(&filter_case_key(v.display().trim())))
-                }
-            }
-            FilterCriterion::Custom { a, b, and } => {
-                let text = crate::display::cell_text_with_cf(wb, sheet, sh, c, cf);
-                let x = custom_ok(&v, &text, &a.0, &a.1);
-                match b {
-                    Some(b) => {
-                        let y = custom_ok(&v, &text, &b.0, &b.1);
-                        if *and { x && y } else { x || y }
-                    }
-                    None => x,
-                }
-            }
-            FilterCriterion::Top10 { bottom, .. } => match (v.as_f64(), self.col_stats.get(&i)) {
-                (Some(n), Some((thr, _))) => {
-                    let thr = thr.unwrap_or(n);
-                    if *bottom { n <= thr } else { n >= thr }
-                }
-                _ => false,
-            },
-            FilterCriterion::AboveAverage(above) => match (v.as_f64(), self.col_stats.get(&i)) {
-                (Some(n), Some((_, avg))) => {
-                    if *above {
-                        n > *avg
-                    } else {
-                        n < *avg
-                    }
-                }
-                _ => false,
-            },
-            FilterCriterion::FillColor(col) => wb.styles.get(sh.style_id(c)).fill.fg == *col,
-            FilterCriterion::FontColor(col) => wb.styles.get(sh.style_id(c)).font.color == *col,
-            // Icon criteria are retained from files but cannot be evaluated yet.
-            FilterCriterion::Icon { .. } => !icon_uses_hidden || !sh.is_row_hidden(row),
-        }
+    if !sh.cells.get(at).is_some_and(|c| !filter_blank(&c.value) || c.formula.is_some()) {
+        return;
     }
-
-    /// Whether `row` passes all criteria of this filter (rows outside `range` are unaffected).
-    fn row_passes(&self, wb: &Workbook, sheet: usize, sh: &Sheet, row: u32, pre_migration: bool, cf: &mut crate::cf::CfCache) -> bool {
-        if self.criteria.is_empty() || row <= self.range.start.row || row > self.range.end.row {
-            return true;
-        }
-        self.criteria.iter().enumerate().all(|(i, (off, crit))| self.criterion_matches(wb, sheet, sh, row, i, *off, crit, pre_migration, true, cf))
-    }
-
-    /// Whether `row` passes every active criterion except `excluded_offset`.
-    fn row_matches_other_columns(
-        &self,
-        wb: &Workbook,
-        sheet: usize,
-        sh: &Sheet,
-        row: u32,
-        excluded_offset: u32,
-        cf: &mut crate::cf::CfCache,
-    ) -> bool {
-        self.criteria
-            .iter()
-            .enumerate()
-            .all(|(i, (off, crit))| *off == excluded_offset || self.criterion_matches(wb, sheet, sh, row, i, *off, crit, false, false, cf))
+    let grown = RangeRef::new(r.start, CellRef::new(at.row, r.end.col));
+    if let Some(af) = sh.autofilter.as_mut() {
+        af.range = grown;
     }
 }
 
-/// Collects all active filter ranges and criteria on `sh` (sheet AutoFilter plus table AutoFilters).
-fn collect_sheet_filters(sh: &Sheet) -> Vec<(RangeRef, Vec<(u32, FilterCriterion)>)> {
-    let mut out = Vec::new();
+/// Whether the worksheet AutoFilter `range` stands for table `t`'s filter: an older GridCraft
+/// proxy over the whole table, or a filter installed from the table's header row (a worksheet
+/// filter can't otherwise overlap a table).
+fn hosts_table_filter(t: &gridcraft_model::Table, range: RangeRef) -> bool {
+    t.matches_autofilter(range) || (t.header_row && range.start.row == t.range.start.row && range.intersects(&t.range))
+}
+
+/// Clear a table's criteria and any worksheet filter standing for it, returning whether visibility must be recalculated.
+pub(crate) fn clear_table_filter(sh: &mut Sheet, table: usize) -> bool {
+    let t = &mut sh.tables[table];
+    let was_active = !t.filter.is_empty();
+    t.filter.clear();
+    let proxy = sh.autofilter.take_if(|af| hosts_table_filter(t, af.range));
+    was_active || proxy.is_some_and(|af| !af.criteria.is_empty())
+}
+
+/// The scopes of the sheet's filters: the worksheet AutoFilter's (when `with_sheet`, or when it has
+/// criteria) and each table's (when it is `with_table`, or has criteria).
+fn sheet_scopes(sh: &Sheet, with_table: Option<usize>, with_sheet: bool) -> Vec<FilterScope<'_>> {
+    let mut scopes = Vec::new();
     if let Some(af) = &sh.autofilter
-        && !af.criteria.is_empty()
+        && (with_sheet || !af.criteria.is_empty())
     {
-        out.push((af.range, af.criteria.clone()));
+        scopes.push(FilterScope::worksheet(sh, af, Cow::Borrowed(&af.criteria)));
     }
-    for t in &sh.tables {
-        if !t.filter.is_empty()
-            && let Some(range) = table_filter_range(t)
+    for (i, t) in sh.tables.iter().enumerate() {
+        if (with_table == Some(i) || !t.filter.is_empty())
+            && let Some(data) = t.data_range()
         {
-            out.push((range, t.filter.clone()));
+            scopes.push(FilterScope::new(data.start.col, data.start.row, data.end.row, Cow::Borrowed(&t.filter)));
         }
     }
-    out
+    scopes
+}
+
+/// Apply worksheet and table criteria. Where two ranges cover the same row, either can hide it.
+/// Re-evaluate a changed scope even when its last criterion was removed.
+pub(crate) fn apply_filters(wb: &mut Workbook, sheet: usize, changed_table: Option<usize>, changed_sheet: bool) {
+    let Some(sh) = wb.sheet(sheet) else { return };
+    let mut rows = Vec::new();
+    let cf = std::cell::RefCell::new(crate::cf::CfCache::new());
+    for scope in sheet_scopes(sh, changed_table, changed_sheet) {
+        let matcher = FilterMatcher::new(wb, sheet, sh, scope, &cf);
+        rows.extend(matcher.scope.rows().map(|row| (row, !matcher.row_shown(row))));
+    }
+    if rows.is_empty() {
+        return;
+    }
+    let Some(sh) = wb.sheet_mut(sheet) else { return };
+    // Apply reveals first and hides second, so intersecting filters combine without depending on order.
+    for &(row, hidden) in &rows {
+        if !hidden && let Some(info) = sh.rows.get_mut(&row) {
+            info.hidden = false;
+        }
+    }
+    for (row, hidden) in rows {
+        if hidden {
+            sh.rows.entry(row).or_default().hidden = true;
+        }
+    }
 }
 
 /// Migrates legacy saved value criteria that listed whitespace-only strings into `blanks: true`
@@ -654,7 +547,9 @@ pub(crate) fn migrate_loaded_autofilters(wb: &mut Workbook) {
         changed
     };
     for si in 0..wb.sheets.len() {
-        let Some(before_filters) = wb.sheet(si).map(collect_sheet_filters) else { continue };
+        let Some(before) = wb.sheet(si).map(|sh| sheet_scopes(sh, None, false).into_iter().map(FilterScope::into_owned).collect::<Vec<_>>()) else {
+            continue;
+        };
         let mut any_changed = false;
         if let Some(sh) = wb.sheet_mut(si) {
             if let Some(af) = sh.autofilter.as_mut() {
@@ -667,23 +562,20 @@ pub(crate) fn migrate_loaded_autofilters(wb: &mut Workbook) {
         if !any_changed {
             continue;
         }
-        let unhide: Vec<u32> = if let Some(sh) = wb.sheet(si) {
-            let after_specs = collect_sheet_filters(sh);
-            let old_prepared: Vec<_> = before_filters.iter().map(|(r, c)| PreparedFilter::new(sh, *r, c)).collect();
-            let new_prepared: Vec<_> = after_specs.iter().map(|(r, c)| PreparedFilter::new(sh, *r, c)).collect();
-            let mut cf = crate::cf::CfCache::new();
-            sh.rows
-                .iter()
-                .filter(|(_, info)| info.hidden)
-                .map(|(&row, _)| row)
-                .filter(|&row| {
-                    let old_pass = old_prepared.iter().all(|f| f.row_passes(wb, si, sh, row, true, &mut cf));
-                    let new_pass = new_prepared.iter().all(|f| f.row_passes(wb, si, sh, row, false, &mut cf));
-                    !old_pass && new_pass
-                })
-                .collect()
-        } else {
-            Vec::new()
+        let unhide: Vec<u32> = match wb.sheet(si) {
+            Some(sh) => {
+                let cf = std::cell::RefCell::new(crate::cf::CfCache::new());
+                let old: Vec<_> = before.into_iter().map(|scope| FilterMatcher::new(wb, si, sh, scope, &cf).pre_migration()).collect();
+                let new: Vec<_> = sheet_scopes(sh, None, false).into_iter().map(|scope| FilterMatcher::new(wb, si, sh, scope, &cf)).collect();
+                let passes = |m: &FilterMatcher<'_>, row: u32| !m.scope.rows().contains(&row) || m.row_shown(row);
+                sh.rows
+                    .iter()
+                    .filter(|(_, info)| info.hidden)
+                    .map(|(&row, _)| row)
+                    .filter(|&row| !old.iter().all(|m| passes(m, row)) && new.iter().all(|m| passes(m, row)))
+                    .collect()
+            }
+            None => Vec::new(),
         };
         if !unhide.is_empty()
             && let Some(shm) = wb.sheet_mut(si)
@@ -697,59 +589,232 @@ pub(crate) fn migrate_loaded_autofilters(wb: &mut Workbook) {
     }
 }
 
-/// The filter's "(Blanks)" group: truly empty cells and zero-length text such as a `=""` result.
-fn filter_blank(v: &Value) -> bool {
-    v.is_empty() || matches!(v, Value::Text(t) if t.is_empty())
+/// One filter's criteria over its data rows, with column offsets counted from `col`.
+struct FilterScope<'a> {
+    col: u32,
+    first: u32,
+    /// The last data row, within the grid: an imported range can name rows past it, and none of
+    /// those exist to hide, count or list.
+    last: u32,
+    criteria: Cow<'a, [(u32, FilterCriterion)]>,
 }
 
-/// Excel AutoFilter's (Blanks) selection also matches whitespace-only text.
-/// Do not use this for detecting genuinely empty cells elsewhere.
-pub(crate) fn filter_dropdown_blank(v: &Value) -> bool {
-    filter_blank(v) || matches!(v, Value::Text(t) if t.trim().is_empty())
-}
-
-/// Excel grows an AutoFilter range when a value is entered in the row right below it, in one of its columns (#2342).
-/// A table's own filter is left to the table, and a row typed after a blank row does not count.
-/// A formula counts before it is calculated: this runs inside the edit, ahead of the recalc.
-pub(crate) fn grow_autofilter(sh: &mut Sheet, at: CellRef) {
-    // The AutoFilter checks come first: they are cheap, and most sheets have none.
-    let Some(af) = sh.autofilter.as_ref() else { return };
-    let r = af.range;
-    if r.end.row.checked_add(1) != Some(at.row) || at.col < r.start.col || at.col > r.end.col || sh.tables.iter().any(|t| t.range == r) {
-        return;
+impl<'a> FilterScope<'a> {
+    fn new(col: u32, first: u32, last: u32, criteria: Cow<'a, [(u32, FilterCriterion)]>) -> Self {
+        Self { col, first, last: last.min(gridcraft_core::MAX_ROWS - 1), criteria }
     }
-    if !sh.cells.get(at).is_some_and(|c| !filter_blank(&c.value) || c.formula.is_some()) {
-        return;
+
+    /// The data rows below a worksheet AutoFilter's header, bounded like a table's when it proxies one.
+    fn worksheet(sh: &Sheet, af: &AutoFilter, criteria: Cow<'a, [(u32, FilterCriterion)]>) -> Self {
+        let r = sh.effective_autofilter_range(af.range);
+        Self::new(r.start.col, r.start.row.saturating_add(1), r.end.row, criteria)
     }
-    let grown = RangeRef::new(r.start, CellRef::new(at.row, r.end.col));
-    if let Some(af) = sh.autofilter.as_mut() {
-        af.range = grown;
+
+    /// The same scope holding its own copy of the criteria, to outlive changes to them.
+    fn into_owned(self) -> FilterScope<'static> {
+        FilterScope { col: self.col, first: self.first, last: self.last, criteria: Cow::Owned(self.criteria.into_owned()) }
+    }
+
+    fn rows(&self) -> std::ops::RangeInclusive<u32> {
+        self.first..=self.last
     }
 }
 
-/// Hides rows of the autofilter range that fail any criterion.
-pub(crate) fn apply_filter(wb: &mut Workbook, sheet: usize) {
-    let Some(af) = wb.sheet(sheet).and_then(|sh| sh.autofilter.clone()) else { return };
-    apply_criteria_range(wb, sheet, af.range, &af.criteria);
+/// Statistics use the filter's whole data range within the grid, regardless of the other active criteria.
+fn filter_stats(sh: &Sheet, scope: &FilterScope<'_>) -> HashMap<usize, (Option<f64>, f64)> {
+    // Precompute per-criterion top10 threshold and average once, not per row.
+    let mut col_stats = HashMap::new();
+    for (i, (off, c)) in scope.criteria.iter().enumerate() {
+        if matches!(c, FilterCriterion::Top10 { .. } | FilterCriterion::AboveAverage(_)) {
+            let Some(col) = scope.col.checked_add(*off) else { continue };
+            let mut nums: Vec<f64> = scope.rows().filter_map(|row| sh.value(CellRef::new(row, col)).as_f64()).collect();
+            let avg = if nums.is_empty() { 0.0 } else { nums.iter().sum::<f64>() / nums.len() as f64 };
+            let thr = match c {
+                FilterCriterion::Top10 { bottom, percent, count } => {
+                    nums.sort_by(|a, b| if *bottom { a.partial_cmp(b) } else { b.partial_cmp(a) }.unwrap_or(Ordering::Equal));
+                    let k = if *percent { ((nums.len() as f64) * (*count as f64) / 100.0).ceil() as usize } else { *count as usize };
+                    let k = k.clamp(1, nums.len().max(1));
+                    nums.get(k - 1).copied()
+                }
+                _ => None,
+            };
+            col_stats.insert(i, (thr, avg));
+        }
+    }
+    col_stats
 }
 
-/// Evaluates `criteria` over `af_range` on `sheet` and updates row visibility.
-fn apply_criteria_range(wb: &mut Workbook, sheet: usize, af_range: RangeRef, criteria: &[(u32, FilterCriterion)]) {
-    let hide: Vec<(u32, bool)> = if let Some(sh) = wb.sheet(sheet) {
-        let prepared = PreparedFilter::new(sh, af_range, criteria);
-        let mut cf = crate::cf::CfCache::new();
-        (prepared.range.start.row.saturating_add(1)..=prepared.range.end.row)
-            .map(|row| (row, !prepared.row_passes(wb, sheet, sh, row, false, &mut cf)))
-            .collect()
-    } else {
-        return;
-    };
-    let Some(shm) = wb.sheet_mut(sheet) else { return };
-    for (row, h) in hide {
-        if h {
-            shm.rows.entry(row).or_default().hidden = true;
-        } else if let Some(e) = shm.rows.get_mut(&row) {
-            e.hidden = false;
+/// Shared row and checkbox matching, with thresholds and Values lookups prepared once per query.
+struct FilterMatcher<'a> {
+    wb: &'a Workbook,
+    sheet: usize,
+    sh: &'a Sheet,
+    scope: FilterScope<'a>,
+    stats: HashMap<usize, (Option<f64>, f64)>,
+    /// Per `Values` criterion: its case-folded values, and whether it takes the (Blanks) group.
+    values: HashMap<usize, (HashSet<String>, bool)>,
+    /// Plain values with no regional or raw match anywhere in their criterion's range.
+    default_values: HashMap<usize, HashSet<String>>,
+    /// Evaluate `Values` criteria by the rule files saved before whitespace-only text joined the
+    /// (Blanks) group, to find the rows that rule hid ([`migrate_loaded_autofilters`]).
+    pre_migration: bool,
+    cf: &'a std::cell::RefCell<crate::cf::CfCache>,
+}
+
+impl<'a> FilterMatcher<'a> {
+    fn new(wb: &'a Workbook, sheet: usize, sh: &'a Sheet, scope: FilterScope<'a>, cf: &'a std::cell::RefCell<crate::cf::CfCache>) -> Self {
+        let values = scope
+            .criteria
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, crit))| match crit {
+                FilterCriterion::Values { values, blanks, .. } => {
+                    Some((i, (values.iter().map(|v| filter_case_key(v.trim())).collect(), values_include_blanks(values, *blanks))))
+                }
+                _ => None,
+            })
+            .collect();
+        let stats = filter_stats(sh, &scope);
+        let mut matcher = Self {
+            wb,
+            sheet,
+            sh,
+            scope,
+            stats,
+            values,
+            default_values: HashMap::new(),
+            pre_migration: false,
+            cf,
+        };
+        if wb.region != gridcraft_core::region::default_region() {
+            matcher.prepare_default_values();
+        }
+        matcher
+    }
+
+    fn prepare_default_values(&mut self) {
+        for (i, (off, crit)) in self.scope.criteria.iter().enumerate() {
+            let FilterCriterion::Values { identities, .. } = crit else { continue };
+            if identities.iter().any(|id| !id.starts_with("fmtws:")) {
+                continue;
+            }
+            let Some(col) = self.scope.col.checked_add(*off) else { continue };
+            let mut missing = self.values[&i].0.clone();
+            missing.remove("");
+            for row in self.scope.rows() {
+                if missing.is_empty() {
+                    break;
+                }
+                let c = CellRef::new(row, col);
+                if let Some(v) = self.sh.value_ref(c).filter(|v| !filter_dropdown_blank(v)) {
+                    missing.remove(&filter_case_key(self.cell_text(c).trim()));
+                    missing.remove(&filter_case_key(v.display().trim()));
+                }
+            }
+            if !missing.is_empty() {
+                self.default_values.insert(i, missing);
+            }
+        }
+    }
+
+    fn pre_migration(self) -> Self {
+        Self { pre_migration: true, ..self }
+    }
+
+    fn cell_text(&self, c: CellRef) -> String {
+        crate::display::cell_text_with_cf(self.wb, self.sheet, self.sh, c, &mut self.cf.borrow_mut())
+    }
+
+    fn identity_text(&self, c: CellRef, v: &Value) -> String {
+        identity_text(self.wb, self.sheet, self.sh, c, v, &mut self.cf.borrow_mut())
+    }
+
+    fn row_matches(&self, row: u32, excluded_offset: Option<u32>) -> bool {
+        self.scope.criteria.iter().enumerate().all(|(i, (off, crit))| Some(*off) == excluded_offset || self.criterion_matches(row, i, *off, crit))
+    }
+
+    /// Whether applying the filter shows `row`. Reapplying a retained icon filter preserves
+    /// visibility until icons can be evaluated.
+    fn row_shown(&self, row: u32) -> bool {
+        let has_icon = self.scope.criteria.iter().any(|(_, c)| matches!(c, FilterCriterion::Icon { .. }));
+        self.row_matches(row, None) && !(has_icon && self.sh.is_row_hidden(row))
+    }
+
+    /// Whether non-blank `v` in cell `c` is among criterion `i`'s values or identities.
+    fn value_listed(&self, i: usize, c: CellRef, v: &Value, identities: &[String]) -> bool {
+        if !identities.is_empty() {
+            // Conditional number formats count, and Show Formulas doesn't, for saved identities.
+            let shown = self.identity_text(c, v);
+            if shown.trim().is_empty()
+                && identities.iter().filter_map(|id| id.strip_prefix("fmtws:")).any(|enc| pct_encode(&shown.to_ascii_lowercase()) == enc)
+            {
+                return true;
+            }
+            if identities.iter().any(|id| !id.starts_with("fmtws:")) {
+                return row_matches_primary_identities(self.wb, self.sh, c, v, &shown, identities);
+            }
+        }
+        self.values.get(&i).is_some_and(|(set, _)| {
+            set.contains(&filter_case_key(v.display().trim())) || set.contains(&filter_case_key(self.cell_text(c).trim()))
+        }) || (!self.pre_migration && self.default_values.get(&i).is_some_and(|set| set.contains(&filter_case_key(self.identity_text(c, v).trim()))))
+    }
+
+    fn criterion_matches(&self, row: u32, i: usize, off: u32, crit: &FilterCriterion) -> bool {
+        let Some(col) = self.scope.col.checked_add(off) else { return true };
+        let c = CellRef::new(row, col);
+        let v = self.sh.value_ref(c).unwrap_or(&Value::Empty);
+        match crit {
+            FilterCriterion::Values { values, blanks, identities } => {
+                if self.pre_migration {
+                    if filter_blank(v) {
+                        *blanks
+                    } else if filter_dropdown_blank(v) {
+                        *blanks || {
+                            let text = self.cell_text(c);
+                            values.iter().any(|x| x.eq_ignore_ascii_case(&text))
+                        }
+                    } else {
+                        self.value_listed(i, c, v, identities)
+                    }
+                } else if filter_dropdown_blank(v) {
+                    self.values.get(&i).is_some_and(|(_, blanks)| *blanks)
+                } else {
+                    self.value_listed(i, c, v, identities)
+                }
+            }
+            FilterCriterion::Custom { a, b, and } => {
+                let text = self.cell_text(c);
+                let x = custom_ok(v, &text, &a.0, &a.1);
+                match b {
+                    Some(b) => {
+                        let y = custom_ok(v, &text, &b.0, &b.1);
+                        if *and { x && y } else { x || y }
+                    }
+                    None => x,
+                }
+            }
+            FilterCriterion::Top10 { bottom, .. } => match (v.as_f64(), self.stats.get(&i)) {
+                (Some(n), Some((thr, _))) => {
+                    let thr = thr.unwrap_or(n);
+                    if *bottom { n <= thr } else { n >= thr }
+                }
+                _ => false,
+            },
+            FilterCriterion::AboveAverage(above) => match (v.as_f64(), self.stats.get(&i)) {
+                (Some(n), Some((_, avg))) => {
+                    if *above {
+                        n > *avg
+                    } else {
+                        n < *avg
+                    }
+                }
+                _ => false,
+            },
+            FilterCriterion::FillColor(col) => self.wb.styles.get(self.sh.style_id(c)).fill.fg == *col,
+            FilterCriterion::FontColor(col) => self.wb.styles.get(self.sh.style_id(c)).font.color == *col,
+            FilterCriterion::AutomaticFontColor => self.wb.styles.get(self.sh.style_id(c)).font.color == gridcraft_model::Color::Auto,
+            // Icon criteria are retained from files but cannot be evaluated yet.
+            FilterCriterion::Icon { .. } => true,
         }
     }
 }
@@ -760,10 +825,20 @@ pub(super) fn clear_filter(s: &mut Session, _: &Json) -> Result<Json> {
     crate::cmd::refuse_unless_allowed(s, sheet, "Filtering", |p| p.autofilter)?;
     edit(s, |cx| {
         let sh = cx.sheet_mut(sheet)?;
+        let spans = sh.filter_row_spans();
         if let Some(a) = sh.autofilter.as_mut() {
             a.criteria.clear();
         }
-        apply_filter(&mut cx.wb, sheet);
+        for t in &mut sh.tables {
+            t.filter.clear();
+        }
+        for (first, last) in spans {
+            if first <= last {
+                for (_, row) in sh.rows.range_mut(first..=last) {
+                    row.hidden = false;
+                }
+            }
+        }
         cx.structural = true;
         Ok(Json::Null)
     })
@@ -774,7 +849,7 @@ pub(super) fn reapply(s: &mut Session, _: &Json) -> Result<Json> {
     let sheet = s.doc()?.wb.active_sheet();
     crate::cmd::refuse_unless_allowed(s, sheet, "Filtering", |p| p.autofilter)?;
     edit(s, |cx| {
-        apply_filter(&mut cx.wb, sheet);
+        apply_filters(&mut cx.wb, sheet, None, false);
         cx.structural = true;
         Ok(Json::Null)
     })
@@ -804,26 +879,36 @@ pub fn filter_choices_params(col: &str, active_checks: &[(&FilterChoice, bool)])
 
 /// Builds the `data.filterBy` parameters for filtering `col` by the selected cell `c` ("Filter by Selected Cell's Value").
 pub fn filter_by_cell_params(wb: &Workbook, sh: &Sheet, c: CellRef, col: &str) -> Json {
-    let v = sh.value(c);
-    if filter_dropdown_blank(&v) {
+    let v = sh.value_ref(c).unwrap_or(&Value::Empty);
+    if filter_dropdown_blank(v) {
         return json!({"column": col, "values": [], "blanks": true});
     }
     let sheet = wb.sheets.iter().position(|s| std::ptr::eq(s.as_ref(), sh));
     let mut cf = crate::cf::CfCache::new();
-    let shown = cell_shown_text(wb, sheet, sh, c, &v, &mut cf);
-    let formula_src = visible_formula_text(wb, sh, c);
-    let has_visible_formula = sh.show_formulas && formula_src.is_some();
-    let t = if let Some(ft) = formula_src
-        && sh.show_formulas
-    {
-        format!("={ft}")
-    } else {
-        shown.clone()
+    let key = match sheet {
+        Some(si) => identity_text(wb, si, sh, c, v, &mut cf),
+        None => crate::display::value_text_as(wb, v, wb.styles.get(sh.style_id(c)).num_fmt.as_str()),
     };
-    let raw = if has_visible_formula || t.trim().is_empty() { v.display().trim().to_string() } else { t.trim().to_string() };
-    let base = cell_base_token_from_shown(&v, &shown);
-    let id = cell_identity_token_from_base(wb, sh, c, &base, &t, sh.show_formulas, false);
-    json!({"column": col, "values": [raw], "identities": [id], "blanks": false})
+    let formula = if sh.show_formulas { visible_formula_text(wb, sh, c) } else { None };
+    let localized;
+    let shown = if wb.region == gridcraft_core::region::default_region() || formula.is_some() {
+        key.as_str()
+    } else {
+        localized = match sheet {
+            Some(si) => crate::display::value_text_as(wb, v, &cf.effective_num_fmt(wb, si, sh, c)),
+            None => crate::display::shown_value_text(wb, sh, c, v),
+        };
+        localized.as_str()
+    };
+    let fallback;
+    let raw = if formula.is_some() || shown.trim().is_empty() {
+        fallback = v.display();
+        fallback.as_str()
+    } else {
+        shown
+    };
+    let id = cell_identity_token(&cell_base_token(v, &key), &key, formula.as_deref(), sh.show_formulas, false);
+    json!({"column": col, "values": [raw.trim()], "identities": [id], "blanks": false})
 }
 
 /// Escapes literal text whose trimmed form is `(Blanks)` or `'...(Blanks)...'` by wrapping one
@@ -836,19 +921,52 @@ fn escape_reserved_blanks_label(trimmed: &str) -> String {
     if inner.eq_ignore_ascii_case("(Blanks)") { format!("'{trimmed}'") } else { trimmed.to_string() }
 }
 
-/// Distinct checklist entries from rows matching the other columns' criteria.
-/// The current criterion only determines checkboxes, so its unchecked alternatives stay available.
-pub fn filter_choices(wb: &Workbook, sheet: usize, col: u32) -> Vec<FilterChoice> {
-    column_filter_choices(wb, sheet, col, true)
+/// The filter a dropdown query reads, chosen as `data.filterBy`'s `table` parameter chooses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterOwner<'a> {
+    /// `table` omitted: the worksheet AutoFilter, falling back to the criteria of the table an
+    /// older GridCraft file's worksheet proxy stands for.
+    Legacy,
+    /// `table` null or empty: the worksheet AutoFilter alone, without a separate table filter's criteria.
+    Worksheet,
+    /// The named table's own filter, including criteria a legacy worksheet proxy still holds for it.
+    Table(&'a str),
 }
 
-/// Applies edited eligible checklist choices to the whole column's checkbox state, retaining choices hidden by other filters.
+/// Checklist entries of a worksheet AutoFilter column ([`FilterOwner::Legacy`]); see [`filter_choices_for`].
+pub fn filter_choices(wb: &Workbook, sheet: usize, col: u32) -> Vec<FilterChoice> {
+    filter_choices_for(wb, sheet, FilterOwner::Legacy, col)
+}
+
+/// The whole-column checklist state of a worksheet AutoFilter column ([`FilterOwner::Legacy`]); see [`filter_choices_selection_for`].
 pub fn filter_choices_selection(wb: &Workbook, sheet: usize, col: u32, choices: &[FilterChoice]) -> Vec<FilterChoice> {
+    filter_choices_selection_for(wb, sheet, FilterOwner::Legacy, col, choices)
+}
+
+/// Distinct display values of a worksheet AutoFilter column ([`FilterOwner::Legacy`]); see [`filter_values_for`].
+pub fn filter_values(wb: &Workbook, sheet: usize, col: u32) -> Vec<(String, bool)> {
+    filter_values_for(wb, sheet, FilterOwner::Legacy, col)
+}
+
+/// The whole-column checkbox state of a worksheet AutoFilter column ([`FilterOwner::Legacy`]); see [`filter_selection_for`].
+pub fn filter_selection(wb: &Workbook, sheet: usize, col: u32, choices: &[(String, bool)]) -> Vec<(String, bool)> {
+    filter_selection_for(wb, sheet, FilterOwner::Legacy, col, choices)
+}
+
+/// Distinct checklist entries of `owner`'s column, from rows matching its other columns' criteria
+/// (for the dropdown list). The current criterion only determines checkboxes, so its unchecked
+/// alternatives stay available. Other filters on the sheet don't restrict the choices.
+pub fn filter_choices_for(wb: &Workbook, sheet: usize, owner: FilterOwner<'_>, col: u32) -> Vec<FilterChoice> {
+    column_filter_choices(wb, sheet, owner, col, true)
+}
+
+/// Applies edited eligible checklist choices to the whole column's checkbox state, retaining choices hidden by other criteria.
+pub fn filter_choices_selection_for(wb: &Workbook, sheet: usize, owner: FilterOwner<'_>, col: u32, choices: &[FilterChoice]) -> Vec<FilterChoice> {
     let mut edited: std::collections::BTreeMap<Option<String>, bool> = std::collections::BTreeMap::new();
     for c in choices {
         *edited.entry(c.identity.clone()).or_insert(false) |= c.checked;
     }
-    let mut selection = column_filter_choices(wb, sheet, col, false);
+    let mut selection = column_filter_choices(wb, sheet, owner, col, false);
     for c in &mut selection {
         if let Some(&checked) = edited.get(&c.identity) {
             c.checked = checked;
@@ -857,13 +975,18 @@ pub fn filter_choices_selection(wb: &Workbook, sheet: usize, col: u32, choices: 
     selection
 }
 
-/// Applies edited eligible label choices to the whole column's checkbox state, retaining choices hidden by other filters.
-pub fn filter_selection(wb: &Workbook, sheet: usize, col: u32, choices: &[(String, bool)]) -> Vec<(String, bool)> {
+/// Distinct display values of `owner`'s column (for the dropdown list); see [`filter_choices_for`].
+pub fn filter_values_for(wb: &Workbook, sheet: usize, owner: FilterOwner<'_>, col: u32) -> Vec<(String, bool)> {
+    filter_choices_for(wb, sheet, owner, col).into_iter().map(|c| (c.label, c.checked)).collect()
+}
+
+/// Applies edited eligible label choices to the whole column's checkbox state, retaining choices hidden by other criteria.
+pub fn filter_selection_for(wb: &Workbook, sheet: usize, owner: FilterOwner<'_>, col: u32, choices: &[(String, bool)]) -> Vec<(String, bool)> {
     let mut edited = std::collections::BTreeMap::new();
     for (value, on) in choices {
         *edited.entry(filter_case_key(value)).or_insert(false) |= *on;
     }
-    let mut selection: Vec<(String, bool)> = column_filter_choices(wb, sheet, col, false).into_iter().map(|c| (c.label, c.checked)).collect();
+    let mut selection: Vec<(String, bool)> = column_filter_choices(wb, sheet, owner, col, false).into_iter().map(|c| (c.label, c.checked)).collect();
     for (value, on) in &mut selection {
         if let Some(checked) = edited.get(&filter_case_key(value)) {
             *on = *checked;
@@ -872,35 +995,56 @@ pub fn filter_selection(wb: &Workbook, sheet: usize, col: u32, choices: &[(Strin
     selection
 }
 
-fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: bool) -> Vec<FilterChoice> {
-    let Some(sh) = wb.sheet(sheet) else { return vec![] };
-    let Some(af) = &sh.autofilter else { return vec![] };
-    if col < af.range.start.col || col > af.range.end.col {
-        return vec![];
+/// Criteria from `primary`, then those of `fallback` on columns `primary` leaves unset.
+fn merged_criteria<'a>(primary: &'a [(u32, FilterCriterion)], fallback: &[(u32, FilterCriterion)]) -> Cow<'a, [(u32, FilterCriterion)]> {
+    let extra: Vec<_> = fallback.iter().filter(|(o, _)| !primary.iter().any(|(p, _)| p == o)).cloned().collect();
+    if extra.is_empty() { Cow::Borrowed(primary) } else { Cow::Owned(primary.iter().cloned().chain(extra).collect()) }
+}
+
+/// The scope a dropdown of `owner` lists, with its header range (whose columns bound the query).
+fn owner_scope<'a>(sh: &'a Sheet, owner: FilterOwner<'_>) -> Option<(RangeRef, FilterScope<'a>)> {
+    match owner {
+        FilterOwner::Table(name) => {
+            let t = sh.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name))?;
+            let range = t.autofilter_range()?;
+            // A worksheet filter standing for the table still holds criteria the table adopts on its next change.
+            let proxy = sh.autofilter.as_ref().filter(|af| t.matches_autofilter(af.range)).map_or(&[][..], |af| &af.criteria);
+            let criteria = merged_criteria(&t.filter, proxy);
+            Some((range, FilterScope::new(range.start.col, range.start.row.saturating_add(1), range.end.row, criteria)))
+        }
+        FilterOwner::Legacy | FilterOwner::Worksheet => {
+            let af = sh.autofilter.as_ref()?;
+            let table = sh.tables.iter().find(|t| t.matches_autofilter(af.range)).filter(|_| owner == FilterOwner::Legacy);
+            let criteria = merged_criteria(&af.criteria, table.map_or(&[][..], |t| &t.filter));
+            Some((sh.effective_autofilter_range(af.range), FilterScope::worksheet(sh, af, criteria)))
+        }
     }
-    let off = col - af.range.start.col;
-    let selected = af.criteria.iter().enumerate().find(|(_, (o, _))| *o == off);
+}
+
+fn column_filter_choices(wb: &Workbook, sheet: usize, owner: FilterOwner<'_>, col: u32, eligible_only: bool) -> Vec<FilterChoice> {
+    let Some(sh) = wb.sheet(sheet) else { return vec![] };
+    let Some((range, scope)) = owner_scope(sh, owner) else { return vec![] };
+    let Some(off) = col.checked_sub(range.start.col).filter(|_| col <= range.end.col) else { return vec![] };
+    // At most a million rows are listed; an imported end row can't add choices beyond the grid either.
+    let rows = scope.first..=scope.last.min(scope.first.saturating_add(999_999));
+    let cf = std::cell::RefCell::new(crate::cf::CfCache::new());
+    let matcher = FilterMatcher::new(wb, sheet, sh, scope, &cf);
+    let selected = matcher.scope.criteria.iter().enumerate().find(|(_, (o, _))| *o == off);
     let selected_identities = match selected {
         Some((_, (_, FilterCriterion::Values { identities, .. }))) if !identities.is_empty() => Some(identities.as_slice()),
         _ => None,
     };
-    let prepared = PreparedFilter::new(sh, af.range, &af.criteria);
-    let mut cf = crate::cf::CfCache::new();
     type ChoiceBucket = ((u8, i64, String), FilterChoice, (String, &'static str));
     let mut seen: std::collections::BTreeMap<Option<String>, ChoiceBucket> = std::collections::BTreeMap::new();
-    // Imported end rows cannot add choices beyond the grid either.
-    for row in
-        af.range.start.row.saturating_add(1)..=af.range.end.row.min(af.range.start.row.saturating_add(1_000_000)).min(gridcraft_core::MAX_ROWS - 1)
-    {
-        if eligible_only && !prepared.row_matches_other_columns(wb, sheet, sh, row, off, &mut cf) {
+    for row in rows {
+        if eligible_only && !matcher.row_matches(row, Some(off)) {
             continue;
         }
         let c = CellRef::new(row, col);
-        let v = sh.value(c);
-        let blank = filter_dropdown_blank(&v);
-        let on =
-            selected.is_none_or(|(i, (crit_off, crit))| prepared.criterion_matches(wb, sheet, sh, row, i, *crit_off, crit, false, false, &mut cf));
-        if blank {
+        let v = sh.value_ref(c).unwrap_or(&Value::Empty);
+        // One choice can represent rows with different colors; keep any matching row checked.
+        let on = selected.is_none_or(|(i, (crit_off, crit))| matcher.criterion_matches(row, i, *crit_off, crit));
+        if filter_dropdown_blank(v) {
             seen.entry(None).and_modify(|(_, entry, _)| entry.checked |= on).or_insert((
                 sort_key(&Value::Empty),
                 FilterChoice { label: "(Blanks)".to_string(), value: None, identity: None, checked: on },
@@ -908,26 +1052,19 @@ fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: b
             ));
             continue;
         }
-        let shown = cell_shown_text(wb, Some(sheet), sh, c, &v, &mut cf);
-        let formula_src = visible_formula_text(wb, sh, c);
-        let has_visible_formula = sh.show_formulas && formula_src.is_some();
-        let t = if let Some(ft) = &formula_src
-            && sh.show_formulas
-        {
-            format!("={ft}")
-        } else {
-            shown.clone()
-        };
-        let base = cell_base_token_from_shown(&v, &shown);
+        let shown = matcher.identity_text(c, v);
+        let base = cell_base_token(v, &shown);
         let split_formulas = sh.show_formulas || selected_identities.is_some_and(|ids| ids.iter().any(|id| id_splits_base(id, &base)));
-        let split_fmtws = true;
-        let id = cell_identity_token_from_base(wb, sh, c, &base, &shown, split_formulas, split_fmtws);
+        let formula_src = if split_formulas { visible_formula_text(wb, sh, c) } else { None };
+        let has_visible_formula = sh.show_formulas && formula_src.is_some();
+        let id = cell_identity_token(&base, &shown, formula_src.as_deref(), split_formulas, true);
         let val_trimmed = v.display().trim().to_string();
+        let t = if has_visible_formula || wb.region != gridcraft_core::region::default_region() { matcher.cell_text(c) } else { shown };
         let trimmed = t.trim();
         let disp_empty = trimmed.is_empty();
         let base_label = if disp_empty { escape_reserved_blanks_label(&val_trimmed) } else { escape_reserved_blanks_label(trimmed) };
         let raw_value = Some(if has_visible_formula || disp_empty { val_trimmed.clone() } else { trimmed.to_string() });
-        let sort = if matches!(v, Value::Text(_)) { (1, 0, base_label.to_ascii_lowercase()) } else { sort_key(&v) };
+        let sort = if matches!(v, Value::Text(_)) { (1, 0, base_label.to_ascii_lowercase()) } else { sort_key(v) };
         let kind_label = match v {
             Value::Number(_) => "number",
             Value::Text(_) => "text",
@@ -988,11 +1125,6 @@ fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: b
         }
     }
     qualified.into_iter().map(|(choice, _)| choice).collect()
-}
-
-/// Distinct display values of a filter column (for the dropdown list).
-pub fn filter_values(wb: &Workbook, sheet: usize, col: u32) -> Vec<(String, bool)> {
-    filter_choices(wb, sheet, col).into_iter().map(|c| (c.label, c.checked)).collect()
 }
 
 #[cfg(test)]

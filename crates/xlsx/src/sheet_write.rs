@@ -1,7 +1,7 @@
 //! Writing worksheet parts and the parts they own (tables, comments, drawings, charts).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -11,15 +11,16 @@ use craft_xlsx::{
     Pane as CraftPane, Print as CraftPrint, PrintOptions as CraftPrintOptions, Range as CraftRange, Selection as CraftSelection,
     SheetFormat as CraftSheetFormat, SheetPart as CraftSheetPart, SheetView as CraftSheetView,
 };
-use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
+use gridcraft_core::{CellError, CellRef, RangeRef, Value};
 use gridcraft_formula::Expr;
 use gridcraft_model::{
-    Cell, CfOperator, CfRule, CfValueKind, Color, CondFormat, ErrorStyle, FilterCriterion, LineInfo, NoteBox, NoteCorner, Orientation, PageOrder,
-    Sheet, SparklineKind, Style, Table, TotalsFn, Validation, ValidationKind, Workbook, default_icon_thresholds, icon_count,
+    Cell, CfOperator, CfRule, CfValueKind, Color, CondFormat, ErrorStyle, FilterCriterion, FormControl, LineInfo, NoteBox, Orientation, PageOrder,
+    RichId, Sheet, SparklineKind, Style, Table, TotalsFn, Validation, ValidationKind, Workbook, default_icon_thresholds, icon_count,
 };
 
 use crate::drawing::{Obj, image_content_type, image_ext};
 use crate::fmla::text_to_file;
+use crate::passthrough::TableBinding;
 use crate::sheet_read::{MAX_SHARED_FORMULA_BYTES, shared_master_extra_cost};
 use crate::styles::{color_attrs, dxf_id, dxf_xml};
 use crate::tables::{paper_id, px_to_col_width, px_to_pt};
@@ -36,7 +37,7 @@ mod rules;
 
 pub(crate) use parts::password_attrs;
 use parts::{
-    autofilter_xml, comments_xml, protected_ranges_xml, table_columns, table_filter, table_name, table_xml, thread_ids, threaded_xml, vml_xml,
+    autofilter_xml, comments_xml, protected_ranges_xml, table_column_id, table_columns, table_filter, table_xml, thread_ids, threaded_xml, vml_xml,
 };
 use rules::{cf_rule_xml, solid_bar_x14, validation_xml, x14_cf_rule_xml};
 
@@ -72,7 +73,16 @@ fn push_fragment_kids(root: &mut craft_xml::El, xml: &str) {
     }
 }
 
-pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (String, Rels) {
+pub(crate) fn writes_table(t: &Table) -> bool {
+    t.range.height() > u32::from(t.totals_row)
+}
+
+/// Projects the repaired names of tables that are emitted.
+pub(crate) fn table_names(wb: &Workbook) -> Vec<Vec<Option<String>>> {
+    wb.sheets.iter().map(|sheet| sheet.tables.iter().map(|t| writes_table(t).then(|| t.name.clone())).collect()).collect()
+}
+
+pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Option<String>], out: &mut Out) -> (String, Rels) {
     let mut rels = Rels::default();
     let Some(sheet) = wb.sheet(si) else { return (String::new(), rels) };
     let nstyles = wb.styles.len() as u32;
@@ -84,13 +94,15 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
             .iter()
             .cloned()
             .map(|mut t| {
-                if t.header_row
-                    && t.filter_button
-                    && t.filter.is_empty()
-                    && t.range.contains_range(&af.range)
-                    && t.range.start.col == af.range.start.col
+                if t.filter_button
+                    && (t.matches_autofilter(af.range)
+                        || (t.header_row && t.filter.is_empty() && t.range.contains_range(&af.range) && t.range.start.col == af.range.start.col))
                 {
-                    t.filter = af.criteria.clone();
+                    for (offset, criterion) in &af.criteria {
+                        if !t.filter.iter().any(|(o, _)| o == offset) {
+                            t.filter.push((*offset, criterion.clone()));
+                        }
+                    }
                 }
                 t
             })
@@ -98,12 +110,9 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
         _ => sheet.tables.clone(),
     };
     let mut overrides: BTreeMap<CellRef, String> = BTreeMap::new();
-    let tables: Vec<(&Table, Vec<String>)> = folded
-        .iter()
-        .filter(|t| t.range.height() > t.header_row as u32 + t.totals_row as u32 || (t.header_row && t.range.height() > t.totals_row as u32))
-        .map(|t| (t, table_columns(t)))
-        .collect();
-    for (t, cols) in &tables {
+    let tables: Vec<_> =
+        folded.iter().zip(table_names).enumerate().filter_map(|(ti, (t, name))| Some((ti, t, table_columns(t), name.as_deref()?))).collect();
+    for (_, t, cols, _) in &tables {
         if t.header_row {
             for (i, name) in cols.iter().enumerate() {
                 overrides.insert(CellRef::new(t.range.start.row, t.range.start.col + i as u32), name.clone());
@@ -140,8 +149,11 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
     // sheetPr
     let fit = sheet.print.fit_to.is_some();
     let summary = !sheet.summary_below || !sheet.summary_right;
-    if sheet.tab_color.is_some() || fit || summary {
+    if sheet.tab_color.is_some() || fit || summary || sheet.transition_evaluation {
         let mut pr = craft_xml::El::new("sheetPr");
+        if sheet.transition_evaluation {
+            pr.set_attr("transitionEvaluation", "1");
+        }
         if let Some(c) = &sheet.tab_color {
             let xml = format!("<tabColor {}/>", color_attrs(c));
             if let Some(el) = parse_craft_fragment(&xml) {
@@ -166,39 +178,82 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
 
     let max_row_outline = sheet.rows.values().map(|r| r.outline).max().unwrap_or(0);
     let max_col_outline = sheet.cols.values().map(|r| r.outline).max().unwrap_or(0);
-    let custom_height = sheet.default_row_height_custom.unwrap_or((sheet.default_row_height - gridcraft_model::DEFAULT_ROW_HEIGHT).abs() > 0.01);
-    part.features.format = Some(CraftSheetFormat {
-        default_col_width: ((sheet.default_col_width - gridcraft_model::DEFAULT_COL_WIDTH).abs() > 0.01)
-            .then(|| px_to_col_width(sheet.default_col_width)),
-        default_row_height: Some(px_to_pt(sheet.default_row_height)),
-        custom_height: custom_height.then_some(true),
-        outline_level_row: (max_row_outline > 0).then_some(u32::from(max_row_outline)),
-        outline_level_col: (max_col_outline > 0).then_some(u32::from(max_col_outline)),
-        ..Default::default()
+    let geometry = match sheet.geometry {
+        gridcraft_model::Geometry::Legacy => {
+            gridcraft_model::Geometry::host(wb.xlsx_width_font.as_ref().unwrap_or(&wb.styles.get(gridcraft_model::StyleId::DEFAULT).font))
+        }
+        mac => mac,
+    };
+    let saved = sheet.saved_geometry;
+    let width_unchanged = saved.is_some_and(|g| g.original_width_px == sheet.default_col_width);
+    let height_unchanged = saved.is_some_and(|g| g.original_height_px == sheet.default_row_height);
+    let omit_xfd_width = sheet.geometry != gridcraft_model::Geometry::Legacy
+        && sheet.cols.get(&(gridcraft_core::MAX_COLS - 1)).and_then(|i| i.size).is_some_and(|px| px != sheet.default_col_width);
+    let keep_format_width = width_unchanged
+        && (!omit_xfd_width
+            || saved
+                .is_some_and(|g| sheet.geometry.inherited_width_px(g.has_format, g.base_col_width, g.default_col_width) == sheet.default_col_width));
+    let custom_height_unchanged = saved.is_some_and(|g| {
+        sheet.default_row_height_custom == g.has_format.then_some(g.custom_height.unwrap_or(false))
     });
+    if saved.is_none_or(|g| g.has_format)
+        || !keep_format_width
+        || !height_unchanged
+        || !custom_height_unchanged
+        || max_row_outline != 0
+        || max_col_outline != 0
+    {
+        part.features.format = Some(CraftSheetFormat {
+            base_col_width: saved.filter(|_| keep_format_width).and_then(|g| g.base_col_width),
+            default_col_width: if keep_format_width {
+                saved.and_then(|g| g.default_col_width)
+            } else {
+                (geometry != gridcraft_model::Geometry::Legacy || (sheet.default_col_width - gridcraft_model::DEFAULT_COL_WIDTH).abs() > 0.01)
+                    .then(|| stored_width(geometry, sheet.default_col_width))
+            },
+            default_row_height: if height_unchanged { saved.and_then(|g| g.default_row_height) } else { Some(px_to_pt(sheet.default_row_height)) },
+            custom_height: if height_unchanged && custom_height_unchanged {
+                saved.and_then(|g| g.custom_height)
+            } else {
+                sheet.default_row_height_custom.unwrap_or((sheet.default_row_height - gridcraft_model::DEFAULT_ROW_HEIGHT).abs() > 0.01)
+                    .then_some(true)
+            },
+            outline_level_row: (max_row_outline > 0).then_some(u32::from(max_row_outline)),
+            outline_level_col: (max_col_outline > 0).then_some(u32::from(max_col_outline)),
+            ..Default::default()
+        });
+    }
 
     part.features.views = vec![build_craft_view(sheet, selected)];
-    part.columns = build_craft_cols(sheet, &sid);
+    part.columns = build_craft_cols(sheet, geometry, &sid, omit_xfd_width);
     part.merges = sheet.merges.iter().filter(|m| !m.is_single()).copied().map(to_craft_range).collect();
 
-    let (rules_frag, x14_cf) = build_sheet_rules(sheet, &mut part.features, &mut rels, out);
+    // Register preserved parts before building the sheet elements that reference them.
+    let kept = crate::passthrough::SheetKept::write(sheet, &mut rels, out);
+    let (rules_frag, x14_cf) = build_sheet_rules(sheet, &wb.theme, &mut part.features, &mut rels, out);
     push_fragment_kids(&mut part.root, &rules_frag);
-
-    let kept = build_sheet_printing(sheet, &mut part.features.print, &mut rels, out);
-    part.features.drawing = write_sheet_drawing_rel(wb, si, sheet, &mut rels, out);
-    let (legacy_rid, notes_frag) = write_sheet_notes_frag(sheet, si, &kept, &mut rels, out);
+    push_fragment_kids(&mut part.root, &kept.custom_sheet_views());
+    push_fragment_kids(&mut part.root, &kept.custom_properties());
+    build_sheet_printing(sheet, &mut part.features.print, &kept);
+    let legacy = legacy_ids(sheet, &kept, out);
+    part.features.drawing = write_sheet_drawing_rel(wb, si, &kept, legacy.as_ref(), &mut rels, out);
+    let (legacy_rid, notes_frag) = write_sheet_notes_frag(sheet, si, &kept, legacy, &mut rels, out);
     part.features.legacy_drawing = legacy_rid;
 
     if !tables.is_empty() {
-        let mut used_names: HashSet<String> = HashSet::new();
-        for (t, cols) in &tables {
+        for (ti, t, cols, name) in &tables {
             out.tables += 1;
             out.table_id += 1;
             let n = out.tables;
-            let name = table_name(&t.name, &mut used_names, out.table_id);
+            let bound = kept.table_binding(t.id, cols);
             let filter = table_filter(sheet, t);
-            let xml = table_xml(t, cols, &name, out.table_id, &filter, out);
-            out.part(&format!("xl/tables/table{n}.xml"), Some(CT_TABLE), xml.into_bytes());
+            let xml = table_xml(t, cols, name, out.table_id, &filter, bound.as_ref(), out);
+            out.slicers.table_written((si, *ti), out.table_id, cols, |i| table_column_id(bound.as_ref(), i));
+            let path = format!("xl/tables/table{n}.xml");
+            out.part(&path, Some(CT_TABLE), xml.into_bytes());
+            if let Some(b) = &bound {
+                b.write(&path, out);
+            }
             part.features.table_parts.push(rels.add("table", &format!("../tables/table{n}.xml")));
         }
     }
@@ -250,31 +305,92 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
     (xml, rels)
 }
 
-fn build_craft_cols(sheet: &Sheet, sid: &dyn Fn(gridcraft_model::StyleId) -> u32) -> Vec<CraftColumn> {
+fn stored_width(geometry: gridcraft_model::Geometry, px: f32) -> f64 {
+    match geometry {
+        gridcraft_model::Geometry::Legacy => px_to_col_width(px),
+        gridcraft_model::Geometry::Mac { digit_pt } => {
+            let digit = f64::from(digit_pt.max(1));
+            let points = (f64::from(px) * 0.75).round();
+            let limit = gridcraft_model::Geometry::MAX_STORED_WIDTH;
+            let width = (points / digit).min(limit);
+            // Large digits can have zero read padding. If division rounded just below
+            // the point boundary, encode the midpoint of the same whole-point interval.
+            if width > 255.0 && width < limit && geometry.stored_width_px(width) < (points * (4.0 / 3.0)) as f32 {
+                ((points + 0.5) / digit).min(limit)
+            } else {
+                width
+            }
+        }
+    }
+}
+
+fn build_craft_cols(
+    sheet: &Sheet,
+    geometry: gridcraft_model::Geometry,
+    sid: &dyn Fn(gridcraft_model::StyleId) -> u32,
+    omit_xfd_width: bool,
+) -> Vec<CraftColumn> {
+    // For unchanged sheet defaults, continue deriving flags against the sheet-format
+    // width so that shadowing that width on read doesn't change the saved columns.
+    let format_width = sheet
+        .saved_geometry
+        .filter(|g| g.original_width_px == sheet.default_col_width)
+        .map_or(sheet.default_col_width, |g| sheet.geometry.inherited_width_px(g.has_format, g.base_col_width, g.default_col_width));
+    // The stored width and its `customWidth`/`bestFit` flags. An unchanged column keeps the
+    // file's width; a stored width carries its flags as Excel writes them: a width that AutoFit
+    // or a number format sized is bestFit too, so it keeps widening when the file is opened
+    // again, and one set by hand is customWidth only. A width that is just the sheet's default
+    // (which a host geometry stores for every column) is flagged only if it was set by hand or
+    // the file flagged it. A `<col>` without a width keeps its flags.
+    let width_and_flags = |i: &LineInfo| -> (Option<f64>, bool, bool) {
+        let width = match i.saved_col_flags {
+            Some(_) if i.size.is_none_or(|size| i.saved_size.is_some_and(|raw| sheet.geometry.stored_width_px(raw) == size)) => i.saved_size,
+            _ => i.size.map(|px| stored_width(geometry, px)),
+        };
+        if let (None, Some((custom, best_fit))) = (width, i.saved_col_flags) {
+            return (None, custom, best_fit);
+        }
+        let stored = i.size.is_some_and(|px| i.custom || px != format_width || i.saved_col_flags.is_some_and(|(custom, _)| custom));
+        (width, stored, stored && !i.custom)
+    };
     let mut cols = Vec::new();
     let mut run: Option<(u32, u32, LineInfo)> = None;
     let push_run = |cols: &mut Vec<CraftColumn>, (a, b, i): (u32, u32, LineInfo)| {
-        let w = i.size.unwrap_or(sheet.default_col_width);
+        let (width, custom_width, best_fit) = width_and_flags(&i);
         cols.push(CraftColumn {
             first: a,
             last: b,
-            width: Some(px_to_col_width(w)),
-            // As Excel writes them: a width that AutoFit or a number format sized is bestFit too, so
-            // it keeps widening when the file is opened again; one set by hand is customWidth only.
-            custom_width: i.size.is_some(),
-            best_fit: i.size.is_some() && !i.custom,
+            width,
+            custom_width,
+            best_fit,
             hidden: i.hidden,
             outline_level: i.outline.min(7),
             collapsed: i.collapsed,
             style: i.style.map(sid),
         });
     };
+    // Columns that write the same `<col>` form one run, whatever flags the file gave them.
+    let same_col = |a: &LineInfo, b: &LineInfo| {
+        LineInfo { saved_col_flags: None, ..*a } == LineInfo { saved_col_flags: None, ..*b } && width_and_flags(a) == width_and_flags(b)
+    };
     for (&c, info) in &sheet.cols {
         if c >= gridcraft_core::MAX_COLS {
             continue;
         }
+        // XFD's width overrides the sheet default on Mac import. Save the default rather
+        // than a conflicting explicit width for XFD, but keep other column metadata.
+        let adjusted;
+        let info = if omit_xfd_width && c == gridcraft_core::MAX_COLS - 1 {
+            adjusted = LineInfo { size: None, saved_size: None, saved_col_flags: None, custom: false, ..*info };
+            if adjusted == LineInfo::default() {
+                break;
+            }
+            &adjusted
+        } else {
+            info
+        };
         run = match run {
-            Some((a, b, i)) if b + 1 == c && i == *info => Some((a, c, i)),
+            Some((a, b, i)) if b + 1 == c && same_col(&i, info) => Some((a, c, i)),
             Some(r) => {
                 push_run(&mut cols, r);
                 Some((c, c, *info))
@@ -356,10 +472,30 @@ struct CellWriteInput<'a> {
     header_override: Option<&'a String>,
     spill_value: Option<&'a Value>,
     dynamic_range: Option<&'a RangeRef>,
+    /// The `vm` of value metadata kept by pass-through, for a cell that still holds its value.
+    value_meta: Option<u32>,
+    /// The reading (furigana) a text cell names instead of its text's first ([`named_reading`]).
+    reading: Option<Option<u32>>,
+}
+
+/// The reading a text cell names (`Sheet::phonetic_cells`: an index into `Workbook::phonetics`,
+/// or none), while the cell still holds that reading's text and it is not the text's first one.
+fn named_reading(wb: &Workbook, sheet: &Sheet, at: CellRef, cell: Option<&Cell>) -> Option<Option<u32>> {
+    let named = *sheet.phonetic_cells.get(&at)?;
+    let cell = cell.filter(|c| c.formula.is_none())?;
+    let Value::Text(t) = &cell.value else { return None };
+    // A text without any reading has only plain entries.
+    let first = wb.phonetics.iter().position(|p| p.text == **t)?;
+    match named {
+        None => Some(None),
+        Some(i) if i as usize != first && wb.phonetics.get(i as usize).is_some_and(|p| p.text == **t) => Some(Some(i)),
+        Some(_) => None,
+    }
 }
 
 fn write_sheet_extensions(s: &mut String, sheet: &Sheet, x14_cf: &str, slicers: &[crate::slicer::SheetSlicer], out: &mut Out, rels: &mut Rels) {
-    // Excel 2010 extensions: conditional formats, sparklines, PivotTable slicers and kept extensions.
+    // Excel 2010 extensions: conditional formats, sparklines, PivotTable slicers, then Excel 2013's
+    // table slicers, then kept extensions.
     let slicer_ext = crate::slicer::SlicerWriter::sheet_part(sheet, slicers, out, rels);
     let has_kept_exts = !crate::extlist::sheet_exts(sheet, "").is_empty();
     let has_exts = !x14_cf.is_empty() || !sheet.sparklines.is_empty() || !slicer_ext.is_empty() || has_kept_exts;
@@ -378,8 +514,11 @@ fn write_sheet_extensions(s: &mut String, sheet: &Sheet, x14_cf: &str, slicers: 
                 SparklineKind::Column => " type=\"column\"",
                 SparklineKind::WinLoss => " type=\"stacked\"",
             };
-            let src =
-                if sp.source.contains('!') { sp.source.clone() } else { format!("{}!{}", gridcraft_formula::quote_sheet(&sheet.name), sp.source) };
+            let src = if sp.source.contains('!') || crate::chart::is_structured_ref(&sp.source) {
+                std::borrow::Cow::Borrowed(sp.source.as_str())
+            } else {
+                std::borrow::Cow::Owned(format!("{}!{}", gridcraft_formula::quote_sheet(&sheet.name), sp.source))
+            };
             let color = if sp.color == Color::Auto { "rgb=\"FF376092\"".to_string() } else { color_attrs(&sp.color) };
             let _ = write!(
                 s,
@@ -402,25 +541,47 @@ fn write_sheet_extensions(s: &mut String, sheet: &Sheet, x14_cf: &str, slicers: 
     }
 }
 
+/// The VML shape numbering of a sheet with notes or controls: the `o:idmap` blocks its legacy
+/// drawing takes and the number its shapes count from (the notes first, then the controls).
+struct LegacyIds {
+    idmap: String,
+    base: u64,
+}
+
+impl LegacyIds {
+    /// The VML shape number of the sheet's control `i`, which its DrawingML stand-in names too.
+    fn control(&self, sheet: &Sheet, i: usize) -> u64 {
+        self.base.saturating_add(1).saturating_add(sheet.comments.len() as u64).saturating_add(i as u64)
+    }
+}
+
+/// Takes the `o:idmap` blocks for the sheet's notes and controls (none without either).
+fn legacy_ids(sheet: &Sheet, kept: &crate::passthrough::SheetKept<'_>, out: &mut Out) -> Option<LegacyIds> {
+    if sheet.comments.is_empty() && sheet.controls.is_empty() {
+        return None;
+    }
+    let shapes = (sheet.comments.len() as u64).saturating_add(sheet.controls.len() as u64);
+    let blocks = u32::try_from(shapes.saturating_add(1).div_ceil(1024)).unwrap_or(u32::MAX).max(1);
+    let first = out.kept.notes_block(out.vml_block.saturating_add(1));
+    out.vml_block = out.vml_block.saturating_add(blocks);
+    let idmap = (first..first.saturating_add(blocks)).map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+    let base = kept.shape_base().unwrap_or(u64::from(first) * 1024);
+    Some(LegacyIds { idmap, base })
+}
+
 fn write_sheet_notes_frag(
     sheet: &Sheet,
     si: usize,
     kept: &crate::passthrough::SheetKept<'_>,
+    legacy: Option<LegacyIds>,
     rels: &mut Rels,
     out: &mut Out,
 ) -> (Option<String>, String) {
     let mut controls = String::new();
-    let legacy_rid = if !sheet.comments.is_empty() || !sheet.controls.is_empty() {
-        let shapes = (sheet.comments.len() as u64).saturating_add(sheet.controls.len() as u64);
-        let blocks = u32::try_from(shapes.saturating_add(1).div_ceil(1024)).unwrap_or(u32::MAX).max(1);
-        let first = out.kept.notes_block(out.vml_block.saturating_add(1));
-        out.vml_block = out.vml_block.saturating_add(blocks);
-        let idmap = (first..first.saturating_add(blocks)).map(|b| b.to_string()).collect::<Vec<_>>().join(",");
-        let base = kept.shape_base().unwrap_or(u64::from(first) * 1024);
-        let notes = sheet.comments.len() as u64;
+    let legacy_rid = if let Some(legacy) = legacy {
         let mut control_shapes = String::new();
         if !sheet.controls.is_empty() {
-            let w = crate::controls::write(out, rels, sheet, |i| base + 1 + notes + i as u64);
+            let w = crate::controls::write(out, rels, sheet, |i| legacy.control(sheet, i));
             controls = w.entries;
             control_shapes = format!("{}{}", crate::controls::SHAPETYPE, w.vml);
         }
@@ -440,7 +601,7 @@ fn write_sheet_notes_frag(
         let v = out.vmls;
         out.default_type("vml", "application/vnd.openxmlformats-officedocument.vmlDrawing");
         let vml_name = format!("xl/drawings/vmlDrawing{v}.vml");
-        let vml = kept.notes_vml(vml_xml(sheet, &idmap, base, &control_shapes), &vml_name, out);
+        let vml = kept.notes_vml(vml_xml(sheet, &legacy.idmap, legacy.base, &control_shapes), &vml_name, out);
         out.part(&vml_name, None, vml.into_bytes());
         Some(rels.add("vmlDrawing", &format!("../drawings/vmlDrawing{v}.vml")))
     } else {
@@ -449,27 +610,49 @@ fn write_sheet_notes_frag(
     (legacy_rid, kept.elements(&controls))
 }
 
-fn write_sheet_drawing_rel(wb: &Workbook, si: usize, sheet: &Sheet, rels: &mut Rels, out: &mut Out) -> Option<String> {
+/// The sheet's drawing part: its pictures, charts, shapes and slicers, and a hidden stand-in for
+/// each form control (`legacy` numbers their VML shapes), as Excel writes them.
+fn write_sheet_drawing_rel(
+    wb: &Workbook,
+    si: usize,
+    kept: &crate::passthrough::SheetKept<'_>,
+    legacy: Option<&LegacyIds>,
+    rels: &mut Rels,
+    out: &mut Out,
+) -> Option<String> {
+    let sheet = wb.sheet(si)?;
+    use gridcraft_model::{DrawingRef, Image, Shape};
     let slicers = out.slicers.on_sheet(si);
-    if sheet.images.is_empty() && sheet.charts.is_empty() && sheet.shapes.is_empty() && slicers.is_empty() {
+    let drawn = kept.drawing();
+    use crate::passthrough::ChartSave;
+    // Chart annotations a chart writes with itself are left out of the sheet drawing.
+    let mut mirrored = std::collections::HashSet::new();
+    let charts = crate::passthrough::chart_save_plans(wb, sheet, &mut mirrored);
+    let images: Vec<&Image> = sheet.images.iter().filter(|i| !i.data.is_empty() && !mirrored.contains(&DrawingRef::Image(i.id))).collect();
+    let shapes: Vec<&Shape> = sheet.shapes.iter().filter(|s| !mirrored.contains(&DrawingRef::Shape(s.id))).collect();
+    let stand_ins: Vec<(&FormControl, u64)> = match legacy {
+        Some(ids) => sheet.controls.iter().enumerate().map(|(i, c)| (c, ids.control(sheet, i))).collect(),
+        None => Vec::new(),
+    };
+    let mut drels = Rels::default();
+    let proxies = kept.control_proxies(&mut drels);
+    if images.is_empty() && sheet.charts.is_empty() && shapes.is_empty() && slicers.is_empty() && stand_ins.is_empty() && proxies.is_empty() {
         return None;
     }
     out.drawings += 1;
     let dn = out.drawings;
-    let mut drels = Rels::default();
     let mut objs: Vec<Obj<'_>> = vec![];
-    let mirrored = crate::passthrough::mirrored_user_shape_refs(sheet);
-    for img in &sheet.images {
-        if img.data.is_empty() || mirrored.contains(&gridcraft_model::DrawingRef::Image(img.id)) {
-            continue;
-        }
+    for &img in &images {
         let ext = image_ext(&img.mime, &img.data);
         out.default_type(ext, image_content_type(ext));
         let file = out.image_part(ext, &img.data);
         let rid = drels.add("image", &format!("../media/{file}"));
         objs.push(Obj::Image(img, rid));
     }
+    // No plans when the sheet keeps nothing: every chart then writes from the model with its mirrors.
+    let mut plans = charts.into_iter();
     for ch in &sheet.charts {
+        let plan = plans.next().unwrap_or(ChartSave::Mirrors);
         out.charts += 1;
         let rid = if crate::chartex::is_chartex(ch.kind) {
             let n = out.charts;
@@ -484,21 +667,22 @@ fn write_sheet_drawing_rel(wb: &Workbook, si: usize, sheet: &Sheet, rels: &mut R
             drels.add_uri(crate::chartex::REL_CHARTEX, &format!("../charts/chartEx{n}.xml"))
         } else {
             let name = format!("xl/charts/chart{}.xml", out.charts);
-            match crate::passthrough::kept_chart(wb, sheet, ch) {
-                // Unchanged since it was read: the original part, with what the model doesn't hold.
-                Some(k) => crate::passthrough::write_kept_chart(k, &name, &mut drels, out),
-                None => {
-                    out.part(&name, Some(CT_CHART), crate::chart::write_chart(wb, si, ch, &out.book_name).into_bytes());
+            match plan {
+                ChartSave::Kept(k) => crate::passthrough::write_kept_chart(k, &name, &mut drels, out),
+                plan => {
+                    let user_shapes = match plan {
+                        ChartSave::Graft { root, closure } => Some(crate::passthrough::attach_chart_user_shapes(root, &closure, out.charts, out)),
+                        _ => None,
+                    };
+                    let xml = crate::chart::write_chart_with_user_shapes(wb, si, ch, &out.book_name, user_shapes.as_deref());
+                    out.part(&name, Some(CT_CHART), xml.into_bytes());
                     drels.add("chart", &format!("../charts/chart{}.xml", out.charts))
                 }
             }
         };
         objs.push(Obj::Chart(ch, rid));
     }
-    for sh in &sheet.shapes {
-        if mirrored.contains(&gridcraft_model::DrawingRef::Shape(sh.id)) {
-            continue;
-        }
+    for sh in shapes {
         objs.push(Obj::Shape(sh));
     }
     for p in &slicers {
@@ -506,14 +690,30 @@ fn write_sheet_drawing_rel(wb: &Workbook, si: usize, sheet: &Sheet, rels: &mut R
             objs.push(Obj::Slicer(sl, p.name.clone()));
         }
     }
-    out.part(&format!("xl/drawings/drawing{dn}.xml"), Some(CT_DRAWING), crate::drawing::write_drawing(sheet, &wb.theme, &objs).into_bytes());
+    let objects = objs.iter().filter_map(|o| match o {
+        Obj::Image(i, _) => Some(DrawingRef::Image(i.id)),
+        Obj::Shape(s) => Some(DrawingRef::Shape(s.id)),
+        _ => None,
+    });
+    let links = drawn.links(wb, (si, sheet), objects, &mut drels, out);
+    out.part(
+        &format!("xl/drawings/drawing{dn}.xml"),
+        Some(CT_DRAWING),
+        crate::drawing::write_drawing(sheet, &wb.theme, &objs, &links, &stand_ins, &proxies).into_bytes(),
+    );
     if !drels.is_empty() {
         out.part(&format!("xl/drawings/_rels/drawing{dn}.xml.rels"), None, drels.xml().into_bytes());
     }
+    // The relationship ids the pictures were written with (control stand-ins may come first).
+    let written = objs.iter().filter_map(|o| match o {
+        Obj::Image(i, rid) => Some((i.id, rid.as_str())),
+        _ => None,
+    });
+    crate::passthrough::attach_svg_blips(sheet, dn, written, out);
     Some(rels.add("drawing", &format!("../drawings/drawing{dn}.xml")))
 }
 
-fn build_sheet_printing<'a>(sheet: &'a Sheet, print: &mut CraftPrint, rels: &mut Rels, out: &mut Out) -> crate::passthrough::SheetKept<'a> {
+fn build_sheet_printing(sheet: &Sheet, print: &mut CraftPrint, kept: &crate::passthrough::SheetKept<'_>) {
     let p = &sheet.print;
     if p.gridlines || p.headings || p.center_h || p.center_v {
         print.options = Some(CraftPrintOptions {
@@ -525,7 +725,8 @@ fn build_sheet_printing<'a>(sheet: &'a Sheet, print: &mut CraftPrint, rels: &mut
             ..Default::default()
         });
     }
-    let kept = crate::passthrough::SheetKept::write(sheet, rels, out);
+    // Margins are kept as f32: widen each through its shortest decimal, so 0.3 is written as
+    // `0.3`, as Excel writes it, and not as `0.30000001192092896` (#1609).
     let m = |i: usize| {
         let inches = p.margins.get(i).copied().unwrap_or(0.75);
         inches.to_string().parse::<f64>().unwrap_or(f64::from(inches))
@@ -572,10 +773,15 @@ fn build_sheet_printing<'a>(sheet: &'a Sheet, print: &mut CraftPrint, rels: &mut
     };
     print.row_breaks = to_breaks(&p.row_breaks, 16383);
     print.col_breaks = to_breaks(&p.col_breaks, 1048575);
-    kept
 }
 
-fn build_sheet_rules(sheet: &Sheet, features: &mut CraftFeatures, rels: &mut Rels, out: &mut Out) -> (String, String) {
+fn build_sheet_rules(
+    sheet: &Sheet,
+    theme: &gridcraft_model::Theme,
+    features: &mut CraftFeatures,
+    rels: &mut Rels,
+    out: &mut Out,
+) -> (String, String) {
     let mut frag = String::new();
     if let Some(p) = &sheet.protection {
         frag.push_str("<sheetProtection sheet=\"1\" objects=\"1\" scenarios=\"1\"");
@@ -611,7 +817,6 @@ fn build_sheet_rules(sheet: &Sheet, features: &mut CraftFeatures, rels: &mut Rel
     {
         frag.push_str(&autofilter_xml(af.range, &af.criteria, out));
     }
-
     let mut order: Vec<usize> = (0..sheet.cond_formats.len()).collect();
     order.sort_by_key(|&i| sheet.cond_formats.get(i).map(|c| c.priority).unwrap_or(0));
     let mut prio = vec![0u32; sheet.cond_formats.len()];
@@ -626,7 +831,7 @@ fn build_sheet_rules(sheet: &Sheet, features: &mut CraftFeatures, rels: &mut Rel
             continue;
         }
         let priority = prio.get(i).copied().unwrap_or(1);
-        let x14 = match x14_cf_rule_xml(cf, &sheet.name, priority, out) {
+        let x14 = match x14_cf_rule_xml(cf, &sheet.name, priority, theme, out) {
             Some(rule) => Some(rule),
             None => {
                 let xml =
@@ -652,15 +857,11 @@ fn build_sheet_rules(sheet: &Sheet, features: &mut CraftFeatures, rels: &mut Rel
     }
     for (c, h) in &sheet.hyperlinks {
         let t = h.target.trim();
-        if t.is_empty() {
+        if h.external && t.is_empty() {
             continue;
         }
-        let external = h.external
-            || t.contains("://")
-            || t.to_ascii_lowercase().starts_with("mailto:")
-            || t.starts_with("\\\\")
-            || t.to_ascii_lowercase().starts_with("file:");
-        let (rel_id, location, display, url) = if external {
+        // The model's flag alone picks a relationship or a `location`; the text never does.
+        let (rel_id, location, display, url) = if h.external {
             let (u, loc) = match t.split_once('#') {
                 Some((u, l)) if !u.is_empty() => (u, Some(l.to_string())),
                 _ => (t, None),
@@ -668,7 +869,7 @@ fn build_sheet_rules(sheet: &Sheet, features: &mut CraftFeatures, rels: &mut Rel
             let id = rels.add_external("hyperlink", u);
             (Some(id), loc, None, Some(u.to_string()))
         } else {
-            let loc = t.trim_start_matches('#').to_string();
+            let loc = crate::sheet_read::internal_link_location(t);
             (None, Some(loc.clone()), Some(loc), None)
         };
         features.hyperlinks.push(CraftHyperlink {
@@ -702,15 +903,17 @@ struct SharedRun {
     text: String,
 }
 
-struct OpenRun {
+struct OpenRun<'a> {
     base: Arc<Expr>,
     dr: i32,
     dc: i32,
     start_row: u32,
     end_row: u32,
+    /// Original presentation and whether the shared base is its legacy rewrite.
+    presentation: Option<(&'a gridcraft_model::Formula, bool)>,
 }
 
-impl OpenRun {
+impl OpenRun<'_> {
     fn extends(&self, base: &Arc<Expr>, dr: i32, dc: i32, row: u32) -> bool {
         self.end_row + 1 == row
             && self.dc == dc
@@ -757,7 +960,7 @@ fn shared_run_bounds(e: &Expr) -> Option<(i64, i64, i64, i64)> {
         | Expr::Invoke(_, _) => supported = false,
         Expr::Name(n) if n.contains('!') => supported = false,
         Expr::Call(name, _)
-            if name.eq_ignore_ascii_case("LAMBDA")
+            if gridcraft_formula::builtin_identity(name).eq_ignore_ascii_case("LAMBDA")
                 || name.eq_ignore_ascii_case("RTD")
                 // An optional reader callback unwraps the text, whose relative references
                 // shared expansion would shift even though ordinary emission does not.
@@ -798,7 +1001,9 @@ fn shared_run_bounds(e: &Expr) -> Option<(i64, i64, i64, i64)> {
 
 /// Finds contiguous vertical shared-formula runs of length >= 64 that can be emitted as
 /// `<f t="shared" ref="..." si="..."/>` without changing any formula's exported spelling or
-/// metadata. Assigns `si = 0, 1, 2, ...` strictly monotonically in `(start_row, col)` order so
+/// metadata. A formula saved with its own presentation can start a run but cannot be a follower;
+/// one whose presentation the writer rejects saves the canonical text and still can.
+/// Assigns `si = 0, 1, 2, ...` strictly monotonically in `(start_row, col)` order so
 /// every master appears in ascending `si` document order in `<sheetData>` (required by Excel).
 fn collect_shared_runs(data: &SheetCellData<'_>, out: &mut Out) -> HashMap<u32, Vec<SharedRun>> {
     let SheetCellData { workbook, index, sheet, overrides, dynamic, .. } = data;
@@ -831,8 +1036,8 @@ fn collect_shared_runs(data: &SheetCellData<'_>, out: &mut Out) -> HashMap<u32, 
                 && (min_dc..=max_dc).contains(&i64::from(dc))
             {
                 match crate::array_formula::export(workbook, *index, pos, f, out.functions, &mut out.names) {
-                    crate::array_formula::Export::Unchanged => Some((Cow::Borrowed(base), dr, dc)),
-                    crate::array_formula::Export::LegacyShared(b) => Some((Cow::Owned(b), dr, dc)),
+                    crate::array_formula::Export::Unchanged => Some((f, Cow::Borrowed(base), dr, dc)),
+                    crate::array_formula::Export::LegacyShared(b) => Some((f, Cow::Owned(b), dr, dc)),
                     crate::array_formula::Export::Dynamic | crate::array_formula::Export::Legacy(_) => None,
                 }
             } else {
@@ -842,14 +1047,17 @@ fn collect_shared_runs(data: &SheetCellData<'_>, out: &mut Out) -> HashMap<u32, 
             None
         };
 
-        if let Some((base, dr, dc)) = eligible {
+        if let Some((f, base, dr, dc)) = eligible {
+            let legacy = matches!(base, Cow::Owned(_));
             if let Some(cur) = open.get_mut(&pos.col)
                 && cur.extends(base.as_ref(), dr, dc, pos.row)
+                && crate::fmla::saves_canonical_text(f, || legacy.then(|| crate::fmla::to_file_shifted(&base, dr, dc)))
             {
                 cur.end_row = pos.row;
                 continue;
             }
-            if let Some(prev) = open.insert(pos.col, OpenRun { base: base.into_owned(), dr, dc, start_row: pos.row, end_row: pos.row }) {
+            let presentation = f.display_text().is_some().then_some((f, legacy));
+            if let Some(prev) = open.insert(pos.col, OpenRun { base: base.into_owned(), dr, dc, start_row: pos.row, end_row: pos.row, presentation }) {
                 flush(pos.col, prev, &mut finished);
             }
         } else if let Some(prev) = open.remove(&pos.col) {
@@ -863,7 +1071,11 @@ fn collect_shared_runs(data: &SheetCellData<'_>, out: &mut Out) -> HashMap<u32, 
     let mut runs_by_col: HashMap<u32, Vec<SharedRun>> = HashMap::new();
     let mut si = 0;
     for (col, run) in finished {
-        let text = crate::fmla::to_file_shifted(&run.base, run.dr, run.dc);
+        let canonical = || crate::fmla::to_file_shifted(&run.base, run.dr, run.dc);
+        let text = match run.presentation {
+            Some((f, legacy)) => crate::fmla::cell_to_file(f, legacy.then(canonical)).into_owned(),
+            None => canonical(),
+        };
         let Some(cost) = shared_master_extra_cost(&text, &run.base, run.dr, run.dc) else { continue };
         let remaining = MAX_SHARED_FORMULA_BYTES - out.shared_formula_bytes;
         let dependents = u64::from(run.end_row - run.start_row);
@@ -891,14 +1103,24 @@ fn stream_sheet_data(data: SheetCellData<'_>, sid: &dyn Fn(gridcraft_model::Styl
     let SheetCellData { workbook, index, sheet, overrides, extra, dynamic } = data;
     let mut shared_runs = collect_shared_runs(&data, out);
     let mut run_cursors: HashMap<u32, usize> = HashMap::with_capacity(shared_runs.len());
+    let metas = crate::passthrough::cell_meta_index(sheet, out);
 
     let mut aux_keys: BTreeSet<CellRef> = BTreeSet::new();
     aux_keys.extend(sheet.cell_pictures.keys().copied());
     aux_keys.extend(extra.keys().copied());
     aux_keys.extend(overrides.keys().copied());
 
-    let mut main_it = sheet.cells.iter().peekable();
-    let mut aux_it = aux_keys.into_iter().peekable();
+    let mut main_it = sheet
+        .cells
+        .iter()
+        .filter(|&(c, cell)| {
+            cell.has_content()
+                || !cell.is_redundant(sheet.inherited_style_id(c))
+                || aux_keys.contains(&c)
+                || metas.get(&c).is_some_and(|m| crate::passthrough::cell_meta_holds(m, Some(cell)))
+        })
+        .peekable();
+    let mut aux_it = aux_keys.iter().copied().peekable();
     let mut row_infos = sheet.rows.iter().peekable();
 
     let mut s = String::with_capacity(sheet.cells.len().saturating_mul(28).min(64 * 1024 * 1024) + 64);
@@ -976,13 +1198,18 @@ fn stream_sheet_data(data: SheetCellData<'_>, sid: &dyn Fn(gridcraft_model::Styl
             push_u64(&mut s, u64::from(sid(st)));
             s.push_str("\" customFormat=\"1\"");
         }
-        if let Some(ht) = info.size {
+        // The file's own height while the row is as it was read; otherwise a measured height only
+        // where Excel saves one (legacy geometry, or a height set by hand).
+        let height = info
+            .saved_size
+            .or_else(|| if sheet.geometry == gridcraft_model::Geometry::Legacy || info.custom { info.size.map(px_to_pt) } else { None });
+        if let Some(ht) = height {
             s.push_str(" ht=\"");
-            push_num(&mut s, px_to_pt(ht));
+            push_num(&mut s, ht);
             s.push('"');
-            if info.custom {
-                s.push_str(" customHeight=\"1\"");
-            }
+        }
+        if info.custom {
+            s.push_str(" customHeight=\"1\"");
         }
         if info.hidden {
             s.push_str(" hidden=\"1\"");
@@ -995,6 +1222,12 @@ fn stream_sheet_data(data: SheetCellData<'_>, sid: &dyn Fn(gridcraft_model::Styl
         }
         if info.collapsed {
             s.push_str(" collapsed=\"1\"");
+        }
+        if info.thick_edges.0 {
+            s.push_str(" thickTop=\"1\"");
+        }
+        if info.thick_edges.1 {
+            s.push_str(" thickBot=\"1\"");
         }
         if row_cells.is_empty() {
             s.push_str("/>");
@@ -1035,9 +1268,13 @@ fn stream_sheet_data(data: SheetCellData<'_>, sid: &dyn Fn(gridcraft_model::Styl
                     header_override: overrides.get(&cell_ref),
                     spill_value: extra.get(&cell_ref),
                     dynamic_range: dynamic.get(&cell_ref),
+                    value_meta: metas.get(&cell_ref).filter(|m| crate::passthrough::cell_meta_holds(m, cell)).map(|m| m.vm),
+                    reading: if sheet.phonetic_cells.is_empty() { None } else { named_reading(workbook, sheet, cell_ref, cell) },
                 },
                 shared_emit,
-                sid,
+                // An auxiliary value can materialize a position with no stored cell. Its
+                // written record needs an explicit XF to retain the inherited format on read.
+                sid(cell.map_or_else(|| sheet.inherited_style_id(cell_ref), |cell| cell.style)),
                 out,
             );
         }
@@ -1055,11 +1292,10 @@ fn write_streamed_cell(
     index: usize,
     input: CellWriteInput<'_>,
     shared_emit: SharedEmit,
-    sid: &dyn Fn(gridcraft_model::StyleId) -> u32,
+    style: u32,
     out: &mut Out,
 ) {
-    let CellWriteInput { reference: c, cell, picture, header_override: ov, spill_value: extra, dynamic_range } = input;
-    let style = cell.map(|x| sid(x.style)).unwrap_or(0);
+    let CellWriteInput { reference: c, cell, picture, header_override: ov, spill_value: extra, dynamic_range, value_meta, reading } = input;
 
     if let Some(picture) = picture {
         let vm = out.cell_pictures.index(picture);
@@ -1092,39 +1328,21 @@ fn write_streamed_cell(
             s.push('"');
         }
         match &cell_ref.value {
-            Value::Empty => s.push_str("/>"),
-            Value::Number(n) => {
-                s.push_str("><v>");
-                push_num(s, *n);
-                s.push_str("</v></c>");
+            Value::Error(CellError::Circ) => {
+                push_vm(s, value_meta);
+                s.push_str("><v>0</v></c>");
             }
-            Value::Text(t) => {
-                let idx = out.sst.index(t);
-                s.push_str(" t=\"s\"><v>");
-                push_u64(s, u64::from(idx));
-                s.push_str("</v></c>");
-            }
-            Value::Bool(b) => {
-                s.push_str(if *b { " t=\"b\"><v>1</v></c>" } else { " t=\"b\"><v>0</v></c>" });
-            }
-            Value::Error(e) => {
-                let err = match e {
-                    CellError::Circ => {
-                        s.push_str("><v>0</v></c>");
-                        return;
-                    }
-                    CellError::Spill | CellError::Calc | CellError::Python | CellError::Busy | CellError::Timeout | CellError::Blocked => {
-                        CellError::Value
-                    }
-                    other => *other,
-                };
-                s.push_str(" t=\"e\"><v>");
-                s.push_str(err.as_str());
-                s.push_str("</v></c>");
+            Value::Error(CellError::Spill | CellError::Calc | CellError::Python | CellError::Busy | CellError::Timeout | CellError::Blocked) => {
+                write_plain_value_tail(s, &Value::Error(CellError::Value), false, value_meta, None, RichId::NONE, out);
             }
             Value::Array(a) => {
                 let v = a.get(0, 0).cloned().unwrap_or(Value::Empty);
-                write_plain_value_tail(s, &v, false, out);
+                write_plain_value_tail(s, &v, false, value_meta, None, RichId::NONE, out);
+            }
+            v => {
+                // Runs are saved while they still spell the cell's text.
+                let rich = if workbook.cell_runs(cell_ref).is_some() { cell_ref.rich } else { RichId::NONE };
+                write_plain_value_tail(s, v, false, value_meta, reading, rich, out);
             }
         }
         return;
@@ -1166,7 +1384,12 @@ fn write_streamed_cell(
             push_u64(s, u64::from(style));
             s.push('"');
         }
-        write_plain_value_tail(s, &value, extra.is_some(), out);
+        // A table header is saved with its column name: the runs go with it while they spell it.
+        let rich = match (ov, cell) {
+            (Some(name), Some(cell)) if workbook.cell_runs(cell).is_some_and(|r| r.text_matches(name)) => cell.rich,
+            _ => RichId::NONE,
+        };
+        write_plain_value_tail(s, &value, extra.is_some(), value_meta, reading.filter(|_| ov.is_none()), rich, out);
         return;
     }
 
@@ -1184,6 +1407,7 @@ fn write_streamed_cell(
             s.push_str(t);
             s.push('"');
         }
+        push_vm(s, value_meta);
         s.push_str("><f t=\"shared\" si=\"");
         push_u64(s, u64::from(si));
         s.push_str("\"/>");
@@ -1230,8 +1454,11 @@ fn write_streamed_cell(
     let text = if let SharedEmit::Master { text, .. } = &shared_emit {
         text.as_str()
     } else {
-        ordinary_text = legacy_override.or_else(|| formula.map(|f| crate::fmla::to_file(f))).or(py_text).unwrap_or_default();
-        ordinary_text.as_str()
+        ordinary_text = match formula {
+            Some(f) => crate::fmla::cell_to_file(f, legacy_override),
+            None => Cow::Owned(py_text.unwrap_or_default()),
+        };
+        ordinary_text.as_ref()
     };
 
     s.push_str("<c r=\"");
@@ -1252,6 +1479,7 @@ fn write_streamed_cell(
         push_u64(s, u64::from(cm));
         s.push('"');
     }
+    push_vm(s, value_meta);
     s.push_str("><f");
     match (&shared_emit, formula.and_then(|f| f.array), dynamic_eff) {
         (SharedEmit::Master { si, end_row, .. }, None, None) => {
@@ -1331,30 +1559,69 @@ fn write_formula_cached_v(s: &mut String, value: &Value, out: &mut Out) {
     }
 }
 
+/// ` vm="…"`: the kept value metadata of a cell, after its `t` and `cm` as Excel writes them.
 #[inline]
-fn write_plain_value_tail(s: &mut String, value: &Value, inline_str_as_str: bool, out: &mut Out) {
+fn push_vm(s: &mut String, vm: Option<u32>) {
+    if let Some(vm) = vm {
+        s.push_str(" vm=\"");
+        push_u64(s, u64::from(vm));
+        s.push('"');
+    }
+}
+
+/// The rest of a cell with no formula after its `r` and `s`: its type, kept value metadata (`vm`)
+/// and value. `reading` is the furigana a text cell names ([`named_reading`]); `rich` the runs
+/// of its text (in `Workbook::rich_texts`), which a shared string entry of their own carries.
+#[inline]
+fn write_plain_value_tail(
+    s: &mut String,
+    value: &Value,
+    inline_str_as_str: bool,
+    vm: Option<u32>,
+    reading: Option<Option<u32>>,
+    rich: RichId,
+    out: &mut Out,
+) {
     match value {
-        Value::Empty | Value::Array(_) => s.push_str("/>"),
+        Value::Empty | Value::Array(_) => {
+            push_vm(s, vm);
+            s.push_str("/>");
+        }
         Value::Number(n) => {
+            push_vm(s, vm);
             s.push_str("><v>");
             push_num(s, *n);
             s.push_str("</v></c>");
         }
         Value::Text(t) if inline_str_as_str => {
-            s.push_str(" t=\"str\"><v>");
+            s.push_str(" t=\"str\"");
+            push_vm(s, vm);
+            s.push_str("><v>");
             let enc = encode_xstring(t);
             push_esc(s, &enc);
             s.push_str("</v></c>");
         }
         Value::Text(t) => {
-            let idx = out.sst.index(t);
-            s.push_str(" t=\"s\"><v>");
+            let idx = match reading {
+                _ if !rich.is_none() => out.sst.index_rich(t, rich, reading),
+                Some(r) => out.sst.index_with(t, r),
+                None => out.sst.index(t),
+            };
+            s.push_str(" t=\"s\"");
+            push_vm(s, vm);
+            s.push_str("><v>");
             push_u64(s, u64::from(idx));
             s.push_str("</v></c>");
         }
-        Value::Bool(b) => s.push_str(if *b { " t=\"b\"><v>1</v></c>" } else { " t=\"b\"><v>0</v></c>" }),
+        Value::Bool(b) => {
+            s.push_str(" t=\"b\"");
+            push_vm(s, vm);
+            s.push_str(if *b { "><v>1</v></c>" } else { "><v>0</v></c>" });
+        }
         Value::Error(e) => {
-            s.push_str(" t=\"e\"><v>");
+            s.push_str(" t=\"e\"");
+            push_vm(s, vm);
+            s.push_str("><v>");
             s.push_str(e.as_str());
             s.push_str("</v></c>");
         }
@@ -1362,15 +1629,6 @@ fn write_plain_value_tail(s: &mut String, value: &Value, inline_str_as_str: bool
 }
 const X14_NS: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
 const XM_NS: &str = "http://schemas.microsoft.com/office/excel/2006/main";
-
-/// The box a note made here gets: two columns right of its cell, four rows tall, 108 x 59.25 pt.
-/// A box read from a file that equals it is kept as `None`, so a note's model survives a save.
-pub(crate) const DEFAULT_NOTE_BOX: NoteBox = NoteBox {
-    from: NoteCorner { col: 1, col_px: 15, row: 0, row_px: 2 },
-    to: NoteCorner { col: 3, col_px: 15, row: 4, row_px: 16 },
-    size_pt: Some(DEFAULT_NOTE_SIZE_PT),
-};
-const DEFAULT_NOTE_SIZE_PT: (f64, f64) = (108.0, 59.25);
 
 #[cfg(test)]
 mod tests {
@@ -1392,7 +1650,7 @@ mod tests {
         };
         let first = rewrite("@A1:A2", 0, &mut names);
         let weak = Arc::downgrade(&first);
-        let run = OpenRun { base: first, dr: 0, dc: 0, start_row: 0, end_row: 0 };
+        let run = OpenRun { base: first, dr: 0, dc: 0, start_row: 0, end_row: 0, presentation: None };
         let other = rewrite("@A1:A3", 1, &mut names);
         assert!(!run.extends(&other, 1, 0, 1), "different emitted formulas must start different runs");
         let first = weak.upgrade().expect("the open run owns the uncached rewrite");
@@ -1400,5 +1658,12 @@ mod tests {
         drop(first);
         drop(run);
         assert!(weak.upgrade().is_none(), "the rewrite was not retained by the full cache");
+    }
+    #[test]
+    fn qualified_lambda_is_not_eligible_for_shared_export() {
+        // No invocation node or other unsupported token can mask the LAMBDA check.
+        let base = gridcraft_formula::parse("LET(lambda,0,IF(FALSE,_xlfn.LAMBDA(param,param),A1))").unwrap();
+        assert_eq!(gridcraft_formula::print(&base), "LET(lambda,0,IF(FALSE,_xlfn.LAMBDA(param,param),A1))");
+        assert!(shared_run_bounds(&base).is_none());
     }
 }

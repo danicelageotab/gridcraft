@@ -22,6 +22,7 @@ pub enum DrawingRef {
     Image(u32),
     Shape(u32),
     Group(u32),
+    Slicer(u32),
 }
 /// The original DrawingML transform and member anchors, retained for a lossless write when the
 /// group has not been edited. This is transient import metadata, not part of the model's JSON.
@@ -29,8 +30,8 @@ pub enum DrawingRef {
 pub struct GroupFileMember {
     pub reference: DrawingRef,
     pub anchor: Anchor,
-    pub off: (i64, i64),
-    pub ext: (i64, i64),
+    /// A missing offset or extent means the member fills the enclosing frame.
+    pub transform: Option<crate::ChildTransform>,
 }
 
 /// The transform a group was read with, for an unedited group to be written back exactly.
@@ -41,7 +42,21 @@ pub struct GroupFile {
     pub ext: (i64, i64),
     pub child_offset: (i64, i64),
     pub child_extent: (i64, i64),
-    /// Every member was read and had its own offset and extent.
+    /// Effective child space used by the editor, which can differ from the literal EMUs.
+    pub model_child_offset: (i64, i64),
+    pub model_child_extent: (i64, i64),
+    /// Presence of off, ext, chOff and chExt respectively; absent fields use layout defaults.
+    pub fields: [bool; 4],
+    pub has_transform: bool,
+    /// An explicit edit invalidates reuse even if the anchor later returns to the same value.
+    pub edited: bool,
+    /// Named line pairs (columns, rows) for a coincident two-cell span held in sheet space
+    /// by a sort. This is layout-only: the original worksheet markers must not be exported.
+    pub held_collapse: [Option<(u32, u32)>; 2],
+    /// A row sort moved rows out of the held span. The editable anchor's inferred far
+    /// edge must not resolve to a different coincident row and grow the rejected span.
+    pub sort_lost_collapsed_rows: bool,
+    /// Every retained leaf had its own offset and extent.
     pub complete: bool,
     pub flip: (bool, bool),
     pub rotation: i64,
@@ -55,20 +70,21 @@ pub struct DrawingGroup {
     pub id: u32,
     /// The group's name (`cNvPr name`, e.g. "Group 3").
     pub name: String,
-    /// The group's box on the sheet when it was laid out (opened, or last moved or sized as a
-    /// whole). With `child_offset`/`child_extent` it fixes the group's child coordinate space;
-    /// its current box is [`Sheet::drawing_rect`] of the group, the box around its members. A
-    /// rotated group is saved with this box, as it turns about the box's centre.
+    /// The group's placed box on the sheet when it was laid out, moved or sized as a whole.
+    /// At 90° or 270° its frame is this box swapped about its centre in the enclosing space:
+    /// sheet space for a root group or the parent's child coordinates for a nested group.
+    /// A rotated group is saved using its own box, not the current bounds of its members
+    /// ([`Sheet::drawing_rect`]), since those bounds needn't share its centre.
     pub anchor: Anchor,
-    /// The child box (`a:chOff`/`a:chExt`, EMUs) that `anchor`'s box maps onto.
+    /// The child box origin (`a:chOff`, EMUs), in the group's unturned frame.
     pub child_offset: (i64, i64),
     pub child_extent: (i64, i64),
     /// The group's flips (`a:xfrm flipH`/`flipV`). Members are stored where they appear on the
     /// sheet, mirrored about the group's box on these axes (their own content isn't mirrored).
     #[serde(default, skip_serializing_if = "is_default")]
     pub flip: (bool, bool),
-    /// The group's rotation (`a:xfrm rot`, 60000ths of a degree), kept for saving. Members are
-    /// laid out without it.
+    /// The group's rotation (`a:xfrm rot`, 60000ths of a degree), kept for saving. Exact
+    /// quarter turns also change member boxes, but not their rendered content.
     #[serde(default, skip_serializing_if = "is_default")]
     pub rotation: i64,
     /// The rotations (`a:xfrm rot`) of the charts, pictures and shapes in the group that have
@@ -118,7 +134,7 @@ impl ObjectRect {
 }
 
 /// The axis-aligned map taking `from` onto `to` (an axis without extent keeps its scale).
-fn map_rect(from: ObjectRect, to: ObjectRect, r: ObjectRect) -> ObjectRect {
+pub(crate) fn map_rect(from: ObjectRect, to: ObjectRect, r: ObjectRect) -> ObjectRect {
     let sx = if from.w > 0.0 { to.w / from.w } else { 1.0 };
     let sy = if from.h > 0.0 { to.h / from.h } else { 1.0 };
     ObjectRect { x: to.x + (r.x - from.x) * sx, y: to.y + (r.y - from.y) * sy, w: r.w * sx, h: r.h * sy }
@@ -133,15 +149,20 @@ impl Sheet {
     /// The anchor (top-left cell plus offset, clamped onto the sheet) for a box, with `mode`.
     pub fn rect_anchor(&self, r: ObjectRect, mode: AnchorMode) -> Anchor {
         let px = |v: f64| if v.is_finite() { v.clamp(0.0, 1e7) } else { 0.0 };
-        let (x, y) = (px(r.x), px(r.y));
+        self.layout_rect_anchor(ObjectRect { x: px(r.x), y: px(r.y), w: px(r.w), h: px(r.h) }, mode)
+    }
+
+    /// Re-anchor internal layout geometry without the input cap for object commands.
+    pub(crate) fn layout_rect_anchor(&self, r: ObjectRect, mode: AnchorMode) -> Anchor {
+        let (x, y) = (r.x.max(0.0), r.y.max(0.0));
         let col = self.col_at(x);
         let row = self.row_at(y);
         Anchor {
             cell: CellRef::new(row, col),
             dx: (x - self.col_left(col)).max(0.0) as f32,
             dy: (y - self.row_top(row)).max(0.0) as f32,
-            width: px(r.w) as f32,
-            height: px(r.h) as f32,
+            width: r.w.max(0.0) as f32,
+            height: r.h.max(0.0) as f32,
             mode,
         }
     }
@@ -156,8 +177,58 @@ impl Sheet {
             DrawingRef::Chart(id) => self.charts.iter().find(|o| o.id == id).map(|o| o.anchor),
             DrawingRef::Image(id) => self.images.iter().find(|o| o.id == id).map(|o| o.anchor),
             DrawingRef::Shape(id) => self.shapes.iter().find(|o| o.id == id).map(|o| o.anchor),
+            DrawingRef::Slicer(id) => self.slicers.iter().find(|o| o.id == id).map(|o| o.anchor),
             DrawingRef::Group(_) => None,
         }
+    }
+
+    /// The stored anchor, including a group's own box rather than its members' union.
+    pub fn raw_drawing_anchor(&self, r: DrawingRef) -> Option<Anchor> {
+        match r {
+            DrawingRef::Group(id) => self.drawing_group(id).map(|g| g.anchor),
+            _ => self.drawing_anchor(r),
+        }
+    }
+
+    /// The file transform is reusable only if all dependent objects are unchanged.
+    pub fn source_group<'a>(&self, g: &'a DrawingGroup) -> Option<&'a GroupFile> {
+        self.source_group_at_depth(g, 0, true)
+    }
+
+    /// Whether the file transforms still lay the group out: nothing in it moved or was edited.
+    /// Unlike [`Sheet::source_group`] this allows members skipped on open or read without a
+    /// transform, which can't be written back from the file but still place the rest.
+    pub(crate) fn source_layout_group(&self, g: &DrawingGroup) -> bool {
+        self.source_group_at_depth(g, 0, false).is_some()
+    }
+
+    fn source_group_at_depth<'a>(&self, g: &'a DrawingGroup, depth: usize, complete: bool) -> Option<&'a GroupFile> {
+        let f = g.file.as_ref()?;
+        if depth >= MAX_GROUP_DEPTH
+            || f.edited
+            || (complete && (!f.complete || f.held_collapse.iter().any(Option::is_some)))
+            || f.anchor != g.anchor
+            || f.model_child_offset != g.child_offset
+            || f.model_child_extent != g.child_extent
+            || f.flip != g.flip
+            || f.rotation != g.rotation
+            || f.member_rotations != g.member_rotations
+            || f.members.len() != g.members.len()
+        {
+            return None;
+        }
+        f.members
+            .iter()
+            .zip(&g.members)
+            .all(|(m, &r)| {
+                m.reference == r
+                    && self.raw_drawing_anchor(r) == Some(m.anchor)
+                    && match r {
+                        DrawingRef::Group(id) => self.drawing_group(id).and_then(|g| self.source_group_at_depth(g, depth + 1, complete)).is_some(),
+                        _ => true,
+                    }
+            })
+            .then_some(f)
     }
 
     /// An object's box; a group's is the box around its members. `None` when the object is
@@ -195,6 +266,43 @@ impl Sheet {
             }
         }
         Some(cur)
+    }
+
+    /// Discard placement for `r` and any enclosing groups.
+    pub fn invalidate_drawing_file(&mut self, mut r: DrawingRef) {
+        for _ in 0..=MAX_GROUP_DEPTH {
+            self.drawing_files.remove(&r);
+            if let DrawingRef::Group(id) = r
+                && let Some(file) = self.groups.iter_mut().find(|g| g.id == id).and_then(|g| g.file.as_mut())
+            {
+                file.edited = true;
+            }
+            let Some(parent) = self.parent_group(r) else { break };
+            r = DrawingRef::Group(parent);
+        }
+    }
+
+    /// A command can place an object on a changed grid without changing its editable anchor.
+    /// Keep its file placement only if the markers still describe that anchor on this grid.
+    pub fn discard_stale_drawing_placement(&mut self, o: crate::ObjRef, anchor: Anchor) {
+        if let Some(r) = crate::sheet::drawing_reference(o)
+            && let Some(file) = self.drawing_files.get(&r)
+            && (file.anchor != anchor || file.placement.anchor(self) != anchor)
+        {
+            self.invalidate_drawing_file(r);
+        }
+    }
+
+    /// Forget file placement after a bulk operation changes the anchors directly.
+    pub fn discard_changed_drawing_files(&mut self) {
+        let mut files = std::mem::take(&mut self.drawing_files);
+        files.retain(|&r, f| self.raw_drawing_anchor(r) == Some(f.anchor));
+        self.drawing_files = files;
+        let changed: Vec<_> =
+            self.groups.iter().filter(|g| g.file.as_ref().is_some_and(|f| !f.edited) && !self.source_layout_group(g)).map(|g| g.id).collect();
+        for id in changed {
+            self.invalidate_drawing_file(DrawingRef::Group(id));
+        }
     }
 
     /// Everything inside group `id`, nested groups included (not `id` itself).
@@ -247,12 +355,14 @@ impl Sheet {
             to.y -= all.y.min(0.0);
         }
         for (leaf, a) in leaves {
+            self.drawing_files.remove(&leaf);
             let na = self.rect_anchor(map_rect(from, to, self.anchor_rect(&a)), a.mode);
             if let Some(slot) = self.drawing_anchor_mut(leaf) {
                 *slot = na;
             }
         }
         for gid in groups {
+            self.invalidate_drawing_file(DrawingRef::Group(gid));
             let Some(a) = self.drawing_group(gid).map(|g| g.anchor) else { continue };
             let na = self.rect_anchor(map_rect(from, to, self.anchor_rect(&a)), a.mode);
             if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) {
@@ -265,11 +375,17 @@ impl Sheet {
     pub fn set_group_anchor_mode(&mut self, id: u32, mode: AnchorMode) {
         let contents = self.group_contents(id);
         for r in &contents {
+            self.drawing_files.remove(r);
             if let Some(a) = self.drawing_anchor_mut(*r) {
                 a.mode = mode;
             }
         }
+        self.invalidate_drawing_file(DrawingRef::Group(id));
         for g in self.groups.iter_mut().filter(|g| g.id == id || contents.contains(&DrawingRef::Group(g.id))) {
+            self.drawing_files.remove(&DrawingRef::Group(g.id));
+            if let Some(file) = &mut g.file {
+                file.edited = true;
+            }
             g.anchor.mode = mode;
         }
     }
@@ -277,6 +393,11 @@ impl Sheet {
     /// Deletes group `id` with everything in it.
     pub fn delete_group(&mut self, id: u32) {
         let contents = self.group_contents(id);
+        for r in std::iter::once(&DrawingRef::Group(id)).chain(&contents) {
+            self.drawing_files.remove(r);
+            self.drawing_order.remove(r);
+            self.drawing_names.remove(r);
+        }
         let has = |r: DrawingRef| contents.contains(&r);
         self.charts.retain(|o| !has(DrawingRef::Chart(o.id)));
         self.images.retain(|o| !has(DrawingRef::Image(o.id)));
@@ -289,6 +410,7 @@ impl Sheet {
     /// deleting one member of a group). A group left empty is taken out of its own group and
     /// dropped in turn.
     pub fn remove_from_group(&mut self, r: DrawingRef) {
+        self.invalidate_drawing_file(r);
         let mut pending = vec![r];
         while let Some(cur) = pending.pop() {
             for g in &mut self.groups {
@@ -303,16 +425,19 @@ impl Sheet {
             if let DrawingRef::Group(id) = cur
                 && cur != r
             {
+                self.drawing_order.remove(&cur);
+                self.drawing_names.remove(&cur);
                 self.groups.retain(|g| g.id != id);
             }
         }
     }
 
-    fn drawing_anchor_mut(&mut self, r: DrawingRef) -> Option<&mut Anchor> {
+    pub(crate) fn drawing_anchor_mut(&mut self, r: DrawingRef) -> Option<&mut Anchor> {
         match r {
             DrawingRef::Chart(id) => self.charts.iter_mut().find(|o| o.id == id).map(|o| &mut o.anchor),
             DrawingRef::Image(id) => self.images.iter_mut().find(|o| o.id == id).map(|o| &mut o.anchor),
             DrawingRef::Shape(id) => self.shapes.iter_mut().find(|o| o.id == id).map(|o| &mut o.anchor),
+            DrawingRef::Slicer(id) => self.slicers.iter_mut().find(|o| o.id == id).map(|o| &mut o.anchor),
             DrawingRef::Group(_) => None,
         }
     }
@@ -390,6 +515,42 @@ mod tests {
         assert_eq!(sh.shapes.iter().map(|s| s.anchor.mode).collect::<Vec<_>>(), vec![AnchorMode::MoveOnly; 3]);
         sh.delete_group(4);
         assert!(sh.shapes.is_empty() && sh.groups.is_empty());
+    }
+
+    #[test]
+    fn sort_group_overlap_requires_a_nonempty_block() {
+        let sh = sheet_with_nested_group();
+        for area in [ObjectRect { x: 160.0, y: 60.0, w: 0.0, h: 30.0 }, ObjectRect { x: 150.0, y: 80.0, w: 30.0, h: 0.0 }] {
+            let grouped = sh.grouped_objects(area);
+            assert_eq!(grouped.len(), 5);
+            assert!(grouped.values().all(|&held| !held), "collapsed sort block {area:?} has no overlap");
+        }
+    }
+
+    #[test]
+    fn sort_group_overlap_uses_outer_box_and_half_open_edges() {
+        let mut sh = sheet_with_nested_group();
+        sh.groups[1].anchor = sh.rect_anchor(ObjectRect { x: 80.0, y: 40.0, w: 140.0, h: 60.0 }, AnchorMode::MoveOnly);
+        let held = |sh: &Sheet, x| {
+            let area = ObjectRect { x, y: 40.0, w: 10.0, h: 10.0 };
+            let grouped = sh.grouped_objects(area);
+            assert_eq!(grouped.len(), 5);
+            assert!(grouped.values().all(|&hold| hold == grouped[&crate::ObjRef::new(crate::ObjKind::Group, 4)]));
+            grouped[&crate::ObjRef::new(crate::ObjKind::Group, 4)]
+        };
+        assert!(!held(&sh, 70.0)); // block ends exactly at the stored box's left edge
+        assert!(held(&sh, 75.0)); // stored box, not member bounds, overlaps
+        assert!(!held(&sh, 220.0)); // block starts exactly at the stored box's right edge
+        sh.groups[1].anchor = sh.rect_anchor(ObjectRect { x: 60.0, y: 40.0, w: 20.0, h: 10.0 }, AnchorMode::MoveOnly);
+        assert!(!held(&sh, 85.0)); // the gap between stored and member boxes doesn't overlap
+        sh.groups[0].members.push(DrawingRef::Group(4));
+        assert!(!held(&sh, 75.0)); // a cycle without an outermost group does not hold
+        sh.groups.remove(0);
+        sh.groups[0].members.clear();
+        sh.groups[0].anchor = sh.rect_anchor(ObjectRect { x: 80.0, y: 40.0, w: 0.0, h: 0.0 }, AnchorMode::MoveOnly);
+        let group = crate::ObjRef::new(crate::ObjKind::Group, 4);
+        assert!(sh.grouped_objects(ObjectRect { x: 80.0, y: 40.0, w: 10.0, h: 10.0 })[&group]);
+        assert!(!sh.grouped_objects(ObjectRect { x: 70.0, y: 40.0, w: 10.0, h: 10.0 })[&group]);
     }
 
     #[test]

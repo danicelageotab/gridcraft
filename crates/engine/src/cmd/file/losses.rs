@@ -81,7 +81,12 @@ pub(super) fn reported_bytes(s: &mut Session, p: &Json, save: fn(&mut Session, &
 
 fn with_warnings(mut r: Json, losses: SaveLosses) -> Result<Json> {
     if let Some(o) = r.as_object_mut().filter(|_| !losses.is_empty()) {
-        o.insert("warnings".into(), json!(losses.messages()));
+        let messages = losses.messages();
+        if let Some(Json::Array(existing)) = o.get_mut("warnings") {
+            existing.extend(messages.into_iter().map(Json::String));
+        } else {
+            o.insert("warnings".into(), json!(messages));
+        }
     }
     Ok(r)
 }

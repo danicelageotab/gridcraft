@@ -49,11 +49,122 @@ pub fn format(v: &Value, code: &str, wb: &Workbook) -> Formatted {
     format_value(v, &parsed(code), wb.date_system)
 }
 
+/// Style and RGB colours used to paint a grid cell, plus any conditional adornments.
+pub struct CellLook {
+    pub style: gridcraft_model::Style,
+    pub fill: Option<[u8; 3]>,
+    pub text_color: [u8; 3],
+    pub conditional: Option<crate::cf::CfLook>,
+}
+
+/// A conditional format's fill as painted: a solid differential fill without a colour paints
+/// the window colour, white (Excel for Mac 16.115.2, object-model measurement).
+pub(crate) fn conditional_fill(mut fill: gridcraft_model::Fill) -> gridcraft_model::Fill {
+    if fill.pattern == gridcraft_model::PatternType::Solid && fill.fg == gridcraft_model::Color::Auto {
+        fill.fg = gridcraft_model::Color::Rgb(0xFFFFFF);
+    }
+    fill
+}
+
+/// Lays a conditional format's differential font over a cell's font. What the format states
+/// wins, a stated automatic colour, `u val="none"` and a bold, italic or strike stated off
+/// included; what it leaves unset keeps the cell's own.
+pub(crate) fn conditional_font(font: &mut gridcraft_model::Font, st: &gridcraft_model::Style) {
+    use gridcraft_model::{Color, Underline};
+
+    let f = &st.font;
+    let stated = &st.dxf_stated;
+    if f.color != Color::Auto || stated.color {
+        font.color = f.color;
+    }
+    for (dst, on, off) in
+        [(&mut font.bold, f.bold, stated.bold), (&mut font.italic, f.italic, stated.italic), (&mut font.strike, f.strike, stated.strike)]
+    {
+        if on || off {
+            *dst = on;
+        }
+    }
+    if f.underline != Underline::None || stated.underline {
+        font.underline = f.underline;
+    }
+}
+
+/// Resolves the base, table or PivotTable, and conditional styles in the order used by the grid.
+/// Use a separate conditional-format cache for each sheet.
+pub fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crate::cf::CfCache) -> CellLook {
+    use gridcraft_model::PatternType;
+
+    let mut style = if let Some(t) = sh.table_at(c) {
+        crate::tables::table_cell_shown_style(wb, si, t, cf.table_edges(sh, t), c)
+    } else if let Some(pt) = sh.pivot_at(c) {
+        crate::pivot::pivot_cell_style(wb, sh, pt, c)
+    } else {
+        wb.styles.get(sh.style_id(c)).clone()
+    };
+    let conditional = cf.look(wb, si, c);
+    if let Some(st) = conditional.as_ref().and_then(|l| l.style.as_ref()) {
+        if st.fill.pattern != PatternType::None {
+            style.fill = conditional_fill(st.fill);
+        }
+        conditional_font(&mut style.font, st);
+        // In a differential style General means "not set" (#1163), unless explicitly stated.
+        if crate::cf::style_sets_num_fmt(st) {
+            style.num_fmt = st.num_fmt.clone();
+        }
+        if st.align.reading_order.is_some() {
+            style.align.reading_order = st.align.reading_order;
+        }
+        for (dst, src) in [
+            (&mut style.borders.left, st.borders.left),
+            (&mut style.borders.right, st.borders.right),
+            (&mut style.borders.top, st.borders.top),
+            (&mut style.borders.bottom, st.borders.bottom),
+        ] {
+            if !src.is_none() {
+                *dst = src;
+            }
+        }
+    }
+    let fill = conditional.as_ref().and_then(|l| l.scale_fill).or_else(|| match style.fill.pattern {
+        PatternType::None => None,
+        PatternType::Solid => style.fill.fg.resolve(&wb.theme),
+        _ => {
+            // Patterns are painted with a blend of foreground and background.
+            let fg = style.fill.fg.resolve(&wb.theme).unwrap_or([0, 0, 0]);
+            let bg = style.fill.bg.resolve(&wb.theme).unwrap_or([255, 255, 255]);
+            Some(std::array::from_fn(|i| ((u16::from(fg[i]) + 3 * u16::from(bg[i])) / 4) as u8))
+        }
+    });
+    let text_color = style.font.color.resolve(&wb.theme).unwrap_or([0, 0, 0]);
+    CellLook { style, fill, text_color, conditional }
+}
+
+/// Initial grid text, before clipping and expansion of repeat fills. The grid selects the
+/// General candidate using its own layout and localises displayed formulas.
+pub fn grid_text(wb: &Workbook, sh: &Sheet, c: CellRef, v: &Value, fmt: &gridcraft_model::NumFmt, general: impl FnOnce(f64) -> String) -> Formatted {
+    let code = fmt.display_code(wb.region);
+    let plain = |text, numeric| Formatted { text, numeric, ..Formatted::default() };
+    if sh.show_formulas
+        && let Some(f) = sh.cell(c).and_then(|x| x.formula.as_ref())
+    {
+        return plain(formula_text(wb, sh, c, f), false);
+    }
+    if (!sh.show_zeros && v.as_f64() == Some(0.0)) || (code == "checkbox" && matches!(v, Value::Bool(_) | Value::Empty)) {
+        return plain(String::new(), false);
+    }
+    if code == "General"
+        && let Value::Number(n) = v
+    {
+        return plain(general(*n), true);
+    }
+    format(v, code, wb)
+}
+
 /// Whether typing `t` back into a General cell would not give the text `t` again (it would parse
 /// as a number, boolean, error, date or formula, or lose a leading apostrophe). Such text is shown
 /// for editing with a leading `'`, as Excel does for text carrying a quote prefix, so that
 /// committing the editor unchanged keeps the cell as text.
-fn text_needs_quote_prefix(t: &str, sys: gridcraft_core::date::DateSystem) -> bool {
+fn text_needs_quote_prefix(t: &str, wb: &Workbook, sheet: usize) -> bool {
     if t.is_empty() {
         return false;
     }
@@ -65,30 +176,73 @@ fn text_needs_quote_prefix(t: &str, sys: gridcraft_core::date::DateSystem) -> bo
     // stays text (`--`, `+49 170 1234567`), as `input_to_cell` decides it.
     if matches!(first, Some('+' | '-'))
         && gridcraft_core::parse::starts_formula(t)
-        && crate::cmd::edit::parse_typed_formula(t).is_ok_and(|e| crate::cmd::edit::check_arg_counts(&e).is_ok())
+        && crate::cmd::edit::parse_typed_formula(t, wb, sheet).is_ok_and(|e| crate::cmd::edit::check_arg_counts(&e).is_ok())
     {
         return true;
     }
-    !matches!(gridcraft_core::parse::parse_input(t, sys).value, Value::Text(ref x) if x.as_ref() == t)
+    !matches!(&gridcraft_core::parse::parse_input(t, wb.date_system).value, Value::Text(x) if x.as_ref() == t)
 }
 
-/// What the cell editor and the formula bar start from. Same as `Cell::input_text`, except that a
-/// constant number in a date or time format is shown as a date (as the grid shows it), not as its
+/// The table holding `c`, when that table's name finds it: a structured reference without a
+/// table name means this table there, and one naming it can be shown without the name.
+pub(crate) fn containing_table<'a>(wb: &Workbook, sheet: &'a Sheet, c: CellRef) -> Option<&'a gridcraft_model::Table> {
+    let table = sheet.table_at(c)?;
+    wb.table(&table.name).and_then(|(si, ti)| wb.sheet(si)?.tables.get(ti)).is_some_and(|found| std::ptr::eq(found, table)).then_some(table)
+}
+
+/// The A1 formula `f` as shown for cell `c` (its own cell, or the cell it is about to be entered
+/// in), without changing the stored text or expression: an imported formula-bar spelling is kept
+/// as written, and otherwise references to the table holding `c` omit the table name.
+pub fn formula_text(wb: &Workbook, sheet: &Sheet, c: CellRef, f: &gridcraft_model::Formula) -> String {
+    if let Some(display) = f.display_text() {
+        return format!("={display}");
+    }
+    // A shared follower prints straight from its template, never materializing a shifted tree.
+    if f.is_shared()
+        && let Some((expr, dr, dc)) = f.expr_shifted()
+    {
+        let mut text = String::from("=");
+        match containing_table(wb, sheet, c) {
+            Some(t) => gridcraft_formula::printer::write_shifted_in_table(&mut text, expr, i64::from(dr), i64::from(dc), &t.name),
+            None => gridcraft_formula::printer::write_shifted_into(&mut text, expr, i64::from(dr), i64::from(dc)),
+        }
+        return text;
+    }
+    let body = f.text();
+    let mut text = String::with_capacity(body.len() + 1);
+    text.push('=');
+    if body.contains('[')
+        && let Some(table) = containing_table(wb, sheet, c)
+        && f.with_expr(|expr| gridcraft_formula::printer::write_in_table(&mut text, expr, &table.name)).is_some()
+    {
+        return text;
+    }
+    text.push_str(&body);
+    text
+}
+
+/// What the cell editor and formula bar start from: contextual formula text, or the cell's input.
+/// A constant number in a date or time format is shown as a date (as the grid shows it), not as its
 /// serial. When the formatted text would not read back as the same date (for example
 /// `dddd, mmmm d`), an ISO `yyyy-mm-dd` (with `hh:mm:ss` for a time of day; just `hh:mm:ss`
 /// for a time alone) is used instead, and if even that would not read back, the serial.
 pub fn edit_text(wb: &Workbook, sheet: &Sheet, c: CellRef) -> String {
+    if !sheet.cell_pictures.contains_key(&c)
+        && let Some(f) = sheet.cell(c).and_then(|cell| cell.formula.as_ref())
+    {
+        return formula_text(wb, sheet, c, f);
+    }
     let raw = sheet.input_text(c);
     let Some(cell) = sheet.cell(c) else { return raw };
     if let Value::Text(t) = &cell.value
         && cell.formula.is_none()
         && wb.styles.get(cell.style).num_fmt.as_str() != "@"
-        && text_needs_quote_prefix(t, wb.date_system)
+        && text_needs_quote_prefix(t, wb, wb.sheet_index(&sheet.name).unwrap_or_else(|| wb.active_sheet()))
     {
         return format!("'{raw}");
     }
     let Value::Number(n) = &cell.value else { return raw };
-    let code = wb.styles.get(cell.style).num_fmt.as_str();
+    let code = wb.styles.get(cell.style).num_fmt.display_code(wb.region);
     if cell.formula.is_some() || !parsed(code).is_date() {
         return raw;
     }
@@ -133,7 +287,7 @@ pub fn cell_text(wb: &Workbook, sheet: &Sheet, c: CellRef) -> String {
         && let Some(f) = sheet.cell(c).and_then(|x| x.formula.as_ref())
         && !formula_hidden(wb, sheet, c)
     {
-        return format!("={}", f.text());
+        return formula_text(wb, sheet, c, f);
     }
     shown_text(wb, sheet, c)
 }
@@ -145,7 +299,7 @@ pub fn cell_text_with_cf(wb: &Workbook, sheet: usize, sh: &Sheet, c: CellRef, cf
         && let Some(f) = sh.cell(c).and_then(|x| x.formula.as_ref())
         && !formula_hidden(wb, sh, c)
     {
-        return format!("={}", f.text());
+        return formula_text(wb, sh, c, f);
     }
     let code = cf.effective_num_fmt(wb, sheet, sh, c);
     value_text_as(wb, &sh.value(c), &code)
@@ -154,7 +308,7 @@ pub fn cell_text_with_cf(wb: &Workbook, sheet: usize, sh: &Sheet, c: CellRef, cf
 /// Effective number format code of `c` on `sheet`, resolving any matching conditional formatting
 /// `<dxf><numFmt>` override when `sheet` belongs to `wb`.
 fn effective_code<'a>(wb: &'a Workbook, sheet: &'a Sheet, c: CellRef) -> std::borrow::Cow<'a, str> {
-    let base = wb.styles.get(sheet.style_id(c)).num_fmt.as_str();
+    let base = wb.styles.get(sheet.style_id(c)).num_fmt.display_code(wb.region);
     if crate::cf::has_num_fmt_rule(sheet, c)
         && let Some(si) = wb.sheets.iter().position(|s| std::ptr::eq(s.as_ref(), sheet))
     {
@@ -176,23 +330,34 @@ pub fn value_text(wb: &Workbook, sheet: &Sheet, c: CellRef) -> String {
 }
 
 /// Formats a value given apart from the cell (such as a formula's result not yet stored) at full
-/// width, through the cell's base number format. Conditional rules still see the stored value.
+/// width, through the cell's base number format in the workbook's display region.
 pub(crate) fn value_text_of(wb: &Workbook, sheet: &Sheet, c: CellRef, v: &Value) -> String {
     let style = wb.styles.get(sheet.style_id(c));
-    with_fill_space(format_value_full(v, &parsed(style.num_fmt.as_str()), wb.date_system))
+    with_fill_space(format_value_full(v, &parsed(style.num_fmt.display_code(wb.region)), wb.date_system))
 }
 
 /// Like [`value_text`], reusing a caller-owned [`crate::cf::CfCache`] across a range so conditional
 /// formatting `<dxf><numFmt>` overrides are evaluated efficiently.
-pub fn value_text_with_cf(wb: &Workbook, sheet: usize, sh: &Sheet, c: CellRef, cf: &mut crate::cf::CfCache) -> String {
-    let code = cf.effective_num_fmt(wb, sheet, sh, c);
+pub(crate) fn value_text_with_cf(
+    wb: &Workbook,
+    sheet: usize,
+    sh: &Sheet,
+    c: CellRef,
+    cf: &mut crate::cf::CfCache,
+    region: &gridcraft_core::Region,
+) -> String {
+    let code = cf.effective_num_fmt_in(wb, sheet, sh, c, region);
     with_fill_space(format_value_full(&sh.value(c), &parsed(&code), wb.date_system))
 }
 
 /// A cell's value through its number format, General at the 11-character cell width.
 fn shown_text(wb: &Workbook, sheet: &Sheet, c: CellRef) -> String {
+    shown_value_text(wb, sheet, c, &sheet.value(c))
+}
+
+pub(crate) fn shown_value_text(wb: &Workbook, sheet: &Sheet, c: CellRef, v: &Value) -> String {
     let code = effective_code(wb, sheet, c);
-    value_text_as(wb, &sheet.value(c), &code)
+    value_text_as(wb, v, &code)
 }
 
 /// A value through a format code given apart from a cell, as a cell shows it (General at the
@@ -310,6 +475,39 @@ pub fn stats(sheet: &Sheet, ranges: &[RangeRef]) -> Stats {
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_interactive_workbook_does_not_export_its_display_region_to_csv() {
+        let mut session = crate::Session::with_display_region(gridcraft_core::region::lookup("en-CA"));
+        session.new_workbook();
+        session.execute("cell.set", serde_json::json!({"cell": "A1", "input": "=DATE(2001,2,10)"})).unwrap();
+        let wb = &session.doc().unwrap().wb;
+        assert_eq!(cell_text(wb, wb.active().unwrap(), CellRef::new(0, 0)), "2001-02-10");
+        let export = |s: &mut crate::Session, params| {
+            let res = s.execute("file.saveBytes", params).unwrap();
+            String::from_utf8(crate::io::base64_decode(res["base64"].as_str().unwrap()).unwrap()).unwrap()
+        };
+        assert_eq!(export(&mut session, serde_json::json!({"format": "csv"})).trim_end(), "2/10/2001");
+        assert_eq!(export(&mut session, serde_json::json!({"format": "csv", "region": "en-CA"})).trim_end(), "2001-02-10");
+    }
+
+    /// Showing a workbook in the session's region is not an edit and doesn't undo one.
+    #[test]
+    fn the_display_region_keeps_a_documents_saved_state() {
+        let ca = gridcraft_core::region::lookup("en-CA");
+        for modified in [false, true] {
+            let mut session = crate::Session::with_display_region(ca);
+            let mut doc = crate::DocState::new(Workbook::new(), None, "Book".into(), crate::Trust::Local);
+            if modified {
+                doc.wb = std::sync::Arc::new((*doc.wb).clone());
+            }
+            assert_eq!(doc.is_dirty(), modified);
+            let i = session.add_document(doc);
+            let doc = &session.documents()[i];
+            assert_eq!(doc.is_dirty(), modified);
+            assert!(std::ptr::eq(doc.wb.region, ca) && std::ptr::eq(doc.saved.region, ca));
+        }
+    }
+
     /// A format code far past Excel's 255 characters shows its values as General, for every cell
     /// that shares it, without being hashed into the cache each time.
     #[test]
@@ -425,7 +623,7 @@ mod tests {
         for row in 0..40 {
             let c = CellRef::new(row, 0);
             let t = cell_text_with_cf(&wb, 0, sh_ref, c, &mut cf);
-            let v = value_text_with_cf(&wb, 0, sh_ref, c, &mut cf);
+            let v = value_text_with_cf(&wb, 0, sh_ref, c, &mut cf, wb.region);
             if row >= 35 {
                 assert_eq!(t, format!("{}.00", row + 1));
                 assert_eq!(v, format!("{}.00", row + 1));
@@ -509,5 +707,94 @@ mod tests {
         assert!(global.is_general());
         assert_eq!(global.code(), "General");
         assert!(!PARSED_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&overlong));
+    }
+
+    /// Excel for Mac 16.115.2, object-model measurement: a conditional format whose differential
+    /// fill is `patternType="solid"` with no colour paints white, and a stated Text 1 font colour
+    /// paints black over a white cell font.
+    #[test]
+    fn conditional_solid_fill_without_colour_paints_white_and_text_1_overrides() {
+        use gridcraft_model::{CfRule, Color, CondFormat, Fill, Style};
+        let mut wb = Workbook::new();
+        let mut white = wb.styles.get(gridcraft_model::StyleId::DEFAULT).clone();
+        white.font.color = Color::Theme(0, 0);
+        let white = wb.styles.intern(white);
+        let sh = wb.sheet_mut(0).unwrap();
+        let c = CellRef::new(0, 0);
+        sh.set_value(c, Value::Number(1.0));
+        sh.set_style(c, white);
+        let mut dxf = Style { fill: Fill::solid(Color::Auto), ..Style::default() };
+        dxf.font.color = Color::Theme(1, 0);
+        sh.cond_formats.push(CondFormat {
+            ranges: vec![RangeRef::cell(c)],
+            priority: 1,
+            stop_if_true: false,
+            rule: CfRule::Expression { formula: "TRUE".into(), style: Box::new(dxf) },
+        });
+        let sh = wb.sheet(0).unwrap();
+        let look = cell_look(&wb, 0, sh, c, &mut crate::cf::CfCache::new());
+        assert_eq!(look.fill, Some([255, 255, 255]));
+        assert_eq!(look.text_color, [0, 0, 0]);
+    }
+
+    /// A cell coloured, underlined, bold, italic and struck through, value 5, under a rule
+    /// `cellIs > 1` with `dxf`: the cell's own font and the font it shows.
+    fn font_under_rule(dxf: gridcraft_model::Style) -> (gridcraft_model::Font, CellLook) {
+        use gridcraft_model::{CfOperator, CfRule, Color, CondFormat, Underline};
+        let mut wb = Workbook::new();
+        let own = wb.styles.derive(gridcraft_model::StyleId::DEFAULT, |s| {
+            s.font.color = Color::rgb(200, 30, 40);
+            s.font.underline = Underline::Single;
+            (s.font.bold, s.font.italic, s.font.strike) = (true, true, true);
+        });
+        let sh = wb.sheet_mut(0).unwrap();
+        let c = CellRef::new(0, 0);
+        sh.set_value(c, Value::Number(5.0));
+        sh.set_style(c, own);
+        let rule = CfRule::CellIs { op: CfOperator::Greater, a: "1".into(), b: None, style: Box::new(dxf) };
+        sh.cond_formats.push(CondFormat { ranges: vec![RangeRef::cell(c)], priority: 1, stop_if_true: false, rule });
+        let look = cell_look(&wb, 0, wb.sheet(0).unwrap(), c, &mut crate::cf::CfCache::new());
+        (wb.styles.get(own).font.clone(), look)
+    }
+
+    /// A differential font's stated automatic colour (`<color auto="1"/>`) paints the automatic
+    /// colour over the cell's own; an unstated colour keeps the cell's.
+    #[test]
+    fn conditional_automatic_colour_overrides_the_cell_colour() {
+        let mut dxf = gridcraft_model::Style::default();
+        let (own, unstated) = font_under_rule(dxf.clone());
+        assert_eq!(unstated.style.font.color, own.color);
+        dxf.dxf_stated.color = true;
+        let (_, look) = font_under_rule(dxf);
+        assert_ne!(look.style.font.color, own.color);
+        assert_eq!(look.style.font.color, gridcraft_model::Font::default().color);
+        assert_ne!(look.text_color, unstated.text_color);
+    }
+
+    /// A differential `<u val="none"/>` clears the cell's underline; no `<u>` keeps it.
+    #[test]
+    fn conditional_underline_none_clears_the_cell_underline() {
+        let mut dxf = gridcraft_model::Style::default();
+        let (own, unstated) = font_under_rule(dxf.clone());
+        assert_eq!(unstated.style.font.underline, own.underline);
+        dxf.dxf_stated.underline = true;
+        let (_, look) = font_under_rule(dxf);
+        assert_ne!(look.style.font.underline, own.underline);
+        assert_eq!(look.style.font.underline, gridcraft_model::Font::default().underline);
+    }
+
+    /// A differential bold, italic or strike stated off (`val="0"`) clears the cell's own, each
+    /// on its own; the ones the format leaves unset stay on.
+    #[test]
+    fn conditional_bold_italic_and_strike_stated_off_clear_the_cell_font() {
+        let flags = |f: &gridcraft_model::Font| [f.bold, f.italic, f.strike];
+        for i in 0..3 {
+            let mut dxf = gridcraft_model::Style::default();
+            *[&mut dxf.dxf_stated.bold, &mut dxf.dxf_stated.italic, &mut dxf.dxf_stated.strike][i] = true;
+            let (own, look) = font_under_rule(dxf);
+            let mut expected = flags(&own);
+            expected[i] = false;
+            assert_eq!(flags(&look.style.font), expected, "stated off: {i}");
+        }
     }
 }

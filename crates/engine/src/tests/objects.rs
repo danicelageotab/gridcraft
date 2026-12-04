@@ -274,7 +274,8 @@ fn chart_series_names_follow_names_but_not_labels() {
     };
     // A name another sheet holds isn't one this chart sees.
     s.execute("home.insertSheet", json!({"name": "Two"})).unwrap();
-    s.execute("formulas.defineName", json!({"name": "Sales", "refersTo": "=Two!$A$1", "scope": "Two"})).unwrap();
+    let two = s.doc().unwrap().wb.sheet_index("Two");
+    crate::tests::seed_name(&mut s, "Sales", two, "Two!$A$1");
     set(&mut s, "Sales", "Title");
     s.execute("table.rename", json!({"table": "Sales", "name": "Revenue"})).unwrap();
     assert_eq!(names(&s), ["Sales", "Title"], "a label isn't the table");

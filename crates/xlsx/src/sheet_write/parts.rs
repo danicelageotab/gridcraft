@@ -1,23 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::*;
-
-/// Valid table name: letters, digits, `_` and `.`, starting with a letter, `_` or `\`
-/// (Microsoft "Names in formulas" rules).
-pub(super) fn table_name(name: &str, used: &mut HashSet<String>, n: u32) -> String {
-    let mut s: String =
-        name.chars().enumerate().map(|(i, c)| if c.is_alphanumeric() || c == '_' || c == '.' || (i == 0 && c == '\\') { c } else { '_' }).collect();
-    if s.is_empty() || !s.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '\\') || gridcraft_core::CellRef::parse(&s).is_some() {
-        s = format!("Table{n}");
-    }
-    let mut out = s.clone();
-    let mut k = 2;
-    while !used.insert(out.to_ascii_lowercase()) {
-        out = format!("{s}{k}");
-        k += 1;
-    }
-    out
-}
 
 /// Column names for a table: one per column of its range, unique and non-empty.
 pub(super) fn table_columns(t: &Table) -> Vec<String> {
@@ -96,7 +79,12 @@ pub(super) fn autofilter_xml(range: RangeRef, criteria: &[(u32, FilterCriterion)
             }
             FilterCriterion::FontColor(c) => {
                 let mut st = Style::default();
-                st.font.color = *c;
+                st.font.color = if *c == gridcraft_model::Color::Auto { gridcraft_model::Color::Theme(1, 0) } else { *c };
+                let _ = write!(s, "<colorFilter dxfId=\"{}\" cellColor=\"0\"/>", dxf_id(&mut out.dxfs, &st));
+            }
+            FilterCriterion::AutomaticFontColor => {
+                let mut st = Style::default();
+                st.dxf_stated.color = true;
                 let _ = write!(s, "<colorFilter dxfId=\"{}\" cellColor=\"0\"/>", dxf_id(&mut out.dxfs, &st));
             }
             FilterCriterion::Icon { set, id } => {
@@ -131,6 +119,12 @@ pub(super) fn autofilter_xml(range: RangeRef, criteria: &[(u32, FilterCriterion)
     s
 }
 
+/// The `id` the `<tableColumn>` of column `i` (0-based) is written with: its position, except that
+/// a table bound to a query table keeps the numbers its fields name its columns by.
+pub(super) fn table_column_id(bound: Option<&TableBinding<'_>>, i: usize) -> u32 {
+    bound.and_then(|b| b.column_id(i)).unwrap_or_else(|| u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1))
+}
+
 /// The criteria saved in a table's `<autoFilter>`: its own, plus those of a sheet AutoFilter
 /// that starts on the table's header row. GridCraft filters a table through the sheet
 /// AutoFilter, but a file can't hold a sheet AutoFilter that overlaps a table (the sheet element
@@ -158,9 +152,19 @@ pub(super) fn table_filter(sheet: &Sheet, t: &Table) -> Vec<(u32, FilterCriterio
     criteria
 }
 
-pub(super) fn table_xml(t: &Table, cols: &[String], name: &str, id: u32, filter: &[(u32, FilterCriterion)], out: &mut Out) -> String {
-    let mut s =
-        format!("{XML_DECL}<table xmlns=\"{NS_MAIN}\" id=\"{id}\" name=\"{0}\" displayName=\"{0}\" ref=\"{1}\"", esc_attr(name), t.range.a1());
+pub(super) fn table_xml(
+    t: &Table,
+    cols: &[String],
+    name: &str,
+    id: u32,
+    filter: &[(u32, FilterCriterion)],
+    bound: Option<&TableBinding<'_>>,
+    out: &mut Out,
+) -> String {
+    let display_name = esc_attr(name);
+    let xlsx_name = t.xlsx_name.as_deref().map(esc_attr);
+    let name = xlsx_name.as_deref().unwrap_or(&display_name);
+    let mut s = format!("{XML_DECL}<table xmlns=\"{NS_MAIN}\" id=\"{id}\" name=\"{name}\" displayName=\"{display_name}\" ref=\"{}\"", t.range.a1());
     if !t.header_row {
         s.push_str(" headerRowCount=\"0\"");
     }
@@ -169,26 +173,30 @@ pub(super) fn table_xml(t: &Table, cols: &[String], name: &str, id: u32, filter:
     } else {
         s.push_str(" totalsRowShown=\"0\"");
     }
-    if let Some(ty) = &t.table_type {
+    if let Some(ty) = t.table_type.as_deref().or(bound.and_then(TableBinding::table_type)) {
         let _ = write!(s, " tableType=\"{}\"", esc_attr(ty));
     }
-    if let Some(c) = t.connection_id {
+    if let Some(c) = t.connection_id.or(bound.and_then(TableBinding::connection_id)) {
         let _ = write!(s, " connectionId=\"{c}\"");
     }
     s.push('>');
-    if t.header_row && t.filter_button {
-        let end_row = if t.totals_row { t.range.end.row.saturating_sub(1).max(t.range.start.row) } else { t.range.end.row };
-        let r = RangeRef::new(t.range.start, CellRef::new(end_row, t.range.end.col));
+    if t.filter_button
+        && let Some(r) = t.autofilter_range()
+    {
         s.push_str(&autofilter_xml(r, filter, out));
     }
     let _ = write!(s, "<tableColumns count=\"{}\">", cols.len());
     for (i, name) in cols.iter().enumerate() {
         let col = t.columns.get(i);
-        let _ = write!(s, "<tableColumn id=\"{}\"", i + 1);
+        let col_id = table_column_id(bound, i);
+        let _ = write!(s, "<tableColumn id=\"{col_id}\"");
         if let Some(u) = col.and_then(|c| c.unique_name.as_ref()) {
             let _ = write!(s, " uniqueName=\"{}\"", esc_attr(u));
         }
         let _ = write!(s, " name=\"{}\"", esc_attr(&encode_xstring(name)));
+        if let Some(f) = bound.and_then(|b| b.query_field_id(i)) {
+            let _ = write!(s, " queryTableFieldId=\"{f}\"");
+        }
         let totals = col.map(|c| c.totals).unwrap_or_default();
         // A hidden Total Row keeps each column's calculation, as Excel's files do: turning the row
         // back on restores it (#4296). The reader takes them whether the row is shown or not.
@@ -402,12 +410,11 @@ pub(super) fn protected_ranges_xml(sheet: &Sheet) -> String {
 }
 
 /// A note box's `<x:Anchor>` text and its width and height in points: the box read from the file
-/// or [`DEFAULT_NOTE_BOX`], its corners moved with the note's `cell` and kept on the sheet.
+/// or [`NoteBox::DEFAULT`], its corners moved with the note's `cell` and kept on the sheet.
 fn note_anchor(cell: CellRef, b: Option<&NoteBox>) -> (String, (f64, f64)) {
-    let b = b.unwrap_or(&DEFAULT_NOTE_BOX);
-    let at = |base: u32, d: i64, max: u32| (i64::from(base) + d).clamp(0, i64::from(max) - 1);
-    let corner = |k: &NoteCorner| format!("{}, {}, {}, {}", at(cell.col, k.col, MAX_COLS), k.col_px, at(cell.row, k.row, MAX_ROWS), k.row_px);
-    (format!("{}, {}", corner(&b.from), corner(&b.to)), b.size_pt.unwrap_or(DEFAULT_NOTE_SIZE_PT))
+    let b = b.unwrap_or(&NoteBox::DEFAULT);
+    let [from, to] = b.corners(cell).map(|(c, col_px, row_px)| format!("{}, {col_px}, {}, {row_px}", c.col, c.row));
+    (format!("{from}, {to}"), b.size_pt.unwrap_or(NoteBox::DEFAULT_SIZE_PT))
 }
 
 /// Legacy VML shapes Excel uses to display notes (numbered from `base + 1`), followed by the
@@ -450,6 +457,7 @@ mod tests {
         let t = Table {
             id: 1,
             name: "T".into(),
+            xlsx_name: None,
             range: RangeRef::parse("A1:NTP2").unwrap(),
             header_row: true,
             totals_row: false,
@@ -463,6 +471,7 @@ mod tests {
             filter: vec![],
             table_type: None,
             connection_id: None,
+            uid: Default::default(),
         };
         let names = table_columns(&t);
         assert_eq!(names.len(), 10_000);

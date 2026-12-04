@@ -109,6 +109,8 @@ fn import_defined_names(book: &craft_xlsx::Workbook, file_to_model: &[Option<usi
             formula: crate::fmla::from_file(d.formula.trim()),
             comment: d.comment.clone(),
             hidden: d.hidden,
+            uid: Default::default(),
+            legacy_grid: false,
         });
     }
 }
@@ -180,7 +182,7 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
                     if !value.is_empty() || formula.is_some() {
                         sheet.cells.set(
                             CellRef::new(cell.at.row, cell.at.col),
-                            Cell { value, formula: formula.map(Arc::new), style: StyleId::DEFAULT, py: None },
+                            Cell { value, formula: formula.map(Arc::new), style: StyleId::DEFAULT, rich: Default::default(), py: None },
                         );
                     }
                 }

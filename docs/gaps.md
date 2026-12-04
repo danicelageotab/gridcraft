@@ -1,7 +1,6 @@
 # Gaps
 
-> **Last reviewed:** 2026-10-11 · **Last updated:** 2026-11-13 · **Change:** minor (`cargo xtask bench`: measured recalc baselines; earlier: File › Print › Settings: Print Selection; earlier: §5: Arabic PDF output preserves cell direction, joined glyphs and RTL sheet geometry; earlier: §17: equations; earlier: §13: Solver Sensitivity report; earlier: §4: chart resizing is no longer a gap; earlier: §13: Analysis ToolPak has all 19 tools; earlier: §4: chart data tables implemented with XLSX round-trip and print/PDF; earlier: §13: Solver Options; earlier: §13: Solver Load/Save Model and Reset All) · **Target:** Microsoft Excel (Microsoft 365)
-
+> **Last reviewed:** 2026-10-11 · **Last updated:** 2026-11-25 · **Change:** minor (§17: grouped drawing placement during sort; earlier: `cargo xtask bench` recalc baselines and Print Selection; earlier: §5: Arabic PDF output preserves cell direction, joined glyphs and RTL sheet geometry; earlier: §17: equations; earlier: §13: Solver Sensitivity report; earlier: §4: chart resizing is no longer a gap; earlier: §13: Analysis ToolPak has all 19 tools; earlier: §4: chart data tables implemented with XLSX round-trip and print/PDF; earlier: §13: Solver Options; earlier: §13: Solver Load/Save Model and Reset All) · **Target:** Microsoft Excel (Microsoft 365)
 
 Every known shortfall against Excel, one entry each, ranked by user impact (what blocks someone
 using GridCraft for real work first). This is the work list: pick from the top, check the open
@@ -15,7 +14,6 @@ Kinds: **F** feature · **U** UI/UX · **FF** file format · **H** hardware · *
 ## Beta blockers
 
 No alpha blockers: every core workflow passes the [alpha gate](roadmap.md#alpha-gate).
-
 
 ### 1. XLSX output not proven in Excel or on real files (FF)
 - **Missing:** a run over a real-world XLSX corpus, and confirmation that Excel opens what we save
@@ -38,18 +36,17 @@ No alpha blockers: every core workflow passes the [alpha gate](roadmap.md#alpha-
 - **Estimate:** 25–40 h. [target-app-parity.md](target-app-parity.md#performance), [hardware-parity.md](hardware-parity.md)
 
 ### 3. Some unmodelled XLSX content is dropped on save (FF)
-- **Missing:** table and OLAP slicers and their caches (PivotTable slicers are read and written), timelines, the data model, query tables attached to
-  tables, unmodelled `extLst` entries (among them x14 data bar settings beyond a solid fill,
-  icon sets, colour scales and the text rules containsText, notContainsText, beginsWith and
-  endsWith), chart details. Pass-through (#330) keeps custom XML, external links, connections,
-  sheet query tables, printer settings, form and ActiveX controls, OLE objects and sheet
-  backgrounds; x14-only colour-scale, data-bar and icon-set rules with cross-sheet `cfvo` are
-  still dropped on read with a warning, while the other Excel 2010 conditional format rules
-  (including cross-sheet cell-value and expression rules) are read and written. In tested
-  synthetic files, Excel for Mac 16.114 stored cross-sheet expression and `cfvo` rules in x14;
-  GridCraft-written main-section cfvo files opened without a repair prompt.
+- **Missing:** OLAP slicers and their caches (PivotTable and table slicers are read and written),
+  timelines, unmodelled `extLst` entries, and some chart details. Pass-through uses a deny-list:
+  it keeps unmodelled relationship chains such as document tasks, external links, custom XML,
+  the Power Pivot data model, table query parts, custom views, and unmodelled document properties.
+  Unmodelled value metadata is kept while the cell still holds the same value.
+  X14-only colour scales, data bars and icon sets with cross-sheet `cfvo` are still dropped with
+  a warning; cross-sheet cell-value and expression rules are read and written. Tested synthetic
+  Excel for Mac 16.114 files used x14 for cross-sheet expression and `cfvo` rules; Excel opened
+  GridCraft-written main-section `cfvo` files without a repair prompt.
 - **Evidence:** `crates/xlsx/src/passthrough.rs` (what is kept, and why the rest isn't).
-- **Impact:** open-edit-save still simplifies workbooks with table or OLAP slicers, timelines or Power Pivot.
+- **Impact:** open-edit-save still simplifies workbooks with OLAP slicers or timelines.
 - **Estimate:** 6–10 h. [file-format-parity.md](file-format-parity.md)
 
 ### 4. Charts lose options on round trip; shallow chart model (F, FF)
@@ -84,6 +81,10 @@ No alpha blockers: every core workflow passes the [alpha gate](roadmap.md#alpha-
   structural edits and cleared blockers (#133, #139; PRs #148, #157), 3-D span deletion (#140),
   and qualified names after a sheet rename (#134). Iterative calculation for circular references
   landed too, with its settings in File › Options › Formulas.
+- **Added:** cell entry accepts same-workbook sheet qualifiers on structured references. The
+  formula bar, editor and formula readback omit the containing table's name without changing
+  the stored formula. Typing a structured reference without a table name outside every table
+  is refused, as in Excel. See X36 and X46 in [integration notes](parity/INTEGRATION_NOTES.md).
 - **Impact:** wrong numbers are worse than missing features, so this entry is kept until the
   oracle suite of §15 can say the category is clear rather than only these five reports being so.
 - **Estimate:** — [function-parity.md](function-parity.md#formula-language)
@@ -167,6 +168,9 @@ No alpha blockers: every core workflow passes the [alpha gate](roadmap.md#alpha-
   conversion; cloud storage requested (#86). **Estimate:** 35–55 h (co-authoring scope needs the owner).
 
 ### 17. Insert objects (F)
+- Grouped shapes overlapping the sorted block stay in place during the sort permutation, including groups
+  that straddle it; groups clear of the block and ungrouped drawings retain their existing sort behavior.
+  Excel confirmed group bounds and placement, but individual member positions were unmeasured. See [X34](parity/INTEGRATION_NOTES.md#x34--grouped-shapes-stay-in-place-during-sort).
 - Ink strokes now survive XLSX save/reopen as editable polylines. Inserted icons still lose their
   identity/artwork on save (#551); native Office InkML import is not implemented.
 - SmartArt, signature line, objects, 3-D models, screenshot; 8 shape kinds vs ~170;
@@ -202,11 +206,78 @@ No alpha blockers: every core workflow passes the [alpha gate](roadmap.md#alpha-
 ### 24. Fonts and look (U)
 - Font weights beyond regular/bold (#168), system font list (#4), Calibri metrics (#29), macOS
   chrome (#169, #170), Linux title bar (#54), icon consistency across apps (#173). **Estimate:** 7–12 h.
+- Rich text in a cell: GridCraft keeps, saves and paints the formatted runs of an XLSX text, but
+  the cell editor can't format part of a cell's text, and editing a rich cell's text replaces its
+  runs. Runs in comments, headers and footers, and shapes stay plain; XLSB, XLS and ODS import
+  plain text. Superscript and subscript runs are painted on the baseline, as cell-level ones are.
+  Print and PDF draw a rich cell in its cell font, without its runs.
+
+### 25. Used worksheet extent and whole-line Paste Special (F)
+
+- Workbook inspection (`document.inspect` and CLI `info`) reports Excel's UsedRange, and Ctrl+End,
+  Ctrl+Shift+End, Go To Special (Last Cell) and the Workbook Statistics end-of-sheet field go to
+  Excel's Last Cell (X33). The reported extent is the shared work extent (stored cells, including
+  cell formatting, and spills) grown along each axis by the line records Excel counts. X25
+  measured a row height, row style and column style extending the range; a width-only column
+  and a bare XLSX row did not. The remaining extent rules (including visibility and outline)
+  are inferred. Last Cell is the bottom-right corner, stepped back over trailing hidden or
+  zero-size rows and columns. See the [X33 entry](parity/INTEGRATION_NOTES.md#x33--reported-usedrange-and-last-cell)
+  and [Microsoft's last-cell guidance](https://support.microsoft.com/en-us/excel/locate-and-reset-the-last-cell-on-a-worksheet).
+- The shared work extent is unchanged. It bounds default and selected-area print/PDF layout, CSV
+  and range/text/HTML export, calculation, charts and pivots (including XLSX serialization ranges),
+  conditional formatting, selection, clipboard, fill, clear, sort, validation, AutoFit, sheet
+  operations, spelling, forecast, what-if analysis, macros, Ctrl+arrow navigation and the grid's
+  scroll extent. Excel's default print and CSV bounds for bare or geometry-only lines are unmeasured.
+- One residual extent difference comes from the paste payload, not the extent rule. The other,
+  after whole-row or whole-column Copy/Cut of an outlined hidden group (`x25-copy-*`,
+  `x25-cut-*`, Paste Special All: Excel `A1:I10`, `A1:J9`), is resolved by
+  [X44](parity/INTEGRATION_NOTES.md#x44--whole-line-paste-carries-outline-levels). Batch 5
+  measured the source outline level moving with each line and `ShowDetail` false on the line
+  after the pasted group. GridCraft now transfers the level and sets that collapsed marker.
+  Copy of a bare or absent whole row onto untouched rows grows Excel's extent to those rows
+  (`A1:I11`, `A1:I12`) with no readable line change (Batch 5 read level, visibility, height and
+  `ShowDetail` unchanged); GridCraft keeps no record for them. Pending probe: save/reopen of
+  pasted bare or absent rows. A persisted record found there belongs in paste, not in the extent rule.
+- Whole-line Paste Special modes other than plain All, drag-and-drop, and filtered or packed
+  pastes retain their previous behavior; Excel's line-format behavior on these paths is unmeasured.
+  See [X32](parity/INTEGRATION_NOTES.md#x32--paste-special-all-and-insert-copied-cells-carry-line-formatting)
+  for the measured whole-row Paste Special All and Insert Copied Cells paths.
+  Ordinary whole-column paste transfers inherited column styles and a cut resets the
+  source column's; Excel readbacks of blank cells confirmed both. GridCraft also resets the
+  destination style when copying an unstyled source column. That Excel probe did not measure
+  the destination column's aggregate style or sample a blank destination cell.
+  Saved XML flags were not recovered; a size of zero established only effective geometry.
+  Hidden, outline level and `ShowDetail` were read in Batch 5 (X44).
+  [X65](parity/INTEGRATION_NOTES.md#x65--whole-row-copy-onto-matching-unlocked-detail-on-a-protected-sheet)
+  captures the narrow protected-copy exception for a below-detail marker when the existing
+  unlocked, hidden row records match. The Excel evidence uses `Range.Copy` with a destination;
+  Excel UI Paste remains unmeasured.
+
+### 26. Sheet copy: names on a copy of a copy (F)
+- **Added (X35/X43):** numbered tabs increment from the source suffix, and sheet-local copies
+  of workbook names are written with their `localSheetId`. In the measured in-memory copy-of-copy
+  cases, the inherited local names stay bound to the source copy's table while cell formulas use
+  the newest table. See [X43](parity/INTEGRATION_NOTES.md#x43--increment-numbered-copy-tabs-preserve-inherited-local-table-bindings).
+- **Unmeasured:** copying a copied sheet after save and reopen (GridCraft does not persist copy
+  provenance, so it retargets those names again), local names defined on a copy after it was made,
+  and malformed, zero-padded or oversized tab suffixes.
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-01 | minor | §24: rich text runs are kept, saved and painted; formatting part of a cell's text in the editor remains a gap |
+| 2026-11-26 | minor | §26: copy tabs increment from the source suffix; inherited local table bindings on in-session copies of copies match the measured readbacks |
+| 2026-11-26 | minor | §26: sheet copy names a copy of `Data (2)` `Data (4)` and gives the copy sheet-level copies of workbook names that refer to its source; the copy-of-copy name binding remains |
+| 2026-11-25 | minor | §3: table slicers are written to XLSX (they were dropped on save); OLAP slicers remain |
+| 2026-11-25 | minor | §25: Paste Special All and Insert Copied Cells now transfer whole-line formatting; other modes remain unmeasured. |
+| 2026-11-26 | minor | §25: inspection reports Excel's UsedRange and Ctrl+End, Go To Special and Workbook Statistics use its Last Cell; the shared work extent is unchanged; record the residual paste-payload differences and pending probes. |
+| 2026-11-25 | minor | §25: transfer and reset inherited column styles on ordinary whole-column paste, as Excel's blank-cell readbacks show for copy and cut. |
+| 2026-11-25 | minor | §25: copy and cut whole-line geometry and inherited row style on ordinary paste; record the remaining extent and Paste Special gaps. |
+| 2026-11-26 | minor | §6, X46: typing a structured reference without a table name outside every table is refused (cell entry, multi-cell writes, Ctrl+Enter fill and AutoSum); imported formulas are unchanged |
+| 2026-11-26 | minor | §6, X36: range fill binds short structured references per destination; Ctrl+' uses localized formula syntax |
+| 2026-11-25 | minor | §6, X36: cell entry accepts same-workbook sheet qualifiers on structured references; formula readback omits the name of the containing table |
+| 2026-11-25 | minor | §17: X34 keeps groups overlapping the visible sorted block in place during the permutation, replacing X28's member-by-member movement there. |
 | 2026-11-02 | minor | §17: equations (Insert › Equation, LaTeX source, gallery, editor) |
 | 2026-11-02 | minor | §13: Solver Sensitivity report: shadow prices, reduced costs and allowable ranges for Simplex LP; Lagrange multipliers and reduced gradients for GRG Nonlinear |
 | 2026-11-02 | minor | §4: charts, like every floating object, move and resize from eight handles (#190), so resizing is no longer listed as missing; the evidence is one paragraph again, without the stale "PRs #158, #161 open" |

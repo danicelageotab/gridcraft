@@ -693,7 +693,7 @@ fn collect_text_overflows(
         let text = if sh.show_formulas {
             crate::display::cell_text(wb, sh, pos)
         } else {
-            crate::display::value_text_as(wb, &cell.value, st.num_fmt.as_str())
+            crate::display::value_text_as(wb, &cell.value, st.num_fmt.display_code(wb.region))
         };
         let text = text.replace(['\n', '\r'], " ");
         let size = st.font.size.clamp(1.0, 409.0);
@@ -1210,10 +1210,7 @@ mod tests {
     #[test]
     fn repeated_cf_ranges_finish_print_layout_within_budget() {
         let mut wb = Workbook::new();
-        let fill = gridcraft_model::Style {
-            fill: gridcraft_model::Fill { pattern: PatternType::Solid, fg: gridcraft_model::Color::Rgb(0xFFCC00), bg: gridcraft_model::Color::Auto },
-            ..Default::default()
-        };
+        let fill = gridcraft_model::Style { fill: gridcraft_model::Fill::solid(gridcraft_model::Color::Rgb(0xFFCC00)), ..Default::default() };
         let sh = wb.sheet_mut(0).unwrap();
         sh.set_value(CellRef::new(0, 0), gridcraft_core::Value::Number(1.0));
         let block = RangeRef::new(CellRef::new(0, 0), CellRef::new(1999, 24)); // A1:Y2000 (50,000 cells)
@@ -1242,10 +1239,9 @@ mod tests {
     #[test]
     fn hidden_styled_rows_do_not_expand_print_range_or_keep_blank_pages() {
         let mut wb = Workbook::new();
-        let fill = wb.styles.intern(gridcraft_model::Style {
-            fill: gridcraft_model::Fill { pattern: PatternType::Solid, fg: gridcraft_model::Color::Rgb(0xEEEEEE), bg: gridcraft_model::Color::Auto },
-            ..Default::default()
-        });
+        let fill = wb
+            .styles
+            .intern(gridcraft_model::Style { fill: gridcraft_model::Fill::solid(gridcraft_model::Color::Rgb(0xEEEEEE)), ..Default::default() });
         let sh = wb.sheet_mut(0).unwrap();
         sh.set_value(CellRef::new(0, 0), gridcraft_core::Value::text("Visible"));
         sh.rows.insert(150, gridcraft_model::LineInfo { size: None, hidden: true, style: Some(fill), ..Default::default() });
@@ -1297,6 +1293,82 @@ mod tests {
         assert_eq!(small_budget, 0);
         let mut zero_budget = 0;
         assert!(page_has_content(&wb, 0, sh_ref, Some(&lay), lay.row_bands[1], lay.col_bands[1], &[], &mut cf, &mut zero_budget));
+    }
+
+    fn minimal_xlsx_with_sheet_xml(sheet_xml: &str, styles_xml: &str) -> Vec<u8> {
+        use std::io::Write;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let mut zw = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let files = [
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#,
+            ),
+            ("xl/styles.xml", styles_xml),
+            ("xl/worksheets/sheet1.xml", sheet_xml),
+        ];
+        for (name, content) in files {
+            zw.start_file(name, opts).unwrap();
+            zw.write_all(content.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+        buf.into_inner()
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // tests run only off wasm, where the clock exists
+    fn hostile_10k_single_cells_x_400_blanks_rules_print_and_pdf_fast() {
+        // (1) Via XLSX parse: 10,000 distinct single cells x 400 containsBlanks rules with solid fill.
+        let sq = (1..=10_000).map(|r| format!("A{r}")).collect::<Vec<_>>().join(" ");
+        let rules = r#"<cfRule type="containsBlanks" dxfId="0" priority="1"/>"#.repeat(400);
+        let sheet_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="B1"><v>42</v></c></row></sheetData><conditionalFormatting sqref="{sq}">{rules}</conditionalFormatting></worksheet>"#
+        );
+        let styles_xml = r#"<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs><dxfs count="1"><dxf><fill><patternFill patternType="solid"><bgColor rgb="FFFFCC00"/></patternFill></fill></dxf></dxfs></styleSheet>"#;
+        let xlsx = minimal_xlsx_with_sheet_xml(&sheet_xml, styles_xml);
+
+        let t0 = std::time::Instant::now();
+        let (wb_parsed, _) = gridcraft_xlsx::read_xlsx(&xlsx).unwrap();
+        assert_eq!(wb_parsed.sheets[0].cond_formats.len(), 10, "parse cap must keep 10 rules (100,000 range entries)");
+        let lay_parsed = layout_sheet(&wb_parsed, 0, &PrintOptions::default(), None).unwrap();
+        let pdf_parsed = super::super::render_pdf(&wb_parsed, &[lay_parsed], "hostile.xlsx", "").unwrap();
+        let parsed_elapsed = t0.elapsed();
+        assert!(pdf_parsed.bytes.starts_with(b"%PDF-"));
+        assert!(parsed_elapsed.as_secs_f64() < 2.0, "XLSX-parsed hostile sheet took {:?}", parsed_elapsed);
+
+        // (2) Directly in Workbook model (bypassing parse cap): all 400 rules x 10,000 single cells = 4,000,000 range entries.
+        let mut wb_direct = Workbook::new();
+        let fill = gridcraft_model::Style { fill: gridcraft_model::Fill::solid(gridcraft_model::Color::Rgb(0xFFCC00)), ..Default::default() };
+        let ranges: Vec<RangeRef> = (0..10_000).map(|r| RangeRef::cell(CellRef::new(r, 0))).collect();
+        let sh = wb_direct.sheet_mut(0).unwrap();
+        sh.set_value(CellRef::new(0, 1), gridcraft_core::Value::Number(42.0));
+        for p in 1..=400u32 {
+            sh.cond_formats.push(gridcraft_model::CondFormat {
+                ranges: ranges.clone(),
+                rule: gridcraft_model::CfRule::Blanks { style: Box::new(fill.clone()) },
+                priority: p,
+                stop_if_true: false,
+            });
+        }
+        let t1 = std::time::Instant::now();
+        let lay_direct = layout_sheet(&wb_direct, 0, &PrintOptions::default(), None).unwrap();
+        let pdf_direct = super::super::render_pdf(&wb_direct, &[lay_direct], "hostile-direct.xlsx", "").unwrap();
+        let direct_elapsed = t1.elapsed();
+        assert!(pdf_direct.bytes.starts_with(b"%PDF-"));
+        assert!(direct_elapsed.as_secs_f64() < 2.0, "direct hostile Workbook took {:?}", direct_elapsed);
     }
 
     #[test]

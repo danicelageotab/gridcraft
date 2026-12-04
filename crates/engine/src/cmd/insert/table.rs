@@ -30,13 +30,14 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
         let sh = d.wb.sheet(sheet);
         sh.is_some_and(|sh| (r.start.col..=r.end.col).all(|c| sh.value(CellRef::new(r.start.row, c)).is_text()) && r.height() > 1)
     });
-    let name = str_param(p, "name")
-        .map(str::to_string)
-        .unwrap_or_else(|| (1..).map(|n| format!("Table{n}")).find(|n| d.wb.table(n).is_none()).unwrap_or_else(|| "Table".into()));
-    if !valid_table_name(&name) {
+    // Inserting a header pushes every cell below it in these columns, not just the table body.
+    let footprint = if header { r } else { RangeRef::new(r.start, CellRef::new(MAX_ROWS - 1, r.end.col)) };
+    crate::cmd::edit::check_pivot_writes(d.wb.sheet(sheet), [footprint])?;
+    let name = str_param(p, "name").map_or_else(|| d.wb.next_table_name(), str::to_string);
+    if !gridcraft_core::valid_table_name(&name) {
         return Err(EngineError::Other("The name that you entered is not valid.".into()));
     }
-    if d.wb.table(&name).is_some() || d.wb.names.iter().any(|n| n.name.eq_ignore_ascii_case(&name)) {
+    if d.wb.table_name_taken(&name, None) {
         return Err(EngineError::Other("The name entered already exists. Enter a unique name.".into()));
     }
     // Without a header row, the data moves down a row to make room for one: never a table with it.
@@ -87,7 +88,8 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
         let mut taken = std::collections::HashSet::new();
         let mut next_suffix = std::collections::HashMap::new();
         for c in r.start.col..=r.end.col {
-            let mut n = sh.value(CellRef::new(r.start.row, c)).display();
+            let at = CellRef::new(r.start.row, c);
+            let mut n = sh.value(at).display();
             if n.is_empty() {
                 n = format!("Column{}", c - r.start.col + 1);
             }
@@ -100,13 +102,18 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
             }
             next_suffix.insert(key, k);
             taken.insert(n.to_ascii_lowercase());
-            // Headers are text.
-            sh.set_value(CellRef::new(r.start.row, c), gridcraft_core::Value::text(n.as_str()));
+            // Keep a constant text header when the name did not change, including its runs.
+            if sh.cell_pictures.contains_key(&at)
+                || !sh.cell(at).is_some_and(|cell| cell.formula.is_none() && cell.py.is_none() && cell.value.as_text() == Some(n.as_str()))
+            {
+                sh.set_value(at, gridcraft_core::Value::text(n.as_str()));
+            }
             names.push(n);
         }
         sh.tables.push(Table {
             id,
             name: name.clone(),
+            xlsx_name: None,
             range: r,
             header_row: true,
             totals_row: false,
@@ -123,6 +130,7 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
             filter: vec![],
             table_type: None,
             connection_id: None,
+            uid: Default::default(),
         });
         cx.structural = true;
         Ok(json!({"table": name, "range": r.a1()}))
@@ -172,6 +180,7 @@ pub(super) fn table_flag(s: &mut Session, p: &Json, which: &str) -> Result<Json>
                     if v && t.range.end.row.saturating_add(1) >= MAX_ROWS {
                         return Err(EngineError::Other("There's no room below the table for the total row.".into()));
                     }
+                    let full_proxy = sh.autofilter.as_ref().is_some_and(|af| af.range == t.range && t.matches_autofilter(af.range));
                     t.totals_row = v;
                     if v {
                         t.range.end.row += 1;
@@ -193,6 +202,10 @@ pub(super) fn table_flag(s: &mut Session, p: &Json, which: &str) -> Result<Json>
                         }
                     }
                     write_totals(sh, ti);
+                    // A full-table proxy keeps covering the whole table, without changing its data scope.
+                    if full_proxy && let Some(af) = &mut sh.autofilter {
+                        af.range = sh.tables[ti].range;
+                    }
                     cx.structural = true;
                 }
             }
@@ -202,8 +215,9 @@ pub(super) fn table_flag(s: &mut Session, p: &Json, which: &str) -> Result<Json>
             "lastCol" => t.last_col = on.unwrap_or(!t.last_col),
             "header" => {
                 t.filter_button = on.unwrap_or(!t.filter_button);
-                if !t.filter_button {
-                    t.filter.clear();
+                if !t.filter_button && crate::cmd::data::clear_table_filter(sh, ti) {
+                    crate::cmd::data::apply_filters(&mut cx.wb, si, Some(ti), false);
+                    cx.structural = true;
                 }
             }
             _ => {}
@@ -225,7 +239,13 @@ fn write_totals(sh: &mut Sheet, ti: usize) {
             let f = format!("=SUBTOTAL({code},{}[{}])", t.name, col.name);
             sh.set_cell(
                 c,
-                Cell { formula: Some(std::sync::Arc::new(Formula::new(&f))), value: gridcraft_core::Value::Empty, style: sh.style_id(c), py: None },
+                Cell {
+                    formula: Some(std::sync::Arc::new(Formula::new(&f))),
+                    value: gridcraft_core::Value::Empty,
+                    style: sh.style_id(c),
+                    rich: Default::default(),
+                    py: None,
+                },
             );
         } else if let Some(l) = &col.totals_label {
             sh.set_value(c, gridcraft_core::Value::text(l.as_str()));
@@ -274,65 +294,32 @@ pub(super) fn table_style(s: &mut Session, p: &Json) -> Result<Json> {
     })
 }
 
-/// Table names follow the Microsoft name rules, as the xlsx writer does: letters, digits, `_` and `.`,
-/// starting with a letter, `_` or `\`, and at most 255 characters. Anything else (a hyphen, say) would
-/// read as an operator inside a structured reference, and the writer would rename the table on save.
-fn valid_table_name(name: &str) -> bool {
-    name.chars().count() <= 255
-        && name.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '\\')
-        && CellRef::parse(name).is_none()
-        && !crate::cmd::formulas::is_r1c1(name)
-        && name.chars().enumerate().all(|(i, c)| c.is_alphanumeric() || c == '_' || c == '.' || (i == 0 && c == '\\'))
-}
-
 pub(super) fn table_rename(s: &mut Session, p: &Json) -> Result<Json> {
     let (si, ti) = find_table(s, p)?;
     let name = str_param(p, "name").ok_or_else(|| bad("table.rename", "missing `name`"))?.to_string();
-    if !valid_table_name(&name) {
+    if !gridcraft_core::valid_table_name(&name) {
         return Err(EngineError::Other("The name that you entered is not valid.".into()));
     }
-    let wb = &s.doc()?.wb;
-    if wb.table(&name).is_some_and(|x| x != (si, ti)) || wb.names.iter().any(|n| n.name.eq_ignore_ascii_case(&name)) {
+    if s.doc()?.wb.table_name_taken(&name, Some((si, ti))) {
         return Err(EngineError::Other("The name entered already exists. Enter a unique name.".into()));
     }
+    let original = s.doc()?.wb.clone();
     edit(s, |cx| {
-        let old = cx.wb.sheet(si).and_then(|sh| sh.tables.get(ti)).map(|t| t.name.clone()).unwrap_or_default();
-        if let Some(t) = cx.sheet_mut(si)?.tables.get_mut(ti) {
-            t.name = name.clone();
-        }
-        // Every reference to the table follows the rename. A bare name that is also a defined
-        // name where it is held resolves to the defined name, so it is not the table; in a
-        // workbook name, that is a workbook-level defined name.
-        let shadowed: Vec<bool> = (0..cx.wb.sheets.len()).map(|i| cx.wb.name(&old, i).is_some()).collect();
-        let shadowed_in_book = cx.wb.names.iter().any(|n| n.scope.is_none() && n.name.eq_ignore_ascii_case(&old));
-        let sheet_of: std::collections::HashMap<String, usize> =
-            cx.wb.sheets.iter().enumerate().map(|(i, s)| (s.name.to_ascii_lowercase(), i)).collect();
-        let rename = |sheet: Option<usize>, e: gridcraft_formula::Expr| {
-            let shadow = sheet.map_or(shadowed_in_book, |i| shadowed.get(i).copied().unwrap_or(false));
-            e.map(&mut |x| match x {
-                gridcraft_formula::Expr::Struct(mut st) if st.table.eq_ignore_ascii_case(&old) => {
-                    st.table = name.clone();
-                    gridcraft_formula::Expr::Struct(st)
+        use gridcraft_model::table_refs::{self, TableRename};
+        if let Some(rename) = TableRename::new(&original, (si, ti), &name) {
+            rename.apply(&mut cx.wb);
+            gridcraft_xlsx::rewrite_kept_names(&mut cx.wb, |mut expr| {
+                table_refs::expression(&rename, &mut expr, usize::MAX, None);
+                expr
+            });
+            // Python cells' `xl("…")` references follow the table too.
+            crate::cmd::edit::rewrite_python_refs(&mut cx.wb, &|host, mut expr| {
+                if let Some(sheet) = original.sheet_index(host) {
+                    table_refs::expression(&rename, &mut expr, sheet, None);
                 }
-                gridcraft_formula::Expr::Name(n) if !shadow && n.eq_ignore_ascii_case(&old) => gridcraft_formula::Expr::Name(name.clone()),
-                o => o,
-            })
-        };
-        cx.wb.rewrite_references(&|host, e| rename(host.sheet, e));
-        // A bare PivotTable source binds to a table before a defined name (`pivot::resolve_source`),
-        // so a defined name with the old name doesn't shadow it: it follows the rename regardless.
-        for i in 0..cx.wb.sheets.len() {
-            let names_old = |src: &str| src.trim().trim_start_matches('=').trim().eq_ignore_ascii_case(&old);
-            if !cx.wb.sheet(i).is_some_and(|sh| sh.pivots.iter().any(|pt| names_old(&pt.source))) {
-                continue;
-            }
-            for pt in &mut cx.sheet_mut(i)?.pivots {
-                if names_old(&pt.source) {
-                    pt.source = name.clone();
-                }
-            }
+                expr
+            })?;
         }
-        crate::cmd::edit::rewrite_python_refs(&mut cx.wb, &|host, e| rename(sheet_of.get(&host.to_ascii_lowercase()).copied(), e))?;
         cx.structural = true;
         Ok(Json::Null)
     })

@@ -145,7 +145,7 @@ fn conditional_number_format_reaches_the_cell_text() {
     let text = |row: u32, cf: &mut CfCache| {
         let c = CellRef::new(row, 0);
         let (lk, _) = look(&wb, 0, sh, c, cf);
-        display_text(&wb, sh, c, &sh.value(c), &lk.style, 200.0, 7.0).0
+        gridcraft_engine::display::grid_text(&wb, sh, c, &sh.value(c), &lk.style.num_fmt, |n| n.to_string()).text
     };
     assert_eq!(text(0, &mut cf), "1");
     assert_eq!(text(1, &mut cf), "3.00");
@@ -158,6 +158,7 @@ fn filter_menu_uses_the_table_whose_header_was_clicked() {
     let table = |id: u32, r0: u32, r1: u32| Table {
         id,
         name: format!("T{id}"),
+        xlsx_name: None,
         range: RangeRef::new(CellRef::new(r0, 0), CellRef::new(r1, 0)),
         header_row: true,
         totals_row: false,
@@ -171,13 +172,14 @@ fn filter_menu_uses_the_table_whose_header_was_clicked() {
         filter: vec![],
         table_type: None,
         connection_id: None,
+        uid: Default::default(),
     };
     let mut sh = Sheet::new("S");
     sh.tables.push(table(1, 0, 2));
     sh.tables.push(table(2, 4, 7));
-    assert_eq!(filter_table_range(&sh, 0, 4), Some(sh.tables[1].range));
-    assert_eq!(filter_table_range(&sh, 0, 0), Some(sh.tables[0].range));
-    assert_eq!(filter_table_range(&sh, 1, 4), None);
+    assert_eq!(filter_table(&sh, CellRef::new(4, 0)), sh.tables.get(1));
+    assert_eq!(filter_table(&sh, CellRef::new(0, 0)), sh.tables.first());
+    assert_eq!(filter_table(&sh, CellRef::new(4, 1)), None);
 }
 
 /// The `("Label", "id")` keys written in `src`, without separators.

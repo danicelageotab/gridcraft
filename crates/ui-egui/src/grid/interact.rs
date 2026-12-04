@@ -4,6 +4,7 @@ use super::editor::validation_arrow;
 use super::geo::Geo;
 use super::keyboard::keyboard;
 use super::menus::set_fill_tag;
+use super::pivot_buttons::{self, Buttons};
 use super::selection::{add_mode_base, select_ranges};
 use super::tables::{is_filter_button, table_headings};
 use super::{
@@ -19,6 +20,7 @@ struct InteractionInput<'a> {
     geo: &'a Geo,
     sheet: &'a Sheet,
     workbook: &'a Workbook,
+    pivot_buttons: &'a Buttons<'a>,
     context: egui::Context,
     press_origin: Option<Pos2>,
     any_pointer_down: bool,
@@ -49,9 +51,9 @@ impl InteractionInput<'_> {
     }
 }
 
-pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Response, geo: &Geo, sh: &Sheet, wb: &Workbook) {
+pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Response, geo: &Geo, sh: &Sheet, wb: &Workbook, buttons: &Buttons<'_>) {
     // Text selection and editing must not also move the object or edit worksheet cells.
-    if app.text_box_editor.is_some() || app.grid.hf_edit.is_some() {
+    if app.text_box_editor.is_some() || app.grid.hf_edit.is_some() || app.grid.pivot_filter.is_some() {
         return;
     }
     let ctx = ui.ctx().clone();
@@ -94,6 +96,7 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
         geo,
         sheet: sh,
         workbook: wb,
+        pivot_buttons: buttons,
         context: ctx.clone(),
         press_origin: pointer.press_origin(),
         any_pointer_down: pointer.any_down(),
@@ -130,10 +133,10 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
         app.selected_object = Some(ObjRef::new(ObjKind::Slicer, id));
         match act {
             crate::chartview::SlicerAction::Toggle(value) => {
-                let _ = app.run("slicer.toggle", json!({"slicer": id, "value": value, "multi": mods.command || mods.ctrl}));
+                app.run_or_alert("slicer.toggle", json!({"slicer": id, "value": value, "multi": mods.command || mods.ctrl}));
             }
             crate::chartview::SlicerAction::Clear => {
-                let _ = app.run("slicer.clear", json!({"slicer": id}));
+                app.run_or_alert("slicer.clear", json!({"slicer": id}));
             }
         }
         return;
@@ -224,7 +227,7 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
         let last = if src.end.row < cap { sh.last_contiguous_nonempty(neighbour, src.end.row + 1, cap) } else { src.end.row };
         if last > src.end.row {
             let target = RangeRef::new(src.start, CellRef::new(last, src.end.col));
-            let _ = app.run("edit.autoFill", json!({"source": src.a1(), "target": target.a1()}));
+            app.run_or_alert("edit.autoFill", json!({"source": src.a1(), "target": target.a1()}));
         }
         app.grid.drag = Drag::None;
         app.grid.drag_select = false;
@@ -366,7 +369,7 @@ fn handle_column_header_press(app: &mut SheetApp, input: &InteractionInput<'_>, 
         let c = geo.col_at(sh, p.x);
         // A Table heading's filter button, while the header names stand in for the letters.
         if let Some(h) = table_headings(geo, sh, sel.active).into_iter().find(|h| h.col == c && h.button.is_some_and(|b| b.contains(p))) {
-            app.grid.filter_menu = Some((c, h.header_row, geo.mirror_pos(p)));
+            super::open_filter_menu(app, sh, CellRef::new(h.header_row, c), geo.mirror_pos(p));
             return;
         }
         if point_header(app, wb, sh, RangeRef::cols(c, c), mods.shift, mods.command) {
@@ -465,6 +468,18 @@ fn handle_press(app: &mut SheetApp, input: &InteractionInput<'_>) {
         return;
     }
     let c = geo.cell_at(sh, p);
+    // A dialog may be picking this cell as a reference, not opening a filter.
+    if app.dialog.is_none()
+        && app.editor.is_none()
+        && let Some(button) = input.pivot_buttons.get(&c)
+        && let Some(rect) = pivot_buttons::rect(geo, sh, c).filter(|r| r.contains(p))
+    {
+        if primary_clicked {
+            app.grid.filter_menu = None;
+            crate::pivot_filter::open(app, button.pivot, button.fields.names().map(str::to_owned).collect(), geo.mirror_rect(rect));
+        }
+        return;
+    }
     // Data validation list arrow next to the active cell.
     if let Some(r) = validation_arrow(sh, geo, sel.active)
         && r.contains(p)
@@ -474,7 +489,7 @@ fn handle_press(app: &mut SheetApp, input: &InteractionInput<'_>) {
     }
     // Filter dropdown buttons.
     if is_filter_button(sh, geo, p) {
-        app.grid.filter_menu = Some((c.col, c.row, geo.mirror_pos(p)));
+        super::open_filter_menu(app, sh, c, geo.mirror_pos(p));
         return;
     }
     // A dialog's formula box in point mode (New Formatting Rule) takes the reference; the
@@ -622,8 +637,8 @@ fn handle_cell_double_click(app: &mut SheetApp, input: &InteractionInput<'_>, c:
         && !mods.shift
     {
         app.grid.last_click = None;
-        // A PivotTable's value cell shows its source records on a new sheet (Excel's Show
-        // Details); its labels and headers still edit.
+        // Show Details drills into value cells only. Other report cells fall through to the
+        // edit entry point, which explains why they can't be edited.
         if sh.pivots.iter().any(|pt| pt.last_range.is_some_and(|r| r.contains(c))) {
             let not_a_value_cell =
                 gridcraft_engine::EngineError::Disabled("pivot.showDetails".into(), gridcraft_engine::pivot::NOT_A_VALUE_CELL.into()).to_string();
@@ -785,7 +800,7 @@ fn handle_dragging(app: &mut SheetApp, input: &InteractionInput<'_>) {
             }
             Drag::ResizeCol { col, start, orig, to } => {
                 let w = nan_safe_size(orig + (p.x - start) / geo.z);
-                app.toast = Some((column_width_tip(app.ui.language, w), crate::now_ms()));
+                app.toast = Some((column_width_tip(app.ui.language, w, sh.geometry), crate::now_ms()));
                 // Preview on the dragged column only; the release applies it to the selection. A
                 // rejected size leaves the last shown preview (and `to`) as it was.
                 let ok = app.session.run("home.columnWidth", json!({"cols": RangeRef::cols(col, col).a1(), "width": w.round()})).is_ok();
@@ -1128,8 +1143,8 @@ fn scroll_by(app: &mut SheetApp, d: egui::Vec2) {
 
 /// The tip while a column border is dragged to `width` pixels: the width in characters, then in
 /// pixels (`Width: 8.43 (64 pixels)`).
-pub(crate) fn column_width_tip(lang: crate::i18n::Language, width: f32) -> String {
-    let chars = format!("{:.2}", gridcraft_engine::cmd::format::points_to_chars(f64::from(width)));
+pub(crate) fn column_width_tip(lang: crate::i18n::Language, width: f32, geometry: gridcraft_engine::model::Geometry) -> String {
+    let chars = format!("{:.2}", geometry.width_chars(f64::from(width)));
     lang.tr_fill("Width: {chars} ({pixels} pixels)", &[("chars", &chars), ("pixels", &width.round().to_string())])
 }
 
@@ -1423,7 +1438,7 @@ pub fn follow_link(app: &mut SheetApp, target: &str) {
     use gridcraft_engine::links::{LinkKind, classify};
     match classify(target) {
         LinkKind::Internal(r) => {
-            let _ = app.session.run("edit.goTo", json!({"reference": r.trim_start_matches('#')}));
+            let _ = app.session.run("edit.goTo", json!({"reference": r}));
             app.grid.ensure_visible = true;
         }
         LinkKind::External(url) => app.open_dialog("openLink", json!({"url": url})),
@@ -1514,12 +1529,16 @@ mod tests {
     #[test]
     fn resize_tips_follow_the_interface_language() {
         use crate::i18n::Language;
-        assert_eq!(column_width_tip(Language::En, 64.0), "Width: 8.43 (64 pixels)");
+        let geometry = gridcraft_engine::model::Geometry::Legacy;
+        assert_eq!(column_width_tip(Language::En, 64.0, geometry), "Width: 8.43 (64 pixels)");
         assert_eq!(row_height_tip(Language::En, 20.0), "Height: 15.00 (20 pixels)");
         let de = Language::De;
-        assert_eq!(column_width_tip(de, 64.0), de.tr("Width: {chars} ({pixels} pixels)").replace("{chars}", "8.43").replace("{pixels}", "64"));
+        assert_eq!(
+            column_width_tip(de, 64.0, geometry),
+            de.tr("Width: {chars} ({pixels} pixels)").replace("{chars}", "8.43").replace("{pixels}", "64")
+        );
         assert_eq!(row_height_tip(de, 20.0), de.tr("Height: {points} ({pixels} pixels)").replace("{points}", "15.00").replace("{pixels}", "20"));
-        assert!(!column_width_tip(de, 64.0).starts_with("Width"));
+        assert!(!column_width_tip(de, 64.0, geometry).starts_with("Width"));
     }
 
     #[test]

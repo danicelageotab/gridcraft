@@ -1,6 +1,6 @@
 //! Formulas tab: AutoSum, Insert Function, names, auditing, calculation.
 
-use gridcraft_core::{CellError, CellRef, RangeRef, Value};
+use gridcraft_core::{CellError, CellRef, RangeRef, Value, valid_defined_name};
 use gridcraft_model::{CalcMode, Cell, DefinedName, Workbook};
 use serde_json::{Value as Json, json};
 
@@ -210,8 +210,9 @@ fn auto_sum(s: &mut Session, p: &Json) -> Result<Json> {
         edit(s, |cx| {
             // The totals are entered as typed formulas are (one cell goes through `cell.set`).
             cx.entry = true;
+            super::edit::check_pivot_writes(cx.wb.sheet(sheet), writes.iter().map(|(c, _)| RangeRef::cell(*c)))?;
             for (c, f) in &writes {
-                let cell = super::edit::input_to_cell(f, sheet, *c, &mut cx.wb)?.unwrap_or_default();
+                let cell = super::edit::typed_input_to_cell(f, sheet, *c, &mut cx.wb)?.unwrap_or_default();
                 cx.sheet_mut(sheet)?.set_cell(*c, cell);
                 cx.touch(sheet, *c);
             }
@@ -326,30 +327,8 @@ fn list_functions(_: &mut Session, p: &Json) -> Result<Json> {
     Ok(Json::Array(v))
 }
 
-fn valid_name(n: &str) -> bool {
-    let mut chars = n.chars();
-    let Some(first) = chars.next() else { return false };
-    if !(first.is_alphabetic() || first == '_' || first == '\\') {
-        return false;
-    }
-    if n.chars().count() > 255 || CellRef::parse(n).is_some() || is_r1c1(n) {
-        return false;
-    }
-    n.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '\\' | '?'))
-}
-
-/// Looks like an R1C1 reference (`R`, `C`, `RC`, `R2`, `C3`, `R1C1`), which Excel doesn't
-/// accept as a name.
-pub(crate) fn is_r1c1(n: &str) -> bool {
-    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
-    let mut rest = n;
-    if let Some(r) = rest.strip_prefix(['R', 'r']) {
-        rest = r.get(digits(r)..).unwrap_or("");
-    }
-    if let Some(c) = rest.strip_prefix(['C', 'c']) {
-        rest = c.get(digits(c)..).unwrap_or("");
-    }
-    rest.is_empty() && !n.is_empty()
+fn table_uses_name(wb: &Workbook, name: &str) -> bool {
+    wb.sheets.iter().flat_map(|s| &s.tables).any(|t| gridcraft_formula::same_name(&t.name, name))
 }
 
 fn define_name(s: &mut Session, p: &Json) -> Result<Json> {
@@ -357,7 +336,7 @@ fn define_name(s: &mut Session, p: &Json) -> Result<Json> {
         s.ui_requests.push(crate::UiRequest::Dialog("defineName".into(), json!({})));
         return ok();
     };
-    if !valid_name(&name) {
+    if !valid_defined_name(&name) {
         return Err(EngineError::Other("The name that you entered is not valid.".into()));
     }
     for n in [Some(name.as_str()), str_param(p, "oldName")].into_iter().flatten() {
@@ -368,6 +347,15 @@ fn define_name(s: &mut Session, p: &Json) -> Result<Json> {
         None | Some("Workbook") => None,
         Some(sh) => Some(d.wb.sheet_index(sh).ok_or_else(|| bad("formulas.defineName", "no such sheet"))?),
     };
+    // A new spelling may not collide with a table. A name that already has the spelling (from a
+    // file or an earlier version) can still be edited or defined over: that adds no collision.
+    let keeps_spelling = match str_param(p, "oldName") {
+        Some(old) => old.eq_ignore_ascii_case(&name),
+        None => d.wb.name_in_scope(&name, scope).is_some(),
+    };
+    if !keeps_spelling && table_uses_name(&d.wb, &name) {
+        return Err(EngineError::Other(format!("A table already uses the name \"{name}\". Enter a unique name.")));
+    }
     let mut refers = match str_param(p, "refersTo") {
         // As in Excel, relative references are relative to the active cell; names keep them
         // relative to A1, as files do.
@@ -405,31 +393,79 @@ fn define_name(s: &mut Session, p: &Json) -> Result<Json> {
                 None | Some("Workbook") => None,
                 Some(sh) => Some(d.wb.sheet_index(sh).ok_or_else(|| bad("formulas.defineName", "no such sheet"))?),
             };
-            if !d.wb.names.iter().any(|n| n.name.eq_ignore_ascii_case(old_name) && n.scope == old_scope) {
+            let Some(previous) = d.wb.name_in_scope(old_name, old_scope) else {
                 return Err(bad("formulas.defineName", "no such name to edit"));
-            }
+            };
             let same = old_name.eq_ignore_ascii_case(&name) && old_scope == scope;
             if !same && d.wb.names.iter().any(|n| n.name.eq_ignore_ascii_case(&name) && n.scope == scope) {
                 return Err(EngineError::Other("The name entered already exists. Enter a unique name.".into()));
             }
-            Some((old_name.to_string(), old_scope))
+            Some((previous.name.clone(), old_scope))
         }
         None => None,
     };
     edit(s, |cx| {
+        // The name edited (or defined over) keeps its identity: what is bound to it, a
+        // PivotTable's source, still is. A new name gets a new one.
+        let same = |n: &DefinedName, name: &str, scope: Option<usize>| n.name.eq_ignore_ascii_case(name) && n.scope == scope;
+        let mut uid = None;
+        // A legacy-grid `.xls` name stays one when it is renamed or edited with its definition
+        // unchanged; a new definition is an ordinary XLSX one.
+        let mut legacy_grid = false;
         if let Some((old_name, old_scope)) = &old {
+            let previous = cx.wb.names.iter().find(|n| same(n, old_name, *old_scope));
+            uid = previous.map(|n| n.uid);
+            legacy_grid = previous.is_some_and(|n| n.legacy_grid && n.formula == refers);
             // Formulas are renamed while the old name is still defined, so a chart series named
-            // by it is still read as a reference.
-            if !old_name.eq_ignore_ascii_case(&name) {
+            // by it is still read as a reference. A change of case alone still respells calls.
+            if old_name != &name {
+                // A PivotTable bound to the name follows it through its binding
+                // (`follow_renamed_definition` below), so its source isn't renamed as text here.
+                let bound = uid.map(|uid| bound_pivot_sources(&cx.wb, uid)).unwrap_or_default();
                 rename_name_in_formulas(&mut cx.wb, old_name, *old_scope, &name)?;
+                for (si, pi, source) in bound {
+                    if cx.wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).is_some_and(|pt| pt.source != source)
+                        && let Some(pt) = cx.sheet_mut(si)?.pivots.get_mut(pi)
+                    {
+                        pt.source = source;
+                    }
+                }
             }
             cx.wb.names.retain(|n| !(n.name.eq_ignore_ascii_case(old_name) && n.scope == *old_scope));
         }
-        cx.wb.names.retain(|n| !(n.name.eq_ignore_ascii_case(&name) && n.scope == scope));
-        cx.wb.names.push(DefinedName { name: name.clone(), scope, formula: refers.clone(), comment: comment.clone(), hidden: false });
+        let renamed = uid.filter(|_| old.as_ref().is_some_and(|(old_name, _)| *old_name != name));
+        uid = uid.or_else(|| cx.wb.names.iter().find(|n| same(n, &name, scope)).map(|n| n.uid));
+        cx.wb.names.retain(|n| !same(n, &name, scope));
+        let uid = uid.unwrap_or_default();
+        cx.wb.names.push(DefinedName {
+            name: name.clone(),
+            scope,
+            formula: refers.clone(),
+            comment: comment.clone(),
+            hidden: false,
+            uid,
+            legacy_grid,
+        });
+        if let Some(uid) = renamed {
+            cx.wb.follow_renamed_definition(uid);
+        }
         cx.structural = true;
         Ok(json!({"name": name, "refersTo": format!("={refers}")}))
     })
+}
+
+/// The PivotTables whose source is still the text bound to the definition `uid`: their sheet,
+/// position and source.
+fn bound_pivot_sources(wb: &Workbook, uid: gridcraft_model::DefinitionUid) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    for (si, sh) in wb.sheets.iter().enumerate() {
+        for (pi, pt) in sh.pivots.iter().enumerate() {
+            if pt.binding.0.as_ref().is_some_and(|b| b.text == pt.source && b.def.get() == uid.get()) {
+                out.push((si, pi, pt.source.clone()));
+            }
+        }
+    }
+    out
 }
 
 /// References to a renamed name follow it: every one the workbook holds
@@ -484,13 +520,19 @@ fn rename_free_name(
     let is_bound = |bound: &[String], n: &str| bound.iter().any(|b| b.eq_ignore_ascii_case(n));
     let walk = |e: Expr, bound: &mut Vec<String>| rename_free_name(e, old, new, bound, captured, depth + 1);
     match e {
-        Expr::Name(n) if n.eq_ignore_ascii_case(old) && !is_bound(bound, &n) => {
+        // A change of case alone keeps a plain name's spelling as written.
+        Expr::Name(n) if !old.eq_ignore_ascii_case(new) && n.eq_ignore_ascii_case(old) && !is_bound(bound, &n) => {
             if is_bound(bound, new) {
                 captured.set(true);
             }
             Expr::Name(new.to_string())
         }
-        Expr::Call(name, args) if name == "LET" && args.len() >= 3 && !args.len().is_multiple_of(2) => {
+        // A file-form call of the name (`_xludf.Old(…)`) names the defined name whatever locals are
+        // in scope, and takes the new spelling, its case included.
+        Expr::Call(name, args) if gridcraft_formula::user_defined_name(&name).is_some_and(|bare| bare.eq_ignore_ascii_case(old)) => {
+            Expr::Call(format!("_xludf.{new}"), args.into_iter().map(|a| walk(a, bound)).collect())
+        }
+        Expr::Call(name, args) if gridcraft_formula::builtin_identity(&name) == "LET" && args.len() >= 3 && !args.len().is_multiple_of(2) => {
             let saved = bound.len();
             let mut args = args;
             // The arguments are odd in number: pairs of a declaration and its value, then the body.
@@ -511,7 +553,7 @@ fn rename_free_name(
             bound.truncate(saved);
             Expr::Call(name, out)
         }
-        Expr::Call(name, args) if name == "LAMBDA" => {
+        Expr::Call(name, args) if gridcraft_formula::builtin_identity(&name) == "LAMBDA" => {
             let saved = bound.len();
             let last = args.len().saturating_sub(1);
             let mut out = Vec::with_capacity(args.len());
@@ -631,10 +673,10 @@ fn create_from_selection(s: &mut Session, p: &Json) -> Result<Json> {
     };
     let clean = |t: String| -> String {
         let mut n: String = t.trim().chars().map(|c| if c.is_alphanumeric() || c == '.' { c } else { '_' }).collect();
-        if !n.is_empty() && !valid_name(&n) {
+        if !n.is_empty() && !valid_defined_name(&n) {
             n.insert(0, '_');
         }
-        if valid_name(&n) { n } else { String::new() }
+        if valid_defined_name(&n) { n } else { String::new() }
     };
     // The labels in the chosen edge rows/columns name the cells between them.
     let (r0, r1) = (r.start.row + top as u32, r.end.row.saturating_sub(bottom as u32));
@@ -665,13 +707,21 @@ fn create_from_selection(s: &mut Session, p: &Json) -> Result<Json> {
     // (see `refuse_stash_name`).
     let force = bool_param(p, "force").unwrap_or(false);
     let ours = |n: &str| !force && holds_gridcraft_data(&d.wb, n);
-    let (made, skipped): (Vec<_>, Vec<_>) = made.into_iter().partition(|(n, _)| !ours(n) && (replace || !exists(n)));
+    let (made, skipped): (Vec<_>, Vec<_>) = made.into_iter().partition(|(n, _)| !ours(n) && !table_uses_name(&d.wb, n) && (replace || !exists(n)));
     let skipped: Vec<String> = skipped.into_iter().map(|(n, _)| n).collect();
     let n = made.len();
     edit(s, |cx| {
         for (name, f) in made {
             cx.wb.names.retain(|x| !(x.name.eq_ignore_ascii_case(&name) && x.scope.is_none()));
-            cx.wb.names.push(DefinedName { name, scope: None, formula: f, comment: String::new(), hidden: false });
+            cx.wb.names.push(DefinedName {
+                name,
+                scope: None,
+                formula: f,
+                comment: String::new(),
+                hidden: false,
+                uid: Default::default(),
+                legacy_grid: false,
+            });
         }
         cx.structural = true;
         Ok(json!({"created": n, "skipped": skipped}))
@@ -719,13 +769,14 @@ fn paste_name(s: &mut Session, p: &Json) -> Result<Json> {
     let sheet = d.wb.active_sheet();
     let range = RangeRef::new(at, CellRef::new(at.row + rows - 1, at.col + 1));
     edit(s, |cx| {
+        super::edit::check_pivot_writes(cx.wb.sheet(sheet), [range])?;
         for (row, (name, refers)) in (at.row..).zip(&names) {
             for (col, text) in [(at.col, name), (at.col + 1, refers)] {
                 let c = CellRef::new(row, col);
                 let sh = cx.sheet_mut(sheet)?;
                 let style = sh.style_id(c);
                 // The second column holds the refers-to text as a text value, with no formula.
-                sh.set_cell(c, Cell { value: Value::text(text.as_str()), formula: None, style, py: None });
+                sh.set_cell(c, Cell { value: Value::text(text.as_str()), formula: None, style, rich: Default::default(), py: None });
                 cx.touch(sheet, c);
             }
         }
@@ -1015,7 +1066,7 @@ fn evaluate(s: &mut Session, p: &Json) -> Result<Json> {
     let d = s.doc()?;
     let f = str_param(p, "formula").ok_or_else(|| bad("formulas.evaluate", "missing `formula`"))?;
     let at = cell_param(s, p, "cell")?.unwrap_or(d.selection.active);
-    let expr = crate::cmd::edit::parse_typed_formula(f.strip_prefix('=').unwrap_or(f))?;
+    let expr = crate::cmd::edit::parse_typed_formula(f.strip_prefix('=').unwrap_or(f), &d.wb, d.wb.active_sheet())?;
     crate::cmd::edit::check_arg_counts(&expr)?;
     let v = gridcraft_calc::recalc::evaluate_expr(&d.wb, d.wb.active_sheet(), at, &expr);
     Ok(crate::cmd::inspect::value_json(&v))
@@ -1082,6 +1133,219 @@ mod tests {
     use super::*;
 
     #[test]
+    fn define_and_rename_refuse_table_names_in_every_scope() -> Result<()> {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1:A2", "values": [["Header"], [1]]}))?;
+        s.execute("insert.table", json!({"range": "A1:A2", "name": "DataRows"}))?;
+        s.execute("formulas.defineName", json!({"name": "Existing", "refersTo": "=1"}))?;
+        for scope in ["Workbook", "Sheet1"] {
+            for old in [None, Some("Existing")] {
+                let mut p = json!({"name": "DATAROWS", "scope": scope, "refersTo": "=2"});
+                if let Some(old) = old {
+                    p["oldName"] = json!(old);
+                }
+                assert!(matches!(s.execute("formulas.defineName", p), Err(e) if e.to_string().contains("A table already uses")));
+            }
+        }
+        let wb = &s.doc()?.wb;
+        assert_eq!(wb.names.len(), 1);
+        assert_eq!(wb.names[0].name, "Existing");
+        assert_eq!(wb.names[0].formula, "1");
+        Ok(())
+    }
+
+    /// A name that already has a table's spelling (an older document allowed it) can still be
+    /// edited or defined over; only a new spelling is refused.
+    #[test]
+    fn a_name_already_spelled_like_a_table_can_still_be_edited() -> Result<()> {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1:A2", "values": [["Header"], [1]]}))?;
+        s.execute("insert.table", json!({"range": "A1:A2", "name": "DataRows"}))?;
+        std::sync::Arc::make_mut(&mut s.doc_mut()?.wb).names.push(DefinedName {
+            name: "DataRows".into(),
+            scope: None,
+            formula: "1".into(),
+            comment: String::new(),
+            hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
+        });
+        s.execute("formulas.defineName", json!({"name": "DataRows", "oldName": "DataRows", "refersTo": "=2", "comment": "kept"}))?;
+        s.execute("formulas.defineName", json!({"name": "DATAROWS", "refersTo": "=3"}))?;
+        let refused = s.execute("formulas.defineName", json!({"name": "DataRows", "scope": "Sheet1", "refersTo": "=4"}));
+        assert!(matches!(refused, Err(e) if e.to_string() == "A table already uses the name \"DataRows\". Enter a unique name."));
+        let wb = &s.doc()?.wb;
+        assert_eq!(wb.names.len(), 1);
+        assert_eq!((wb.names[0].name.as_str(), wb.names[0].formula.as_str(), wb.names[0].scope), ("DATAROWS", "3", None));
+        s.execute("formulas.defineName", json!({"name": "DATAROWS", "oldName": "DATAROWS", "scope": "Sheet1", "refersTo": "=4"}))?;
+        assert_eq!(s.doc()?.wb.name_in_scope("DATAROWS", Some(0)).map(|n| n.formula.as_str()), Some("4"));
+        s.execute("edit.undo", json!({}))?;
+        assert_eq!(s.doc()?.wb.name_in_scope("DATAROWS", None).map(|n| n.formula.as_str()), Some("3"));
+        s.execute("edit.redo", json!({}))?;
+        assert_eq!(s.doc()?.wb.name_in_scope("DATAROWS", Some(0)).map(|n| n.formula.as_str()), Some("4"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_fold_equivalent_name_is_not_an_existing_definition() -> Result<()> {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1:A2", "values": [["Header"], [1]]}))?;
+        s.execute("insert.table", json!({"range": "A1:A2", "name": "Größe"}))?;
+        std::sync::Arc::make_mut(&mut s.doc_mut()?.wb).names.push(DefinedName {
+            name: "Größe".into(),
+            scope: None,
+            formula: "1".into(),
+            comment: String::new(),
+            hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
+        });
+        for params in [json!({"name": "GRÖSSE", "refersTo": "=2"}), json!({"name": "GRÖSSE", "oldName": "Größe", "refersTo": "=2"})] {
+            let refused = s.execute("formulas.defineName", params);
+            assert!(matches!(refused, Err(e) if e.to_string() == "A table already uses the name \"GRÖSSE\". Enter a unique name."));
+        }
+        let wb = &s.doc()?.wb;
+        assert_eq!(wb.names.len(), 1);
+        assert_eq!(wb.name_in_scope("Größe", None).map(|n| n.formula.as_str()), Some("1"));
+        Ok(())
+    }
+
+    /// An `.xls` name's relative residue is an offset from the cell using it: inserting and
+    /// deleting rows leaves it as it is, a rename or an edit that keeps the definition keeps it
+    /// on the legacy grid, and a new definition is an ordinary XLSX one. Saving warns first.
+    #[test]
+    fn legacy_grid_names_through_edits_and_save() -> Result<()> {
+        let mut s = Session::new();
+        s.new_workbook();
+        std::sync::Arc::make_mut(&mut s.doc_mut()?.wb).names.push(DefinedName {
+            name: "Attend".into(),
+            scope: None,
+            formula: "Sheet1!A65531".into(),
+            comment: String::new(),
+            hidden: false,
+            uid: Default::default(),
+            legacy_grid: true,
+        });
+        let v = |s: &mut Session, a: &str| s.execute("cell.get", json!({"cell": a})).map(|r| r["value"].clone());
+        s.execute("cell.set", json!({"cell": "F15", "input": "15"}))?;
+        s.execute("cell.set", json!({"cell": "F21", "input": "=Attend"}))?;
+        assert_eq!(v(&mut s, "F21")?, json!(15.0));
+        // Rows inserted above both: the use and its target move together, the name stays.
+        s.execute("home.insertRows", json!({"rows": "2:3"}))?;
+        assert_eq!(v(&mut s, "F23")?, json!(15.0));
+        let name = |s: &Session| s.doc().map(|d| d.wb.names.iter().map(|n| (n.name.clone(), n.formula.clone(), n.legacy_grid)).collect::<Vec<_>>());
+        assert_eq!(name(&s)?, [("Attend".into(), "Sheet1!A65531".into(), true)]);
+        // Rows deleted between the use and its target: six up from the use now reads another cell.
+        s.execute("cell.set", json!({"cell": "F13", "input": "13"}))?;
+        s.execute("home.deleteRows", json!({"rows": "18:21"}))?;
+        assert_eq!(v(&mut s, "F19")?, json!(13.0));
+        assert_eq!(name(&s)?, [("Attend".into(), "Sheet1!A65531".into(), true)]);
+        s.execute("edit.undo", json!({}))?;
+        assert_eq!(v(&mut s, "F23")?, json!(15.0));
+        assert!(s.doc()?.wb.names[0].legacy_grid);
+        s.execute("edit.redo", json!({}))?;
+        assert_eq!(v(&mut s, "F19")?, json!(13.0));
+        // Renamed with its definition as it is: still on the legacy grid.
+        s.execute("formulas.defineName", json!({"name": "Present", "oldName": "Attend", "refersTo": "=Sheet1!A65531"}))?;
+        assert_eq!(name(&s)?, [("Present".into(), "Sheet1!A65531".into(), true)]);
+        // Near the top, six up wraps to the bottom of the legacy grid, which the saved name can't
+        // say: the save warns first, naming the use.
+        s.execute("cell.set", json!({"cell": "A65533", "input": "97"}))?;
+        s.execute("cell.set", json!({"cell": "A1048573", "input": "365"}))?;
+        s.execute("cell.set", json!({"cell": "A3", "input": "=Present"}))?;
+        let saved = s.execute("file.saveBytes", json!({"format": "xlsx"}))?;
+        let first = saved["warnings"][0].as_str().unwrap_or_default();
+        assert!(first.contains("Present (workbook) from Sheet1!A3"), "{saved}");
+        assert!(!first.contains("F19"), "{first}");
+        assert_eq!(v(&mut s, "A3")?, json!(97.0));
+        let bytes = crate::io::save_bytes(&s.doc()?.wb, "Reopen.xlsx")?;
+        let (back, _) = crate::io::open_bytes("Reopen.xlsx", &bytes)?;
+        let at = CellRef::parse("A3").unwrap();
+        assert_eq!(back.sheets[0].value(at), Value::Number(97.0));
+        assert!(!back.names[0].legacy_grid);
+        let reopened = crate::DocState::new(back, None, "Reopen.xlsx".into(), crate::Trust::FromFile);
+        assert_eq!(reopened.wb.sheets[0].value(at), Value::Number(365.0));
+        let json = crate::io::save_bytes(&s.doc()?.wb, "Book.json")?;
+        let (back, _) = crate::io::open_bytes("Book.json", &json)?;
+        assert!(back.names[0].legacy_grid);
+        let mut old: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        old["names"][0].as_object_mut().unwrap().remove("legacy_grid");
+        let (back, _) = crate::io::open_bytes("Book.json", &serde_json::to_vec(&old).unwrap())?;
+        assert!(!back.names[0].legacy_grid);
+        // A new definition replaces it with an ordinary name.
+        s.execute("formulas.defineName", json!({"name": "Present", "oldName": "Present", "refersTo": "=Sheet1!A65532"}))?;
+        assert_eq!(name(&s)?, [("Present".into(), "Sheet1!A65532".into(), false)]);
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_legacy_names_recalculate_sheet_first_after_reopen() -> Result<()> {
+        let mut wb = Workbook::new();
+        wb.sheets.push(std::sync::Arc::new(gridcraft_model::Sheet::new("Sheet2")));
+        for (name, scope, formula, legacy_grid) in [
+            ("Attend", None, "Sheet1!$D65536", true),
+            ("ATTEND", Some(0), "Sheet1!B1", true),
+            ("LocalOnly", Some(0), "Sheet1!B1", true),
+            ("On2", Some(0), "Sheet1!$A$1", false),
+        ] {
+            wb.names.push(DefinedName {
+                name: name.into(),
+                scope,
+                formula: formula.into(),
+                comment: String::new(),
+                hidden: false,
+                uid: Default::default(),
+                legacy_grid,
+            });
+        }
+        let at = |a| CellRef::parse(a).unwrap();
+        for (sheet, addr, val) in [(0, "C5", 22.0), (0, "D5", 99.0), (1, "ON2", 44.0)] {
+            wb.sheet_mut(sheet).unwrap().set_value(at(addr), Value::Number(val));
+        }
+        for (sheet, addr, text) in [(0, "A5", "Attend"), (0, "B5", "ATTEND"), (1, "A6", "Attend"), (1, "B6", "LocalOnly"), (1, "C6", "ON2")] {
+            wb.sheet_mut(sheet).unwrap().set_cell(
+                at(addr),
+                Cell { value: Value::Number(-1.0), formula: Some(std::sync::Arc::new(gridcraft_model::Formula::new(text))), ..Default::default() },
+            );
+        }
+        let check = |doc: crate::DocState| {
+            for (sheet, addr, want) in [
+                (0, "A5", Value::Number(22.0)),
+                (0, "B5", Value::Number(22.0)),
+                (1, "A6", Value::Number(99.0)),
+                (1, "B6", Value::Error(CellError::Name)),
+                (1, "C6", Value::Number(44.0)),
+            ] {
+                assert_eq!(doc.wb.sheets[sheet].value(at(addr)), want, "sheet {sheet}!{addr}");
+            }
+        };
+        check(crate::DocState::new(wb.clone(), None, "Imported".into(), crate::Trust::FromFile));
+        let bytes = crate::io::save_bytes(&wb, "Reopen.xlsx")?;
+        let (back, _) = crate::io::open_bytes("Reopen.xlsx", &bytes)?;
+        assert_eq!(back.sheets[1].value(at("B6")), Value::Number(-1.0));
+        check(crate::DocState::new(back, None, "Reopen.xlsx".into(), crate::Trust::FromFile));
+        Ok(())
+    }
+
+    #[test]
+    fn create_names_from_selection_skips_table_names_even_when_replacing() -> Result<()> {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1:A2", "values": [["Header"], [1]]}))?;
+        s.execute("insert.table", json!({"range": "A1:A2", "name": "DataRows"}))?;
+        s.execute("range.setValues", json!({"range": "D1:E2", "values": [["datarows", "Allowed"], [2, 3]]}))?;
+        let result = s.execute("formulas.createFromSelection", json!({"range": "D1:E2", "replace": true}))?;
+        assert_eq!(result, json!({"created": 1, "skipped": ["datarows"]}));
+        let wb = &s.doc()?.wb;
+        assert_eq!(wb.names.len(), 1);
+        assert_eq!(wb.names[0].name, "Allowed");
+        Ok(())
+    }
+
+    #[test]
     fn names_with_relative_references() {
         let mut s = Session::new();
         s.new_workbook();
@@ -1109,9 +1373,25 @@ mod tests {
         let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
         let text = "m".repeat(9_000);
         stash::set(wb, "macro_1", &text).unwrap();
-        wb.names.push(DefinedName { name: "_sc_watch".into(), scope: None, formula: "\"[]\"".into(), comment: String::new(), hidden: true });
+        wb.names.push(DefinedName {
+            name: "_sc_watch".into(),
+            scope: None,
+            formula: "\"[]\"".into(),
+            comment: String::new(),
+            hidden: true,
+            uid: Default::default(),
+            legacy_grid: false,
+        });
         // A legacy item is read whether or not it is hidden, so a visible one is data too.
-        wb.names.push(DefinedName { name: "_sc_old".into(), scope: None, formula: "\"[]\"".into(), comment: String::new(), hidden: false });
+        wb.names.push(DefinedName {
+            name: "_sc_old".into(),
+            scope: None,
+            formula: "\"[]\"".into(),
+            comment: String::new(),
+            hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
+        });
         let names = |s: &Session| s.doc().unwrap().wb.names.clone();
         let before = names(&s);
         assert!(before.len() >= 3, "the item takes two chunks");
@@ -1137,7 +1417,15 @@ mod tests {
         assert_eq!(stash::get(&s.doc().unwrap().wb, "macro_1").as_deref(), Some(text.as_str()));
         // A visible name of the shape is the person's own (the stash never reads it): the name
         // commands change and remove it without `force`, as Name Manager cannot pass one.
-        let own = DefinedName { name: "_gc_rate_0".into(), scope: None, formula: "=1".into(), comment: String::new(), hidden: false };
+        let own = DefinedName {
+            name: "_gc_rate_0".into(),
+            scope: None,
+            formula: "=1".into(),
+            comment: String::new(),
+            hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
+        };
         std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb).names.push(own.clone());
         s.execute("formulas.defineName", json!({"name": "Rate0", "refersTo": "=2", "oldName": "_gc_rate_0"})).unwrap();
         s.execute("formulas.deleteName", json!({"name": "Rate0"})).unwrap();
@@ -1189,6 +1477,46 @@ mod tests {
     }
 
     #[test]
+    fn defined_name_rename_respects_qualified_binders() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("formulas.defineName", json!({"name": "var", "refersTo": "=100"})).unwrap();
+        s.execute("cell.set", json!({"cell": "A1", "input": "=LET(let,0,lambda,0,_xlfn.LET(var,var,_xlfn.LAMBDA(var,var)(2)+var))"})).unwrap();
+        s.execute("formulas.defineName", json!({"name": "renamed", "oldName": "var", "refersTo": "=100"})).unwrap();
+        let cell = s.execute("cell.get", json!({"cell": "A1"})).unwrap();
+        assert_eq!(cell["formula"], "=LET(let,0,lambda,0,_xlfn.LET(var,renamed,_xlfn.LAMBDA(var,var)(2)+var))");
+        assert_eq!(cell["value"], json!(102.0));
+    }
+
+    /// A PivotTable source read from a file is bound to the name it named: renaming the name
+    /// renames the source, still bound to it, and undo brings both back.
+    #[test]
+    fn a_bound_pivot_source_follows_its_renamed_name() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [["K", "V"], ["a", 1], ["b", 2]]})).unwrap();
+        s.execute("formulas.defineName", json!({"name": "rData", "refersTo": "=Sheet1!$A$1:$B$3"})).unwrap();
+        let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+        let binding = wb.bind_pivot_source("rData", 0);
+        assert!(binding.0.is_some());
+        let pt = gridcraft_model::PivotTable { name: "P1".into(), source: "rData".into(), binding, ..Default::default() };
+        wb.sheet_mut(0).unwrap().pivots.push(pt);
+        let source = |s: &Session| {
+            let wb = &s.doc().unwrap().wb;
+            let pt = &wb.sheets[0].pivots[0];
+            let found = wb.pivot_source(pt, 0).map(|f| match f.source {
+                gridcraft_model::PivotSource::Name { name, .. } => (name.name.clone(), f.rebound.is_some()),
+                other => panic!("{other:?}"),
+            });
+            (pt.source.clone(), found)
+        };
+        s.execute("formulas.defineName", json!({"name": "rNew", "refersTo": "=Sheet1!$A$1:$B$3", "oldName": "rData"})).unwrap();
+        assert_eq!(source(&s), ("rNew".to_string(), Ok(("rNew".to_string(), false))));
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(source(&s), ("rData".to_string(), Ok(("rData".to_string(), false))));
+    }
+
+    #[test]
     fn name_manager_previews_a_name_over_several_ranges() {
         let mut s = Session::new();
         s.new_workbook();
@@ -1216,6 +1544,8 @@ mod tests {
             formula: formula.into(),
             comment: String::new(),
             hidden,
+            uid: Default::default(),
+            legacy_grid: false,
         };
         wb.names.push(name("_Filter", None, "Sheet1!$A$1:$B$9", true));
         wb.names.push(name("TAX", Some(0), "0.25", false));

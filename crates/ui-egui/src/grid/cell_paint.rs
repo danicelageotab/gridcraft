@@ -1,8 +1,9 @@
 use super::geo::Geo;
 use super::{
-    BorderLine, BorderStyle, CellRef, CfCache, CfLook, Color, Color32, FontId, HAlign, MAX_COLS, Painter, PatternType, Pos2, RangeRef, Rect, Sheet,
-    Stroke, Style, Underline, VAlign, Value, Workbook, pos2, theme, vec2,
+    BorderLine, BorderStyle, CellRef, CfCache, CfLook, Color, Color32, FontId, HAlign, MAX_COLS, Painter, Pos2, RangeRef, Rect, Sheet, Stroke, Style,
+    VAlign, Workbook, pos2, theme, vec2,
 };
+use gridcraft_engine::model::{Font, RichText, Underline};
 
 /// Resolved look of a cell for painting.
 pub(super) struct Look {
@@ -29,110 +30,8 @@ pub(super) fn center_across_end(start: u32, limit: u32, continues: impl Fn(u32) 
 }
 
 pub(super) fn look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut CfCache) -> (Look, Option<CfLook>) {
-    let mut style = if let Some(t) = sh.table_at(c) {
-        gridcraft_engine::tables::table_cell_shown_style(wb, si, t, cf.table_edges(sh, t), c)
-    } else if let Some(pt) = sh.pivot_at(c) {
-        gridcraft_engine::pivot::pivot_cell_style(wb, sh, pt, c)
-    } else {
-        wb.styles.get(sh.style_id(c)).clone()
-    };
-    let cfl = cf.look(wb, si, c);
-    if let Some(l) = &cfl
-        && let Some(st) = &l.style
-    {
-        if st.fill.pattern != PatternType::None {
-            style.fill = st.fill;
-        }
-        if st.font.color != Color::Auto {
-            style.font.color = st.font.color;
-        }
-        if st.font.bold {
-            style.font.bold = true;
-        }
-        if st.font.italic {
-            style.font.italic = true;
-        }
-        if st.font.underline != Underline::None {
-            style.font.underline = st.font.underline;
-        }
-        if st.font.strike {
-            style.font.strike = true;
-        }
-        // In a differential style General means "not set" (#1163), unless explicitly stated.
-        if st.num_fmt.as_str() != "General" || st.dxf_stated.num_fmt {
-            style.num_fmt = st.num_fmt.clone();
-        }
-        if st.align.reading_order.is_some() {
-            style.align.reading_order = st.align.reading_order;
-        }
-        for (dst, src) in [
-            (&mut style.borders.left, st.borders.left),
-            (&mut style.borders.right, st.borders.right),
-            (&mut style.borders.top, st.borders.top),
-            (&mut style.borders.bottom, st.borders.bottom),
-        ] {
-            if !src.is_none() {
-                *dst = src;
-            }
-        }
-    }
-    let mut fill = match style.fill.pattern {
-        PatternType::None => None,
-        PatternType::Solid => style.fill.fg.resolve(&wb.theme).map(theme::color32),
-        _ => {
-            // Patterns: approximate with a blend of foreground and background.
-            let fg = style.fill.fg.resolve(&wb.theme).unwrap_or([0, 0, 0]);
-            let bg = style.fill.bg.resolve(&wb.theme).unwrap_or([255, 255, 255]);
-            Some(Color32::from_rgb(
-                ((fg[0] as u16 + bg[0] as u16 * 3) / 4) as u8,
-                ((fg[1] as u16 + bg[1] as u16 * 3) / 4) as u8,
-                ((fg[2] as u16 + bg[2] as u16 * 3) / 4) as u8,
-            ))
-        }
-    };
-    if let Some(l) = &cfl
-        && let Some(rgb) = l.scale_fill
-    {
-        fill = Some(theme::color32(rgb));
-    }
-    let text_color = col32(style.font.color, wb, Color32::BLACK);
-    (Look { style, fill, text_color }, cfl)
-}
-
-/// Text for a value with General narrowing to the available width.
-pub(super) fn display_text(
-    wb: &Workbook,
-    sh: &Sheet,
-    c: CellRef,
-    v: &Value,
-    st: &Style,
-    width_px: f32,
-    char_w: f32,
-) -> (String, Option<Color32>, bool, Option<(char, usize)>) {
-    if sh.show_formulas
-        && let Some(f) = sh.cell(c).and_then(|x| x.formula.as_ref())
-    {
-        return (format!("={}", f.text()), None, false, None);
-    }
-    if !sh.show_zeros && v.as_f64() == Some(0.0) {
-        return (String::new(), None, false, None);
-    }
-    let code = st.num_fmt.as_str();
-    // A checkbox cell draws TRUE/FALSE (and empty) as a box; other values show as General.
-    if code == "checkbox" && matches!(v, Value::Bool(_) | Value::Empty) {
-        return (String::new(), None, false, None);
-    }
-    if code == "General"
-        && let Value::Number(n) = v
-    {
-        let max_chars = ((width_px - 4.0) / char_w).floor().max(1.0) as usize;
-        return match gridcraft_engine::numfmt::format_general_fit(*n, max_chars.min(11)) {
-            Some(t) => (t, None, true, None),
-            None => ("#".repeat(max_chars.max(1)), None, true, None),
-        };
-    }
-    let f = gridcraft_engine::display::format(v, code, wb);
-    (f.text, f.color.map(numfmt_color), f.numeric, f.fill)
+    let lk = gridcraft_engine::display::cell_look(wb, si, sh, c, cf);
+    (Look { style: lk.style, fill: lk.fill.map(theme::color32), text_color: theme::color32(lk.text_color) }, lk.conditional)
 }
 
 pub(crate) fn wrapped_cell_text_y(valign: VAlign, rect: Rect, gh: f32, z: f32) -> f32 {
@@ -243,6 +142,41 @@ pub(super) fn cell_job(text: String, font: FontId, color: Color32, wrap: f32, sl
     job
 }
 
+/// A rich text cell's runs as one layout job, wrapped at `wrap` (`f32::INFINITY`: one line, its
+/// line breaks dropped as for plain text). Each run shows the cell's font `base` with what the run
+/// states; a run that states no colour takes `color`, the cell's text colour. A run's underline
+/// and strikethrough are drawn with it.
+pub(super) fn rich_job(rich: &RichText, base: &Font, wb: &Workbook, color: Color32, z: f32, wrap: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob { wrap: egui::text::TextWrapping { max_width: wrap, ..Default::default() }, ..Default::default() };
+    for r in &rich.runs {
+        if r.text.is_empty() {
+            continue;
+        }
+        let f = r.font.as_ref().map_or(std::borrow::Cow::Borrowed(base), |rf| std::borrow::Cow::Owned(rf.over(base, &wb.theme)));
+        let ink = r
+            .font
+            .as_ref()
+            .and_then(|rf| rf.color)
+            .map_or(color, |ink| ink.resolve(&wb.theme, wb.run_palette()).map(theme::color32).unwrap_or(Color32::BLACK));
+        let size = f.size * 96.0 / 72.0 * z;
+        let line = Stroke::new((size / 14.0).max(1.0), ink);
+        let format = egui::TextFormat {
+            font_id: FontId::new(size, theme::cell_family(&f.name, f.bold, f.italic)),
+            color: ink,
+            italics: f.italic && crate::fonts::is_slanted(&f.name, f.bold),
+            underline: if f.underline == Underline::None { Stroke::NONE } else { line },
+            strikethrough: if f.strike { line } else { Stroke::NONE },
+            ..Default::default()
+        };
+        if !wrap.is_finite() && r.text.contains(['\n', '\r']) {
+            job.append(&r.text.replace(['\n', '\r'], ""), 0.0, format);
+        } else {
+            job.append(&r.text, 0.0, format);
+        }
+    }
+    job
+}
+
 /// Paints one cell's text; `bold_dx` > 0 paints it again that far right, to thicken a bold cell
 /// whose font has no bold face (see [`crate::fonts::is_emboldened`]).
 pub(super) fn paint_cell_galley(p: &Painter, pos: Pos2, galley: std::sync::Arc<egui::Galley>, color: Color32, bold_dx: f32) {
@@ -252,10 +186,9 @@ pub(super) fn paint_cell_galley(p: &Painter, pos: Pos2, galley: std::sync::Arc<e
     p.galley(pos, galley, color);
 }
 
-/// The smaller font that makes `text` fit in `room` points of width (Shrink to fit), or `None`
+/// The smaller font that makes text of width `natural` fit in `room` (Shrink to fit), or `None`
 /// when it already fits at its own size.
-pub(super) fn shrink_font(p: &Painter, text: &str, font: &FontId, room: f32) -> Option<FontId> {
-    let natural = p.layout_no_wrap(text.to_string(), font.clone(), Color32::PLACEHOLDER).size().x;
+pub(super) fn shrink_font(natural: f32, font: &FontId, room: f32) -> Option<FontId> {
     let room = room.max(1.0);
     if natural.is_nan() || natural <= room {
         return None;

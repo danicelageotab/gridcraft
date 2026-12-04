@@ -1,6 +1,7 @@
 use super::output::Output;
 use super::{
-    CellRef, Chart, HashMap, HashSet, PivotLookup, PivotTable, RangeRef, Series, Workbook, distinct_labels, quote_sheet, read_source, resolve_source,
+    CellRef, Chart, HashMap, HashSet, PivotLookup, PivotTable, RangeRef, Series, Workbook, distinct_labels, quote_sheet, read_pivot_source,
+    resolve_source,
 };
 
 // ---------------------------------------------------------------- PivotCharts
@@ -151,7 +152,7 @@ fn header_items(wb: &Workbook, si: usize, r: RangeRef, pivot_sheet: usize, repor
     let Some(sh) = wb.sheet(si) else { return Vec::new() };
     let text = |c: CellRef| {
         let cell = sh.cells.get(c).filter(|cell| !cell.value.is_empty())?;
-        Some(crate::display::format(&cell.value, wb.styles.get(cell.style).num_fmt.as_str(), wb).text)
+        Some(crate::display::format(&cell.value, wb.styles.get(cell.style).num_fmt.display_code(wb.region), wb).text)
     };
     let inside = report.filter(|o| si == pivot_sheet && o.area.contains(r.start));
     let top = match inside {
@@ -219,7 +220,7 @@ pub(super) struct ChartFormats {
 /// The items of the pivot's row and column fields, counting the ones a filter hides.
 fn pivot_items(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> HashSet<String> {
     let mut labels = HashSet::new();
-    if let Ok(src) = read_source(wb, &pt.source, pivot_sheet) {
+    if let Ok(src) = read_pivot_source(wb, pt, pivot_sheet) {
         for f in pt.rows.iter().chain(&pt.columns) {
             if let Some(c) = src.col(&f.source_col) {
                 labels.extend(distinct_labels(wb, &src, c, f.date_group, usize::MAX));

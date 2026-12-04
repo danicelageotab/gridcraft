@@ -5,6 +5,7 @@
 
 use std::cmp::Ordering;
 
+use gridcraft_core::parse::parse_number_text;
 use gridcraft_core::{Array, CellError, Value, col_to_letters, compare};
 
 use crate::criteria::{CompiledWildcard, has_wildcards, lookup_equal};
@@ -75,30 +76,32 @@ fn find_exact_in_array(x: &Value, arr: &Array, wild: bool, reverse: bool) -> Opt
     find_exact(x, &arr.data, wild, reverse)
 }
 
-/// Approximate match of VLOOKUP, HLOOKUP, LOOKUP and MATCH: the position of the largest entry
-/// `<= x` in data sorted ascending (`desc = false`), or of the smallest entry `>= x` in data
-/// sorted descending. Like Excel this is a bisection over the whole vector, so on unsorted data
-/// it answers what Excel answers rather than a linear "best" entry:
-/// - the probe is the middle entry of the remaining window; a probe whose type differs from the
-///   needle (text vs number vs logical, blanks, errors) is replaced by the nearest entry of the
-///   needle's type below it in the window; when there is none the window moves up past it, so
-///   entries of other types are skipped (`LOOKUP(9.9E+307, range)` finds the last number);
-/// - a probe equal to the needle ends the search at once (the run of equal entries that follows
-///   it is taken, so sorted duplicates give the last one).
-///
-/// Observed in Excel: `VLOOKUP(534, {"INTEGRAL";0;1;2;534;9999999999;-9999999999}, …)` finds 534,
-/// `HLOOKUP("STRING", {"INTEGRAL","DOUBLE","BLANK","STRING","REF","AREA (rows)",<blank>}, …)`
-/// finds "STRING" and `LOOKUP("DOUBLE", {"DOUBLE","BLANK","STRING","REF","AREA (rows)"}, …)`
-/// finds "DOUBLE". Work is linear in the vector length at worst.
+/// Legacy approximate lookup in ascending data, or descending for `MATCH(...,-1)`. Excel's
+/// documentation requires sorted input and does not specify the result of unsorted lookups.
+/// Our search skips other types: prefer the first compatible key at or after the midpoint, then
+/// fall back to a compatible key before it. On equality, use the end of the contiguous run of
+/// equal keys.
 fn bsearch_last(x: &Value, hay: &[Value], desc: bool) -> Option<usize> {
-    let mut hi = hay.len().checked_sub(1)?;
+    bsearch_last_within(x, hay, desc, hay.len())
+}
+
+/// Approximate search over `len` entries, with blanks beyond the materialized `hay`.
+/// A whole linked column's midpoint may be past the saved cells, so a probe falls back
+/// to the last compatible saved entry without scanning the implicit blank tail.
+fn bsearch_last_within(x: &Value, hay: &[Value], desc: bool, len: usize) -> Option<usize> {
+    let last = hay.len().checked_sub(1)?;
+    let mut hi = len.max(hay.len()) - 1;
     let mut lo = 0usize;
     let mut best = None;
+    let typed = |j: &usize| hay.get(*j).is_some_and(|v| same_type(x, v));
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        let Some(j) = (lo..=mid).rev().find(|&j| hay.get(j).is_some_and(|v| same_type(x, v))) else {
-            lo = mid + 1;
-            continue;
+        let (j, above) = match (mid..=hi.min(last)).find(typed) {
+            Some(j) => (j, true),
+            None => match (lo..mid.min(hay.len())).rev().find(typed) {
+                Some(j) => (j, false),
+                None => break,
+            },
         };
         let v = hay.get(j)?;
         let o = lookup_order(v, x);
@@ -112,11 +115,17 @@ fn bsearch_last(x: &Value, hay: &[Value], desc: bool) -> Option<usize> {
         let before = if desc { o == Ordering::Greater } else { o == Ordering::Less };
         if before {
             best = Some(j);
-            lo = mid + 1;
-        } else if j == 0 {
-            break;
+            if !above {
+                // Everything from `mid` up is of other types.
+                break;
+            }
+            lo = j + 1;
         } else {
-            hi = j - 1;
+            // Keep bisecting below the midpoint. This reproduces a saved Excel result from
+            // row 8 of a whole linked column with 77 saved rows; narrowing below the fallback
+            // probe reaches row 3 instead. The general probe order is inferred, not measured.
+            let Some(h) = mid.checked_sub(1) else { break };
+            hi = h;
         }
     }
     best
@@ -166,58 +175,141 @@ fn row(a: &Array, r: usize) -> Vec<Value> {
 
 /// Resolves the 0-based `(row_or_col_pos, col_or_row_index)` of a `VLOOKUP` or `HLOOKUP` against a
 /// 1-D key array, without requiring the caller to materialize the rest of `table_array`.
-pub fn vh_lookup_pos(needle_val: &Value, keys_val: &Value, idx_val: &Value, approx_val: Option<&Value>, max_len: usize) -> R<(usize, usize)> {
+/// The index and `range_lookup` arguments include whether each was read from a cell.
+/// `linked_len` is the linked key vector's written length; a linked sheet with a failed,
+/// empty cache provides no `keys_val`.
+pub fn vh_lookup_pos(
+    needle_val: &Value,
+    keys_val: Option<&Value>,
+    idx: (&Value, bool),
+    approx: Option<(&Value, bool)>,
+    max_len: usize,
+    linked_len: Option<usize>,
+) -> R<(usize, usize)> {
     let x = match needle_val.scalar() {
         Value::Error(e) => return Err(e),
         Value::Empty => Value::Number(0.0),
         v => v,
     };
-    let idx = idx_val.to_number()?;
+    let (approx, linked_idx) = if linked_len.is_some() {
+        // A failed, empty linked table reports no match when the index is #REF! and
+        // the search mode is valid. Other errors keep the linked lookup's precedence:
+        // the index and search mode are resolved before the search, with the same
+        // argument coercion as any other table.
+        if keys_val.is_none()
+            && matches!(idx.0, Value::Error(CellError::Ref))
+            && approx.is_none_or(|(v, from_ref)| range_lookup_arg(v, from_ref).is_ok())
+        {
+            return Err(CellError::NA);
+        }
+        let index = lookup_index_number(idx.0, idx.1, true)?;
+        let approx = approx.map_or(Ok(true), |(v, from_ref)| range_lookup_arg(v, from_ref))?;
+        if index >= max_len {
+            return Err(CellError::Ref);
+        }
+        (approx, Some(index))
+    } else {
+        (local_lookup_mode(idx, approx)?, None)
+    };
+    let keys = as_array(keys_val.ok_or(CellError::NA)?);
+    let pos = if approx {
+        bsearch_last_within(&x, &keys.data, false, linked_len.unwrap_or(keys.data.len()))
+    } else {
+        find_exact_in_array(&x, &keys, true, false)
+    };
+    let pos = pos.ok_or(CellError::NA)?;
+    Ok((
+        pos,
+        match linked_idx {
+            Some(index) => index,
+            None => lookup_index(idx.0, idx.1, max_len)?,
+        },
+    ))
+}
+
+/// The `range_lookup` of VLOOKUP / HLOOKUP. Text read from a cell is `#VALUE!`, even "TRUE"
+/// (Excel 16: a cell holding the text "false" or "TRUE" there gives #VALUE!); a blank is FALSE.
+fn range_lookup_arg(v: &Value, from_ref: bool) -> R<bool> {
+    match v.scalar() {
+        Value::Text(_) if from_ref => Err(CellError::Value),
+        v => v.to_bool(),
+    }
+}
+
+/// The 0-based column (VLOOKUP) or row (HLOOKUP) in a local table of width or height `len`.
+/// Resolve a cell-read index and check the bounds only after a hit. An error read from a cell
+/// returns `#REF!`. A numeric or numeric-text index is truncated; a result below 1 returns
+/// `#VALUE!`, and one past the table returns `#REF!`.
+fn lookup_index(v: &Value, from_ref: bool, len: usize) -> R<usize> {
+    let idx = lookup_index_number(v, from_ref, false)?;
+    if idx >= len { Err(CellError::Ref) } else { Ok(idx) }
+}
+
+/// Batch 5 (Excel for Mac 16.115.2): an index expression's error wins over invalid mode text
+/// and a missed key. An error read from a cell is not an expression error. An error-valued
+/// mode paired with an error-valued index was not measured, so retain mode-error precedence.
+fn local_lookup_mode(idx: (&Value, bool), mode: Option<(&Value, bool)>) -> R<bool> {
+    let (index, from_ref) = idx;
+    if !from_ref && let Some(error) = scalar_error(index) {
+        return Err(mode.and_then(|(v, _)| scalar_error(v)).unwrap_or(error));
+    }
+    mode.map_or(Ok(true), |(v, from_ref)| range_lookup_arg(v, from_ref))
+}
+
+fn scalar_error(v: &Value) -> Option<CellError> {
+    match v {
+        Value::Array(a) => a.data.first().and_then(Value::as_error),
+        v => v.as_error(),
+    }
+}
+
+/// [`lookup_index`] without the table bound.
+fn lookup_index_number(v: &Value, from_ref: bool, linked: bool) -> R<usize> {
+    let idx = match v.scalar() {
+        Value::Error(_) if from_ref => return Err(CellError::Ref),
+        Value::Error(e) => return Err(e),
+        Value::Text(t) if from_ref => {
+            // Linked tables retain their existing whole-number requirement for cell text.
+            parse_number_text(&t).filter(|n| !linked || n.fract() == 0.0).ok_or(CellError::Ref)?
+        }
+        v => v.to_number()?,
+    }
+    .trunc();
+    // NaN too: it would pass `idx < 1.0` and become index 0 (#2163).
     if idx.is_nan() || idx < 1.0 {
         return Err(CellError::Value);
     }
-    let idx = (idx.trunc() as usize).saturating_sub(1);
-    let approx = match approx_val {
-        Some(v) => v.to_bool()?,
-        None => true,
-    };
-    if idx >= max_len {
-        return Err(CellError::Ref);
-    }
-    let keys = as_array(keys_val);
-    let pos = if approx { bsearch_last(&x, &keys.data, false) } else { find_exact_in_array(&x, &keys, true, false) };
-    Ok((pos.ok_or(CellError::NA)?, idx))
+    Ok((idx as usize).saturating_sub(1))
 }
 
-/// Resolves the 0-based match position of `LOOKUP` against a 1-D key array.
-pub fn lookup_vec_pos(needle_val: &Value, keys_val: &Value) -> R<usize> {
+/// Resolves the 0-based match position of `LOOKUP` against a 1-D key array; `len` as for
+/// [`vh_lookup_pos`].
+pub fn lookup_vec_pos(needle_val: &Value, keys_val: &Value, len: usize) -> R<usize> {
     let x = match needle_val.scalar() {
         Value::Error(e) => return Err(e),
         Value::Empty => Value::Number(0.0),
         v => v,
     };
     let keys = as_array(keys_val);
-    bsearch_last(&x, &keys.data, false).ok_or(CellError::NA)
+    bsearch_last_within(&x, &keys.data, false, len).ok_or(CellError::NA)
 }
 
 /// `VLOOKUP` (`vertical = true`) and `HLOOKUP` (`vertical = false`) over an evaluated table array.
 fn vh_lookup(args: &[Arg], vertical: bool) -> R<Value> {
     let x = needle(args, 0)?;
-    let table = as_array(&arg(args, 1)?.value);
-    if let Value::Error(e) = &arg(args, 1)?.value {
-        return Err(*e);
+    let table_arg = arg(args, 1)?;
+    match &table_arg.value {
+        Value::Error(e) => return Err(*e),
+        // Text where the table should be is no table (Excel 365: `HLOOKUP(x,"Nothing",1)` is
+        // #VALUE!, while a number or logical there is a one-cell table: `HLOOKUP(x,3,1)` is #N/A).
+        Value::Text(_) if !table_arg.from_ref => return Err(CellError::Value),
+        _ => {}
     }
-    let idx = num(args, 2)?;
-    // NaN too: it would pass `idx < 1.0` and become index 0 (#2163).
-    if idx.is_nan() || idx < 1.0 {
-        return Err(CellError::Value);
-    }
-    let idx = (idx.trunc() as usize).saturating_sub(1);
-    let approx = opt_bool(args, 3, true)?;
+    let mode = args.get(3).map(|a| (&a.value, a.from_ref));
+    let idx_arg = arg(args, 2)?;
+    let approx = local_lookup_mode((&idx_arg.value, idx_arg.from_ref), mode)?;
+    let table = as_array(&table_arg.value);
     let len = if vertical { table.cols } else { table.rows };
-    if idx >= len {
-        return Err(CellError::Ref);
-    }
     // An exact text or numeric key is found through the table's index without copying its first
     // column or row: the first indexed position in it, as positions ascend in row-major order.
     let first_in_key_axis = |pos: &[u32]| {
@@ -260,6 +352,7 @@ fn vh_lookup(args: &[Arg], vertical: bool) -> R<Value> {
         }
     };
     let pos = pos.ok_or(CellError::NA)?;
+    let idx = lookup_index(&idx_arg.value, idx_arg.from_ref, len)?;
     let v = if vertical { table.get(pos, idx) } else { table.get(idx, pos) };
     // An empty target stays blank, as in Excel: ISBLANK sees it as blank and `&` /
     // CONCATENATE treat it as ""; only a formula's final result displays 0 (#374).
@@ -320,7 +413,10 @@ fn match_fn(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     let arr = as_array(av);
     let hay = vector(&arr).ok_or(CellError::NA)?;
     let mt = opt_num(args, 2, 1.0)?;
-    let pos = if mt == 0.0 {
+    // Excel has been observed to match wildcard patterns in approximate modes too. Reuse exact
+    // mode's pattern search; this does not establish parity for ties or misses.
+    let wild = matches!(&x, Value::Text(t) if has_wildcards(t));
+    let pos = if mt == 0.0 || wild {
         find_exact_in_array(&x, &arr, true, false)
     } else if mt > 0.0 {
         bsearch_last(&x, hay, false)
@@ -731,6 +827,40 @@ mod tests {
         close(ev("VLOOKUP", vec![t("?pple"), rf(names()), n(2.0), b(false)]), 1.0);
         close(ev("VLOOKUP", vec![t("Bz"), rf(names()), n(2.0)]), 2.0);
         is_err(ev("VLOOKUP", vec![e(CellError::Div0), rf(names()), n(2.0)]), CellError::Div0);
+        // A miss returns #N/A before validating a cell-read or numeric index. A computed error
+        // instead wins before a miss, as in Excel's cache in Enron's larryoptmodel.xlsx.
+        is_err(ev("VLOOKUP", vec![n(3.0), rf(table()), e(CellError::NA), b(false)]), CellError::NA);
+        is_err(ev("VLOOKUP", vec![n(0.5), rf(table()), n(9.0), b(false)]), CellError::NA);
+        is_err(ev("VLOOKUP", vec![n(0.5), rf(table()), n(0.0), b(false)]), CellError::NA);
+        is_err(ev("HLOOKUP", vec![n(0.5), rf(table()), n(9.0), b(false)]), CellError::NA);
+        is_err(ev("VLOOKUP", vec![n(0.5), rf(table()), e(CellError::Div0), b(false)]), CellError::Div0);
+        is_err(ev("HLOOKUP", vec![n(0.5), rf(table()), e(CellError::Div0), b(false)]), CellError::Div0);
+        is_err(ev("VLOOKUP", vec![n(0.5), rf(table()), rf(Value::Error(CellError::Div0)), b(false)]), CellError::NA);
+        // Cell errors and nonnumeric cell text still fail reference-text coercion.
+        for idx in [rf(Value::Error(CellError::Div0)), rf(Value::Error(CellError::NA)), rf(tv("abc"))] {
+            is_err(ev("VLOOKUP", vec![n(3.0), rf(table()), idx, b(false)]), CellError::Ref);
+        }
+        for text in ["0.9", "-0.5"] {
+            is_err(ev("VLOOKUP", vec![n(3.0), rf(table()), rf(tv(text)), b(false)]), CellError::Value);
+        }
+        for text in ["2", " 2 ", "29.9e-1"] {
+            is_text(ev("VLOOKUP", vec![n(3.0), rf(table()), rf(tv(text)), b(false)]), "three");
+        }
+        close(ev("VLOOKUP", vec![n(3.0), rf(table()), rf(tv("1.0")), b(false)]), 3.0);
+        close(ev("VLOOKUP", vec![n(3.0), rf(table()), rf(tv("3.9")), b(false)]), 30.0);
+        is_err(ev("VLOOKUP", vec![n(3.0), rf(table()), rf(tv("4.1")), b(false)]), CellError::Ref);
+        close(ev("VLOOKUP", vec![n(3.0), rf(table()), t("3"), b(false)]), 30.0);
+        is_err(ev("VLOOKUP", vec![n(3.0), rf(table()), t("invalid"), b(false)]), CellError::Value);
+        is_text(ev("VLOOKUP", vec![n(3.0), rf(table()), t("2.75"), b(false)]), "three");
+        close(ev("VLOOKUP", vec![n(1.0), rf(table()), b(true), b(false)]), 1.0);
+        is_err(ev("VLOOKUP", vec![n(3.0), rf(table()), b(false), b(false)]), CellError::Value);
+        is_err(ev("VLOOKUP", vec![n(3.0), rf(table()), rf(Value::Empty), b(false)]), CellError::Value);
+        // An error in the mode wins over text in the index; text in the mode cell is #VALUE!.
+        is_err(ev("VLOOKUP", vec![n(3.0), rf(table()), rf(tv("x")), rf(Value::Error(CellError::NA))]), CellError::NA);
+        is_err(ev("VLOOKUP", vec![n(3.0), rf(table()), n(2.0), rf(tv("TRUE"))]), CellError::Value);
+        is_text(ev("VLOOKUP", vec![n(3.0), rf(table()), n(2.0), t("TRUE")]), "three");
+        // A blank range_lookup is FALSE: an exact match.
+        is_err(ev("VLOOKUP", vec![n(4.0), rf(table()), n(2.0), rf(Value::Empty)]), CellError::NA);
         // Lifting over the lookup value.
         let r = ev("VLOOKUP", vec![av(col(&[1.0, 3.0])), rf(table()), n(3.0), b(false)]);
         assert_eq!(rows_of(&r), vec![vec![nv(10.0)], vec![nv(30.0)]]);
@@ -813,6 +943,33 @@ mod tests {
         let mut tall = vec![vec![nv(1.0)], vec![nv(2.0)], vec![nv(3.0)]];
         tall.extend((0..10_000).map(|_| vec![Value::Empty]));
         close(ev("MATCH", vec![n(9.0), rf(arr(tall))]), 3.0);
+        // A probe of another type gives way to the nearest entry of the needle's type above it.
+        let mut keys = vec![vec![tv("Header"), tv("Result")]];
+        keys.extend((1..=8).map(|p| vec![nv(p as f64), nv(50.0 + p as f64)]));
+        keys.extend([vec![Value::Empty, Value::Empty], vec![Value::Empty, Value::Empty]]);
+        keys.extend([vec![tv("Beta"), nv(60.0)], vec![tv("Gamma"), nv(3.0)]]);
+        let keys = arr(keys);
+        close(ev("VLOOKUP", vec![t("Beta"), rf(keys.clone()), n(2.0)]), 60.0);
+        close(ev("VLOOKUP", vec![t("Gamma"), rf(keys.clone()), n(2.0)]), 3.0);
+        close(ev("VLOOKUP", vec![n(5.0), rf(keys.clone()), n(2.0)]), 55.0);
+        close(ev("VLOOKUP", vec![n(99.0), rf(keys), n(2.0)]), 58.0);
+    }
+
+    /// Excel-cached values in the public fuse corpus file 1803f231…:
+    /// `VLOOKUP(key,'[1]Cognos Feb 14, 2014'!$A:$I,7)` over a whole linked column that saved 77
+    /// rows (report headings, two zeros, then sorted account codes) finds the key's own row 8.
+    /// Each midpoint in the blank tail narrows the search to below it.
+    #[test]
+    fn approximate_match_over_a_whole_linked_column_halves_through_the_blank_tail() {
+        let mut keys = vec![tv("Printed on: Feb 24, 2014"), tv(" West Valley"), tv(" Financial Summary"), tv("Fiscal Year: 2014"), nv(0.0), nv(0.0)];
+        let codes = ["100_300130", "100_301120", "100_301125", "100_304010", "100_304020", "100_304168", "100_304190", "100_305200", "100_309600"];
+        keys.extend(codes.iter().map(|c| tv(c)));
+        keys.extend((keys.len()..75).map(|i| tv(&format!("100_31{i:04}"))));
+        keys.push(tv("891_304169"));
+        keys.push(Value::Empty);
+        let keys = Value::from(gridcraft_core::Array::new(keys.len(), 1, keys).unwrap());
+        let found = super::vh_lookup_pos(&tv("100_301120"), Some(&keys), (&nv(7.0), false), None, 9, Some(1_048_576));
+        assert_eq!(found, Ok((7, 6)));
     }
 
     #[test]
@@ -834,6 +991,16 @@ mod tests {
         close(ev("MATCH", vec![t("c"), av(s.clone())]), 2.0);
         is_err(ev("MATCH", vec![n(1.0), rf(table())]), CellError::NA);
         close(ev("MATCH", vec![b(true), av(arr(vec![vec![nv(1.0), Value::Bool(true)]])), n(0.0)]), 2.0);
+        // Exercise the pattern search in both approximate modes as well as exact mode.
+        let names = arr(["Alpha", "Delta", "Eta", "Kappa", "Mu", "Chi"].iter().map(|s| vec![tv(s)]).collect());
+        for mt in [1.0, -1.0, 0.0] {
+            close(ev("MATCH", vec![t("et*"), rf(names.clone()), n(mt)]), 3.0);
+            close(ev("MATCH", vec![t("??ppa"), rf(names.clone()), n(mt)]), 4.0);
+            close(ev("MATCH", vec![t("K*?ppa"), rf(names.clone()), n(mt)]), 4.0);
+            close(ev("MATCH", vec![t("*Mu*"), rf(names.clone()), n(mt)]), 5.0);
+            is_err(ev("MATCH", vec![t("Z*"), rf(names.clone()), n(mt)]), CellError::NA);
+        }
+        close(ev("MATCH", vec![t("Mu*"), rf(names)]), 5.0);
     }
 
     #[test]

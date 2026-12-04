@@ -12,8 +12,8 @@
 //! The separators, month and weekday names, AM/PM words, currency symbols and the order of day,
 //! month and year are the Unicode CLDR conventions (`unicode-org/cldr-json`:
 //! `cldr-numbers-full/main/<locale>/numbers.json` and `cldr-dates-full/main/<locale>/ca-gregorian.json`),
-//! which is also what macOS, Android and ICU ship. They were read from those files for en-GB,
-//! en-IN, cs and ru, read from ICU's CLDR 48 data for the Swiss regions and nl-NL, and written
+//! which is also what macOS, Android and ICU ship. They were read from those files for en-CA,
+//! en-GB, en-IN, cs and ru, read from ICU's CLDR 48 data for the Swiss regions and nl-NL, and written
 //! from the same conventions for the other regions. CLDR data is under the Unicode License v3,
 //! reproduced in `NOTICE` (row in `ATTRIBUTION.md`).
 //! Deliberate choices where operating systems differ from CLDR:
@@ -34,7 +34,7 @@
 //!   uses. French (Switzerland) writes a decimal point like the other Swiss regions and glibc's
 //!   `fr_CH`, where CLDR has a comma.
 //!
-//! Regions this module doesn't list (`de-AT`, `es-MX`, `en-CA`…) resolve to the main region of
+//! Regions this module doesn't list (`de-AT`, `es-MX`…) resolve to the main region of
 //! their language through [`lookup`]; their own conventions (a Mexican decimal point) are not
 //! modelled.
 
@@ -132,6 +132,45 @@ pub static EN_US: Region = Region {
     currency_format_int: "\"$\"#,##0",
 };
 
+// Unicode CLDR 48, en-CA Gregorian and number formats. The short date also matches the
+// Excel for Mac 16.115.2 object-model measurement; format 22 uses a 24-hour h:mm suffix.
+static EN_CA: Region = Region {
+    tag: "en-CA",
+    name: "English (Canada)",
+    lcid: 0x1009,
+    date_order: DateOrder::Ymd,
+    date_sep: '-',
+    short_date: "yyyy-mm-dd",
+    long_date: "dddd, mmmm d, yyyy",
+    datetime: "yyyy-mm-dd h:mm",
+    am_pm: ["a.m.", "p.m."],
+    ..EN_US
+};
+
+/// The two built-in spreadsheet date formats whose pattern follows the active region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum RegionalDateFormat {
+    ShortDate = 14,
+    ShortDateTime = 22,
+}
+
+impl RegionalDateFormat {
+    pub fn from_id(id: u32) -> Option<Self> {
+        match id {
+            14 => Some(Self::ShortDate),
+            22 => Some(Self::ShortDateTime),
+            _ => None,
+        }
+    }
+
+    pub fn pattern(self, region: &Region) -> &'static str {
+        match self {
+            Self::ShortDate => region.short_date,
+            Self::ShortDateTime => region.datetime,
+        }
+    }
+}
+
 static EN_GB: Region = Region {
     tag: "en-GB",
     name: "English (United Kingdom)",
@@ -146,7 +185,7 @@ static EN_GB: Region = Region {
     long_date: "dddd, d mmmm yyyy",
     short_time: "hh:mm",
     long_time: "hh:mm:ss",
-    datetime: "dd/mm/yyyy hh:mm",
+    datetime: "dd/mm/yyyy h:mm",
     months: EN_MONTHS,
     months_abbr: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sept", "Oct", "Nov", "Dec"],
     months_genitive: None,
@@ -199,7 +238,7 @@ static EN_CH: Region = Region {
     long_date: "dddd, d mmmm yyyy",
     short_time: "hh:mm",
     long_time: "hh:mm:ss",
-    datetime: "dd.mm.yyyy hh:mm",
+    datetime: "dd.mm.yyyy h:mm",
     months: EN_MONTHS,
     months_abbr: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sept", "Oct", "Nov", "Dec"],
     months_genitive: None,
@@ -251,7 +290,7 @@ static DE_DE: Region = Region {
     long_date: "dddd, d. mmmm yyyy",
     short_time: "hh:mm",
     long_time: "hh:mm:ss",
-    datetime: "dd.mm.yyyy hh:mm",
+    datetime: "dd.mm.yyyy h:mm",
     months: ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"],
     months_abbr: ["Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez"],
     months_genitive: None,
@@ -277,7 +316,7 @@ static DE_CH: Region = Region {
     long_date: "dddd, d. mmmm yyyy",
     short_time: "hh:mm",
     long_time: "hh:mm:ss",
-    datetime: "dd.mm.yyyy hh:mm",
+    datetime: "dd.mm.yyyy h:mm",
     months: ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"],
     months_abbr: ["Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez"],
     months_genitive: None,
@@ -303,7 +342,7 @@ static FR_FR: Region = Region {
     long_date: "dddd d mmmm yyyy",
     short_time: "hh:mm",
     long_time: "hh:mm:ss",
-    datetime: "dd/mm/yyyy hh:mm",
+    datetime: "dd/mm/yyyy h:mm",
     months: ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"],
     months_abbr: ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."],
     months_genitive: None,
@@ -329,7 +368,7 @@ static FR_CH: Region = Region {
     long_date: "dddd, d mmmm yyyy",
     short_time: "hh:mm",
     long_time: "hh:mm:ss",
-    datetime: "dd.mm.yyyy hh:mm",
+    datetime: "dd.mm.yyyy h:mm",
     months: ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"],
     months_abbr: ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."],
     months_genitive: None,
@@ -355,7 +394,7 @@ static IT_IT: Region = Region {
     long_date: "dddd d mmmm yyyy",
     short_time: "hh:mm",
     long_time: "hh:mm:ss",
-    datetime: "dd/mm/yyyy hh:mm",
+    datetime: "dd/mm/yyyy h:mm",
     months: ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"],
     months_abbr: ["gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic"],
     months_genitive: None,
@@ -381,7 +420,7 @@ static IT_CH: Region = Region {
     long_date: "dddd, d mmmm yyyy",
     short_time: "hh:mm",
     long_time: "hh:mm:ss",
-    datetime: "dd.mm.yyyy hh:mm",
+    datetime: "dd.mm.yyyy h:mm",
     months: ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"],
     months_abbr: ["gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic"],
     months_genitive: None,
@@ -407,7 +446,7 @@ static NL_NL: Region = Region {
     long_date: "dddd d mmmm yyyy",
     short_time: "hh:mm",
     long_time: "hh:mm:ss",
-    datetime: "dd-mm-yyyy hh:mm",
+    datetime: "dd-mm-yyyy h:mm",
     months: ["januari", "februari", "maart", "april", "mei", "juni", "juli", "augustus", "september", "oktober", "november", "december"],
     months_abbr: ["jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec"],
     months_genitive: None,
@@ -433,7 +472,7 @@ static PT_BR: Region = Region {
     long_date: "dddd, d \"de\" mmmm \"de\" yyyy",
     short_time: "hh:mm",
     long_time: "hh:mm:ss",
-    datetime: "dd/mm/yyyy hh:mm",
+    datetime: "dd/mm/yyyy h:mm",
     months: ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"],
     months_abbr: ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"],
     months_genitive: None,
@@ -459,7 +498,7 @@ static PT_PT: Region = Region {
     long_date: "dddd, d \"de\" mmmm \"de\" yyyy",
     short_time: "hh:mm",
     long_time: "hh:mm:ss",
-    datetime: "dd/mm/yyyy hh:mm",
+    datetime: "dd/mm/yyyy h:mm",
     months: ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"],
     months_abbr: ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"],
     months_genitive: None,
@@ -485,7 +524,7 @@ static RU_RU: Region = Region {
     long_date: "d mmmm yyyy\" г.\"",
     short_time: "hh:mm",
     long_time: "hh:mm:ss",
-    datetime: "dd.mm.yyyy hh:mm",
+    datetime: "dd.mm.yyyy h:mm",
     months: ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"],
     months_abbr: ["янв.", "февр.", "март", "апр.", "май", "июнь", "июль", "авг.", "сент.", "окт.", "нояб.", "дек."],
     months_genitive: Some(["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]),
@@ -563,7 +602,7 @@ static KO_KR: Region = Region {
     long_date: "yyyy\"년\" m\"월\" d\"일\" dddd",
     short_time: "AM/PM h:mm",
     long_time: "AM/PM h:mm:ss",
-    datetime: "yyyy-mm-dd hh:mm",
+    datetime: "yyyy-mm-dd h:mm",
     months: ["1월", "2월", "3월", "4월", "5월", "6월", "7월", "8월", "9월", "10월", "11월", "12월"],
     months_abbr: ["1월", "2월", "3월", "4월", "5월", "6월", "7월", "8월", "9월", "10월", "11월", "12월"],
     months_genitive: None,
@@ -615,7 +654,7 @@ static ZH_TW: Region = Region {
     long_date: "yyyy\"年\"m\"月\"d\"日\"",
     short_time: "AM/PM hh:mm",
     long_time: "AM/PM hh:mm:ss",
-    datetime: "yyyy/m/d hh:mm",
+    datetime: "yyyy/m/d h:mm",
     months: ["一月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "十一月", "十二月"],
     months_abbr: ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"],
     months_genitive: None,
@@ -627,9 +666,9 @@ static ZH_TW: Region = Region {
     currency_format_int: "\"NT$\"#,##0",
 };
 
-static ALL: [&Region; 20] = [
-    &EN_US, &EN_GB, &EN_IN, &EN_CH, &ES_ES, &DE_DE, &DE_CH, &FR_FR, &FR_CH, &IT_IT, &IT_CH, &NL_NL, &PT_BR, &PT_PT, &RU_RU, &CS_CZ, &JA_JP, &KO_KR,
-    &ZH_CN, &ZH_TW,
+static ALL: [&Region; 21] = [
+    &EN_US, &EN_CA, &EN_GB, &EN_IN, &EN_CH, &ES_ES, &DE_DE, &DE_CH, &FR_FR, &FR_CH, &IT_IT, &IT_CH, &NL_NL, &PT_BR, &PT_PT, &RU_RU, &CS_CZ, &JA_JP,
+    &KO_KR, &ZH_CN, &ZH_TW,
 ];
 
 /// Every region, English (United States) first.
@@ -651,6 +690,7 @@ pub fn find(tag: &str) -> Option<&'static Region> {
 /// The region for a tag as operating systems and browsers write it: `pt-BR`, `pt_BR.UTF-8`,
 /// `de`, `en-AU`, `zh-Hant`, `sr_RS@latin`. An exact match wins; otherwise the language's main
 /// region (with the usual variants: `en-AU`→`en-GB`, `pt-AO`→`pt-PT`, `zh-Hant`→`zh-TW`).
+/// A regional override (`rg`, see [`region_override`]) replaces the tag's own territory.
 /// An unknown language is English (United States).
 pub fn lookup(tag: &str) -> &'static Region {
     if let Some(r) = find(tag) {
@@ -658,9 +698,6 @@ pub fn lookup(tag: &str) -> &'static Region {
     }
     let base = tag.split(['.', '@']).next().unwrap_or("");
     let norm = base.trim().replace('_', "-");
-    if let Some(r) = find(&norm) {
-        return r;
-    }
     let mut parts = norm.split('-').filter(|p| !p.is_empty());
     let lang = parts.next().unwrap_or("").to_ascii_lowercase();
     let mut script = String::new();
@@ -675,6 +712,15 @@ pub fn lookup(tag: &str) -> &'static Region {
         } else if (p.len() == 2 && p.chars().all(|c| c.is_ascii_alphabetic())) || (p.len() == 3 && p.chars().all(|c| c.is_ascii_digit())) {
             country = p.to_ascii_uppercase();
         }
+    }
+    if let Some(territory) = region_override(tag) {
+        country = territory.to_ascii_uppercase();
+    }
+    // A listed language-territory pair wins, whatever script or extensions came with it.
+    if !country.is_empty()
+        && let Some(r) = find(&format!("{lang}-{country}"))
+    {
+        return r;
     }
     let tag = match lang.as_str() {
         "en" => match country.as_str() {
@@ -715,6 +761,39 @@ pub fn lookup(tag: &str) -> &'static Region {
         _ => "en-US",
     };
     find(tag).unwrap_or(&EN_US)
+}
+
+/// The Unicode `rg` key's territory. macOS writes `@rg=cazzzz` and BCP 47 writes
+/// `-u-rg-cazzzz`. UTS #35 requires a regular region (not a macroregion) and a
+/// one-to-four character ASCII alphanumeric subdivision suffix. A subdivision
+/// formats as its region (`usca` and `uszzzz` both select US).
+fn region_override(tag: &str) -> Option<&str> {
+    let tag = tag.trim();
+    let value = match tag.split_once('@') {
+        Some((_, keywords)) => keywords.split(';').find_map(|kv| kv.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case("rg")))?.1.trim(),
+        None => {
+            let mut subtags = tag.split('.').next()?.split(['-', '_']).skip(1);
+            // Private use consumes the remainder, even if it contains `u-rg-`.
+            let extension = subtags.find(|s| s.eq_ignore_ascii_case("u") || s.eq_ignore_ascii_case("x"))?;
+            if extension.eq_ignore_ascii_case("x") {
+                return None;
+            }
+            let mut keywords = subtags.take_while(|s| s.len() != 1);
+            keywords.find(|s| s.eq_ignore_ascii_case("rg"))?;
+            let value = keywords.next()?;
+            // `rg` takes one subdivision ID, not a sequence of type subtags.
+            if keywords.next().is_some_and(|next| !matches!(next.as_bytes(), [a, b] if a.is_ascii_alphanumeric() && b.is_ascii_alphabetic())) {
+                return None;
+            }
+            value
+        }
+    };
+    let (territory, suffix) = value.split_at_checked(2)?;
+    // CLDR has no numeric regular regions; its lettered macroregions are EU, EZ, QO and UN.
+    if !territory.bytes().all(|b| b.is_ascii_alphabetic()) || ["EU", "EZ", "QO", "UN"].iter().any(|r| territory.eq_ignore_ascii_case(r)) {
+        return None;
+    }
+    ((1..=4).contains(&suffix.len()) && suffix.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(territory)
 }
 
 impl Region {
@@ -814,7 +893,7 @@ mod tests {
             ("en-AU", "en-GB"),
             ("en_GB.UTF-8", "en-GB"),
             ("en-IN", "en-IN"),
-            ("en-CA", "en-US"),
+            ("en_CA.UTF-8", "en-CA"),
             ("zh-Hant", "zh-TW"),
             ("zh-HK", "zh-TW"),
             ("zh", "zh-CN"),
@@ -835,12 +914,63 @@ mod tests {
         assert!(find("xx").is_none());
     }
 
+    /// macOS writes the Region setting as an `rg` override when it differs from the language's
+    /// territory (Language "English (US)", Region "Canada": `en_US@rg=cazzzz`); BCP 47 tags carry
+    /// the same key as `-u-rg-`. The override formats like the language in that territory.
+    #[test]
+    fn a_regional_override_selects_its_territory() {
+        let cases = [
+            ("en_US@rg=cazzzz", "en-CA"),
+            ("en-US-u-rg-cazzzz", "en-CA"),
+            ("en_GB@calendar=gregorian;rg=uszzzz", "en-US"),
+            ("fr_FR@rg=chzzzz", "fr-CH"),
+            ("de-DE-u-ca-gregory-rg-chzzzz", "de-CH"),
+            ("zh_Hant_TW@rg=cnzzzz", "zh-CN"),
+        ];
+        for (tag, same_as) in cases {
+            assert_eq!(lookup(tag).tag, lookup(same_as).tag, "{tag}");
+            assert_ne!(lookup(tag).tag, lookup(tag.split(['@', '-'].as_ref()).next().unwrap_or("")).tag, "{tag} ignored its override");
+        }
+        // An unlisted territory keeps the language's fallback; keywords and extensions without
+        // `rg` keep the tag's own territory.
+        assert_eq!(lookup("de_DE@rg=atzzzz").tag, lookup("de-AT").tag);
+        assert_eq!(lookup("en_CA@calendar=gregorian").tag, "en-CA");
+        assert_eq!(lookup("en-CA-u-ca-gregory").tag, "en-CA");
+        assert_eq!(lookup("en-CA-x-u-rg-uszzzz").tag, "en-CA");
+        assert_eq!(lookup("en-CA-u-rg-nu-latn").tag, "en-CA");
+        assert_eq!(lookup("zh-Hant-CN-u-rg-mmzzzz").tag, "zh-TW");
+        // A subdivision formats as its region; a value without a valid suffix is no override.
+        assert_eq!(lookup("en_US@rg=cazzzz").tag, lookup("en-US-u-rg-caqc").tag);
+        assert_eq!(lookup("en_US@rg=caqc").tag, lookup("en-CA").tag);
+        for bad in ["en_US@rg=ca", "en_US@rg=cazzzzz", "en-US-u-rg-ca-zzzz", "en_US@rg=ca_qc"] {
+            assert_eq!(lookup(bad).tag, "en-US", "{bad}");
+        }
+        assert_eq!(lookup("en-US-u-RG-CAqC-nu-latn").tag, "en-CA");
+        for ignored in ["en-CA-u-rg-419zzzz", "en_CA@rg=euzzzz", "en-CA-u-rg-usca-extra", "en-CA-u-rg-usca-12", "en-CA-u-sd-usca"] {
+            assert_eq!(lookup(ignored).tag, "en-CA", "{ignored}");
+        }
+        for (tag, expected) in [("zh-Hant-CN", "zh-CN"), ("pt-AO", "pt-PT"), ("de-AT", "de-DE")] {
+            assert_eq!(lookup(tag).tag, expected, "{tag}");
+        }
+    }
+
+    #[test]
+    fn extensions_and_keywords_keep_a_listed_region() {
+        for r in all() {
+            let posix = r.tag.replace('-', "_");
+            for tag in [format!("{}-u-ca-gregory", r.tag), format!("{}-x-private", r.tag), format!("{posix}.UTF-8@calendar=gregorian")] {
+                assert_eq!(lookup(&tag).tag, r.tag, "{tag}");
+            }
+        }
+    }
+
     #[test]
     fn every_region_is_consistent() {
         let mut tags = std::collections::HashSet::new();
         for r in all() {
             assert!(tags.insert(r.tag), "duplicate {}", r.tag);
             assert_ne!(r.decimal, r.group, "{}", r.tag);
+            assert_eq!(r.datetime.strip_suffix(" h:mm"), Some(r.short_date), "{}", r.tag);
             assert!(r.currency_format.contains(r.currency), "{}", r.tag);
             assert!(r.months.iter().all(|m| !m.is_empty()) && r.months_abbr.iter().all(|m| !m.is_empty()), "{}", r.tag);
             assert!(r.weekdays.iter().all(|m| !m.is_empty()) && r.weekdays_abbr.iter().all(|m| !m.is_empty()), "{}", r.tag);

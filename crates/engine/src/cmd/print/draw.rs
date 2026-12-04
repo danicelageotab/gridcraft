@@ -2,8 +2,8 @@ use super::layout::{DENSE_BLOCK, SheetLayout};
 use super::objects::{PicCache, draw_cell_picture};
 use super::text::{TextPlacement, draw_text};
 use super::{
-    BorderLine, BorderStyle, Borders, CellRef, Color, Font, Page, PatternType, Point, RangeRef, Rgb, Sheet, Style, StyleId, Underline, Value,
-    Workbook, split_sheet,
+    BorderLine, BorderStyle, Borders, CellRef, Color, Font, Page, PatternType, Point, RangeRef, Rgb, Sheet, Style, StyleId, Value, Workbook,
+    split_sheet,
 };
 
 // ---------------------------------------------------------------- drawing
@@ -39,18 +39,9 @@ pub(super) fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &m
             style.align.reading_order = st.align.reading_order;
         }
         if st.fill.pattern != PatternType::None {
-            style.fill = st.fill;
+            style.fill = crate::display::conditional_fill(st.fill);
         }
-        if st.font.color != Color::Auto {
-            style.font.color = st.font.color;
-        }
-        style.font.bold |= st.font.bold;
-        style.font.italic |= st.font.italic;
-        style.font.strike |= st.font.strike;
-        if st.font.underline != Underline::None {
-            style.font.underline = st.font.underline;
-        }
-        // In a differential style General means "not set" (#1163), unless explicitly stated.
+        crate::display::conditional_font(&mut style.font, st);
         if crate::cf::style_sets_num_fmt(st) {
             style.num_fmt = st.num_fmt.clone();
         }
@@ -611,7 +602,9 @@ pub(super) fn draw_block_links(pg: &mut Page, b: &Block, page: usize, pending: &
 }
 
 pub(super) fn printed_target(wb: &Workbook, blocks: &[PrintedBlock<'_>], source_sheet: usize, target: &str) -> Option<(usize, f32, f32)> {
-    let target = target.trim().trim_start_matches('#').trim_start_matches('=');
+    // `classify` trimmed the original target before stripping its marker. Keep any space that
+    // followed the marker here, so only an immediately leading `=` is stripped as before.
+    let target = target.trim_start_matches('=');
     let (sheet_name, range) = split_sheet(target);
     let sheet = sheet_name.map_or(Some(source_sheet), |name| wb.sheet_index(&name))?;
     let cell = RangeRef::parse(&range.replace('$', ""))?.start;

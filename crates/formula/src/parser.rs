@@ -31,7 +31,7 @@ pub fn parse(src: &str) -> Result<Expr, ParseError> {
 /// Parses a defined name's formula. Unlike a cell formula, a comma at the top level is the
 /// union operator: Excel stores and shows a name over several ranges as `Sheet1!$A$1,Sheet1!$C$1`.
 pub fn parse_name(src: &str) -> Result<Expr, ParseError> {
-    parse_top(src, crate::FormulaLocale::En, true)
+    parse_top(src, crate::FormulaLocale::En, true, None)
 }
 
 /// Most closing parentheses [`parse_closing_parens`] adds.
@@ -115,7 +115,7 @@ pub fn parse_tokens(toks: Vec<Token>) -> Result<Expr, ParseError> {
         return Err(ParseError { msg: "name directly before `(`".into(), pos: w.first().map_or(0, |t| t.start) });
     }
     let toks = significant_spaces(toks);
-    let mut p = Parser { toks, i: 0, depth: 0, locale: crate::FormulaLocale::En };
+    let mut p = Parser { toks, i: 0, depth: 0, locale: crate::FormulaLocale::En, table_on_sheet: None, bound: Vec::new() };
     let e = p.expr(0, false)?;
     let e = finish(&mut p, e)?;
     prints_back(e)
@@ -180,18 +180,20 @@ fn reference_on_grid(r: &Reference) -> bool {
     }
 }
 
+pub(crate) type TableOnSheet<'a> = Option<&'a dyn Fn(&str, &str) -> bool>;
+
 pub(crate) fn parse_syntax(src: &str, locale: crate::FormulaLocale) -> Result<Expr, ParseError> {
-    parse_top(src, locale, false)
+    parse_top(src, locale, false, None)
 }
 
-fn parse_top(src: &str, locale: crate::FormulaLocale, allow_union: bool) -> Result<Expr, ParseError> {
+pub(crate) fn parse_top(src: &str, locale: crate::FormulaLocale, allow_union: bool, table_on_sheet: TableOnSheet<'_>) -> Result<Expr, ParseError> {
     let body = src.strip_prefix('=').unwrap_or(src);
     if body.len() > MAX_FORMULA_LEN && body.chars().count() > MAX_FORMULA_LEN {
         return Err(ParseError { msg: format!("formula is longer than {MAX_FORMULA_LEN} characters"), pos: 0 });
     }
     let toks = tokenize_locale(body, locale).map_err(|e| ParseError { msg: e.msg, pos: e.pos })?;
     let toks = significant_spaces(toks);
-    let mut p = Parser { toks, i: 0, depth: 0, locale };
+    let mut p = Parser { toks, i: 0, depth: 0, locale, table_on_sheet, bound: Vec::new() };
     let e = p.expr(0, allow_union)?;
     finish(&mut p, e)
 }
@@ -244,7 +246,9 @@ fn significant_spaces(toks: Vec<Token>) -> Vec<Token> {
     for (i, t) in toks.iter().enumerate() {
         if t.tok == Tok::Space {
             // `Tok::Ref` only comes from another syntax's tokenizer (see `parse_tokens`).
-            let prev_end = out.last().is_some_and(|p| matches!(p.tok, Tok::Word(_) | Tok::RParen | Tok::Struct(_) | Tok::Error(_) | Tok::Ref(_)));
+            let prev_end = out.last().is_some_and(|p| {
+                matches!(p.tok, Tok::Word(_) | Tok::RParen | Tok::Struct(_) | Tok::Error(_) | Tok::Ref(_) | Tok::Op("#"))
+            });
             let next_start = toks
                 .get(i + 1)
                 .is_some_and(|n| matches!(n.tok, Tok::Word(_) | Tok::Sheet(..) | Tok::LParen | Tok::Func(_) | Tok::Error(_) | Tok::Ref(_)));
@@ -258,11 +262,38 @@ fn significant_spaces(toks: Vec<Token>) -> Vec<Token> {
     out
 }
 
-struct Parser {
+struct Parser<'a> {
     toks: Vec<Token>,
     i: usize,
     depth: usize,
     locale: crate::FormulaLocale,
+    table_on_sheet: TableOnSheet<'a>,
+    /// LET and LAMBDA variables in scope at the current token, without `_xlpm.`.
+    bound: Vec<String>,
+}
+
+/// What a call's arguments declare: LET names (each in scope after its value) or LAMBDA
+/// parameters (all but the body).
+#[derive(Clone, Copy)]
+enum Binder {
+    Let,
+    Lambda,
+}
+
+impl Binder {
+    fn of(name: &str) -> Option<Self> {
+        match name {
+            "LET" => Some(Self::Let),
+            "LAMBDA" => Some(Self::Lambda),
+            _ => None,
+        }
+    }
+}
+
+/// `_xlpm.x` → `x`: files prefix LET and LAMBDA variables.
+fn variable_name(n: &str) -> &str {
+    const PARAM: &str = "_xlpm.";
+    n.get(..PARAM.len()).filter(|p| p.eq_ignore_ascii_case(PARAM)).and_then(|_| n.get(PARAM.len()..)).unwrap_or(n)
 }
 
 fn word_is_cols(w: &str) -> Option<(u32, bool)> {
@@ -284,6 +315,41 @@ fn word_is_cell(w: &str) -> Option<Anchor> {
     Some(Anchor { row, col, row_abs, col_abs })
 }
 
+/// Whether `expr` can be the operand of `#`. Non-cell forms are limited to those seen in saved
+/// Excel formula text: a range, parentheses around a cell or range, a parenthesized union of
+/// cells, and an `INDEX` or `OFFSET` call.
+pub fn is_spill_anchor(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(inner) if is_cell_union(inner) => true,
+        Expr::Call(name, _) => matches!(name.as_str(), "INDEX" | "OFFSET"),
+        _ => is_spill_anchor_reference(expr),
+    }
+}
+
+/// A cell or range reference, possibly in parentheses.
+fn is_spill_anchor_reference(mut expr: &Expr) -> bool {
+    while let Expr::Paren(inner) = expr {
+        expr = inner;
+    }
+    matches!(expr, Expr::Ref(Reference { kind: RefKind::Cell(_) | RefKind::Range(..), .. }))
+}
+
+fn is_cell_union(mut expr: &Expr) -> bool {
+    let mut union = false;
+    while let Expr::Binary(BinOp::Union, left, right) = expr {
+        if !is_single_cell(right) {
+            return false;
+        }
+        union = true;
+        expr = left;
+    }
+    union && is_single_cell(expr)
+}
+
+fn is_single_cell(expr: &Expr) -> bool {
+    matches!(expr, Expr::Ref(Reference { kind: RefKind::Cell(_), .. }))
+}
+
 /// `_xlfn.XLOOKUP` → `XLOOKUP`. `_xludf.` is kept (`_xludf.SUM`): it marks a user-defined
 /// function, never the built-in of the same name, and files need it back.
 pub fn normalize_function_name(name: &str) -> String {
@@ -299,7 +365,25 @@ pub fn normalize_function_name(name: &str) -> String {
     }
 }
 
-impl Parser {
+/// Trim-reference mode for a raw XLSX compatibility function token, before name normalization.
+pub fn file_trim_mode(spelling: &str) -> Option<TrimMode> {
+    let prefix = "_xlfn.";
+    let (head, name) = spelling.split_at_checked(prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    trim_function_mode(name)
+}
+
+/// Trim-reference mode for a `_TRO_*` function name without its `_xlfn.` prefix, for readers
+/// whose source format drops or replaces that prefix (`.xls` names, ODS vendor prefixes).
+pub fn trim_function_mode(name: &str) -> Option<TrimMode> {
+    [("_TRO_ALL", TrimMode::All), ("_TRO_LEADING", TrimMode::Leading), ("_TRO_TRAILING", TrimMode::Trailing)]
+        .into_iter()
+        .find_map(|(trim, mode)| name.eq_ignore_ascii_case(trim).then_some(mode))
+}
+
+impl Parser<'_> {
     fn peek(&self) -> &Tok {
         self.toks.get(self.i).map(|t| &t.tok).unwrap_or(&Tok::Eof)
     }
@@ -355,6 +439,14 @@ impl Parser {
             return Err(self.err("formula is nested too deeply"));
         }
         let mut lhs = self.prefix(allow_union)?;
+        if *self.peek() == Tok::Op("#") && is_spill_anchor(&lhs) {
+            self.next();
+            lhs = if is_single_cell(&lhs) {
+                Expr::Unary(UnOp::Spill, Box::new(lhs))
+            } else {
+                Expr::Call(self.call_name("_xlfn.ANCHORARRAY"), vec![lhs])
+            };
+        }
         // Postfix operators (`%`, invoking a result) wrap `lhs` without recursing: they count
         // towards the nesting limit, so `1%%%…` can't build a tree deeper than it.
         let mut postfix = 0;
@@ -381,7 +473,7 @@ impl Parser {
                     return Err(self.err("formula is nested too deeply"));
                 }
                 self.next();
-                let args = self.args()?;
+                let args = self.args(None)?;
                 lhs = Expr::Invoke(Box::new(lhs), args);
                 continue;
             }
@@ -409,7 +501,14 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn args(&mut self) -> Result<Vec<Expr>, ParseError> {
+    fn args(&mut self, binder: Option<Binder>) -> Result<Vec<Expr>, ParseError> {
+        let scope = self.bound.len();
+        let args = self.args_in_scope(binder);
+        self.bound.truncate(scope);
+        args
+    }
+
+    fn args_in_scope(&mut self, binder: Option<Binder>) -> Result<Vec<Expr>, ParseError> {
         let mut args = Vec::new();
         if *self.peek() == Tok::RParen {
             self.next();
@@ -420,17 +519,48 @@ impl Parser {
                 Tok::Comma | Tok::RParen => Expr::Missing,
                 _ => self.expr(0, false)?,
             };
-            args.push(a);
-            match self.next() {
-                Tok::Comma => continue,
-                Tok::RParen => break,
+            let more = match self.next() {
+                Tok::Comma => true,
+                Tok::RParen => false,
                 t => return Err(self.err(format!("expected `,` or `)`, found {}", describe(&t)))),
+            };
+            // A declaration is followed by more arguments; a LET name comes into scope after
+            // its value, so when the value has been read.
+            if more {
+                match (binder, &a) {
+                    (Some(Binder::Lambda), Expr::Name(n)) => self.bound.push(variable_name(n).to_string()),
+                    (Some(Binder::Let), _) if args.len() % 2 == 1 => {
+                        if let Some(Expr::Name(n)) = args.last() {
+                            self.bound.push(variable_name(n).to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            args.push(a);
+            if !more {
+                break;
             }
         }
         if args.len() > 255 {
             return Err(self.err("too many arguments"));
         }
         Ok(args)
+    }
+
+    /// A call's name in the model: [`normalize_function_name`], except that an explicitly
+    /// qualified newer function (`_xlfn.VSTACK`) keeps its file prefix where a LET or LAMBDA
+    /// variable of its name is in scope, so it stays the built-in (see
+    /// [`crate::qualified_builtin`]). Unprefixed, the call is the variable's.
+    fn call_name(&self, spelling: &str) -> String {
+        let name = normalize_function_name(spelling);
+        if self.bound.is_empty() || crate::qualified_builtin(spelling).is_none() {
+            return name;
+        }
+        match crate::file_prefix(&name) {
+            Some(prefix) if self.bound.iter().any(|b| crate::same_name(b, &name)) => format!("{prefix}{name}"),
+            _ => name,
+        }
     }
 
     fn prefix(&mut self, allow_union: bool) -> Result<Expr, ParseError> {
@@ -449,18 +579,22 @@ impl Parser {
                 Ok(Expr::Paren(Box::new(e)))
             }
             Tok::LBrace => self.array(),
-            Tok::Func(name) => {
-                let name = normalize_function_name(&name);
-                let mut args = self.args()?;
-                // Files write `A1#` as `_xlfn.ANCHORARRAY(A1)`.
-                if name == "ANCHORARRAY"
-                    && let [Expr::Ref(Reference { kind: RefKind::Cell(_), .. })] = args.as_slice()
+            Tok::Func(spelling) => {
+                let name = self.call_name(&spelling);
+                let key = crate::builtin_identity(&name);
+                let mut args = self.args(Binder::of(key))?;
+                // Files write `A1#` as `_xlfn.ANCHORARRAY(A1)`. Not a call of a LET or LAMBDA
+                // variable of that name, which only the qualified spelling escapes.
+                if key == "ANCHORARRAY"
+                    && name == self.call_name("_xlfn.ANCHORARRAY")
+                    && let [anchor] = args.as_slice()
+                    && is_single_cell(anchor)
                     && let Some(r) = args.pop()
                 {
                     return Ok(Expr::Unary(UnOp::Spill, Box::new(r)));
                 }
                 // Files write `@x` as `_xlfn.SINGLE(x)`; `SINGLE(A1:A3*2)` is `@(A1:A3*2)`.
-                if name == "SINGLE"
+                if key == "SINGLE"
                     && args.len() == 1
                     && let Some(x) = args.pop()
                 {
@@ -470,15 +604,9 @@ impl Parser {
                     };
                     return Ok(Expr::Unary(UnOp::At, Box::new(x)));
                 }
-                // Files may spell a trim reference as a function call (`_xlfn._TRO_ALL(A1:E10)`).
-                let trim = match name.as_str() {
-                    "_TRO_LEADING" => Some(TrimMode::Leading),
-                    "_TRO_TRAILING" => Some(TrimMode::Trailing),
-                    "_TRO_ALL" => Some(TrimMode::All),
-                    _ => None,
-                };
-                if let Some(mode) = trim
-                    && args.len() == 1
+                // Plain `_TRO_*` calls can refer to user-defined names.
+                if args.len() == 1
+                    && let Some(mode) = file_trim_mode(&spelling)
                     && let Some(x) = args.pop()
                 {
                     return Ok(Expr::Unary(UnOp::Trim(mode), Box::new(x)));
@@ -497,6 +625,15 @@ impl Parser {
                     None => SheetSel::Named(a),
                 };
                 match self.next() {
+                    Tok::Word(w) if matches!(self.peek(), Tok::Struct(_)) && word_is_cell(&w).is_none() && self.table_on_sheet.is_some() => {
+                        if let SheetSel::Named(s) = &sheet
+                            && self.table_on_sheet.is_some_and(|belongs| belongs(s, &w))
+                        {
+                            self.structured_reference(&w)
+                        } else {
+                            Err(self.err("the table is not on the specified sheet"))
+                        }
+                    }
                     Tok::Word(w) => self.reference_from_word(sheet, &w),
                     // A reference Excel found deleted in a linked workbook keeps the link
                     // (`[1]Data!#REF!`), so it prints back as written.
@@ -511,15 +648,19 @@ impl Parser {
                 if let Tok::Struct(_) = self.peek()
                     && word_is_cell(&w).is_none()
                 {
-                    let pos = self.pos();
-                    let Tok::Struct(body) = self.next() else { return Err(self.err("internal")) };
-                    return parse_struct(&w, &body).map(Expr::Struct).map_err(|msg| ParseError { msg, pos });
+                    return self.structured_reference(&w);
                 }
                 self.reference_from_word(SheetSel::Current, &w)
             }
             Tok::Struct(body) => parse_struct("", &body).map(Expr::Struct).map_err(|msg| self.err(msg)),
             t => Err(self.err(format!("unexpected {}", describe(&t)))),
         }
+    }
+
+    fn structured_reference(&mut self, table: &str) -> Result<Expr, ParseError> {
+        let pos = self.pos();
+        let Tok::Struct(body) = self.next() else { return Err(self.err("expected a structured reference")) };
+        parse_struct(table, &body).map(Expr::Struct).map_err(|msg| ParseError { msg, pos })
     }
 
     /// A word after an optional sheet: a cell, a column/row range (`A:C`, `3:5`) or a name. A
@@ -548,12 +689,7 @@ impl Parser {
                 self.next();
                 return Ok(wrap(RefKind::Range(a, b), sheet));
             }
-            let cell = Expr::Ref(Reference { sheet, kind: RefKind::Cell(a) });
-            if *self.peek() == Tok::Op("#") {
-                self.next();
-                return Ok(Expr::Unary(UnOp::Spill, Box::new(cell)));
-            }
-            return Ok(cell);
+            return Ok(Expr::Ref(Reference { sheet, kind: RefKind::Cell(a) }));
         }
         let second = match self.peek_at(1) {
             Tok::Word(w2) => Some(w2.clone()),

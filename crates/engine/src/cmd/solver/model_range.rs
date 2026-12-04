@@ -176,7 +176,7 @@ pub(super) fn save_model_cells(s: &mut Session, p: &Json) -> Result<Json> {
         }
         for c in &stale {
             let style = sh.style_id(*c);
-            sh.set_cell(*c, Cell { value: Value::Empty, formula: None, style, py: None });
+            sh.set_cell(*c, Cell { value: Value::Empty, formula: None, style, rich: Default::default(), py: None });
         }
         for c in cells.into_iter().chain(stale) {
             cx.touch(sheet, c);
@@ -296,6 +296,8 @@ pub(super) fn reset_model(s: &mut Session, _p: &Json) -> Result<Json> {
                     formula: "\"\"".into(),
                     comment: String::new(),
                     hidden: true,
+                    uid: Default::default(),
+                    legacy_grid: false,
                 });
             }
             Ok(())

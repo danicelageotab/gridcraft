@@ -1,7 +1,16 @@
+use super::array::{operator_compare, operator_number};
 use super::format::{cell_format_code, r1c1_to_a1};
 use super::{Area, Arg, Array, CellError, Ev, Evaluator, Expr, FnCtx, MAX_CELLS, Value, err, linked_parts};
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
 use std::sync::Arc;
+
+/// How many entries an approximate search over the keys of `area`, read as `keys`, runs over:
+/// a range of a linked workbook is as long as written, its cells past the saved ones blank
+/// (`[1]Data!A:A` is a whole column, not the saved block); any other range as read.
+fn search_len(area: &Area, keys: &Area, vertical: bool) -> usize {
+    let r = if linked_parts(area.sheet).is_some() { area.range } else { keys.range };
+    (if vertical { r.height() } else { r.width() }) as usize
+}
 
 impl<'h> Evaluator<'h> {
     /// Whole rows/columns trimmed for ROW()/COLUMN() arrays.
@@ -28,12 +37,14 @@ impl<'h> Evaluator<'h> {
             Ok(n) => n.trunc() as i64,
             Err(e) => return err(e),
         };
+        // Excel accepts a positive fractional width below one as one column; apply the same minimum to height.
+        let size = |n: f64| if n > 0.0 && n < 1.0 { 1 } else { n.trunc() as i64 };
         let h = match self.arg_num(args, 3, base.range.height() as f64) {
-            Ok(n) => n.trunc() as i64,
+            Ok(n) => size(n),
             Err(e) => return err(e),
         };
         let w = match self.arg_num(args, 4, base.range.width() as f64) {
-            Ok(n) => n.trunc() as i64,
+            Ok(n) => size(n),
             Err(e) => return err(e),
         };
         if h == 0 || w == 0 {
@@ -59,12 +70,15 @@ impl<'h> Evaluator<'h> {
             Some(Err(e)) => return err(e),
             None => return err(CellError::Value),
         };
+        // An a1 left empty (`INDIRECT("R2C2",)`) is FALSE, like any blank; text other than TRUE
+        // or FALSE is #VALUE! and an error is that error (Excel 365).
         let a1 = match args.get(1) {
-            None | Some(Expr::Missing) => true,
-            Some(e) => {
-                let v = self.value(e);
-                v.scalar().to_bool().unwrap_or(true)
-            }
+            None => true,
+            Some(Expr::Missing) => false,
+            Some(e) => match self.value(e).scalar().to_bool() {
+                Ok(b) => b,
+                Err(e) => return err(e),
+            },
         };
         // With a1 = FALSE, text that isn't R1C1 can still be a name, but never an A1 reference.
         let (text, a1_ok) = if a1 {
@@ -129,7 +143,7 @@ impl<'h> Evaluator<'h> {
                         // A position that picks several cells is #CALC!. That is decided from the
                         // shape: reading the block first, for every position, let a short formula
                         // read one large range over and over only to discard it.
-                        (Ok(row), Ok(col)) if index_picks_several_values(&src, row, col, two) => Value::Error(CellError::Calc),
+                        (Ok(row), Ok(col)) if area_n == 1 && index_picks_several_values(&src, row, col, two) => Value::Error(CellError::Calc),
                         (Ok(row), Ok(col)) => {
                             let one = self.index_one(src.clone(), row, col, area_n, two);
                             let cells = match &one {
@@ -200,7 +214,7 @@ impl<'h> Evaluator<'h> {
                 let (c0, c1) = if col == 0 { (r.start.col, r.end.col) } else { (r.start.col + col as u32 - 1, r.start.col + col as u32 - 1) };
                 Ev::R(vec![Area { sheet: a.sheet, range: RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1)) }])
             }
-            Ev::V(Value::Array(arr)) => {
+            Ev::V(Value::Array(arr)) if area_n == 1 => {
                 let (row, col) = if two_args && arr.rows == 1 { (1, row) } else { (row, col) };
                 if row as usize > arr.rows || col as usize > arr.cols {
                     return err(CellError::Ref);
@@ -213,6 +227,9 @@ impl<'h> Evaluator<'h> {
                 }
             }
             Ev::V(Value::Error(e)) => err(e),
+            // An array or value is a single area: any other area_num is #REF! (Excel 365:
+            // `INDEX({1,2,3},1,0,2)` is #REF!).
+            Ev::V(_) if area_n != 1 => err(CellError::Ref),
             Ev::V(v) => {
                 if row <= 1 && col <= 1 {
                     Ev::V(v)
@@ -259,7 +276,7 @@ impl<'h> Evaluator<'h> {
                             Some(e) => {
                                 let value = self.value(e);
                                 let blank_value = value == Value::Empty;
-                                xargs.push(Arg { value, from_ref: false, blank_value });
+                                xargs.push(Arg { value, from_ref: false, blank_value, full_shape: None });
                             }
                         }
                     }
@@ -297,7 +314,8 @@ impl<'h> Evaluator<'h> {
     /// cached array's `TextIndex` / `CriteriaNumberIndex` to inspect only matching rows instead of
     /// allocating and scanning full-column boolean/numeric arrays per row.
     pub(super) fn filter_call(&mut self, args: &[Expr]) -> Ev {
-        if !(2..=3).contains(&args.len()) {
+        // The indexes implement standard equality, not Lotus's mixed-type coercion.
+        if self.transition || !(2..=3).contains(&args.len()) {
             return self.builtin("FILTER", args);
         }
         let mut eq_clauses: Vec<(&Expr, &Expr)> = Vec::new();
@@ -422,19 +440,22 @@ impl<'h> Evaluator<'h> {
             {
                 let area = *area;
                 let v0 = self.deref(ev0);
-                let v2 = self.value(&args[2]);
-                let v3 = args.get(3).map(|e| self.value(e));
+                let e2 = self.eval(&args[2]);
+                let r2 = matches!(e2, Ev::R(_));
+                let v2 = self.deref(e2);
+                let e3 = args.get(3).map(|e| self.eval(e));
+                let r3 = matches!(e3, Some(Ev::R(_)));
+                let v3 = e3.map(|e| self.deref(e));
                 let max_len = if vertical { area.range.width() } else { area.range.height() } as usize;
-                let eff = self.read_range(&area);
-                let key_area = Area {
-                    sheet: area.sheet,
-                    range: if vertical {
-                        RangeRef::new(eff.start, CellRef::new(eff.end.row, eff.start.col))
-                    } else {
-                        RangeRef::new(eff.start, CellRef::new(eff.start.row, eff.end.col))
-                    },
+                let linked = linked_parts(area.sheet).is_some();
+                let (keys_val, len) = if self.linked_sheet(area.sheet).is_some_and(|s| s.unreadable()) {
+                    (None, 0)
+                } else {
+                    let eff = self.read_range(&area);
+                    let end = if vertical { CellRef::new(eff.end.row, eff.start.col) } else { CellRef::new(eff.start.row, eff.end.col) };
+                    let key_area = Area { sheet: area.sheet, range: RangeRef::new(eff.start, end) };
+                    (Some(self.area_value(&key_area)), search_len(&area, &key_area, vertical))
                 };
-                let keys_val = self.area_value(&key_area);
                 let read_hit = |this: &mut Self, pos: usize, idx: usize| -> Value {
                     let c = if vertical {
                         CellRef::new(area.range.start.row + pos as u32, area.range.start.col + idx as u32)
@@ -445,10 +466,19 @@ impl<'h> Evaluator<'h> {
                 };
                 let lifted = matches!(v0, Value::Array(_)) || matches!(v2, Value::Array(_)) || matches!(v3, Some(Value::Array(_)));
                 if !lifted {
-                    return Ev::V(match gridcraft_functions::vh_lookup_pos(&v0, &keys_val, &v2, v3.as_ref(), max_len) {
-                        Ok((pos, idx)) => read_hit(self, pos, idx),
-                        Err(e) => Value::Error(e),
-                    });
+                    return Ev::V(
+                        match gridcraft_functions::vh_lookup_pos(
+                            &v0,
+                            keys_val.as_ref(),
+                            (&v2, r2),
+                            v3.as_ref().map(|v| (v, r3)),
+                            max_len,
+                            linked.then_some(len),
+                        ) {
+                            Ok((pos, idx)) => read_hit(self, pos, idx),
+                            Err(e) => Value::Error(e),
+                        },
+                    );
                 }
                 let as_arr = |v: &Value| match v {
                     Value::Array(a) => Arc::clone(a),
@@ -472,7 +502,14 @@ impl<'h> Evaluator<'h> {
                         let n0 = a0.get_broadcast(r, c);
                         let n2 = a2.get_broadcast(r, c);
                         let n3 = a3.as_ref().map(|a| a.get_broadcast(r, c));
-                        let v = match gridcraft_functions::vh_lookup_pos(&n0, &keys_val, &n2, n3.as_ref(), max_len) {
+                        let v = match gridcraft_functions::vh_lookup_pos(
+                            &n0,
+                            keys_val.as_ref(),
+                            (&n2, r2),
+                            n3.as_ref().map(|v| (v, r3)),
+                            max_len,
+                            linked.then_some(len),
+                        ) {
                             Ok((pos, idx)) => read_hit(self, pos, idx),
                             Err(e) => Value::Error(e),
                         };
@@ -509,7 +546,8 @@ impl<'h> Evaluator<'h> {
                         },
                     };
                     let keys_val = self.area_value(&key_area);
-                    return Ev::V(match gridcraft_functions::lookup_vec_pos(&v0, &keys_val) {
+                    let len = search_len(&area, &key_area, !wide);
+                    return Ev::V(match gridcraft_functions::lookup_vec_pos(&v0, &keys_val, len) {
                         Ok(pos) => {
                             let c = if wide {
                                 CellRef::new(area.range.end.row, area.range.start.col + pos as u32)
@@ -541,8 +579,10 @@ impl<'h> Evaluator<'h> {
                         RangeRef::new(eff_l.start, CellRef::new(eff_l.end.row, eff_l.start.col))
                     };
                     let key_len = key_range.count() as usize;
-                    let keys_val = self.area_value(&Area { sheet: l.sheet, range: key_range });
-                    return Ev::V(match gridcraft_functions::lookup_vec_pos(&v0, &keys_val) {
+                    let key_area = Area { sheet: l.sheet, range: key_range };
+                    let keys_val = self.area_value(&key_area);
+                    let len = search_len(&l, &key_area, !(l.range.height() == 1 && l.range.width() > 1));
+                    return Ev::V(match gridcraft_functions::lookup_vec_pos(&v0, &keys_val, len) {
                         Ok(pos) => {
                             let target = if r.range.height() == 1 {
                                 (pos < r.range.width() as usize).then(|| CellRef::new(r.range.start.row, r.range.start.col + pos as u32))
@@ -572,6 +612,15 @@ impl<'h> Evaluator<'h> {
             Some(Err(e)) => return err(e),
             None => return err(CellError::Value),
         };
+        // A locale with spellings of its own reads those and not the English ones (French Excel:
+        // `CELL("adresse",A1)`), as Excel reads the text in the language of its interface.
+        let kind = match gridcraft_core::locale::current().cell_info_names() {
+            [] => kind,
+            names => match names.iter().find(|(local, _)| *local == kind) {
+                Some((_, english)) => (*english).to_string(),
+                None => return err(CellError::Value),
+            },
+        };
         let area = match args.get(1).map(|a| self.eval(a)) {
             Some(Ev::R(a)) => a.first().copied(),
             None => Some(Area { sheet: self.sheet, range: RangeRef::cell(self.at) }),
@@ -594,7 +643,17 @@ impl<'h> Evaluator<'h> {
                     _ => "v",
                 }))
             }
-            "width" => Ev::V(Value::number(sheet.map_or(8.43, |s| gridcraft_model::points_to_chars(s.col_width(c.col) as f64)).round())),
+            "width" => {
+                let chars = sheet.map_or(8.43, |s| {
+                    if let Some(base) = s.xlsx_base_col_width
+                        && s.cols.get(&c.col).is_none_or(|i| !i.hidden && i.size.is_none())
+                    {
+                        return f64::from(base);
+                    }
+                    s.geometry.width_chars(f64::from(s.col_width(c.col)))
+                });
+                Ev::V(Value::number(chars.round()))
+            }
             // Excel's `<folder>/[<file>]<sheet>`, which the classic sheet-name formula splits on
             // the `]`. Empty until the workbook has a file of its own, as in Excel (#1489).
             "filename" => Ev::V(Value::text(match &wb.source_path {
@@ -612,7 +671,26 @@ impl<'h> Evaluator<'h> {
                 Ev::V(Value::text(cell_format_code(&code)))
             }
             "color" | "parentheses" => Ev::V(Value::Number(0.0)),
-            "prefix" => Ev::V(Value::text("")),
+            "prefix" => {
+                use gridcraft_model::HAlign;
+                // A label prefix belongs to typed text: a formula's text result has none.
+                let typed = sheet
+                    .and_then(|s| s.cell(c))
+                    .is_some_and(|cell| cell.formula.is_none() && matches!(&cell.value, Value::Text(t) if !t.is_empty()));
+                let align = sheet.map(|s| wb.styles.get(s.style_id(c)).align.h);
+                let prefix = if typed {
+                    match align {
+                        Some(HAlign::General | HAlign::Left) => "'",
+                        Some(HAlign::Right) => "\"",
+                        Some(HAlign::Center) => "^",
+                        Some(HAlign::Fill) => "\\",
+                        _ => "",
+                    }
+                } else {
+                    ""
+                };
+                Ev::V(Value::text(prefix))
+            }
             _ => err(CellError::Value),
         }
     }
@@ -640,6 +718,8 @@ impl<'h> Evaluator<'h> {
         if !(1..=19).contains(&func) || (name == "SUBTOTAL" && func > 11) {
             return err(CellError::Value);
         }
+        let aggregate_array_form = name == "AGGREGATE" && func >= 14;
+        let aggregate_reference_form = name == "AGGREGATE" && !aggregate_array_form;
         let skip_hidden = matches!(options, 1 | 3 | 5 | 7);
         // SUBTOTAL leaves out rows a filter hides whatever the function number (Microsoft's
         // SUBTOTAL documentation); 101-111 also leave out rows hidden by hand.
@@ -649,8 +729,8 @@ impl<'h> Evaluator<'h> {
         let skip_nested = name == "SUBTOTAL" || options <= 3;
         let mut values = Vec::new();
         let mut k = None;
-        let refs = if name == "AGGREGATE" && func >= 14 { &rest[..1.min(rest.len())] } else { rest };
-        if name == "AGGREGATE" && func >= 14 {
+        let refs = if aggregate_array_form { &rest[..1] } else { rest };
+        if aggregate_array_form {
             k = rest.get(1).map(|e| self.value(e));
         }
         // Every cell visited (even one skipped as hidden, nested or an error) and every value
@@ -664,7 +744,7 @@ impl<'h> Evaluator<'h> {
         let mut inputs = Vec::new();
         let mut budget = MAX_CELLS;
         for e in refs {
-            let v = if name == "AGGREGATE"
+            let v = if aggregate_array_form
                 && skip_errors
                 && let Some(v) = self.eval_aggregate_filtered_div(e)
             {
@@ -683,6 +763,8 @@ impl<'h> Evaluator<'h> {
                         inputs.push(Input::Cells(a.sheet, range));
                     }
                 }
+                // Functions 1–13 accept references and scalars, not array values.
+                Ev::V(Value::Array(_)) if aggregate_reference_form => return err(CellError::Value),
                 Ev::V(v) => {
                     let n = match &v {
                         Value::Array(a) => u64::try_from(a.data.len()).unwrap_or(u64::MAX),
@@ -754,7 +836,8 @@ impl<'h> Evaluator<'h> {
         let [num_area] = num_areas.as_slice() else { return None };
         let num_area = *num_area;
         let (nh, nw) = (num_area.range.height(), num_area.range.width());
-        if nh > 1 && nw > 1 {
+        // One cell gives the general path a scalar, which `skip_errors` keeps: leave it to that path.
+        if (nh > 1 && nw > 1) || (nh == 1 && nw == 1) {
             return None;
         }
         let match_cond = |this: &Self, e: &Expr| -> Option<Area> {
@@ -773,11 +856,15 @@ impl<'h> Evaluator<'h> {
         if matches!(key, Value::Array(_)) {
             return None;
         }
+        // The general path gives an array of errors here, which `skip_errors` drops; a lone error
+        // would not be dropped.
+        let all_failed = |e: CellError| Value::from(Array::column(vec![Value::Error(e)]));
         if let Value::Error(err) = key {
-            return Some(Value::Error(err));
+            return Some(all_failed(err));
         }
+        let transition = self.transition;
         let eval_cmp = |v: &Value| -> bool {
-            let ord = if ref_on_left { super::compare(v, &key) } else { super::compare(&key, v) };
+            let ord = if ref_on_left { operator_compare(v, &key, transition) } else { operator_compare(&key, v, transition) };
             use std::cmp::Ordering::*;
             match cmp_op {
                 BinOp::Eq => ord == Equal,
@@ -796,23 +883,26 @@ impl<'h> Evaluator<'h> {
         }
         let vertical = nw == 1;
         let Some(u) = self.host.used_range(cond_area.sheet) else {
-            return Some(Value::Error(CellError::Div0));
+            return Some(all_failed(CellError::Div0));
         };
         let cond_max = if vertical {
             if u.end.col < cond_area.range.start.col || u.start.col > cond_area.range.start.col || u.end.row < cond_area.range.start.row {
-                return Some(Value::Error(CellError::Div0));
+                return Some(all_failed(CellError::Div0));
             }
             u.end.row.min(cond_area.range.end.row) - cond_area.range.start.row
         } else {
             if u.end.row < cond_area.range.start.row || u.start.row > cond_area.range.start.row || u.end.col < cond_area.range.start.col {
-                return Some(Value::Error(CellError::Div0));
+                return Some(all_failed(CellError::Div0));
             }
             u.end.col.min(cond_area.range.end.col) - cond_area.range.start.col
         };
         let len = cond_max + 1;
         let sys = self.host.workbook().date_system;
+        // A numeric key on a transition sheet can match Booleans; the numeric index doesn't
+        // contain those. Text keys already fell back above on transition sheets (blank equals text).
         if *cmp_op == BinOp::Eq
             && matches!(key, Value::Text(_) | Value::Number(_))
+            && !transition
             && u64::from(len) <= MAX_CELLS
             && let (full_range, base_off) = if vertical {
                 let r0 = u.start.row.min(cond_area.range.start.row);
@@ -852,11 +942,11 @@ impl<'h> Evaluator<'h> {
                 } else {
                     CellRef::new(num_area.range.start.row, num_area.range.start.col + i)
                 };
-                if let Ok(n) = self.host.cell_value(num_area.sheet, nc).to_number_in(sys) {
+                if let Ok(n) = operator_number(&self.host.cell_value(num_area.sheet, nc), sys, transition) {
                     matched.push(Value::number(n));
                 }
             }
-            return if matched.is_empty() { Some(Value::Error(CellError::Div0)) } else { Some(Value::from(Array::column(matched))) };
+            return Some(if matched.is_empty() { all_failed(CellError::Div0) } else { Value::from(Array::column(matched)) });
         }
         if !self.spend(u64::from(len) * 2) {
             return Some(Value::Error(CellError::Calc));
@@ -878,12 +968,12 @@ impl<'h> Evaluator<'h> {
                 } else {
                     CellRef::new(num_area.range.start.row, num_area.range.start.col + i)
                 };
-                if let Ok(n) = self.host.cell_value(num_area.sheet, nc).to_number_in(sys) {
+                if let Ok(n) = operator_number(&self.host.cell_value(num_area.sheet, nc), sys, transition) {
                     matched.push(Value::number(n));
                 }
             }
         }
-        if matched.is_empty() { Some(Value::Error(CellError::Div0)) } else { Some(Value::from(Array::column(matched))) }
+        Some(if matched.is_empty() { all_failed(CellError::Div0) } else { Value::from(Array::column(matched)) })
     }
 }
 
@@ -901,11 +991,15 @@ fn filter_operand_may_be_volatile(expr: &Expr, env: &[(String, Ev)]) -> bool {
             volatile = match node {
                 Expr::Name(name) => unbound(name),
                 Expr::Invoke(..) => true,
-                Expr::Call(name, _) if matches!(name.as_str(), "INDIRECT" | "OFFSET" | "CELL" | "INFO") => true,
-                Expr::Call(name, _) => match gridcraft_functions::lookup(name) {
-                    // Database functions can evaluate formulas stored in their criteria cells.
-                    Some(spec) => spec.volatile || spec.category == gridcraft_functions::Category::Database,
-                    None => !super::special::is_special(name),
+                Expr::Call(name, _) => {
+                    let builtin = gridcraft_formula::builtin_identity(name);
+                    super::call::bound_future_lambda(env, name).is_some()
+                        || ["INDIRECT", "OFFSET", "CELL", "INFO"].iter().any(|f| f.eq_ignore_ascii_case(builtin))
+                        || match gridcraft_functions::lookup(builtin) {
+                            // Database functions can evaluate formulas in their criteria cells.
+                            Some(spec) => spec.volatile || spec.category == gridcraft_functions::Category::Database,
+                            None => !gridcraft_functions::is_known_function(builtin),
+                        }
                 },
                 _ => false,
             };
@@ -974,16 +1068,23 @@ mod tests {
                 formula: formula.into(),
                 comment: String::new(),
                 hidden: false,
+                uid: Default::default(),
+                legacy_grid: false,
             });
         }
         let mut host = Counting { wb, cells_read: 0, random_draws: 0 };
         // Both fallback sites: an unindexed TRUE key, and a later array/array equality.
-        for include in ["(SEQUENCE(64)>0)=(RAND()<0.5)", "((SEQUENCE(64)>0)=Coin)*(SEQUENCE(64)=SEQUENCE(64))", "(SEQUENCE(64)>0)=CoinFlip(0)"] {
+        for formula in [
+            r#"FILTER(SEQUENCE(64),(SEQUENCE(64)>0)=(RAND()<0.5),"none")"#,
+            r#"FILTER(SEQUENCE(64),((SEQUENCE(64)>0)=Coin)*(SEQUENCE(64)=SEQUENCE(64)),"none")"#,
+            r#"FILTER(SEQUENCE(64),(SEQUENCE(64)>0)=CoinFlip(0),"none")"#,
+            r#"LET(sequence,LAMBDA(n,RAND()<0.5),FILTER(_xlfn.SEQUENCE(64),(_xlfn.SEQUENCE(64)>0)=sequence(0),"none"))"#,
+        ] {
             host.random_draws = 0;
-            let expr = gridcraft_formula::parse(&format!("FILTER(SEQUENCE(64),{include},\"none\")")).unwrap();
+            let expr = gridcraft_formula::parse(formula).unwrap();
             let value = Evaluator::new(&mut host, 0, CellRef::new(0, 0)).value(&expr);
-            assert!(matches!(&value, Value::Array(a) if a.rows == 64 && a.data.last() == Some(&Value::Number(64.0))), "{include}: {value:?}");
-            assert_eq!(host.random_draws, 1, "{include}");
+            assert!(matches!(&value, Value::Array(a) if a.rows == 64 && a.data.last() == Some(&Value::Number(64.0))), "{formula}: {value:?}");
+            assert_eq!(host.random_draws, 1, "{formula}");
         }
     }
 
@@ -1010,17 +1111,21 @@ mod tests {
     fn aggregate_with_skip_errors_trims_bounded_references_past_used_range() {
         let mut wb = Workbook::default();
         let sh = wb.sheet_mut(0).unwrap_or_else(|| panic!("sheet"));
-        sh.set_value(CellRef::new(1, 0), Value::from("k"));
+        // Blank compares equal to text in transition mode. A nonzero key excludes the suffix
+        // on either sheet and makes the bounded shortcut safe.
+        sh.set_value(CellRef::new(1, 0), Value::Number(1.0));
         sh.set_value(CellRef::new(1, 1), Value::Number(10.0));
-        sh.set_value(CellRef::new(2, 0), Value::from("other"));
+        sh.set_value(CellRef::new(2, 0), Value::Number(2.0));
         sh.set_value(CellRef::new(2, 1), Value::Number(20.0));
-        sh.set_value(CellRef::new(3, 0), Value::from("k"));
+        sh.set_value(CellRef::new(3, 0), Value::Number(1.0));
         sh.set_value(CellRef::new(3, 1), Value::Number(42.0));
-        let mut host = Counting { wb, cells_read: 0, random_draws: 0 };
-        let mut ev = Evaluator::new(&mut host, 0, CellRef::new(1, 3));
         let expr = gridcraft_formula::parser::parse("=AGGREGATE(15,6,B3:$B$100000/(A3:$A$100000=A2),1)").unwrap_or_else(|e| panic!("{e}"));
-        let v = ev.value(&expr);
-        assert_eq!(v, Value::Number(42.0));
-        assert_eq!(host.cells_read, 0);
+        for transition in [false, true] {
+            wb.sheet_mut(0).unwrap().transition_evaluation = transition;
+            let mut host = Counting { wb: wb.clone(), cells_read: 0, random_draws: 0 };
+            let mut ev = Evaluator::new(&mut host, 0, CellRef::new(1, 3));
+            assert_eq!(ev.value(&expr), Value::Number(42.0));
+            assert_eq!(host.cells_read, 0, "transition={transition}");
+        }
     }
 }

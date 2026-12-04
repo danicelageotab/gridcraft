@@ -180,8 +180,9 @@ impl BarSink {
     }
 }
 
-/// Resolved fill and outline stroke for bar/column point `j` of series `s`.
-fn bar_style(s: &SeriesData, j: usize, default_stroke: Option<(Rgba, f32)>) -> (Option<Rgba>, Option<(Rgba, f32)>) {
+/// Resolved fill and outline stroke for bar/column point `j` of series `s`; `style_stroke` is the
+/// chart style's outline, used where neither the point nor the series states one.
+fn bar_style(s: &SeriesData, j: usize, style_stroke: Option<(Rgba, f32)>) -> (Option<Rgba>, Option<(Rgba, f32)>) {
     let pt = s.point_style(j);
     let fill = match pt {
         Some(p) if p.no_fill => None,
@@ -192,7 +193,7 @@ fn bar_style(s: &SeriesData, j: usize, default_stroke: Option<(Rgba, f32)>) -> (
         Some(p) if p.no_line => None,
         Some(p) if p.stroke.is_some() => p.stroke,
         _ if s.no_line => None,
-        _ => s.line.or(default_stroke),
+        _ => s.line.or(style_stroke),
     };
     (fill, stroke)
 }
@@ -506,7 +507,8 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
                     let has_styled_bars = !s.points.is_empty() || (!s.no_line && s.line.is_some());
                     // Hairline bars are merged per pixel column unless individually styled or labelled.
                     let cull = merge_hairlines(bw, labels_on || has_styled_bars);
-                    let default_stroke = (chart.style == 9).then_some((WHITE, 1.0));
+                    // Chart style 9 outlines bars in white where neither the point nor the series states an outline.
+                    let style_stroke = (chart.style == 9).then_some((WHITE, 1.0));
                     let mut sink = BarSink::new(bw, horizontal, s.color, nslots, k);
                     let pos = s.data_labels.as_ref().map_or(DataLabelPos::Auto, |d| d.pos);
                     for (j, sp) in row.iter().enumerate() {
@@ -515,7 +517,8 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
                         let c = center(j);
                         let lo = pb.min(pt);
                         let len = (pb - pt).abs();
-                        let style = bar_style(s, j, default_stroke);
+                        // BarSink suppresses outlines that would consume the entire bar.
+                        let style = bar_style(s, j, style_stroke);
                         let fill = style.0;
                         sink.bar(ctx, cull, c, lo, len, style);
                         if labels_on

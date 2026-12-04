@@ -136,6 +136,90 @@ fn zip_bomb_is_rejected() {
     assert!(matches!(read_xlsx(&bytes), Err(IoError::TooLarge(_))));
 }
 
+/// Worksheet entries damaged within the size limits (a wrong checksum; one inflating a few bytes
+/// past the size it declares) are charged what they inflated, so they open with a warning each and
+/// the intact parts around them (the document properties) are still read and saved. A worksheet
+/// over the part limit makes the file too large to open, whatever follows it.
+#[test]
+fn damaged_worksheet_entries_recover_within_the_limits() {
+    use crate::testing::{Entry, damaged_zip};
+    let wb = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="A" sheetId="1" r:id="rId1"/><sheet name="B" sheetId="2" r:id="rId2"/></sheets></workbook>"#;
+    let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#;
+    let root = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>"#;
+    let core = r#"<?xml version="1.0"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>Someone</dc:creator></cp:coreProperties>"#;
+    let sheet = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#;
+    let package = |first: Entry<'static>, second: Entry<'static>| {
+        damaged_zip(&[
+            Entry::Intact("[Content_Types].xml", super::CT.as_bytes()),
+            Entry::Intact("_rels/.rels", root.as_bytes()),
+            Entry::Intact("xl/workbook.xml", wb.as_bytes()),
+            Entry::Intact("xl/_rels/workbook.xml.rels", rels.as_bytes()),
+            first,
+            second,
+            Entry::Intact("docProps/core.xml", core.as_bytes()),
+        ])
+    };
+    let bad = |part: &'static str| Entry::BadChecksum(part, sheet);
+    let overrun = Entry::BadChecksumAndSize("xl/worksheets/sheet2.xml", sheet, sheet.len() as u32 - 5);
+    let (wb, report) = read_xlsx(&package(bad("xl/worksheets/sheet1.xml"), overrun)).unwrap();
+    assert_eq!(wb.sheets.len(), 2);
+    for name in ["A", "B"] {
+        assert_eq!(report.warnings.iter().filter(|w| w.contains(&format!("sheet \"{name}\""))).count(), 1, "{:?}", report.warnings);
+    }
+    assert_eq!(wb.props.author, "Someone", "the intact document properties are read");
+    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    assert_eq!((back.props.author.as_str(), back.props.created.as_str()), ("Someone", ""), "and saved as they were");
+    // Over the part limit: too large to open, though the next sheet is only damaged.
+    let huge = Entry::BadStream("xl/worksheets/sheet1.xml", (crate::package::MAX_PART + 1) as u32);
+    let err = read_xlsx(&package(huge, bad("xl/worksheets/sheet2.xml"))).unwrap_err();
+    assert!(matches!(&err, IoError::TooLarge(m) if m.contains("sheet1.xml")), "{err:?}");
+}
+
+/// A two-sheet workbook under a part limit of `LIMIT` bytes (above every other part's size): sheet
+/// "A" intact, sheet "B" the entry `second` makes.
+fn limited_two_sheets(second: crate::testing::Entry<'_>) -> Result<(gridcraft_model::Workbook, crate::ReadReport), IoError> {
+    use crate::testing::{Entry, damaged_zip};
+    let wb = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="A" sheetId="1" r:id="rId1"/><sheet name="B" sheetId="2" r:id="rId2"/></sheets></workbook>"#;
+    let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#;
+    let intact = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData></worksheet>"#;
+    let bytes = damaged_zip(&[
+        Entry::Intact("[Content_Types].xml", super::CT.as_bytes()),
+        Entry::Intact("_rels/.rels", super::ROOT_RELS.as_bytes()),
+        Entry::Intact("xl/workbook.xml", wb.as_bytes()),
+        Entry::Intact("xl/_rels/workbook.xml.rels", rels.as_bytes()),
+        Entry::Intact("xl/worksheets/sheet1.xml", intact),
+        second,
+    ]);
+    crate::package::PART_LIMIT_FOR_TEST.with(|c| c.set(LIMIT));
+    let read = read_xlsx(&bytes);
+    crate::package::PART_LIMIT_FOR_TEST.with(|c| c.set(crate::package::MAX_PART));
+    read
+}
+
+const LIMIT: u64 = 4096;
+
+/// A worksheet whose output runs one byte past the part limit (and past the size it declares)
+/// makes the file too large to open, though its entry declares less.
+#[test]
+fn a_worksheet_inflating_past_the_part_limit_is_too_large() {
+    let data = vec![b' '; LIMIT as usize + 1];
+    let second = crate::testing::Entry::BadChecksumAndSize("xl/worksheets/sheet2.xml", &data, LIMIT as u32 - 10);
+    let err = limited_two_sheets(second).unwrap_err();
+    assert!(matches!(&err, IoError::TooLarge(m) if m.contains("sheet2.xml")), "{err:?}");
+}
+
+/// A worksheet that inflates to exactly the part limit with a wrong checksum is damaged, not too
+/// large: the file opens with a warning for it, and the intact sheet before it keeps its contents.
+#[test]
+fn a_worksheet_inflating_to_the_part_limit_with_a_bad_checksum_opens_with_a_warning() {
+    use gridcraft_core::{CellRef, Value};
+    let data = vec![b' '; LIMIT as usize];
+    let (wb, report) = limited_two_sheets(crate::testing::Entry::BadChecksum("xl/worksheets/sheet2.xml", &data)).unwrap();
+    assert_eq!(report.warnings.iter().filter(|w| w.contains("sheet \"B\"")).count(), 1, "{:?}", report.warnings);
+    let a = wb.sheet(0).unwrap();
+    assert_eq!(a.cells.get(CellRef::new(0, 0)).map(|c| c.value.clone()), Some(Value::Number(42.0)));
+}
+
 /// Threaded comments, persons and note VML from a hostile file: odd links and values are dropped,
 /// broken parts are skipped, nothing panics.
 #[test]
@@ -532,13 +616,17 @@ fn style_copies_are_bounded() {
     let styles = format!(
         r#"<styleSheet><numFmts><numFmt numFmtId="164" formatCode="{code}"/><numFmt numFmtId="165" formatCode="0.000&quot;x&quot;"/></numFmts><fonts><font><name val="{font}"/></font></fonts><cellXfs>{xfs}<xf numFmtId="165"/><xf numFmtId="165"/></cellXfs><dxfs><dxf><numFmt numFmtId="166" formatCode="{code}"/></dxf></dxfs></styleSheet>"#
     );
-    let st = crate::styles::read_styles(&crate::xml::parse(styles.as_bytes()).unwrap(), &[], "");
+    let st = crate::styles::read_styles(&crate::xml::parse(styles.as_bytes()).unwrap(), &[], &Default::default());
     assert_eq!(st.xfs.len(), 10_002);
-    let first = &st.xfs[0].num_fmt.0;
+    let gridcraft_model::NumFmt::Code(first) = &st.xfs[0].num_fmt else { panic!("expected literal code") };
     assert_eq!(first.len(), 50_000);
-    assert!(st.xfs[..10_000].iter().all(|s| std::sync::Arc::ptr_eq(&s.num_fmt.0, first) && s.font.name.chars().count() == 255));
+    assert!(
+        st.xfs[..10_000].iter().all(|s| matches!(&s.num_fmt, gridcraft_model::NumFmt::Code(code) if std::sync::Arc::ptr_eq(code, first))
+            && s.font.name.chars().count() == 255)
+    );
     assert_eq!(st.xfs[10_000].num_fmt.as_str(), "0.000\"x\"");
-    assert!(std::sync::Arc::ptr_eq(&st.xfs[10_000].num_fmt.0, &st.xfs[10_001].num_fmt.0));
+    assert!(matches!((&st.xfs[10_000].num_fmt, &st.xfs[10_001].num_fmt),
+        (gridcraft_model::NumFmt::Code(a), gridcraft_model::NumFmt::Code(b)) if std::sync::Arc::ptr_eq(a, b)));
     assert_eq!(st.dxfs[0].num_fmt.as_str(), code);
 
     // The same styles part read through the package.
@@ -641,9 +729,9 @@ fn column_work_budget_counts_only_clipped_nondefault_assignments() {
     let (wb, _) = read_xlsx(&minimal(&body, &[], "", "")).unwrap();
     let sheet = wb.sheet(0).unwrap();
     assert_eq!(sheet.cols.len(), 16_384);
-    assert_eq!(sheet.cols.get(&15_807).unwrap().size, Some(crate::tables::col_width_to_px(10.0)));
-    assert_eq!(sheet.cols.get(&15_808).unwrap().size, Some(crate::tables::col_width_to_px(20.0)));
-    assert_eq!(sheet.cols.get(&16_383).unwrap().size, Some(crate::tables::col_width_to_px(20.0)));
+    assert_eq!(sheet.cols.get(&15_807).unwrap().size, Some(sheet.geometry.stored_width_px(10.0)));
+    assert_eq!(sheet.cols.get(&15_808).unwrap().size, Some(sheet.geometry.stored_width_px(20.0)));
+    assert_eq!(sheet.cols.get(&16_383).unwrap().size, Some(sheet.geometry.stored_width_px(20.0)));
 
     let body = format!("<cols>{cols}<col min=\"1\" max=\"1\" hidden=\"1\"/></cols><sheetData/>");
     assert!(matches!(read_xlsx(&minimal(&body, &[], "", "")), Err(IoError::TooLarge(_))));
@@ -662,12 +750,12 @@ fn ordinary_overlapping_column_ranges_keep_last_declaration() {
     let sheet = wb.sheet(0).unwrap();
     assert_eq!(sheet.cols.len(), 5);
     let first = sheet.cols.get(&0).unwrap();
-    assert_eq!(first.size, Some(crate::tables::col_width_to_px(10.0)));
+    assert_eq!(first.size, Some(sheet.geometry.stored_width_px(10.0)));
     assert!(first.hidden);
     assert_eq!(wb.styles.get(first.style.unwrap()).num_fmt.as_str(), "0.00");
     for col in 1..4 {
         let info = sheet.cols.get(&col).unwrap();
-        assert_eq!(info.size, Some(crate::tables::col_width_to_px(20.0)));
+        assert_eq!(info.size, Some(sheet.geometry.stored_width_px(20.0)));
         assert!(!info.hidden);
         assert_eq!(info.style, None);
     }

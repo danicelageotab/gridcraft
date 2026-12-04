@@ -287,6 +287,7 @@ fn calculated_table_column_keeps_formula_and_cell_value() {
     sh.tables.push(Table {
         id: 1,
         name: "Data".into(),
+        xlsx_name: None,
         range: range("A1:B2"),
         header_row: true,
         totals_row: false,
@@ -310,6 +311,7 @@ fn calculated_table_column_keeps_formula_and_cell_value() {
         filter: vec![],
         table_type: None,
         connection_id: None,
+        uid: Default::default(),
     });
     let bytes = write_xlsx(&wb).unwrap();
     let mut pkg = Package::open(&bytes).unwrap();
@@ -335,6 +337,7 @@ fn this_row_references_are_written_in_long_form() {
     sh.tables.push(Table {
         id: 1,
         name: "Data".into(),
+        xlsx_name: None,
         range: range("A1:B2"),
         header_row: true,
         totals_row: false,
@@ -358,6 +361,7 @@ fn this_row_references_are_written_in_long_form() {
         filter: vec![],
         table_type: None,
         connection_id: None,
+        uid: Default::default(),
     });
     let bytes = write_xlsx(&wb).unwrap();
     let mut pkg = Package::open(&bytes).unwrap();
@@ -471,7 +475,15 @@ fn implicit_intersection_metadata_resolves_names_in_formula_sheet_scope() {
         ("Scoped", Some(0), "2"),
         ("LocalInputs", Some(1), "Results!$A$1:$A$3"),
     ] {
-        wb.names.push(DefinedName { name: name.into(), scope, formula: text.into(), comment: String::new(), hidden: false });
+        wb.names.push(DefinedName {
+            name: name.into(),
+            scope,
+            formula: text.into(),
+            comment: String::new(),
+            hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
+        });
     }
     check_formula_metadata(
         wb.clone(),
@@ -494,7 +506,15 @@ fn implicit_intersection_metadata_resolves_names_in_formula_sheet_scope() {
 fn cyclic_names_preserve_array_evaluation_without_unbounded_export_recursion() {
     let mut wb = Workbook::new();
     for (name, formula) in [("First", "Second"), ("Second", "First")] {
-        wb.names.push(DefinedName { name: name.into(), scope: None, formula: formula.into(), comment: String::new(), hidden: false });
+        wb.names.push(DefinedName {
+            name: name.into(),
+            scope: None,
+            formula: formula.into(),
+            comment: String::new(),
+            hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
+        });
     }
     check_formula_metadata(wb, 0, &[("First", true), ("SUM(First)", true)]);
 }
@@ -506,6 +526,7 @@ fn implicit_intersection_metadata_distinguishes_table_rows_and_columns() {
     sh.tables.push(Table {
         id: 1,
         name: "Data".into(),
+        xlsx_name: None,
         range: range("A1:B3"),
         header_row: true,
         totals_row: false,
@@ -529,6 +550,7 @@ fn implicit_intersection_metadata_distinguishes_table_rows_and_columns() {
         filter: vec![],
         table_type: None,
         connection_id: None,
+        uid: Default::default(),
     });
     sh.cells.set(at("A2"), Cell::value(Value::Number(3.0)));
     sh.cells.set(at("B2"), formula("[@Input]*2", 6.0));
@@ -543,18 +565,21 @@ fn implicit_intersection_metadata_distinguishes_table_rows_and_columns() {
     );
 }
 
-/// A legacy formula over a linked workbook (read without `cm`) is saved as it was read, even when
-/// it spills here: Excel reads it with implicit intersection. One read as a dynamic array, or
-/// typed, is saved by its shape, whether or not it spills.
+/// A legacy formula over a linked workbook (read without `cm`) reads with Excel's implicit
+/// intersection, like any legacy formula, and is saved as it was read, without the `@`. One read
+/// as a dynamic array, or typed, is saved by its shape, whether or not it spills.
 #[test]
-fn legacy_formulas_into_linked_workbooks_stay_legacy_even_when_they_spill() {
-    let body = r#"<sheetData><row r="6"><c r="D6"><f>[1]Data!B:B</f><v>14</v></c><c r="E6" cm="1"><f t="array" ref="E6:E8">[1]Data!B2:B4</f><v>1</v></c></row></sheetData>"#;
+fn legacy_formulas_into_linked_workbooks_read_with_implicit_intersection() {
+    let body = r#"<sheetData><row r="6"><c r="D6"><f>[1]Data!B:B</f><v>14</v></c><c r="E6" cm="1"><f t="array" ref="E6:E8">[1]Data!B2:B4</f><v>1</v></c><c r="G6"><f>SUM('[1]Data'!$S$3:$S$255+1)</f><v>2</v></c></row></sheetData>"#;
     let (mut wb, _) = read_xlsx(&super::minimal(body, &[], "", "")).unwrap();
+    let text = |wb: &Workbook, a: &str| wb.sheet(0).unwrap().cell(at(a)).unwrap().formula.as_ref().unwrap().text().into_owned();
+    assert_eq!(text(&wb, "D6"), "@[1]Data!B:B");
+    assert_eq!(text(&wb, "G6"), "SUM(@[1]Data!$S$3:$S$255+1)");
     let sh = wb.sheet_mut(0).unwrap();
-    // As calculated: both spill.
-    for (a, r) in [("D6", "D6:D11"), ("E6", "E6:E8")] {
-        sh.spill_ranges.insert(at(a), range(r));
-        for c in range(r).iter().skip(1) {
+    // A stale cached spill on the legacy formula must not be emitted; the dynamic spill is kept.
+    for (anchor, spill) in [("D6", "D6:D11"), ("E6", "E6:E8")] {
+        sh.spill_ranges.insert(at(anchor), range(spill));
+        for c in range(spill).iter().skip(1) {
             sh.spill.insert(c, Value::Number(1.0));
         }
     }
@@ -563,12 +588,75 @@ fn legacy_formulas_into_linked_workbooks_stay_legacy_even_when_they_spill() {
     sh.cells.set(at("F7"), Cell::value(Value::Number(1.0)));
     let bytes = write_xlsx(&wb).unwrap();
     let sheet = Package::open(&bytes).unwrap().read_xml("xl/worksheets/sheet1.xml").unwrap().unwrap();
-    assert_scalar(&sheet, "D6");
-    assert_eq!(cell(&sheet, "D6").child("f").unwrap().text, "[1]Data!B:B");
-    assert!(sheet.child("sheetData").unwrap().kids("row").flat_map(|r| r.kids("c")).all(|c| c.attr("r") != Some("D7")), "no spilled values");
+    for (a, f) in [("D6", "[1]Data!B:B"), ("G6", "SUM([1]Data!$S$3:$S$255+1)")] {
+        assert_scalar(&sheet, a);
+        assert_eq!(cell(&sheet, a).child("f").unwrap().text, f);
+    }
+    assert!(sheet.child("sheetData").unwrap().kids("row").flat_map(|r| r.kids("c")).all(|c| c.attr("r") != Some("D7")), "no legacy spill values");
     assert_dynamic(&sheet, "E6", "E6:E8");
     assert_eq!(cell(&sheet, "F6").attr("cm"), Some("1"));
 }
+
+#[test]
+fn legacy_external_range_names_intersect_only_in_value_positions() {
+    let cases = [
+        ("B2", "[1]!Rates", "@[1]!Rates"),
+        ("C2", "SUM(SQRT([1]!Rates))", "SUM(SQRT(@[1]!Rates))"),
+        ("D2", "SUM('[1]A!B''s'!Rates*2)", "SUM(@'[1]A!B''s'!Rates*2)"),
+        ("E2", "SUMPRODUCT(SQRT('[1]A!B''s'!Rates))", "SUMPRODUCT(SQRT('[1]A!B''s'!Rates))"),
+        ("F2", "SUM([1]!Rates)", "SUM([1]!Rates)"),
+        ("G2", "[1]!FixedRate*2", "[1]!FixedRate*2"),
+    ];
+    let mut body = String::from(r#"<sheetData><row r="2">"#);
+    for (at, file, _) in cases {
+        body.push_str(&format!(r#"<c r="{at}"><f>{file}</f><v>0</v></c>"#));
+    }
+    body.push_str(r#"<c r="H2" cm="1"><f t="array" ref="H2:H3">SQRT([1]!Rates)</f><v>2</v></c></row></sheetData>"#);
+    let link = r#"<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><externalBook><sheetNames><sheetName val="A!B's"/></sheetNames><definedNames><definedName name="Rates" refersTo="'A!B''s'!$A$1:$A$2"/><definedName name="Rates" sheetId="0" refersTo="$A$1:$A$2"/><definedName name="FixedRate" refersTo="'A!B''s'!$A$1"/></definedNames><sheetDataSet><sheetData sheetId="0"/></sheetDataSet></externalBook></externalLink>"#;
+    let bytes = super::minimal(
+        &body,
+        &[("xl/externalLinks/externalLink1.xml", link)],
+        r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink" Target="externalLinks/externalLink1.xml"/>"#,
+        r#"<externalReferences><externalReference r:id="rId2"/></externalReferences>"#,
+    );
+    let (wb, _) = read_xlsx(&bytes).unwrap();
+    let saved = write_xlsx(&wb).unwrap();
+    let xml = Package::open(&saved).unwrap().read_xml("xl/worksheets/sheet1.xml").unwrap().unwrap();
+    let (reopened, _) = read_xlsx(&saved).unwrap();
+    for (address, file, evaluated) in cases {
+        for book in [&wb, &reopened] {
+            let formula = book.sheet(0).and_then(|s| s.cell(at(address))).and_then(|c| c.formula.as_ref()).unwrap();
+            assert_eq!(formula.text(), evaluated, "{address}");
+        }
+        assert_scalar(&xml, address);
+        assert_eq!(cell(&xml, address).child("f").unwrap().text, file);
+    }
+    let dynamic = cell(&xml, "H2");
+    assert_eq!(dynamic.attr("cm"), Some("1"));
+    assert_eq!(dynamic.child("f").unwrap().text, "SQRT([1]!Rates)");
+}
+
+#[test]
+fn unreadable_external_name_ignores_same_named_host_range() {
+    let body = r#"<sheetData><row r="2"><c r="B2"><f>[1]!Rates</f><v>17</v></c><c r="C2"><f>Rates</f><v>0</v></c><c r="D2"><f>[18446744073709551616]!Rates</f><v>0</v></c></row></sheetData>"#;
+    // The link contains a definition but no saved sheet data. The host range is unrelated, also
+    // to an index too large for any link.
+    let link = r#"<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><externalBook><sheetNames><sheetName val="Remote"/></sheetNames><definedNames><definedName name="Rates" refersTo="Remote!$A$1:$A$3"/></definedNames></externalBook></externalLink>"#;
+    let bytes = super::minimal(
+        body,
+        &[("xl/externalLinks/externalLink1.xml", link)],
+        r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink" Target="externalLinks/externalLink1.xml"/>"#,
+        r#"<externalReferences><externalReference r:id="rId2"/></externalReferences><definedNames><definedName name="Rates">Data!$A$1:$A$3</definedName></definedNames>"#,
+    );
+    let (wb, _) = read_xlsx(&bytes).unwrap();
+    let sheet = wb.sheet(0).unwrap();
+    let linked = sheet.cell(at("B2")).unwrap();
+    assert_eq!(linked.formula.as_ref().unwrap().text(), "[1]!Rates");
+    assert_eq!(linked.value, Value::Number(17.0));
+    assert_eq!(sheet.cell(at("C2")).unwrap().formula.as_ref().unwrap().text(), "@Rates");
+    assert_eq!(sheet.cell(at("D2")).unwrap().formula.as_ref().unwrap().text(), "[18446744073709551616]!Rates");
+}
+
 /// How `export` saved a formula, as comparable text.
 fn export_text(wb: &Workbook, at: CellRef, text: &str, names: &mut crate::array_formula::NameCache) -> String {
     use crate::array_formula::{Export, export};
@@ -587,7 +675,15 @@ fn defined_names_are_analysed_once_for_many_formulas() {
     // A large definition: many operations, ending in a range.
     let big = (1..=500).map(|i| format!("Sheet1!$A${i}")).collect::<Vec<_>>().join("+");
     for (name, text) in [("Big", format!("({big})*Sheet1!$B$1:$B$3")), ("Rng", "Sheet1!$A$1:$A$3".to_string()), ("Alias", "Rng".to_string())] {
-        wb.names.push(DefinedName { name: name.into(), scope: None, formula: text, comment: String::new(), hidden: false });
+        wb.names.push(DefinedName {
+            name: name.into(),
+            scope: None,
+            formula: text,
+            comment: String::new(),
+            hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
+        });
     }
     let texts = ["SUM(Big)", "SQRT(Big)", "Big*2", "SQRT(Alias)", "SUM(Alias)", "Alias", "SUM(Rng*2)", "Missing*2"];
     let mut shared = NameCache::default();
@@ -613,7 +709,15 @@ fn shared_name_analysis_keeps_each_formulas_limits_and_position() {
     // its 16,384-node budget, one using a few does not.
     for i in 0..20 {
         let text = format!("({})*Sheet1!$B$1:$B$3", terms(500));
-        wb.names.push(DefinedName { name: format!("Big_{i}"), scope: None, formula: text, comment: String::new(), hidden: false });
+        wb.names.push(DefinedName {
+            name: format!("Big_{i}"),
+            scope: None,
+            formula: text,
+            comment: String::new(),
+            hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
+        });
     }
     for (name, text) in [
         ("Cyc1", "Cyc2".to_string()),
@@ -621,7 +725,15 @@ fn shared_name_analysis_keeps_each_formulas_limits_and_position() {
         ("Deep", format!("{}1{}", "(".repeat(100), ")".repeat(100))),
         ("Tbl", "Table1[Col]".to_string()),
     ] {
-        wb.names.push(DefinedName { name: name.into(), scope: None, formula: text, comment: String::new(), hidden: false });
+        wb.names.push(DefinedName {
+            name: name.into(),
+            scope: None,
+            formula: text,
+            comment: String::new(),
+            hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
+        });
     }
     assert!(wb.names.iter().all(|n| gridcraft_formula::parse(&n.formula).is_ok()), "every name must parse");
     let uses = |n: usize| (0..n).map(|i| format!("SQRT(Big_{i})")).collect::<Vec<_>>().join("+");
@@ -661,7 +773,7 @@ fn shared_name_analysis_of_names_defined_by_names_matches_fresh_in_both_orders()
         defs.push((format!("Via_{i}"), format!("Big_{i}")));
     }
     for (name, formula) in defs {
-        wb.names.push(DefinedName { name, scope: None, formula, comment: String::new(), hidden: false });
+        wb.names.push(DefinedName { name, scope: None, formula, comment: String::new(), hidden: false, uid: Default::default(), legacy_grid: false });
     }
     // Ten names of about a thousand nodes, each reached twice: within the budget only if the
     // second reference is free.

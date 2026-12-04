@@ -156,10 +156,9 @@ pub(super) fn insert_pivot(s: &mut Session, p: &Json) -> Result<Json> {
         let sh = cx.sheet_mut(si)?;
         sh.pivots.push(pt);
         let pi = sh.pivots.len() - 1;
-        let area = pv::refresh(&mut cx.wb, si, pi, replace).map_err(other)?;
+        let area = cx.refresh_pivot_report(si, pi, replace).map_err(other)?;
         cx.wb.set_active_sheet(si);
         *cx.sel = crate::Selection::at(anchor);
-        cx.structural = true;
         let sheet_name = cx.wb.sheet(si).map(|s| s.name.clone()).unwrap_or_default();
         Ok(json!({
             "id": id,
@@ -229,7 +228,7 @@ pub(super) fn show_details(s: &mut Session, p: &Json) -> Result<Json> {
             .iter()
             .map(|f| {
                 let mut st = base.clone();
-                st.num_fmt = NumFmt::new(f);
+                st.num_fmt = f.clone();
                 cx.wb.styles.intern(st)
             })
             .collect();
@@ -241,7 +240,7 @@ pub(super) fn show_details(s: &mut Session, p: &Json) -> Result<Json> {
             .iter()
             .enumerate()
             .map(|(c, h)| {
-                let fmt = src.formats.get(c).map(String::as_str).unwrap_or("General");
+                let fmt = src.formats.get(c).map(|fmt| fmt.display_code(cx.wb.region)).unwrap_or("General");
                 let texts = records.iter().take(1_000).filter_map(|i| src.rows.get(*i).and_then(|r| r.get(c)));
                 let widest = texts
                     .map(|v| crate::cmd::format::approx_text_width(&crate::display::format(v, fmt, &cx.wb).text, font.size, false))
@@ -258,7 +257,7 @@ pub(super) fn show_details(s: &mut Session, p: &Json) -> Result<Json> {
         for (c, h) in src.headers.iter().enumerate() {
             sh.set_cell(
                 CellRef::new(0, c as u32),
-                Cell { value: gridcraft_core::Value::text(h.as_str()), formula: None, style: StyleId::default(), py: None },
+                Cell { value: gridcraft_core::Value::text(h.as_str()), formula: None, style: StyleId::default(), rich: Default::default(), py: None },
             );
         }
         for (r, i) in records.iter().enumerate() {
@@ -268,7 +267,10 @@ pub(super) fn show_details(s: &mut Session, p: &Json) -> Result<Json> {
                 if v.is_empty() && style == StyleId::default() {
                     continue;
                 }
-                sh.set_cell(CellRef::new(r as u32 + 1, c as u32), Cell { value: v.clone(), formula: None, style, py: None });
+                sh.set_cell(
+                    CellRef::new(r as u32 + 1, c as u32),
+                    Cell { value: v.clone(), formula: None, style, rich: Default::default(), py: None },
+                );
             }
         }
         let name = sh.name.clone();
@@ -334,7 +336,7 @@ fn field_json(f: &PivotField) -> Json {
         "sort": sort_name(f.sort),
         "sortBy": f.sort_by,
         "group": group_name(f.date_group),
-        "numberFormat": f.number_format,
+        "numberFormat": f.number_format.as_ref().map(NumFmt::as_str),
         "collapsed": f.collapsed_items,
     })
 }
@@ -349,7 +351,7 @@ pub(super) fn pivot_json(wb: &Workbook, si: usize, pt: &PivotTable) -> Json {
         "source": pt.source,
         "rows": pt.rows.iter().map(field_json).collect::<Vec<_>>(),
         "columns": pt.columns.iter().map(field_json).collect::<Vec<_>>(),
-        "values": pt.values.iter().map(|v| json!({"field": v.source_col, "func": func_name(v.func), "name": v.name, "showAs": show_as_name(v.show_as), "numberFormat": v.number_format})).collect::<Vec<_>>(),
+        "values": pt.values.iter().map(|v| json!({"field": v.source_col, "func": func_name(v.func), "name": v.name, "showAs": show_as_name(v.show_as), "numberFormat": v.number_format.as_ref().map(NumFmt::as_str)})).collect::<Vec<_>>(),
         "filters": pt.filters.iter().map(|f| json!({"field": f.source_col, "selected": f.selected, "report": !f.hidden && !in_axes(pt, &f.source_col)})).collect::<Vec<_>>(),
         "layout": layout_name(pt.layout),
         "grandTotalsRows": pt.grand_totals_rows,

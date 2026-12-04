@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use super::contextual::selected_pivot;
 use super::controls::{act, anchor_keytip, control_keytip, invoke, popup_command, sep};
 use super::{
     Icon, Sense, SheetApp, Stroke, StrokeKind, Tokens, Ui, big_button, big_split_button, icons, json, small_button, small_toggle_button, vec2,
@@ -155,9 +158,7 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
         });
     });
     sep(ui);
-    if big_button(ui, Icon::Filter, "Slicer", "Insert a slicer to filter a table", false).clicked() {
-        act(app, "insert.slicer", json!({}));
-    }
+    slicer_button(app, ui, None);
     sep(ui);
     let sp = big_button(ui, Icon::Sparkline, "Sparklines", "Sparklines", true);
     anchor_keytip(app, ui, &sp, &["dialog:sparkline"]);
@@ -169,25 +170,43 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
         }
     });
     sep(ui);
-    // Form controls: draw a button, slider or spin button on the sheet (a click places it at its
-    // default size). Their key tips run the command at the active cell.
+    // Form controls: draw a button, slider, spin button, drop-down or check box on the sheet (a
+    // click places it at its default size). Their key tips run the command at the active cell.
     use gridcraft_engine::model::ControlKind;
     let placing = app.grid.placing;
-    ui.vertical(|ui| {
-        for (icon, kind, label, tip, id) in [
-            (Icon::Button, ControlKind::Button, "Button", "Draw a button that runs a macro or a command", "insert.button"),
-            (Icon::Slider, ControlKind::Slider, "Slider", "Draw a slider that sets a whole number in a linked cell", "insert.slider"),
-            (Icon::Spin, ControlKind::Spin, "Spin Button", "Draw a spin button that steps a whole number in a linked cell", "insert.spinButton"),
-        ] {
-            let on = placing == Some(kind);
-            let r = small_toggle_button(ui, icon, label, tip, on);
-            control_keytip(app, ui, &r, id);
-            if r.clicked() {
-                app.grid.placing = if placing == Some(kind) { None } else { Some(kind) };
-                app.selected_object = None;
+    // Three to a column, as the ribbon's small buttons stack.
+    let controls = [
+        (Icon::Button, ControlKind::Button, "Button", "Draw a button that runs a macro or a command", "insert.button"),
+        (Icon::Slider, ControlKind::Slider, "Slider", "Draw a slider that sets a whole number in a linked cell", "insert.slider"),
+        (Icon::Spin, ControlKind::Spin, "Spin Button", "Draw a spin button that steps a whole number in a linked cell", "insert.spinButton"),
+        (
+            Icon::DropDown,
+            ControlKind::Drop,
+            "Drop-down",
+            "Draw a drop-down that writes the position of the chosen item to a linked cell",
+            "insert.dropDown",
+        ),
+        (
+            Icon::Checkbox,
+            ControlKind::Check,
+            "Check Box",
+            "Draw a check box that writes TRUE or FALSE to a linked cell (a form control; Checkbox puts checkboxes in cells)",
+            "insert.checkBoxControl",
+        ),
+    ];
+    for column in controls.chunks(3) {
+        ui.vertical(|ui| {
+            for &(icon, kind, label, tip, id) in column {
+                let on = placing == Some(kind);
+                let r = small_toggle_button(ui, icon, label, tip, on);
+                control_keytip(app, ui, &r, id);
+                if r.clicked() {
+                    app.grid.placing = if placing == Some(kind) { None } else { Some(kind) };
+                    app.selected_object = None;
+                }
             }
-        }
-    });
+        });
+    }
     sep(ui);
     // Cell Controls.
     if big_button(ui, Icon::Checkbox, "Checkbox", "Insert checkboxes in the selected cells", false).clicked() {
@@ -259,6 +278,75 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
             }
         });
     });
+}
+
+/// Opens a field picker for a PivotTable; worksheet Tables retain the direct insert action.
+pub(super) fn slicer_button(app: &mut SheetApp, ui: &mut Ui, pivot: Option<u32>) {
+    let label = if pivot.is_some() { "Insert\nSlicer" } else { "Slicer" };
+    let target = pivot.or_else(|| selected_pivot(app).map(|pt| pt.id));
+    ui.push_id(("slicer", target), |ui| {
+        let button = big_button(ui, Icon::Filter, label, "Insert a slicer to filter a Table or PivotTable", target.is_some());
+        control_keytip(app, ui, &button, "insert.slicer");
+        let forced = invoke(app, "insert.slicer");
+        if let Some(pivot) = target {
+            egui::Popup::menu(&button).open_memory(popup_command(forced, button.clicked())).show(|ui| {
+                pivot_slicer_fields(app, ui, &button, pivot, forced || button.clicked());
+            });
+        } else if forced || button.clicked() {
+            act(app, "insert.slicer", json!({}));
+        }
+    });
+}
+
+type SlicerFields = ((u64, u64, usize), Arc<Result<Vec<String>, String>>);
+
+fn pivot_slicer_fields(app: &mut SheetApp, ui: &mut Ui, button: &egui::Response, pivot: u32, opening: bool) {
+    let Some(key) = app.session.active().map(|d| (d.uid, d.revision, d.wb.active_sheet())) else { return };
+    let id = button.id.with("pivot_slicer_fields");
+    let fields = match ui.data(|d| d.get_temp::<SlicerFields>(id)) {
+        Some((cached, fields)) if cached == key => fields,
+        _ => {
+            let fields = Arc::new(app.session.run("pivot.fields", json!({"pivot": pivot})).and_then(|info| {
+                if let Some(error) = info["error"].as_str() {
+                    return Err(error.to_string());
+                }
+                Ok(info["fields"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|f| f["calculated"].as_bool() != Some(true))
+                    .filter_map(|f| f["name"].as_str().map(str::to_string))
+                    .collect())
+            }));
+            ui.data_mut(|d| d.insert_temp(id, (key, Arc::clone(&fields))));
+            fields
+        }
+    };
+    let lang = app.ui.language;
+    ui.label(lang.tr("Choose a field"));
+    match fields.as_ref() {
+        Err(error) => {
+            ui.label(lang.tr(error));
+        }
+        Ok(fields) if fields.is_empty() => {
+            ui.label(lang.tr("There are no source fields in this PivotTable."));
+        }
+        Ok(fields) => {
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                for (i, field) in fields.iter().enumerate() {
+                    let choice = ui.button(field);
+                    if opening && i == 0 {
+                        choice.request_focus();
+                    }
+                    if choice.clicked() {
+                        act(app, "insert.slicer", json!({"pivot": pivot, "field": field}));
+                        button.request_focus();
+                        ui.close();
+                    }
+                }
+            });
+        }
+    }
 }
 
 pub(super) fn draw(app: &mut SheetApp, ui: &mut Ui) {

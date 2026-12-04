@@ -9,10 +9,19 @@ use super::{
     abs_range, func_caption, func_from, number_to_text, quote_sheet, same, serial_from_iso_ymd,
 };
 use std::collections::HashSet;
+use gridcraft_model::{NumFmt, WorksheetSourceAttrs};
 
 /// Cap on custom `<tableStyle>` definitions and elements read from `styles.xml`.
 const MAX_TABLE_STYLES: usize = 512;
 const MAX_TABLE_STYLE_ELEMENTS: usize = 64;
+
+fn pivot_number_format(e: &El, cx: &Ctx<'_>) -> Option<NumFmt> {
+    let id = e.attr_u32("numFmtId").filter(|id| *id != 0)?;
+    if let Some(code) = cx.num_fmts.get(&id) {
+        return Some(NumFmt::new(code));
+    }
+    NumFmt::from_builtin_id(id).or_else(|| crate::tables::builtin_format(id).map(NumFmt::new))
+}
 
 #[derive(Clone, Debug, Default)]
 struct FieldGroupIn {
@@ -67,6 +76,11 @@ struct CacheIn {
     slicer_id: Option<u32>,
     /// Set when the PivotTables on this cache are kept as they are, not modelled.
     kept: Option<KeptSource>,
+    /// Whether the source is a defined name: the writer may not rebuild such a cache from the
+    /// model, so the file's parts are kept with the modelled PivotTable.
+    keep_parts: bool,
+    /// The `worksheetSource` attributes of a source that is a name of this workbook, as read.
+    attrs: Option<WorksheetSourceAttrs>,
 }
 
 /// Source parts of a PivotTable read from an XLSX sheet, used to preserve raw pivot XML
@@ -125,6 +139,8 @@ pub struct CachesIn {
     parsed: HashMap<String, Option<CacheIn>>,
     next_id: u32,
     next_cache_id: u32,
+    /// PivotTable id → (its source text, the `worksheetSource` attributes it was read from).
+    read_as: HashMap<u32, (String, WorksheetSourceAttrs)>,
     styles_part: Option<String>,
     table_styles: Option<HashMap<String, Arc<Vec<PivotStyleElement>>>>,
     /// The workbook's data connections (`connectionId` → whether it is the Data Model's).
@@ -144,7 +160,16 @@ impl CachesIn {
             }
         }
         let styles_part = wb_rels.iter().find(|r| r.kind == "styles" && !r.external).map(|r| r.target.clone());
-        CachesIn { by_id, parsed: HashMap::new(), next_id: 1, next_cache_id: 1, styles_part, table_styles: None, connections: HashMap::new() }
+        CachesIn {
+            by_id,
+            parsed: HashMap::new(),
+            next_id: 1,
+            next_cache_id: 1,
+            read_as: HashMap::new(),
+            styles_part,
+            table_styles: None,
+            connections: HashMap::new(),
+        }
     }
 
     /// Reads the ids of the workbook's data connections (`xl/connections.xml`), which caches on a
@@ -295,18 +320,31 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &Hash
         return None;
     }
     let ws = src.and_then(|s| s.child("worksheetSource"));
-    // A source in another workbook: `r:id` names the cache's link to that workbook's path.
-    if let Some(rid) = ws.and_then(|w| w.attr("id")) {
-        let linked = cx.pkg.rels(part).ok().is_some_and(|rels| rels.iter().any(|r| r.id == rid && r.external && r.kind == "externalLinkPath"));
+    // A source in another workbook: `r:id` names the cache's link to that workbook's path. The
+    // namespace-aware reader names it `r:id` whatever prefix the file binds (see `xml::start_el_ns`).
+    if let Some(rid) = ws.and_then(|w| w.attr("r:id").or_else(|| w.attr("id"))) {
+        let linked = cx
+            .pkg
+            .rels(part)
+            .ok()
+            .is_some_and(|rels| rels.iter().any(|r| r.id == rid && r.external && crate::package::is_external_workbook_path(&r.kind)));
         if !linked {
             cx.warn("a PivotTable's source is in another workbook that its cache doesn't name; kept as plain cells");
             return None;
         }
         return Some(CacheIn { kept: Some(KeptSource::OtherWorkbook), ..Default::default() });
     }
-    let source = match ws {
-        Some(w) if w.attr("name").is_some_and(|n| !n.trim().is_empty()) => w.attr("name").unwrap_or("").trim().to_string(),
-        Some(w) => {
+    let name = ws.and_then(|w| w.attr("name")).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    let keep_parts = name.is_some();
+    let source = match (ws, &name) {
+        // A name with a sheet (`name sheet`) is `Data!rData`, the sheet's name exactly as the file
+        // has it (` Data ` is another sheet than `Data`); what it stands for is settled once the
+        // names and tables are read ([`bind_sources`]).
+        (Some(_), Some(n)) => match ws.and_then(|w| w.attr("sheet")).filter(|s| !s.is_empty()) {
+            Some(s) => format!("{}!{n}", quote_sheet(s)),
+            None => n.clone(),
+        },
+        (Some(w), None) => {
             let r = w.attr("ref").map(|r| r.replace('$', "")).and_then(|r| RangeRef::parse(&r));
             let Some(r) = r else {
                 cx.warn("a PivotTable's source reference is missing or invalid; kept as plain cells");
@@ -315,7 +353,7 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &Hash
             let sheet = w.attr("sheet").filter(|s| !s.is_empty()).unwrap_or(sheet_name);
             format!("{}!{}", quote_sheet(sheet), abs_range(&r))
         }
-        None => {
+        (None, _) => {
             cx.warn("a PivotTable's cache has no worksheet source; kept as plain cells");
             return None;
         }
@@ -363,8 +401,44 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &Hash
         return None;
     }
     let slicer_id =
-        x.child("extLst").and_then(|l| l.kids("ext").find_map(|e| e.child("pivotCacheDefinition"))).and_then(|d| d.attr_u32("pivotCacheId"));
-    Some(CacheIn { id: 0, source, external_source: false, fields, slicer_id, kept: None })
+        x.child("extLst").and_then(|l| l.kids("ext").flat_map(|e| e.kids("x14:pivotCacheDefinition")).find_map(|d| d.attr_u32("pivotCacheId")));
+    let attrs = ws.filter(|_| name.is_some()).and_then(|w| {
+        Some(WorksheetSourceAttrs {
+            name: w.attr("name")?.into(),
+            sheet: w.attr("sheet").map(str::to_owned),
+            reference: w.attr("ref").map(str::to_owned),
+        })
+    });
+    Some(CacheIn { id: 0, source, external_source: false, fields, slicer_id, kept: None, keep_parts, attrs })
+}
+
+/// Binds the source of every PivotTable read to the defined name or table it stands for
+/// ([`gridcraft_model::Workbook::bind_pivot_source`]), with the attributes it was read from, and
+/// of the kept PivotTables as read, so that they are still the same. Runs once the workbook's
+/// sheets, names and tables are read.
+pub fn bind_sources(wb: &mut gridcraft_model::Workbook, caches: &CachesIn) {
+    for si in 0..wb.sheets.len() {
+        let sheet = &wb.sheets[si];
+        let bound: Vec<_> = sheet.pivots.iter().map(|pt| wb.bind_pivot_source(&pt.source, si)).collect();
+        let kept: Vec<_> = sheet.preserved.iter().flat_map(|p| p.pivots.iter()).map(|pp| wb.bind_pivot_source(&pp.table.source, si)).collect();
+        if bound.iter().chain(&kept).all(|b| b.0.is_none()) && !sheet.pivots.iter().any(|pt| caches.read_as.contains_key(&pt.id)) {
+            continue;
+        }
+        let sheet = std::sync::Arc::make_mut(&mut wb.sheets[si]);
+        for (pt, mut b) in sheet.pivots.iter_mut().zip(bound) {
+            if let Some(b) = b.0.as_mut() {
+                b.read_as = caches.read_as.get(&pt.id).filter(|(text, _)| *text == b.text).cloned();
+            } else if let Some((text, _)) = caches.read_as.get(&pt.id) {
+                b.1 = Some(text.clone());
+            }
+            pt.binding = b;
+        }
+        if let Some(p) = sheet.preserved.as_mut() {
+            for (pp, b) in std::sync::Arc::make_mut(p).pivots.iter_mut().zip(kept) {
+                pp.table.binding = b;
+            }
+        }
+    }
 }
 
 /// Reads the PivotTables related to a worksheet part. Those whose source is in another workbook,
@@ -427,13 +501,22 @@ pub fn read_pivots(
             if !pt.style.is_empty() {
                 pt.custom_style = PivotCustomStyle(caches.custom_style(cx, &pt.style));
             }
-            sources.push(ReadPivotSource {
-                pivot_id: pt.id,
-                table_part: rel.target.clone(),
-                cache_part: cache_part.clone(),
-                external_source: cache.external_source,
-            });
             caches.next_id = caches.next_id.saturating_add(1);
+            if cache.keep_parts {
+                // The kept parts go back with it ([`crate::passthrough`]); only a PivotTable kept
+                // without them is checked for a source that doesn't resolve on import.
+                cx.pivot_parts.push(crate::pivot::PivotPartsIn { pivot: pt.id, table_part: rel.target.clone(), cache_part: cache_part.clone() });
+            } else {
+                sources.push(ReadPivotSource {
+                    pivot_id: pt.id,
+                    table_part: rel.target.clone(),
+                    cache_part: cache_part.clone(),
+                    external_source: cache.external_source,
+                });
+            }
+            if let Some(attrs) = &cache.attrs {
+                caches.read_as.insert(pt.id, (pt.source.clone(), attrs.clone()));
+            }
             out.tables.push(pt);
         }
     }
@@ -548,6 +631,7 @@ fn read_table_options(x: &El, first_axis: Option<&El>, pt: &mut PivotTable) {
 
 fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<PivotTable> {
     let mut pt = PivotTable { id, cache_id: gridcraft_model::PivotCacheId(Some(cache.id)), ..PivotTable::default() };
+    pt.had_x14_cache_id.0 = cache.slicer_id.is_some();
     if let Some(n) = x.attr("name").filter(|n| !n.trim().is_empty()) {
         pt.name = n.to_string();
     } else {
@@ -627,7 +711,7 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
                 f.subtotal = (own != table_subtotals).then_some(own);
                 f.repeat_labels = x14_ext(e, EXT_X14_FIELD).is_some_and(|x| x.flag("fillDownLabels", false));
                 if group == PivotDateGroup::None {
-                    f.number_format = e.attr_u32("numFmtId").and_then(|id| resolve_num_fmt_id(id, &cx.num_fmts)).map(str::to_string);
+                    f.number_format = pivot_number_format(e, cx);
                 }
                 let items = items_of(e);
                 let lab = |it: &El| it.attr_u32("x").and_then(|k| labels.get(k as usize)).cloned();
@@ -739,7 +823,7 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
                     PivotShowAs::Normal
                 }
             };
-            let number_format = d.attr_u32("numFmtId").and_then(|id| resolve_num_fmt_id(id, &cx.num_fmts)).map(str::to_string);
+            let number_format = pivot_number_format(d, cx);
             let name = d.attr("name").map(str::to_string).unwrap_or_else(|| format!("{} of {}", func_caption(func), f.name));
             if let Some(last) = data_value.last_mut() {
                 *last = Some(pt.values.len());

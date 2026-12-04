@@ -1,8 +1,8 @@
 use super::cell::input_to_cell;
-use super::paste_special::paste_special;
+use super::paste_special::{PasteRoute, paste_internal};
 use super::{
-    Cell, CellRef, Clipboard, EngineError, Json, RangeRef, Result, Session, Value, bad, bool_param, cell_param_on, edit, json, ok, str_param,
-    target_ranges, target_sheet,
+    Cell, CellRef, Clipboard, EngineError, Json, RangeRef, Result, Session, Value, bad, bool_param, cell_param_on, check_pivot_writes, edit, json,
+    ok, row_write_ranges, str_param, target_ranges, target_sheet,
 };
 
 // ---------------------------------------------------------------- clipboard
@@ -18,6 +18,9 @@ fn copy_impl(s: &mut Session, p: &Json, cut: bool) -> Result<Json> {
     let mut selected = ranges.first().copied().unwrap_or_default();
     let d = s.doc()?;
     let Some(sh) = d.wb.sheet(sheet) else { return Err(EngineError::NoDocument) };
+    if cut {
+        check_pivot_writes(Some(sh), ranges.iter().copied())?;
+    }
     let trim = |range: RangeRef| {
         if range.is_full_cols() || range.is_full_rows() {
             let used = sh.used_range().unwrap_or(RangeRef::cell(range.start));
@@ -26,6 +29,7 @@ fn copy_impl(s: &mut Session, p: &Json, cut: bool) -> Result<Json> {
             range
         }
     };
+    let mut filtered = false;
     let (wb, range, areas) = if ranges.len() > 1 {
         let areas: Vec<RangeRef> = ranges.iter().map(|r| trim(*r)).collect();
         let (wb, block) = slide_together(&d.wb, sheet, &areas).ok_or_else(multiple)?;
@@ -36,6 +40,7 @@ fn copy_impl(s: &mut Session, p: &Json, cut: bool) -> Result<Json> {
         // like a multi-area selection stacked top to bottom (formulas as values), as in Excel.
         // A cut still takes every row.
         let hidden = if cut { Default::default() } else { super::filtered_rows(sh, range) };
+        filtered = !hidden.is_empty();
         let visible = if hidden.is_empty() { Vec::new() } else { visible_row_runs(range, &hidden) };
         let any_visible = !visible.is_empty();
         let packed = match visible.as_slice() {
@@ -57,7 +62,7 @@ fn copy_impl(s: &mut Session, p: &Json, cut: bool) -> Result<Json> {
     // The HTML rendering is for the host clipboard (UI); it can reach 4 MB, so agents and
     // scripts get it only when they ask for it.
     let html = if p.get("html").and_then(Json::as_bool) == Some(true) { crate::io::range_html(&wb, sheet, range, &text) } else { None };
-    let clip = Clipboard { wb, sheet, range, cut, doc_uid: d.uid, text: text.clone(), areas, selected, trust: d.trust };
+    let clip = Clipboard { wb, sheet, range, cut, doc_uid: d.uid, text: text.clone(), areas, selected, filtered, trust: d.trust };
     s.clipboard = Some(clip);
     let mut result = json!({"range": range.a1(), "text": text});
     if let Some(html) = html {
@@ -177,11 +182,26 @@ fn slide_together(wb: &gridcraft_model::Workbook, sheet: usize, areas: &[RangeRe
         let (dr, dc) = shifts[area_of(c)?];
         c.offset(dr, dc)
     };
+    // Pack line records along the same axis and with the same offsets as the cells. Read the
+    // sparse maps independently of the cell store so lines with only metadata still travel.
     for (a, &(dr, dc)) in sorted.iter().zip(&shifts) {
-        for (c, _) in src.cells.iter_range(*a) {
+        if across {
+            dst.cols.extend(src.cols.range(a.start.col..=a.end.col).map(|(&col, &info)| ((i64::from(col) + dc) as u32, info)));
+        } else {
+            dst.rows.extend(src.rows.range(a.start.row..=a.end.row).map(|(&row, &info)| ((i64::from(row) + dr) as u32, info)));
+        }
+    }
+    for (a, &(dr, dc)) in sorted.iter().zip(&shifts) {
+        for (c, src_cell) in src.cells.iter_range(*a) {
             let Some(to) = c.offset(dr, dc) else { continue };
-            let style = src.cell(c).map(|x| x.style).unwrap_or_default();
-            dst.set_cell(to, Cell { value: src.value(c), formula: None, style, py: None });
+            let mut cell = Cell::styled(src.value(c), src_cell.style);
+            // A constant text keeps its runs; a formula's result is plain.
+            if src_cell.formula.is_none() && src_cell.py.is_none() {
+                cell.rich = src_cell.rich;
+            }
+            if !cell.is_blank() || src_cell.is_blank() {
+                dst.set_cell(to, cell);
+            }
             if let Some(picture) = src.cell_pictures.get(&c) {
                 dst.cell_pictures.insert(to, picture.clone());
             }
@@ -190,7 +210,10 @@ fn slide_together(wb: &gridcraft_model::Workbook, sheet: usize, areas: &[RangeRe
     for c in src.spill.keys().copied() {
         let Some(to) = moved(c) else { continue };
         let style = src.cell(c).map(|x| x.style).unwrap_or_default();
-        dst.set_cell(to, Cell { value: src.value(c), formula: None, style, py: None });
+        let cell = Cell::styled(src.value(c), style);
+        if !cell.is_blank() {
+            dst.set_cell(to, cell);
+        }
         if let Some(picture) = src.cell_pictures.get(&c) {
             dst.cell_pictures.insert(to, picture.clone());
         }
@@ -214,20 +237,6 @@ fn slide_together(wb: &gridcraft_model::Workbook, sheet: usize, areas: &[RangeRe
         if let (Some(s), Some(e)) = (m.start.offset(dr, dc), m.end.offset(dr, dc)) {
             dst.merges.push(RangeRef::new(s, e));
         }
-    }
-    // Column widths (side by side) or row heights and hidden rows (stacked) follow their cells.
-    let mut next = if across { anchor.col } else { anchor.row };
-    for a in &sorted {
-        if across {
-            for (c, info) in src.cols.range(a.start.col..=a.end.col) {
-                dst.cols.insert(next.saturating_add(c.saturating_sub(a.start.col)), *info);
-            }
-        } else {
-            for (r, info) in src.rows.range(a.start.row..=a.end.row) {
-                dst.rows.insert(next.saturating_add(r.saturating_sub(a.start.row)), *info);
-            }
-        }
-        next = next.saturating_add(if across { a.width() } else { a.height() });
     }
     dst.validations.extend(packed_rules);
     Some((out, block))
@@ -261,6 +270,25 @@ pub(super) enum What {
     ValuesAndNumberFormats,
 }
 
+impl What {
+    pub(super) fn writes_content(self, link: bool) -> bool {
+        match self {
+            Self::Comments | Self::ColumnWidths | Self::Validation => false,
+            Self::Formats => link,
+            _ => true,
+        }
+    }
+}
+
+/// Whole rows and columns keep more than the used part copied as text.
+pub(super) fn paste_source(clip: &Clipboard) -> RangeRef {
+    if clip.areas.is_empty() && (clip.selected.is_full_cols() || clip.selected.is_full_rows()) && clip.selected.contains_range(&clip.range) {
+        clip.selected
+    } else {
+        clip.range
+    }
+}
+
 pub(super) fn paste(s: &mut Session, p: &Json) -> Result<Json> {
     // External text (from the system clipboard) when it differs from ours.
     if let Some(text) = str_param(p, "text")
@@ -271,7 +299,8 @@ pub(super) fn paste(s: &mut Session, p: &Json) -> Result<Json> {
     if s.clipboard.is_none() {
         return Err(EngineError::Other("Nothing to paste.".into()));
     }
-    paste_special(s, &json!({"what": "all", "at": p.get("at").cloned().unwrap_or(Json::Null)}))
+    let sheet = target_sheet(s, p)?;
+    paste_internal(s, &json!({"what": "all", "at": p.get("at"), "sheet": sheet}), PasteRoute::Clipboard)
 }
 
 /// Drag and drop (dragging the selection's border): moves `range` so its top-left cell lands on
@@ -283,8 +312,9 @@ pub(super) fn range_move(s: &mut Session, p: &Json) -> Result<Json> {
     let to = cell_param_on(s, p, "to", sheet)?.ok_or_else(|| bad("range.move", "missing `to`"))?;
     let kept = s.clipboard.take();
     let moved = cut(s, p).and_then(|_| {
-        let src = s.clipboard.as_ref().map(|c| c.range).unwrap_or_default();
+        let src = s.clipboard.as_ref().map(paste_source).unwrap_or_default();
         let dest = to.offset(i64::from(src.height()) - 1, i64::from(src.width()) - 1).map(|end| RangeRef::new(to, end));
+        check_pivot_writes(s.doc()?.wb.sheet(sheet), dest)?;
         if bool_param(p, "overwrite") != Some(true)
             && let Some(dest) = dest
             && let Some(sh) = s.doc()?.wb.sheet(sheet)
@@ -296,7 +326,7 @@ pub(super) fn range_move(s: &mut Session, p: &Json) -> Result<Json> {
         // On the range's sheet, which `paste` would leave to the active one. The selection
         // belongs to the active sheet: it follows the moved cells only when they are on it.
         let selection = s.doc()?.selection.clone();
-        let pasted = paste_special(s, &json!({"what": "all", "at": to.a1(), "sheet": sheet}))?;
+        let pasted = paste_internal(s, &json!({"what": "all", "at": to.a1(), "sheet": sheet}), PasteRoute::Drag)?;
         if sheet != s.doc()?.wb.active_sheet() {
             s.doc_mut()?.selection = selection;
         }
@@ -314,6 +344,7 @@ fn paste_text(s: &mut Session, p: &Json, text: &str) -> Result<Json> {
     let rows: Vec<Vec<String>> = parse_tsv(text);
     let h = rows.len();
     let w = rows.iter().map(Vec::len).max().unwrap_or(0);
+    check_pivot_writes(s.doc()?.wb.sheet(sheet), row_write_ranges(at, rows.iter().map(Vec::len)))?;
     // The HTML flavour, when the host passed it: the number behind each cell's shown text. Read
     // only as far as the text's own shape, so spans in the markup can't expand without bound.
     let html = str_param(p, "html").map(|html| crate::clip_html::table_cells(html, h, w)).unwrap_or_default();

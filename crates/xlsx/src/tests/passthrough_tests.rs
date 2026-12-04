@@ -12,6 +12,19 @@ use crate::package::{normalize, resolve, split_dir};
 use crate::xml;
 use crate::{read_xlsx, write_xlsx};
 
+mod custom_views;
+mod damaged_parts;
+mod deny_list;
+mod doc_props;
+mod drawing_objects;
+mod kept_pivots;
+mod kept_sheets;
+mod rich_values;
+mod strict_kept;
+mod table_children;
+mod theme_kept;
+mod vml_objects;
+
 const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const NS_MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const PRINTER: &[u8] = &[0, 1, 2, 3, 250, 251, 252, 253, 9, 9, 9];
@@ -36,9 +49,9 @@ const CONTENT_TYPES: &str = r#"<?xml version="1.0"?><Types xmlns="http://schemas
 const EXTERNAL_LINK: &str = r#"<?xml version="1.0"?><externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><externalBook r:id="rId1"><sheetNames><sheetName val="Sheet1"/></sheetNames><sheetDataSet><sheetData sheetId="0"><row r="1"><cell r="A1"><v>7</v></cell></row></sheetData></sheetDataSet></externalBook></externalLink>"#;
 const CONNECTIONS: &str = r#"<?xml version="1.0"?><connections xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><connection id="1" name="Query" type="5" refreshedVersion="6"><dbPr connection="Provider=Example" command="SELECT 1"/></connection></connections>"#;
 const QUERY_TABLE: &str = r#"<?xml version="1.0"?><queryTable xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="ExternalData_1" connectionId="1" autoFormatId="16" applyNumberFormats="0" applyBorderFormats="0" applyFontFormats="0" applyPatternFormats="0" applyAlignmentFormats="0" applyWidthHeightFormats="0"/>"#;
-const CTRL_PROP: &str = r#"<?xml version="1.0"?><formControlPr xmlns="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" objectType="CheckBox" fmlaLink="$C$1" lockText="1"/>"#;
+const CTRL_PROP: &str = r#"<?xml version="1.0"?><formControlPr xmlns="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" objectType="Radio" fmlaLink="$C$1" lockText="1"/>"#;
 const COMMENTS: &str = r#"<?xml version="1.0"?><comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>A</author></authors><commentList><comment ref="A1" authorId="0"><text><t>note</t></text></comment></commentList></comments>"#;
-const VML: &str = r##"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="1"/></o:shapelayout><v:shapetype id="_x0000_t75" coordsize="21600,21600" o:spt="75"/><v:shape id="_x0000_s1025" type="#_x0000_t75" style="position:absolute"><v:imagedata o:relid="rId1" o:title=""/><x:ClientData ObjectType="Pict"><x:Anchor>1, 0, 1, 0, 3, 0, 5, 0</x:Anchor><x:CF>Pict</x:CF></x:ClientData></v:shape><v:shape id="_x0000_s1026" type="#_x0000_t201" style="position:absolute"><x:ClientData ObjectType="Checkbox"><x:Anchor>4, 0, 1, 0, 6, 0, 2, 0</x:Anchor><x:FmlaLink>$C$1</x:FmlaLink></x:ClientData></v:shape><v:shape id="_x0000_s1027" type="#_x0000_t202" style="position:absolute"><v:textbox><div>old note<br></div></v:textbox><x:ClientData ObjectType="Note"><x:Row>0</x:Row><x:Column>0</x:Column></x:ClientData></v:shape></xml>"##;
+const VML: &str = r##"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="1"/></o:shapelayout><v:shapetype id="_x0000_t75" coordsize="21600,21600" o:spt="75"/><v:shape id="_x0000_s1025" type="#_x0000_t75" style="position:absolute"><v:imagedata o:relid="rId1" o:title=""/><x:ClientData ObjectType="Pict"><x:Anchor>1, 0, 1, 0, 3, 0, 5, 0</x:Anchor><x:CF>Pict</x:CF></x:ClientData></v:shape><v:shape id="_x0000_s1026" type="#_x0000_t201" style="position:absolute"><x:ClientData ObjectType="Radio"><x:Anchor>4, 0, 1, 0, 6, 0, 2, 0</x:Anchor><x:FmlaLink>$C$1</x:FmlaLink></x:ClientData></v:shape><v:shape id="_x0000_s1027" type="#_x0000_t202" style="position:absolute"><v:textbox><div>old note<br></div></v:textbox><x:ClientData ObjectType="Note"><x:Row>0</x:Row><x:Column>0</x:Column></x:ClientData></v:shape></xml>"##;
 
 /// A workbook with every kind of kept content: package root custom properties, custom XML, an
 /// external link (with formulas using it), a connection, and on sheet "Data" a query table,
@@ -55,7 +68,7 @@ fn rich_package_with(content_types: &str, twin: bool) -> Vec<u8> {
         r#"<?xml version="1.0"?><workbook xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/><sheet name="Other" sheetId="2" r:id="rId2"/></sheets><externalReferences><externalReference r:id="rId3"/></externalReferences><definedNames><definedName name="ExternalData_1" localSheetId="0" hidden="1">Data!$E$1:$E$2</definedName></definedNames></workbook>"#
     );
     let sheet1 = format!(
-        r#"<?xml version="1.0"?><worksheet xmlns="{NS_MAIN}" xmlns:r="{NS_R}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" mc:Ignorable="x14"><sheetData><row r="1"><c r="A1"><f>[1]Sheet1!$A$1</f><v>7</v></c><c r="B1"><f>SUM([1]Sheet1!A1:A3)*2</f><v>14</v></c></row></sheetData><pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/><pageSetup orientation="landscape" r:id="rId1"/><legacyDrawing r:id="rId2"/><mc:AlternateContent><mc:Choice Requires="x14"><oleObjects><mc:AlternateContent><mc:Choice Requires="x14"><oleObject progId="Package" shapeId="1025" r:id="rId3"><objectPr defaultSize="0" r:id="rId4"><anchor moveWithCells="1"><from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></from><to><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>5</xdr:row><xdr:rowOff>0</xdr:rowOff></to></anchor></objectPr></oleObject></mc:Choice><mc:Fallback><oleObject progId="Package" shapeId="1025" r:id="rId3"/></mc:Fallback></mc:AlternateContent></oleObjects></mc:Choice></mc:AlternateContent><controls><control shapeId="1026" r:id="rId5" name="Check Box 1"/></controls></worksheet>"#
+        r#"<?xml version="1.0"?><worksheet xmlns="{NS_MAIN}" xmlns:r="{NS_R}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" mc:Ignorable="x14"><sheetData><row r="1"><c r="A1"><f>[1]Sheet1!$A$1</f><v>7</v></c><c r="B1"><f>SUM([1]Sheet1!A1:A3)*2</f><v>14</v></c></row></sheetData><pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/><pageSetup orientation="landscape" r:id="rId1"/><legacyDrawing r:id="rId2"/><mc:AlternateContent><mc:Choice Requires="x14"><oleObjects><mc:AlternateContent><mc:Choice Requires="x14"><oleObject progId="Package" shapeId="1025" r:id="rId3"><objectPr defaultSize="0" r:id="rId4"><anchor moveWithCells="1"><from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></from><to><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>5</xdr:row><xdr:rowOff>0</xdr:rowOff></to></anchor></objectPr></oleObject></mc:Choice><mc:Fallback><oleObject progId="Package" shapeId="1025" r:id="rId3"/></mc:Fallback></mc:AlternateContent></oleObjects></mc:Choice></mc:AlternateContent><controls><control shapeId="1026" r:id="rId5" name="Option Button 1"/></controls></worksheet>"#
     );
     let sheet2 = if twin {
         sheet1.clone()
@@ -118,7 +131,7 @@ struct Unpacked {
     parts: HashMap<String, Vec<u8>>,
 }
 
-/// (id, type, resolved target, external)
+/// (id, type, resolved target, external); a target in the package itself (`#Sheet1!A1`) as written.
 type RelList = Vec<(String, String, String, bool)>;
 
 impl Unpacked {
@@ -145,7 +158,12 @@ impl Unpacked {
             .map(|r| {
                 let ext = r.attr("TargetMode") == Some("External");
                 let t = r.attr("Target").unwrap();
-                (r.attr("Id").unwrap().into(), r.attr("Type").unwrap().into(), if ext { t.into() } else { resolve(dir, t) }, ext)
+                (
+                    r.attr("Id").unwrap().into(),
+                    r.attr("Type").unwrap().into(),
+                    if ext || t.starts_with('#') { t.into() } else { resolve(dir, t) },
+                    ext,
+                )
             })
             .collect()
     }
@@ -171,9 +189,13 @@ impl Unpacked {
                 let source = name.replace("_rels/", "").trim_end_matches(".rels").to_string();
                 let rels = self.rels(&source);
                 let mut ids = std::collections::HashSet::new();
-                for (id, _, target, ext) in rels {
+                for (id, ty, target, ext) in rels {
                     assert!(ids.insert(id.clone()), "{name}: duplicate id {id}");
-                    if !ext {
+                    // Only a hyperlink may lead to a place in the workbook (`#Sheet1!A1`) rather
+                    // than to a part.
+                    let place = target.starts_with('#');
+                    assert!(!place || ty.ends_with("/hyperlink"), "{name}: {id} ({ty}) → a place, not a part: {target}");
+                    if !ext && !place {
                         assert!(self.parts.keys().any(|p| normalize(p) == normalize(&target)), "{name}: {id} → missing {target}");
                     }
                 }
@@ -655,6 +677,11 @@ fn worksheet_xml(value: &str) -> String {
 /// Sheets in file order: Data, Chart1 (a chart sheet on Data), More, Spare, Last (a hidden chart
 /// sheet on More, last in the list). "More" has a print area; the active tab is "More".
 fn chartsheet_package() -> Vec<u8> {
+    chartsheet_package_with("Data!$A$1:$A$3", "'More'!$A$1")
+}
+
+/// [`chartsheet_package`] with the series formulas of the charts of "Chart1" and "Last".
+fn chartsheet_package_with(first: &str, last: &str) -> Vec<u8> {
     let workbook = format!(
         r#"<?xml version="1.0"?><workbook xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><bookViews><workbookView activeTab="2"/></bookViews><sheets><sheet name="Data" sheetId="1" r:id="rId1"/><sheet name="Chart1" sheetId="2" r:id="rId2"/><sheet name="More" sheetId="3" r:id="rId3"/><sheet name="Spare" sheetId="4" r:id="rId4"/><sheet name="Last" sheetId="9" state="hidden" r:id="rId5"/></sheets><definedNames><definedName name="_xlnm.Print_Area" localSheetId="2">More!$A$1:$B$2</definedName></definedNames></workbook>"#
     );
@@ -663,7 +690,7 @@ fn chartsheet_package() -> Vec<u8> {
     );
     let (cs1, cs2) = (chartsheet_xml("first"), chartsheet_xml("last"));
     let (d1, d2) = (drawing_xml("first"), drawing_xml("last"));
-    let (c1, c2) = (chart_xml("Data!$A$1:$A$3"), chart_xml("'More'!$A$1"));
+    let (c1, c2) = (chart_xml(first), chart_xml(last));
     let (s1, s2, s3) = (worksheet_xml("data"), worksheet_xml("more"), worksheet_xml("spare"));
     make_zip(&[
         ("[Content_Types].xml", content_types.as_bytes()),
@@ -816,7 +843,7 @@ fn a_slicer_cache_names_its_pivot_sheet_by_the_written_sheet_id() {
     more.slicers.push(Slicer {
         id: 1,
         source: SlicerSource::Pivot {
-            pivots: vec![SlicerPivot { sheet: "More".into(), name: "P1".into() }],
+            pivots: vec![SlicerPivot { sheet: "More".into(), name: "P1".into(), id: None }],
             field: "Region".into(),
             sort: Default::default(),
             cross_filter: SlicerCrossFilter::default(),
@@ -828,6 +855,7 @@ fn a_slicer_cache_names_its_pivot_sheet_by_the_written_sheet_id() {
         name: "Region".into(),
         style: String::new(),
         row_height: None,
+        imported_cache: Default::default(),
     });
     let out = write_xlsx(&wb).unwrap();
     let u = Unpacked::new(&out);
@@ -872,6 +900,25 @@ fn a_chart_sheet_whose_name_a_worksheet_took_is_dropped() {
     chart_sheet_chain(&u, "Chart1");
 }
 
+/// A kept sheet's chart may plot another kept sheet (a macro sheet's chart plots the macro
+/// sheet's own cells): that sheet is written too, so the chart still finds it. Here "Chart1"
+/// plots the kept sheet "Last", and "Last" plots "More".
+#[test]
+fn a_chart_plotting_a_kept_sheet_is_kept_while_that_sheet_is() {
+    let (mut wb, rep) = read_xlsx(&chartsheet_package_with("Last!$A$1:$A$3", "'More'!$A$1")).unwrap();
+    assert!(!rep.warnings.iter().any(|w| w.contains("skipped") || w.contains("dropped")), "{:?}", rep.warnings);
+    let u = Unpacked::new(&write_xlsx(&wb).unwrap());
+    u.assert_valid();
+    assert_eq!(written_sheets(&u).iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["Data", "Chart1", "More", "Spare", "Last"]);
+    assert_eq!(u.text(&chart_sheet_chain(&u, "Chart1").2), chart_xml("Last!$A$1:$A$3"));
+    // Renaming "More" leaves "Last" out, and with it "Chart1", which plots it.
+    wb.sheet_mut(1).unwrap().name = "Renamed".into();
+    let u = Unpacked::new(&write_xlsx(&wb).unwrap());
+    u.assert_valid();
+    assert_eq!(written_sheets(&u).iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["Data", "Renamed", "Spare"]);
+    assert!(u.find(chart_xml("Last!$A$1:$A$3").as_bytes()).is_empty());
+}
+
 #[test]
 fn formulas_name_the_sheets_a_chart_plots() {
     use crate::passthrough::sheet_names_in;
@@ -880,6 +927,35 @@ fn formulas_name_the_sheets_a_chart_plots() {
     assert_eq!(sheet_names_in("SUM(Data!A1:A3,'Other sheet'!B2)"), ["Data", "Other sheet"]);
     assert!(sheet_names_in("[1]Ext!A1").is_empty() && sheet_names_in("[1]Ext!A1:A3").is_empty());
     assert!(sheet_names_in("Name").is_empty() && sheet_names_in("").is_empty());
+}
+
+#[test]
+fn formulas_of_deleted_cells_name_no_sheet() {
+    use crate::passthrough::sheet_names_in;
+    // `#REF!` is an error value, not a sheet called `#REF`.
+    assert_eq!(sheet_names_in("Data!#REF!"), ["Data"]);
+    assert!(sheet_names_in("#REF!").is_empty());
+    assert_eq!(sheet_names_in("SUM(Data!A1,#REF!,'More'!B2)"), ["Data", "More"]);
+    assert!(sheet_names_in("#DIV/0!").is_empty() && sheet_names_in("#NULL!").is_empty() && sheet_names_in("#N/A").is_empty());
+    // A quoted name may start with `#`.
+    assert_eq!(sheet_names_in("'#1 data'!A1"), ["#1 data"]);
+}
+
+#[test]
+fn a_chart_sheet_plotting_deleted_cells_is_kept() {
+    // Series on cells that were deleted (`Data!#REF!`, a bare `#REF!`) refer to no sheet that is gone.
+    let (wb, rep) = read_xlsx(&chartsheet_package_with("Data!#REF!", "#REF!")).unwrap();
+    assert!(!rep.warnings.iter().any(|w| w.contains("skipped") || w.contains("dropped")), "{:?}", rep.warnings);
+    let u = Unpacked::new(&write_xlsx(&wb).unwrap());
+    u.assert_valid();
+    assert_eq!(
+        written_sheets(&u),
+        [("Data", ""), ("Chart1", ""), ("More", ""), ("Spare", ""), ("Last", "hidden")].map(|(a, b)| (a.to_string(), b.to_string())),
+    );
+    for (name, formula) in [("Chart1", "Data!#REF!"), ("Last", "#REF!")] {
+        let (_, _, c_part) = chart_sheet_chain(&u, name);
+        assert_eq!(u.text(&c_part), chart_xml(formula), "{name}");
+    }
 }
 
 #[test]
@@ -935,9 +1011,8 @@ const LOGO: &[u8] = b"\x89PNG\r\n\x1a\n letterhead logo";
 const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n footer signature";
 const HF_VML: &str = r##"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="1"/></o:shapelayout><v:shapetype id="_x0000_t75" coordsize="21600,21600" o:spt="75" o:preferrelative="t" path="m@4@5l@4@11@9@11@9@5xe" filled="f" stroked="f"/><v:shape id="LH" o:spid="_x0000_s1025" type="#_x0000_t75" style="position:absolute;margin-left:0;margin-top:0;width:120pt;height:40pt;z-index:1"><v:imagedata o:relid="rId1" o:title="logo"/><o:lock v:ext="edit" rotation="t"/></v:shape><v:shape id="CF" o:spid="_x0000_s1026" type="#_x0000_t75" style="position:absolute;margin-left:0;margin-top:0;width:80pt;height:20pt;z-index:2"><v:imagedata o:relid="rId2" o:title="signature"/><o:lock v:ext="edit" rotation="t"/></v:shape></xml>"##;
 
-/// The VML drawing of one note and nothing else. [`VML`] also holds a check box that only the
-/// drawing lists, which is kept with the drawing (and its source shape block).
-const NOTE_VML: &str = r##"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="1"/></o:shapelayout><v:shape id="_x0000_s1027" type="#_x0000_t202" style="position:absolute"><v:textbox><div>old note<br></div></v:textbox><x:ClientData ObjectType="Note"><x:Row>0</x:Row><x:Column>0</x:Column></x:ClientData></v:shape></xml>"##;
+/// A notes drawing as Excel writes it for a sheet with nothing else drawn on it.
+const NOTES_VML: &str = r##"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="1"/></o:shapelayout><v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe"><v:stroke joinstyle="miter"/></v:shapetype><v:shape id="_x0000_s1025" type="#_x0000_t202" style="position:absolute"><v:textbox><div>old note<br></div></v:textbox><x:ClientData ObjectType="Note"><x:Row>0</x:Row><x:Column>0</x:Column></x:ClientData></v:shape></xml>"##;
 
 /// #1257: a letterhead in the header and a picture in the footer (`&G`), drawn from a VML part
 /// that `<legacyDrawingHF>` names, next to a note whose VML drawing GridCraft rewrites.
@@ -965,7 +1040,7 @@ fn header_picture_package() -> Vec<u8> {
         ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
         ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()),
         ("xl/comments1.xml", COMMENTS.as_bytes()),
-        ("xl/drawings/vmlDrawing1.vml", NOTE_VML.as_bytes()),
+        ("xl/drawings/vmlDrawing1.vml", NOTES_VML.as_bytes()),
         ("xl/drawings/vmlDrawing2.vml", HF_VML.as_bytes()),
         ("xl/drawings/_rels/vmlDrawing2.vml.rels", hf_rels.as_bytes()),
         ("xl/media/image1.png", LOGO),
@@ -1031,7 +1106,11 @@ fn notes_take_shape_blocks_the_header_pictures_dont_use() {
 
 // ---------------------------------------------------------------- PivotTables on another workbook
 
-const EXT_CACHE_RANGE: &str = r#"<worksheetSource ref="A1:B2" sheet="Src" r:id="rId2"/>"#;
+/// The source range names sheet "More", as a local sheet is also named (with a list in that very
+/// range), and links to the other workbook under a prefix other than `r:`: the cache must still be
+/// read as external, never rebound to the local sheet.
+const EXT_CACHE_RANGE: &str =
+    r#"<worksheetSource ref="A1:B2" sheet="More" xmlns:link="http://schemas.openxmlformats.org/officeDocument/2006/relationships" link:id="rId2"/>"#;
 const EXT_CACHE_NAME: &str = r#"<worksheetSource name="SrcData" r:id="rId2"/>"#;
 const EXT_LINK_TARGET: &str = "file:///C:/data/source.xlsx";
 const EXT_RECORDS: &str = r#"<?xml version="1.0"?><pivotCacheRecords xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1"><r><x v="0"/><n v="5"/></r></pivotCacheRecords>"#;
@@ -1069,12 +1148,14 @@ fn ext_pivot_package(by_name: bool, shared: bool, link_kind: &str) -> Vec<u8> {
         ct("xl/pivotCache/pivotCacheDefinition1.xml", "pivotCacheDefinition"),
         ct("xl/pivotCache/pivotCacheRecords1.xml", "pivotCacheRecords"),
     );
-    let sheet = |v: &str| {
+    let sheet = |head: &str, v: &str| {
         format!(
-            r#"<?xml version="1.0"?><worksheet xmlns="{NS_MAIN}"><sheetData><row r="4"><c r="A4" t="inlineStr"><is><t>x</t></is></c><c r="B4"><v>{v}</v></c></row></sheetData></worksheet>"#
+            r#"<?xml version="1.0"?><worksheet xmlns="{NS_MAIN}"><sheetData>{head}<row r="4"><c r="A4" t="inlineStr"><is><t>x</t></is></c><c r="B4"><v>{v}</v></c></row></sheetData></worksheet>"#
         )
     };
-    let (s1, s2) = (sheet("5"), sheet("6"));
+    // "More" holds a local list at A1:B2, the same sheet name and range the cache's source names.
+    let local = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>K</t></is></c><c r="B1" t="inlineStr"><is><t>V</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>local</t></is></c><c r="B2"><v>7</v></c></row>"#;
+    let (s1, s2) = (sheet("", "5"), sheet(local, "6"));
     let cache = ext_cache(if by_name { EXT_CACHE_NAME } else { EXT_CACHE_RANGE });
     let (t1, t2) = (ext_table("Ext1", 1), ext_table("Ext2", 1));
     let link = if link_kind.starts_with("http") { link_kind.to_string() } else { format!("{NS_R}/{link_kind}") };
@@ -1174,6 +1255,63 @@ fn pivot_tables_on_another_workbook_survive_a_save() {
             assert!(t.contains(r#"name="Ext1" cacheId="1""#), "{t}");
             // The report cells are plain cells and stay.
             assert!(u.text(&sheet_part(&u, "Report")).contains("<v>5</v>"));
+            // The local list on "More" stays as it was: the cache wasn't rebound to it.
+            let more = u.text(&sheet_part(&u, "More"));
+            assert!(more.contains(r#"<c r="B2"><v>7</v></c>"#), "{more}");
+        }
+    }
+}
+
+/// Carries over the retired `an_edited_external_pivot_is_not_rebuilt_over_a_local_sheet`: the
+/// cache's source names "More", as the local sheet holding a list in that very range is named.
+/// Editing the PivotTable's sheet and that local list never rebuilds the PivotTable from the local
+/// cells: its cache, records and link to the other workbook are written as they were read.
+#[test]
+fn an_edited_pivot_on_another_workbook_is_not_rebuilt_over_a_same_named_local_sheet() {
+    use gridcraft_core::{CellRef, Value};
+    let (mut wb, _) = read_xlsx(&ext_pivot_package(false, false, "externalLinkPath")).unwrap();
+    assert!(wb.sheets.iter().all(|s| s.pivots.is_empty()));
+    Arc::make_mut(&mut wb.sheets[0]).set_value(CellRef::new(9, 0), Value::text("note"));
+    Arc::make_mut(&mut wb.sheets[1]).set_value(CellRef::new(1, 1), Value::Number(8.0));
+    let u = Unpacked::new(&write_xlsx(&wb).unwrap());
+    u.assert_valid();
+    let caches = written_pivot_caches(&u);
+    assert_eq!(caches.len(), 1, "{caches:?}");
+    assert_eq!(u.text(&caches[0].1), ext_cache(EXT_CACHE_RANGE), "the cache is not rebuilt");
+    let cache_rels = u.rels(&caches[0].1);
+    assert_eq!(u.text(&cache_rels.iter().find(|r| r.1.ends_with("/pivotCacheRecords")).unwrap().2), EXT_RECORDS);
+    assert!(cache_rels.iter().any(|r| r.0 == "rId2" && r.2 == EXT_LINK_TARGET && r.3), "{cache_rels:?}");
+    assert_eq!(written_pivot_tables(&u, "Report").len(), 1);
+    assert!(written_pivot_tables(&u, "More").is_empty());
+    assert!(u.text(&sheet_part(&u, "More")).contains(r#"<c r="B2"><v>8</v></c>"#), "the local edit is saved");
+}
+
+/// The cache's link to the other workbook as Excel writes it when that workbook's path was
+/// missing (`xlExternalLinkPath/xlPathMissing`, no externalLink part): the source, a name there,
+/// is still another workbook's, and the PivotTables, their shared cache, its records and the link
+/// survive two saves as they were.
+#[test]
+fn pivot_tables_on_a_missing_path_workbook_survive_a_save() {
+    const PATH_MISSING: &str = "http://schemas.microsoft.com/office/2006/relationships/xlExternalLinkPath/xlPathMissing";
+    let (wb, rep) = read_xlsx(&ext_pivot_package(true, true, PATH_MISSING)).unwrap();
+    assert!(wb.sheets.iter().all(|s| s.pivots.is_empty()));
+    assert!(!rep.warnings.iter().any(|w| w.contains("doesn't name") || w.contains("plain cells")), "{:?}", rep.warnings);
+    let first = write_xlsx(&wb).unwrap();
+    let (again, _) = read_xlsx(&first).unwrap();
+    for saved in [first, write_xlsx(&again).unwrap()] {
+        let u = Unpacked::new(&saved);
+        u.assert_valid();
+        let caches = written_pivot_caches(&u);
+        assert_eq!(caches.len(), 1, "{caches:?}");
+        let cache_part = &caches[0].1;
+        assert_eq!(u.text(cache_part), ext_cache(EXT_CACHE_NAME));
+        let cache_rels = u.rels(cache_part);
+        assert_eq!(u.text(&cache_rels.iter().find(|r| r.1.ends_with("/pivotCacheRecords")).unwrap().2), EXT_RECORDS);
+        assert!(cache_rels.iter().any(|r| r.0 == "rId2" && r.1 == PATH_MISSING && r.2 == EXT_LINK_TARGET && r.3), "{cache_rels:?}");
+        for sheet in ["Report", "More"] {
+            let t = written_pivot_tables(&u, sheet);
+            assert_eq!(t.len(), 1, "{sheet}");
+            assert_eq!(u.rels(&t[0]).iter().find(|r| r.1.ends_with("/pivotCacheDefinition")).unwrap().2, *cache_part, "{sheet}");
         }
     }
 }
@@ -1208,7 +1346,7 @@ fn pivot_tables_sharing_a_cache_on_another_workbook_keep_one_cache() {
 }
 
 #[test]
-fn written_pivot_caches_do_not_reuse_kept_cache_ids() {
+fn written_pivots_do_not_reuse_kept_cache_ids_or_names() {
     use gridcraft_core::{CellRef, Value};
     use gridcraft_model::{Cell, PivotField, PivotTable, PivotValue};
     let (mut wb, _) = read_xlsx(&ext_pivot_package(false, false, "externalLinkPath")).unwrap();
@@ -1219,7 +1357,7 @@ fn written_pivot_caches_do_not_reuse_kept_cache_ids() {
             more.cells.set(CellRef::parse(a).unwrap(), Cell::value(v));
         }
         more.pivots.push(PivotTable {
-            name: "Ours".into(),
+            name: "eXt1".into(),
             source: "More!$D$1:$E$2".into(),
             anchor: CellRef::parse("H3").unwrap(),
             rows: vec![PivotField { source_col: "K".into(), ..Default::default() }],
@@ -1235,11 +1373,15 @@ fn written_pivot_caches_do_not_reuse_kept_cache_ids() {
     assert_ne!(caches[0].0, caches[1].0, "{caches:?}");
     let ours = written_pivot_tables(&u, "More");
     assert_eq!(ours.len(), 1);
+    assert_eq!(attr_of(&u.text(&ours[0]), "pivotTableDefinition", "name"), "eXt12");
     let id = attr_of(&u.text(&ours[0]), "pivotTableDefinition", "cacheId");
     assert_ne!(id, "1");
     assert!(caches.iter().any(|(i, part)| *i == id && *part == u.rels(&ours[0])[0].2), "{caches:?}");
     let (back, _) = read_xlsx(&saved).unwrap();
-    assert_eq!(back.sheet(1).unwrap().pivots.len(), 1);
+    assert_eq!(back.sheet(1).unwrap().pivots[0].name, "eXt12");
+    let kept = written_pivot_tables(&u, "Report");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(attr_of(&u.text(&kept[0]), "pivotTableDefinition", "name"), "Ext1");
     assert_eq!(written_pivot_tables(&Unpacked::new(&write_xlsx(&back).unwrap()), "Report").len(), 1);
 }
 
@@ -1575,7 +1717,7 @@ fn connection_pivot_tables_need_their_connections() {
 fn modelled_form_controls_join_kept_ones_in_one_controls_element() {
     use gridcraft_model::{Anchor, ControlKind, FormControl};
     let (mut wb, _) = read_xlsx(&rich_package()).unwrap();
-    assert!(wb.sheet(0).unwrap().controls.is_empty(), "a check box stays with pass-through");
+    assert!(wb.sheet(0).unwrap().controls.is_empty(), "an option button stays with pass-through");
     let anchor = Anchor { cell: gridcraft_core::CellRef::new(8, 1), width: 120.0, height: 20.0, ..Default::default() };
     let slider = FormControl { id: 900, kind: ControlKind::Slider, anchor, link: Some("$B$9".into()), value: 40, ..Default::default() };
     if let Some(sh) = wb.sheet_mut(0) {
@@ -1587,7 +1729,7 @@ fn modelled_form_controls_join_kept_ones_in_one_controls_element() {
     let sheet = sheet_part(&u, "Data");
     let sx = u.text(&sheet);
     assert_eq!(sx.matches("<controls").count(), 1, "{sx}");
-    // The kept check box and the slider, each with its own properties part.
+    // The kept option button and the slider, each with its own properties part.
     let ids: Vec<&str> = sx.split("<control shapeId=\"").skip(1).filter_map(|r| r.split('"').next()).collect();
     assert!(ids.contains(&"1026"), "{ids:?}");
     let ours = ids.iter().find(|i| **i != "1026").copied().unwrap_or_default();
@@ -1599,7 +1741,7 @@ fn modelled_form_controls_join_kept_ones_in_one_controls_element() {
     assert!(vml.contains("id=\"_x0000_t201\""), "the form control shape type is defined");
     assert_eq!(ours, "2050", "the note is 2049, the slider follows it");
 
-    // Read back: the slider is modelled again and the check box is kept, once.
+    // Read back: the slider is modelled again and the option button is kept, once.
     let (wb2, rep) = read_xlsx(&out).unwrap();
     assert!(!rep.warnings.iter().any(|w| w.contains("dropped")), "{:?}", rep.warnings);
     let data = wb2.sheet(0).unwrap();
@@ -1607,7 +1749,7 @@ fn modelled_form_controls_join_kept_ones_in_one_controls_element() {
     assert_eq!((data.controls[0].kind, data.controls[0].value, data.controls[0].link.as_deref()), (ControlKind::Slider, 40, Some("$B$9")));
     let kept = data.preserved.as_deref().unwrap();
     let controls = kept.elements.iter().find(|e| e.slot == "controls").map(|e| e.xml.clone()).unwrap_or_default();
-    assert!(controls.contains("Check Box 1") && !controls.contains(&format!("shapeId=\"{ours}\"")), "{controls}");
+    assert!(controls.contains("Option Button 1") && !controls.contains(&format!("shapeId=\"{ours}\"")), "{controls}");
     let kept_vml = String::from_utf8_lossy(&kept.vml.as_ref().unwrap().data).into_owned();
     assert!(!kept_vml.contains("ObjectType=\"Scroll\""), "the modelled slider's shape is not kept");
     // A second save writes the same controls again, without duplicates.
@@ -2048,7 +2190,7 @@ fn formatted_chart_xml() -> String {
 
 /// Sheets "Data" (with the chart in its drawing) and "Notes" (the cell the chart's title shows).
 /// `chart_rels` are the chart part's relationships.
-fn embedded_chart_package(chart: &str, chart_rels: &[(&str, &str, &str)]) -> Vec<u8> {
+fn embedded_chart_package(chart: impl AsRef<[u8]>, chart_rels: &[(&str, &str, &str)]) -> Vec<u8> {
     let workbook = format!(
         r#"<?xml version="1.0"?><workbook xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/><sheet name="Notes" sheetId="2" r:id="rId2"/></sheets></workbook>"#
     );
@@ -2076,7 +2218,7 @@ fn embedded_chart_package(chart: &str, chart_rels: &[(&str, &str, &str)]) -> Vec
         ("xl/worksheets/_rels/sheet1.xml.rels", rels(&[("rId1", "drawing", "../drawings/drawing1.xml")]).as_bytes()),
         ("xl/drawings/drawing1.xml", drawing.as_bytes()),
         ("xl/drawings/_rels/drawing1.xml.rels", rels(&[("rId1", "chart", "../charts/chart1.xml")]).as_bytes()),
-        ("xl/charts/chart1.xml", chart.as_bytes()),
+        ("xl/charts/chart1.xml", chart.as_ref()),
         ("xl/charts/_rels/chart1.xml.rels", rels(chart_rels).as_bytes()),
         ("xl/charts/style1.xml", CHART_STYLE.as_bytes()),
         ("xl/charts/colors1.xml", CHART_COLORS.as_bytes()),
@@ -2124,6 +2266,58 @@ fn an_unedited_embedded_chart_keeps_its_xml_and_parts_on_save() {
     let again = Unpacked::new(&write_xlsx(&wb2).unwrap());
     again.assert_valid();
     assert_eq!(again.text(&written_chart(&again)), chart);
+}
+
+#[test]
+fn pivot_chart_keeps_its_cross_sheet_binding_when_the_table_is_renamed() {
+    use gridcraft_core::CellRef;
+    use gridcraft_model::PivotTable;
+
+    let old_link = "[Source.xlsx]'nOtEs'!sUmMaRy";
+    let new_link = "[Workbook.xlsx]'nOtEs'!summary2";
+    let source = format!("<c:pivotSource><c:name>{old_link}</c:name><c:fmtId val=\"0\"/></c:pivotSource><c:chart>");
+    let chart = formatted_chart_xml().replacen("<c:chart>", &source, 1);
+    let encoded = |chart: &str, utf16| {
+        if utf16 {
+            let xml = chart.replacen("UTF-8", "UTF-16", 1);
+            [0xFF, 0xFE].into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect::<Vec<_>>()
+        } else {
+            chart.as_bytes().to_vec()
+        }
+    };
+    for (utf16, edited) in [(false, false), (false, true), (true, false)] {
+        let input = embedded_chart_package(encoded(&chart, utf16), CHART_RELS);
+        let (mut wb, _) = read_xlsx(&input).unwrap();
+        for (si, name) in [(0, "Summary"), (1, "summary")] {
+            wb.sheet_mut(si).unwrap().pivots.push(PivotTable {
+                name: name.into(),
+                source: "Data!$A$1:$B$4".into(),
+                anchor: CellRef::parse("K3").unwrap(),
+                ..PivotTable::default()
+            });
+        }
+        if edited {
+            // Editing the chart sends it through the model writer instead of copying its XML.
+            wb.sheet_mut(0).unwrap().charts[0].title = Some("Edited chart".into());
+        }
+        let bytes = write_xlsx(&wb).unwrap();
+        let u = Unpacked::new(&bytes);
+        let part = written_chart(&u);
+        let raw = &u.parts[&part];
+        let xml = crate::xml::parse(raw).unwrap();
+        assert_eq!(xml.path(&["pivotSource", "name"]).unwrap().text, new_link);
+        if !edited {
+            assert_eq!(raw, &encoded(&chart.replacen(old_link, new_link, 1), utf16));
+            assert!(u.rels(&part).iter().any(|(id, _, target, _)| id == "rId1" && u.text(target) == CHART_STYLE));
+        }
+        let (back, report) = read_xlsx(&bytes).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let data = back.sheet(0).unwrap();
+        let notes = back.sheet(1).unwrap();
+        assert_eq!(data.pivots[0].name, "Summary");
+        assert_eq!(notes.pivots[0].name, "summary2");
+        assert_eq!(data.charts[0].pivot.as_deref(), Some("'nOtEs'!summary2"));
+    }
 }
 
 #[test]

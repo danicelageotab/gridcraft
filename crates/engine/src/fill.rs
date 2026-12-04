@@ -10,6 +10,7 @@ use gridcraft_numfmt::{FormatKind, NumberFormat};
 
 use crate::Result;
 use crate::cmd::Ctx;
+use crate::cmd::edit::{check_pivot_fill, check_pivot_writes};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FillMode {
@@ -172,9 +173,20 @@ pub fn holds_source_in_corner(src: RangeRef, target: RangeRef) -> bool {
         && (target.start.col == src.start.col || target.end.col == src.end.col)
 }
 
+/// The part of a lane filled by `fill_except`, excluding the source cells it reads.
+fn fill_targets(src: RangeRef, target: RangeRef, vertical: bool, forward: bool) -> Option<RangeRef> {
+    let area = match (vertical, forward) {
+        (true, true) => (CellRef::new(src.end.row + 1, src.start.col), CellRef::new(target.end.row, src.end.col)),
+        (true, false) => (CellRef::new(target.start.row, src.start.col), CellRef::new(src.start.row.checked_sub(1)?, src.end.col)),
+        (false, true) => (CellRef::new(src.start.row, src.end.col + 1), CellRef::new(src.end.row, target.end.col)),
+        (false, false) => (CellRef::new(src.start.row, target.start.col), CellRef::new(src.end.row, src.start.col.checked_sub(1)?)),
+    };
+    (area.0.row <= area.1.row && area.0.col <= area.1.col).then(|| RangeRef::new(area.0, area.1))
+}
+
 /// Fills `target` (which contains `src` at one edge) from the pattern in `src`.
 pub fn fill(cx: &mut Ctx, sheet: usize, src: RangeRef, target: RangeRef, mode: FillMode) -> Result<()> {
-    fill_except(cx, sheet, src, target, mode, &std::collections::BTreeSet::new())
+    fill_impl(cx, sheet, src, target, mode, &std::collections::BTreeSet::new(), src.is_full_rows() != src.is_full_cols())
 }
 
 /// [`fill`], leaving the rows in `skip_rows` untouched (Fill Down over a filtered range).
@@ -186,7 +198,18 @@ pub fn fill_except(
     mode: FillMode,
     skip_rows: &std::collections::BTreeSet<u32>,
 ) -> Result<()> {
-    let custom = cx.wb.custom_lists.clone();
+    fill_impl(cx, sheet, src, target, mode, skip_rows, false)
+}
+
+fn fill_impl(
+    cx: &mut Ctx,
+    sheet: usize,
+    src: RangeRef,
+    target: RangeRef,
+    mode: FillMode,
+    skip_rows: &std::collections::BTreeSet<u32>,
+    whole_line: bool,
+) -> Result<()> {
     let Some(sh) = cx.wb.sheet(sheet) else { return Ok(()) };
     // Direction: down/up if target extends rows, else right/left.
     let vertical = fills_vertically(src, target);
@@ -207,6 +230,13 @@ pub fn fill_except(
     if u64::from(lane_count).saturating_mul(u64::from(steps)) > MAX_FILL_CELLS {
         return Err(crate::EngineError::Other("The fill is too large.".into()));
     }
+    if mode != FillMode::Formats
+        && !sh.pivots.is_empty()
+        && let Some(targets) = fill_targets(src, target, vertical, forward)
+    {
+        check_pivot_fill(sh, targets, skip_rows)?;
+    }
+    let custom = &cx.wb.custom_lists;
     // Linear Trend and Growth Trend fit each lane's numbers.
     let trends: Vec<Pattern> = match mode {
         FillMode::LinearTrend | FillMode::GrowthTrend => {
@@ -251,7 +281,7 @@ pub fn fill_except(
                 FillMode::Dates(unit) => Pattern::dates(&src_cells, unit, cx.wb.date_system, first_fmt),
                 _ => None,
             };
-            let detected = dates.unwrap_or_else(|| Pattern::detect(&src_cells, &custom, cx.wb.date_system, first_fmt));
+            let detected = dates.unwrap_or_else(|| Pattern::detect(&src_cells, custom, cx.wb.date_system, first_fmt));
             match (mode, detected) {
                 (FillMode::Alternate, p) | (FillMode::Extend, p @ Pattern::Copy) => p.alternate(&src_cells),
                 (_, p) => p,
@@ -262,7 +292,7 @@ pub fn fill_except(
         // A source with no common pattern (`Product 1`, `On backorder`): each cell continues its
         // own series, one step per repeat of the source.
         let per_cell: Vec<Pattern> = if mode.extends_series() && matches!(pattern, Pattern::Copy) && src_cells.len() > 1 {
-            src_cells.iter().map(|c| Pattern::detect(std::slice::from_ref(c), &custom, cx.wb.date_system, fmt(c))).collect()
+            src_cells.iter().map(|c| Pattern::detect(std::slice::from_ref(c), custom, cx.wb.date_system, fmt(c))).collect()
         } else {
             Vec::new()
         };
@@ -275,7 +305,7 @@ pub fn fill_except(
             match mode {
                 FillMode::Formats => {
                     let mut existing = sh.cell(*t).cloned().unwrap_or_default();
-                    existing.style = cell.style;
+                    existing.style = format_fill_style(sh, sc, *t, scell.as_ref(), &existing, whole_line);
                     writes.push((*t, Some(existing)));
                     continue;
                 }
@@ -300,21 +330,24 @@ pub fn fill_except(
                             None => pattern.value(step, forward, src_cells.len()),
                         }
                     {
-                        cell.value = v;
+                        put_filled_value(&mut cell, v);
                     }
-                    cell.style = style;
+                    // Filling without formatting leaves the runs' fonts behind too.
+                    keep_runs_if(&mut cell, mode != FillMode::ValuesOnly);
+                    cell.style = if whole_line && mode == FillMode::ValuesOnly && cell.has_content() { sh.style_id(*t) } else { style };
                 }
             }
             if let Some(picture) = sh.cell_pictures.get(&sc) {
                 pictures.push((*t, picture.clone()));
             }
-            writes.push((*t, if cell.is_blank() { None } else { Some(cell) }));
+            let stored = !cell.is_blank() || keeps_empty_record(mode, sh.cell(*t), scell.as_ref());
+            writes.push((*t, stored.then_some(cell)));
         }
     }
     let sh = cx.sheet_mut(sheet)?;
     for (c, cell) in &writes {
         match cell {
-            Some(x) if mode == FillMode::Formats => sh.cells.set(*c, x.clone()),
+            Some(x) if mode == FillMode::Formats => sh.set_cell_record(*c, x.clone()),
             Some(x) => sh.set_cell(*c, x.clone()),
             None => {
                 sh.remove_cell(*c);
@@ -326,6 +359,42 @@ pub fn fill_except(
         cx.touch(sheet, c);
     }
     Ok(())
+}
+
+/// A filled value: a new text drops the source's runs, which spell another.
+fn put_filled_value(cell: &mut Cell, v: Value) {
+    if v != cell.value {
+        cell.rich = gridcraft_model::RichId::NONE;
+    }
+    cell.value = v;
+}
+
+fn keep_runs_if(cell: &mut Cell, keep: bool) {
+    if !keep {
+        cell.rich = gridcraft_model::RichId::NONE;
+    }
+}
+
+/// Whether an empty Normal result is stored as an explicit record. Fill Without Formatting keeps
+/// an empty target record's own format; the other modes copy an empty source record's.
+fn keeps_empty_record(mode: FillMode, target: Option<&Cell>, source: Option<&Cell>) -> bool {
+    if mode == FillMode::ValuesOnly { target } else { source }.is_some_and(Cell::is_blank)
+}
+
+fn format_fill_style(
+    sh: &gridcraft_model::Sheet,
+    at: CellRef,
+    target: CellRef,
+    source: Option<&Cell>,
+    dest: &Cell,
+    whole_line: bool,
+) -> gridcraft_model::StyleId {
+    match source {
+        Some(cell) => cell.style,
+        None if whole_line && dest.has_content() => sh.style_id(at),
+        None if !dest.has_content() => sh.inherited_style_id(target),
+        None => Default::default(),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -783,9 +852,10 @@ pub fn series(cx: &mut Ctx, sheet: usize, options: SeriesOptions<'_>) -> Result<
                 break;
             }
             let c = if rows { CellRef::new(lane, r.start.col + i) } else { CellRef::new(r.start.row + i, lane) };
-            writes.push((c, Cell { value: Value::number(round15(v)), formula: None, style, py: None }));
+            writes.push((c, Cell { value: Value::number(round15(v)), formula: None, style, rich: Default::default(), py: None }));
         }
     }
+    check_pivot_writes(Some(sh), writes.iter().map(|(c, _)| RangeRef::cell(*c)))?;
     let sh = cx.sheet_mut(sheet)?;
     for (c, cell) in &writes {
         sh.set_cell(*c, cell.clone());
@@ -841,9 +911,10 @@ pub fn flash_fill(cx: &mut Ctx, sheet: usize, at: CellRef) -> Result<usize> {
             n += 1;
         }
     }
+    check_pivot_writes(Some(sh), writes.iter().map(|(c, _)| RangeRef::cell(*c)))?;
     let sh = cx.sheet_mut(sheet)?;
     for (c, out) in &writes {
-        sh.set_cell(*c, Cell { value: Value::text(out.as_str()), formula: None, style, py: None });
+        sh.set_cell(*c, Cell { value: Value::text(out.as_str()), formula: None, style, rich: Default::default(), py: None });
     }
     for (c, _) in writes {
         cx.touch(sheet, c);

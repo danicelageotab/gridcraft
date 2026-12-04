@@ -19,10 +19,11 @@ mod go_to;
 mod paste_special;
 mod selection;
 
+pub use cell::parse_cell_input;
 use cell::{cell_set, range_fill, range_set_values};
 pub(crate) use cell::{
     check_arg_counts, check_linked_books, drop_linked_books, input_to_cell, is_formula_input, json_to_input, parse_typed_formula,
-    refuse_linked_books, shared_links,
+    refuse_linked_books, shared_links, typed_input_to_cell,
 };
 #[cfg(test)]
 pub(crate) use clipboard::parse_tsv;
@@ -38,8 +39,51 @@ use go_to::go_to_special;
 #[cfg(test)]
 use go_to::{GO_TO_MAX_AREAS, GO_TO_RECENT, reference_parts};
 use paste_special::paste_special;
-pub(crate) use paste_special::{forget_value, place_moved_rules, rewrite_all_formulas_many, rewrite_python_refs};
+pub(crate) use paste_special::{forget_value, place_moved_rules, rewrite_all_formulas_many, rewrite_cell_links, rewrite_python_refs};
 use selection::{select_all, select_col, select_region, select_row, selection_move, selection_next, selection_next_corner, selection_set};
+
+const PIVOT_EDIT_ERROR: &str = "We can't make this change for the selected cells because it will affect a PivotTable.";
+
+/// Why direct content entry in this range is refused, if it touches a PivotTable report.
+pub fn pivot_edit_message(sheet: &gridcraft_model::Sheet, range: RangeRef) -> Option<&'static str> {
+    pivot_report_ranges(sheet).any(|r| r.intersects(&range)).then_some(PIVOT_EDIT_ERROR)
+}
+
+fn pivot_report_ranges(sheet: &gridcraft_model::Sheet) -> impl Iterator<Item = RangeRef> + '_ {
+    sheet.pivots.iter().filter_map(|pt| pt.last_range)
+}
+
+pub(super) fn check_pivot_footprint(sheet: &gridcraft_model::Sheet, hit: impl FnMut(RangeRef) -> bool) -> Result<()> {
+    if pivot_report_ranges(sheet).any(hit) {
+        return Err(EngineError::Other(PIVOT_EDIT_ERROR.into()));
+    }
+    Ok(())
+}
+
+/// Checks a fill whose target skips the rows hidden by an applied filter.
+pub(crate) fn check_pivot_fill(sheet: &gridcraft_model::Sheet, targets: RangeRef, skip: &std::collections::BTreeSet<u32>) -> Result<()> {
+    check_pivot_footprint(sheet, |report| {
+        report.intersection(&targets).is_some_and(|hit| skip.range(hit.start.row..=hit.end.row).count() != hit.height() as usize)
+    })
+}
+
+pub(crate) fn check_pivot_writes(sheet: Option<&gridcraft_model::Sheet>, ranges: impl IntoIterator<Item = RangeRef>) -> Result<()> {
+    if let Some(sh) = sheet.filter(|sh| !sh.pivots.is_empty())
+        && ranges.into_iter().any(|r| pivot_edit_message(sh, r).is_some())
+    {
+        return Err(EngineError::Other(PIVOT_EDIT_ERROR.into()));
+    }
+    Ok(())
+}
+
+/// The footprint of ragged input, clipped at the sheet edges just like the writes themselves.
+fn row_write_ranges(start: CellRef, widths: impl Iterator<Item = usize>) -> impl Iterator<Item = RangeRef> {
+    widths.enumerate().filter_map(move |(row, width)| {
+        let last_col = width.checked_sub(1)?;
+        let first = start.offset(row as i64, 0)?;
+        Some(RangeRef::new(first, first.offset_clamped(0, last_col as i64)))
+    })
+}
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -49,7 +93,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Values",
             [],
             None,
-            "{range?: \"A1\", values: [[...]] (rows of numbers/strings/bools/null; strings starting with = are formulas), parse?: bool (default true: a string goes through typed input, so \"05.04.2026\" becomes a date and \"2.500\" a number, by en-US rules; false stores every other string as the text it is, so a dd.mm.yyyy date or a thousands separator survives, a leading ' is kept and an empty string clears the cell)} → {cells, convertedCount, converted: [{cell, input, stored}] (up to 20 of the strings typed input read as a number, date, time, boolean or error, so a script can notice)}",
+            "{range?: \"A1\", values: [[...]] (rows of numbers/strings/bools/null; strings starting with = are formulas), parse?: bool (default true: a string goes through typed input, so \"05/04/2026\" becomes a date and \"2.500\" a number, by en-US rules; false stores every other string as the text it is, so a dd/mm/yyyy date or a thousands separator survives, a leading ' is kept and an empty string clears the cell)} → {cells, convertedCount, converted: [{cell, input, stored}] (up to 20 of the strings typed input read as a number, date, time, boolean or error, so a script can notice)}",
             has_doc,
             range_set_values
         ),
@@ -257,6 +301,9 @@ fn filtered_rows(sh: &gridcraft_model::Sheet, range: RangeRef) -> std::collectio
 fn clear(s: &mut Session, p: &Json, what: &str) -> Result<Json> {
     let sheet = target_sheet(s, p)?;
     let ranges = target_ranges(s, p)?;
+    if matches!(what, "all" | "contents") {
+        check_pivot_writes(s.doc()?.wb.sheet(sheet), ranges.iter().copied())?;
+    }
     // Delete on checkboxes works in two passes (as in Excel): checked boxes are unchecked first,
     // and only when every box in the selection is unchecked are the boxes removed.
     let uncheck_only = what == "contents" && {
@@ -314,19 +361,18 @@ fn clear(s: &mut Session, p: &Json, what: &str) -> Result<Json> {
                 cx.changed.extend(cells.iter().map(|(c, _)| (sheet, *c)));
                 cells
             };
+            let mut bulk_contents = what == "contents" && skip.is_empty();
             if what == "contents" {
                 for (_, cell) in cells.iter_mut() {
+                    bulk_contents = bulk_contents && cell.has_content();
                     let checkbox = cx.wb.styles.get(cell.style).num_fmt.as_str() == "checkbox";
-                    cell.formula = None;
-                    cell.py = None;
+                    cell.clear_content();
                     if checkbox && uncheck_only {
                         cell.value = Value::Bool(false);
-                    } else {
-                        cell.value = Value::Empty;
-                        if checkbox {
-                            cell.style = cx.wb.styles.derive(cell.style, |st| st.num_fmt = gridcraft_model::NumFmt::new("General"));
-                        }
+                    } else if checkbox {
+                        cell.style = cx.wb.styles.derive(cell.style, |st| st.num_fmt = gridcraft_model::NumFmt::new("General"));
                     }
+                    bulk_contents = bulk_contents && cell.is_blank();
                 }
             }
             let cleared = |c: CellRef| whole.contains(c) && !skip.contains(&c.row);
@@ -342,7 +388,7 @@ fn clear(s: &mut Session, p: &Json, what: &str) -> Result<Json> {
                 .unwrap_or_default();
             cx.changed.extend(metadata.into_iter().map(|c| (sheet, c)));
             let sh = cx.sheet_mut(sheet)?;
-            let bulk_take = bulk_all || (what == "contents" && skip.is_empty() && cells.iter().all(|(_, cell)| cell.is_blank()));
+            let bulk_take = bulk_all || bulk_contents;
             if bulk_take {
                 if let Some(r) = used {
                     sh.take_cells(r);
@@ -353,12 +399,22 @@ fn clear(s: &mut Session, p: &Json, what: &str) -> Result<Json> {
                         "all" => {
                             sh.remove_cell(c);
                         }
+                        // A cell emptied to Normal reverts to its line style; an already-empty
+                        // styled record has no contents to clear and keeps its format.
                         "contents" => {
-                            sh.set_cell(c, cell);
+                            if cell.is_blank() && sh.cells.get(c).is_some_and(Cell::has_content) {
+                                sh.remove_cell(c);
+                            } else {
+                                sh.set_cell(c, cell);
+                            }
                         }
                         "formats" => {
                             cell.style = StyleId::DEFAULT;
-                            sh.cells.set(c, cell);
+                            if cell.is_blank() {
+                                sh.cells.remove(c);
+                            } else {
+                                sh.set_cell_record(c, cell);
+                            }
                         }
                         _ => {}
                     }
@@ -487,6 +543,12 @@ fn format_painter(s: &mut Session, p: &Json) -> Result<Json> {
 }
 
 fn begin_edit(s: &mut Session, _: &Json) -> Result<Json> {
+    let d = s.doc()?;
+    let at = d.selection.active;
+    if let Some(sh) = d.wb.active() {
+        let at = sh.merge_at(at).map_or(at, |m| m.start);
+        check_pivot_writes(Some(sh), [RangeRef::cell(at)])?;
+    }
     s.ui_requests.push(crate::UiRequest::EditCell(None));
     ok()
 }

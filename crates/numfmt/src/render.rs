@@ -1,9 +1,11 @@
-//! Rendering a value with a parsed section.
+//! Rendering a value with a parsed section, with the separators and the month and day names of
+//! the locale in effect ([`gridcraft_core::locale::current`]).
 
 use std::fmt::Write as _;
 
 use gridcraft_core::DateSystem;
 use gridcraft_core::date::{datetime_from_serial, max_serial};
+use gridcraft_core::locale;
 
 use crate::calendar::Calendar;
 use crate::decimal::{decimal_digits, fixed, fixed_from_digits};
@@ -14,6 +16,7 @@ use crate::parse::{DatePart, Section, Tok};
 pub(crate) struct Out {
     pub text: String,
     pub fill: Option<(char, usize)>,
+    pub reserves: Vec<(char, usize)>,
     /// True when every digit shown is zero (a number section that rounded to zero).
     pub zero: bool,
 }
@@ -29,11 +32,17 @@ impl Out {
     }
     /// Appends what `t` shows when it has no special meaning (no temporary string).
     fn push_tok(&mut self, t: &Tok) {
+        if let Tok::Reserve(c) = t {
+            self.reserves.push((*c, self.text.len()));
+        }
         t.push_literal(&mut self.text);
     }
     pub(crate) fn prepend(&mut self, s: &str) {
         self.text.insert_str(0, s);
         if let Some((_, p)) = &mut self.fill {
+            *p += s.len();
+        }
+        for (_, p) in &mut self.reserves {
             *p += s.len();
         }
     }
@@ -157,9 +166,9 @@ pub(crate) fn render_date(sec: &Section, v: f64, sys: DateSystem) -> Option<Out>
                     DatePart::Minute(n) => push_padded(text, minute, n),
                     DatePart::Second(n) => push_padded(text, second, n),
                     DatePart::SubSec(n) => {
-                        // `.` and the first `n` (at most 3) of the three millisecond digits, then
-                        // zeros for the digits beyond milliseconds.
-                        text.push('.');
+                        // The decimal separator and the first `n` (at most 3) of the three
+                        // millisecond digits, then zeros for the digits beyond milliseconds.
+                        text.push(locale::current().decimal);
                         for (k, div) in [100, 10, 1].into_iter().enumerate() {
                             if k < n as usize {
                                 text.push(char::from(b'0' + (milli / div % 10) as u8));
@@ -267,6 +276,7 @@ fn fill_int(toks: &[Tok], idxs: &[usize], digits: &str, thousands: bool, force_z
     let mut pos = 0usize;
     let count = idxs.len();
     let sep = |p: usize| thousands && p > 0 && p.is_multiple_of(3);
+    let group = locale::current().group;
     for (k, &ti) in idxs.iter().rev().enumerate() {
         let leftmost = k + 1 == count;
         let ph = match toks.get(ti) {
@@ -280,14 +290,14 @@ fn fill_int(toks: &[Tok], idxs: &[usize], digits: &str, thousands: bool, force_z
                 '0' => {
                     parts.buf.push('0');
                     if sep(pos) {
-                        parts.buf.push(',');
+                        parts.buf.push(group);
                     }
                     pos += 1;
                 }
                 _ if force_zero && k == 0 => {
                     parts.buf.push('0');
                     if sep(pos) {
-                        parts.buf.push(',');
+                        parts.buf.push(group);
                     }
                     pos += 1;
                 }
@@ -307,7 +317,7 @@ fn fill_int(toks: &[Tok], idxs: &[usize], digits: &str, thousands: bool, force_z
                 let d = ds.get(rem.saturating_sub(1 + s)).copied().unwrap_or(b'0');
                 parts.buf.push(char::from(d));
                 if sep(pos + s) {
-                    parts.buf.push(',');
+                    parts.buf.push(group);
                 }
             }
             rem -= take;
@@ -322,10 +332,11 @@ fn with_commas(digits: &str, thousands: bool) -> String {
         return digits.to_string();
     }
     let n = digits.chars().count();
+    let group = locale::current().group;
     let mut s = String::with_capacity(n + n / 3);
     for (i, c) in digits.chars().enumerate() {
         if i > 0 && (n - i).is_multiple_of(3) {
-            s.push(',');
+            s.push(group);
         }
         s.push(c);
     }
@@ -524,7 +535,7 @@ pub(crate) fn render_number(sec: &Section, v: f64) -> Out {
         }
         fill_frac(toks, &frac_idx, &frac_s, &mut parts);
         if let Some(p) = point {
-            parts.set_piece(p, ".");
+            parts.set_piece(p, locale::current().decimal.encode_utf8(&mut [0; 4]));
         }
     }
     let mut out = Out::default();
@@ -537,6 +548,7 @@ pub(crate) fn render_number(sec: &Section, v: f64) -> Out {
             },
             Tok::Percent => out.push("%"),
             Tok::Fill(c) => out.fill(*c),
+            Tok::Reserve(_) if parts.slots.get(i).and_then(|sl| sl.lit_spaces) != Some(0) => out.push_tok(t),
             // Every other token shows its piece. `At` (`0@`) is reachable here, `Comma`, `General`
             // and `Date` are not (analysis turns commas into literals and routes sections with
             // dates or General elsewhere); none of them is ever given a piece, so they print "".
@@ -590,7 +602,7 @@ fn approximate(x: f64, max_den: u64) -> (u64, u64) {
 fn shown_width(t: &Tok) -> usize {
     match t {
         Tok::Lit(s) | Tok::FixedDenom(s) => s.chars().count(),
-        Tok::Digit(_) | Tok::Slash => 1,
+        Tok::Digit(_) | Tok::Slash | Tok::Reserve(_) => 1,
         _ => 0,
     }
 }
@@ -602,7 +614,7 @@ fn blank_range(toks: &[Tok], range: std::ops::Range<usize>, spaces: bool, parts:
         let Some(t) = toks.get(i) else { break };
         let width = if spaces { shown_width(t) } else { 0 };
         match t {
-            Tok::Lit(_) => parts.set_lit_spaces(i, width),
+            Tok::Lit(_) | Tok::Reserve(_) => parts.set_lit_spaces(i, width),
             Tok::Digit(_) | Tok::Slash | Tok::FixedDenom(_) => parts.set_spaces(i, width),
             _ => {}
         }
@@ -637,7 +649,7 @@ fn fraction_layout(toks: &[Tok]) -> Option<FractionLayout> {
         Some(Tok::FixedDenom(s)) => (Some(s.parse::<u64>().unwrap_or(u64::MAX).clamp(1, 1_000_000_000)), slash + 1),
         _ => {
             let mut i = slash + 1;
-            while matches!(toks.get(i), Some(Tok::Lit(_))) {
+            while matches!(toks.get(i), Some(Tok::Lit(_) | Tok::Reserve(_))) {
                 i += 1;
             }
             (None, i)

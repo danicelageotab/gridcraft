@@ -3,11 +3,162 @@
 use gridcraft_core::{CellError, CellRef, DateSystem, RangeRef, Value};
 use gridcraft_model::{AnchorMode, CalcMode, CfRule, Color, DrawingRef, HAlign, PatternType, StyleId, Underline, Visibility};
 
-use super::minimal;
-use crate::read_xlsx;
+use super::{minimal, read_xlsx_legacy as read_xlsx};
 
 fn at(a: &str) -> CellRef {
     CellRef::parse(a).unwrap()
+}
+
+#[test]
+fn regional_date_builtins_roundtrip_as_ids_not_codes() {
+    // Synthetic OOXML: the two implicit date formats and a literal with the same en-US spelling.
+    let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <numFmts count="1"><numFmt numFmtId="164" formatCode="m/d/yyyy"/></numFmts>
+      <cellXfs count="4"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="22"/><xf numFmtId="164"/></cellXfs>
+    </styleSheet>"#;
+    let body = r#"<sheetData><row r="1"><c r="A1" s="1"><v>36932</v></c><c r="B1" s="2"><v>37292.62013888889</v></c><c r="C1" s="3"><v>36932</v></c></row></sheetData>"#;
+    let rel = r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#;
+    let (mut wb, _) = read_xlsx(&minimal(body, &[("xl/styles.xml", styles)], rel, "")).unwrap();
+    let assert_ids = |wb: &gridcraft_model::Workbook| {
+        let sh = wb.sheet(0).unwrap();
+        for (cell, id) in [("A1", Some(14)), ("B1", Some(22)), ("C1", None)] {
+            assert_eq!(wb.styles.get(sh.style_id(at(cell))).num_fmt.builtin_id(), id, "{cell}");
+        }
+        assert_eq!(wb.styles.get(sh.style_id(at("C1"))).num_fmt.as_str(), "m/d/yyyy");
+    };
+    assert_ids(&wb);
+    wb.region = gridcraft_core::region::lookup("en-CA");
+    let bytes = crate::write_xlsx(&wb).unwrap();
+    let mut pkg = crate::package::Package::open(&bytes).unwrap();
+    let styles = String::from_utf8(pkg.read("xl/styles.xml").unwrap().unwrap()).unwrap();
+    assert!(styles.contains("<xf numFmtId=\"14\"") && styles.contains("<xf numFmtId=\"22\""));
+    assert!(!styles.contains("yyyy-mm-dd"));
+    assert_ids(&read_xlsx(&bytes).unwrap().0);
+}
+
+/// craft-xls reports an XLS cell format as its code only; its spelling of built-in 14 is the
+/// built-in short date, which XLSX saves by ID (as before formats kept their IDs), not as a
+/// custom code.
+#[test]
+fn an_xls_short_date_stays_built_in_through_xlsx() {
+    let xls = craft_xls::testing::workbook(&[("Sheet1", vec![vec!["date:36932".to_owned()]])]).unwrap();
+    let (wb, _) = crate::read_xls(&xls).unwrap();
+    assert_eq!(wb.styles.get(wb.sheet(0).unwrap().style_id(at("A1"))).num_fmt.builtin_id(), Some(14));
+    let bytes = crate::write_xlsx(&wb).unwrap();
+    let mut pkg = crate::package::Package::open(&bytes).unwrap();
+    let styles = String::from_utf8(pkg.read("xl/styles.xml").unwrap().unwrap()).unwrap();
+    assert!(styles.contains("<xf numFmtId=\"14\""), "{styles}");
+}
+
+// Synthetic style definitions shaped like the Excel for Mac 16.115.2 object-model measurements.
+const BLANK_OVERRIDE_STYLES: &str = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts><font><name val="Calibri"/><sz val="11"/></font><font><name val="Calibri"/><sz val="11"/><b/></font></fonts>
+  <fills><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFAA00"/></patternFill></fill></fills>
+  <cellXfs><xf fontId="0" fillId="0"/><xf fillId="1"/><xf numFmtId="49"/><xf fontId="1"/><xf fontId="0" fillId="0" xfId="0"/><xf numFmtId="2"/></cellXfs>
+</styleSheet>"#;
+
+fn blank_override_workbook(body: &str) -> Vec<u8> {
+    let rel = r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#;
+    minimal(body, &[("xl/styles.xml", BLANK_OVERRIDE_STYLES)], rel, "")
+}
+
+fn blank_override_round_trip(body: &str, explicit: &str, neighbor: &str) {
+    let (wb, _) = read_xlsx(&blank_override_workbook(body)).unwrap();
+    let assert_styles = |wb: &gridcraft_model::Workbook| {
+        let sh = wb.sheet(0).unwrap();
+        assert_eq!(sh.cells.get(at(explicit)).map(|c| c.style), Some(StyleId::DEFAULT));
+        assert_eq!(sh.style_id(at(explicit)), StyleId::DEFAULT);
+        assert_ne!(sh.style_id(at(neighbor)), StyleId::DEFAULT);
+        assert!(sh.cells.get(at(neighbor)).is_none());
+    };
+    assert_styles(&wb);
+    let saved = crate::write_xlsx(&wb).unwrap();
+    let xml = crate::package::Package::open(&saved).unwrap().read("xl/worksheets/sheet1.xml").unwrap().unwrap();
+    let xml = String::from_utf8(xml).unwrap();
+    assert!(xml.contains(&format!(r#"<c r="{explicit}"/>"#)), "{xml}");
+    assert_styles(&read_xlsx(&saved).unwrap().0);
+}
+
+#[test]
+fn blank_override_masks_column_fill() {
+    blank_override_round_trip(
+        r#"<cols><col min="1" max="1" style="1"/></cols><sheetData><row r="22"><c r="A22" s="4"/></row></sheetData>"#,
+        "A22",
+        "A23",
+    );
+}
+
+#[test]
+fn blank_override_masks_column_text_number_format() {
+    blank_override_round_trip(
+        r#"<cols><col min="2" max="2" style="2"/></cols><sheetData><row r="3"><c r="B3" s="4"/></row></sheetData>"#,
+        "B3",
+        "B4",
+    );
+}
+
+#[test]
+fn blank_override_without_s_masks_column_font() {
+    blank_override_round_trip(r#"<cols><col min="2" max="2" style="3"/></cols><sheetData><row r="3"><c r="B3"/></row></sheetData>"#, "B3", "B4");
+}
+
+#[test]
+fn blank_override_without_s_masks_custom_row_before_column() {
+    blank_override_round_trip(
+        r#"<cols><col min="1" max="1" style="1"/></cols><sheetData><row r="1" s="3" customFormat="1"><c r="A1"/></row></sheetData>"#,
+        "A1",
+        "B1",
+    );
+}
+
+#[test]
+fn redundant_blanks_do_not_expand_the_store_under_a_whole_width_style() {
+    use std::fmt::Write;
+
+    let mut body = format!(r#"<cols><col min="1" max="{}" style="3"/></cols><sheetData>"#, gridcraft_core::MAX_COLS);
+    for row in 1..=1024 {
+        // A custom Normal row wins over the column style; these explicit Normal cells are redundant.
+        write!(body, r#"<row r="{row}" s="0" customFormat="1">"#).unwrap();
+        for col in 0..64 {
+            let cell = CellRef::new(row - 1, col).a1();
+            write!(body, r#"<c r="{cell}" s="4"/>"#).unwrap();
+        }
+        body.push_str("</row>");
+    }
+    body.push_str(r#"<row r="1025"><c r="A1025" s="4"/><c r="B1025" s="3"/></row></sheetData>"#);
+    let (wb, _) = read_xlsx(&blank_override_workbook(&body)).unwrap();
+    let sh = wb.sheet(0).unwrap();
+    assert_eq!(sh.cells.len(), 1);
+    assert_eq!(sh.style_id(at("A1025")), StyleId::DEFAULT);
+    assert_ne!(sh.style_id(at("B1025")), StyleId::DEFAULT);
+}
+
+#[test]
+fn array_cache_follower_keeps_its_inherited_number_format_when_saved() {
+    let body = r#"<cols><col min="2" max="2" style="2"/></cols><sheetData>
+        <row r="1"><c r="A1"><f t="array" ref="A1:B1">{1,2}</f><v>1</v></c><c r="B1" s="2"><v>2</v></c></row>
+        <row r="2" s="5" customFormat="1"><c r="A2"><f t="array" ref="A2:B2">{1,2}</f><v>1</v></c><c r="B2" s="5"><v>2</v></c></row>
+    </sheetData>"#;
+    let (mut wb, _) = read_xlsx(&blank_override_workbook(body)).unwrap();
+    let assert_followers = |wb: &gridcraft_model::Workbook| {
+        let sheet = &wb.sheets[0];
+        for (address, format) in [("B1", "@"), ("B2", "0.00")] {
+            let follower = at(address);
+            assert!(sheet.cells.get(follower).is_none(), "{address}");
+            assert_eq!(wb.styles.get(sheet.style_id(follower)).num_fmt.as_str(), format, "{address}");
+        }
+    };
+    assert_followers(&wb);
+    // Populate the same calculated-cache maps that a workbook recalculation fills.
+    let sheet = wb.sheet_mut(0).unwrap();
+    for row in 0..2 {
+        let anchor = CellRef::new(row, 0);
+        let follower = CellRef::new(row, 1);
+        sheet.spill_ranges.insert(anchor, RangeRef::new(anchor, follower));
+        sheet.spill.insert(follower, Value::Number(2.0));
+    }
+    let saved = crate::write_xlsx(&wb).unwrap();
+    assert_followers(&read_xlsx(&saved).unwrap().0);
 }
 
 #[test]
@@ -157,6 +308,7 @@ fn assert_style_definitions(wb: &gridcraft_model::Workbook, s: &gridcraft_model:
     assert_eq!(st3.num_fmt.as_str(), "0.00%");
     assert_eq!(st3.fill.pattern, PatternType::DarkGrid);
     assert_eq!(st3.fill.fg, Color::Theme(5, 0));
+    assert!(st2.fill.gradient && !st1.fill.gradient && !st3.fill.gradient);
     assert_eq!(wb.styles.get(s.cell(at("D1")).unwrap().style).num_fmt.as_str(), "General");
 }
 
@@ -463,6 +615,48 @@ Check this</t></r></text></comment></commentList></comments>"#;
     assert_eq!(s.sparklines[0].kind, gridcraft_model::SparklineKind::Column);
 }
 
+#[test]
+fn split_table_names_round_trip_without_changing_the_formula_name() {
+    // Synthetic package based on the separate names in ECMA-376 Part 1 §18.5.1.2.
+    let body = r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Qty</t></is></c><c r="C1"><f>SUM(Sales_Data[Qty])</f></c></row><row r="2"><c r="A2"><v>7</v></c></row></sheetData><tableParts count="1"><tablePart r:id="rId1"/></tableParts>"#;
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>"#;
+    let table = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="Sales-Data" displayName="Sales_Data" ref="A1:A2"><tableColumns count="1"><tableColumn id="1" name="Qty"/></tableColumns></table>"#;
+    let source = minimal(body, &[("xl/worksheets/_rels/sheet1.xml.rels", rels), ("xl/tables/table1.xml", table)], "", "");
+    let names = |bytes: &[u8]| {
+        let mut pkg = crate::package::Package::open(bytes).unwrap();
+        let xml = pkg.read_xml("xl/tables/table1.xml").unwrap().unwrap();
+        (xml.attr("name").unwrap().to_owned(), xml.attr("displayName").unwrap().to_owned())
+    };
+    let check_formula = |bytes: &[u8]| {
+        let (wb, _) = crate::read_xlsx(bytes).unwrap();
+        let text = wb.sheets[0].cell(at("C1")).unwrap().formula.as_ref().unwrap().text();
+        assert_eq!(text, "SUM(Sales_Data[Qty])");
+        assert_eq!(wb.table("Sales_Data"), Some((0, 0)));
+        assert_eq!(wb.table("Sales-Data"), None);
+        wb
+    };
+    let mut wb = check_formula(&source);
+    let saved = crate::write_xlsx(&wb).unwrap();
+    assert_eq!(names(&saved), names(&source));
+    check_formula(&saved);
+
+    wb.rename_table(0, 0, "Revenue");
+    let (name, display_name) = names(&crate::write_xlsx(&wb).unwrap());
+    assert_eq!(name, display_name);
+    assert_eq!(display_name, wb.sheets[0].tables[0].name);
+
+    // An empty or whitespace-only object name names nothing: it reads as missing.
+    for blank in ["", " ", "&#9; "] {
+        let blank_name = table.replace("name=\"Sales-Data\"", &format!("name=\"{blank}\""));
+        let source = minimal(body, &[("xl/worksheets/_rels/sheet1.xml.rels", rels), ("xl/tables/table1.xml", &blank_name)], "", "");
+        let wb = check_formula(&source);
+        assert_eq!(wb.sheets[0].tables[0].xlsx_name, None, "{blank:?}");
+        let (name, display_name) = names(&crate::write_xlsx(&wb).unwrap());
+        assert_eq!(name, display_name);
+        assert_eq!(display_name, names(&source).1);
+    }
+}
+
 /// The sheet's hyperlinks as written: cell, relationship target (external only), location.
 fn written_links(bytes: &[u8]) -> Vec<(String, Option<String>, Option<String>)> {
     let mut pkg = crate::package::Package::open(bytes).unwrap();
@@ -518,6 +712,96 @@ fn hyperlink_to_another_file_stays_external() {
             ("C20".into(), some("https://example.com/a.xlsx"), None),
         ]
     );
+}
+
+/// The file's structure, not the target text, decides a link's kind: a relationship is external and
+/// a bare `location` is a place in this workbook even when it reads like a URL. Saving follows the
+/// model's flag only, so neither kind turns into the other through a save and reopen.
+#[test]
+fn hyperlink_kind_follows_the_file_structure_not_the_text() {
+    let body = r###"<sheetData/><hyperlinks><hyperlink ref="C1" location="http://a.example"/><hyperlink ref="C2" location="#http://a.example"/>
+      <hyperlink ref="C3" r:id="rId1"/><hyperlink ref="C4" r:id="rId2" location="Sheet1!A2"/><hyperlink ref="C5" r:id="rId3"/>
+      <hyperlink ref="C6" location="Data!B2"/><hyperlink ref="C7" location="mailto:me@a.example"/>
+      <hyperlink ref="C9" location="file:report.xlsx"/><hyperlink ref="C10" location="##"/><hyperlink ref="C11" location="#'#Data'!A1"/>
+      <hyperlink ref="C12" location="##NAME?"/><hyperlink ref="C13" r:id="rId4"/><hyperlink ref="C14" r:id="missing" location="Data!B2"/>
+      <hyperlink ref="C15" r:id="missing"/></hyperlinks>"###;
+    let rel = |id: &str, target: &str| {
+        format!(
+            r#"<Relationship Id="{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="{target}" TargetMode="External"/>"#
+        )
+    };
+    let sheet_rels = format!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{}{}{}{}</Relationships>"#,
+        rel("rId1", "https://a.example/x"),
+        rel("rId2", "https://a.example/book.xlsx"),
+        rel("rId3", "mailto:me@a.example"),
+        rel("rId4", "https://a.example/path#first#second"),
+    );
+    let mut wb = read_xlsx(&minimal(body, &[("xl/worksheets/_rels/sheet1.xml.rels", &sheet_rels)], "", "")).unwrap().0;
+    // Built in the model too: an internal target that reads like a URL keeps its one marker.
+    let link = gridcraft_model::Hyperlink { target: "#http://a.example".into(), tooltip: None, external: false };
+    std::sync::Arc::make_mut(&mut wb.sheets[0]).hyperlinks.insert(at("C8"), link);
+    let model = [
+        ("C1", "#http://a.example", false),
+        ("C2", "#http://a.example", false),
+        ("C3", "https://a.example/x", true),
+        ("C4", "https://a.example/book.xlsx#Sheet1!A2", true),
+        ("C5", "mailto:me@a.example", true),
+        ("C6", "Data!B2", false),
+        ("C7", "#mailto:me@a.example", false),
+        ("C8", "#http://a.example", false),
+        ("C9", "#file:report.xlsx", false),
+        ("C10", "##", false),
+        ("C11", "'#Data'!A1", false),
+        ("C12", "#NAME?", false),
+        ("C13", "https://a.example/path#first#second", true),
+        ("C14", "Data!B2", false),
+    ];
+    let some = |s: &str| Some(s.to_string());
+    let written = vec![
+        ("C1".to_string(), None, some("http://a.example")),
+        ("C2".into(), None, some("http://a.example")),
+        ("C3".into(), some("https://a.example/x"), None),
+        ("C4".into(), some("https://a.example/book.xlsx"), some("Sheet1!A2")),
+        ("C5".into(), some("mailto:me@a.example"), None),
+        ("C6".into(), None, some("Data!B2")),
+        ("C7".into(), None, some("mailto:me@a.example")),
+        ("C8".into(), None, some("http://a.example")),
+        ("C9".into(), None, some("file:report.xlsx")),
+        ("C10".into(), None, some("##")),
+        ("C11".into(), None, some("'#Data'!A1")),
+        ("C12".into(), None, some("#NAME?")),
+        ("C13".into(), some("https://a.example/path"), some("first#second")),
+        ("C14".into(), None, some("Data!B2")),
+    ];
+    for cycle in 0..2 {
+        let links = &wb.sheet(0).unwrap().hyperlinks;
+        assert_eq!(links.len(), model.len());
+        for (cell, target, external) in model {
+            let h = &links[&at(cell)];
+            assert_eq!((h.target.as_str(), h.external), (target, external), "{cell}, cycle {cycle}");
+        }
+        let saved = crate::write_xlsx(&wb).unwrap();
+        assert_eq!(written_links(&saved), written, "cycle {cycle}");
+        wb = read_xlsx(&saved).unwrap().0;
+    }
+}
+
+/// MS-OI29500 §18.3.1.47 allows zero-length locations. An empty location is not the
+/// same as no destination attributes, even though neither can be followed to a cell.
+#[test]
+fn an_empty_hyperlink_location_survives_xlsx_round_trips() {
+    let sheet = r#"<sheetData/><hyperlinks><hyperlink ref="C1" location="" tooltip="Empty"/><hyperlink ref="C2"/></hyperlinks>"#;
+    let mut wb = read_xlsx(&minimal(sheet, &[], "", "")).unwrap().0;
+    for _ in 0..2 {
+        let links = &wb.sheet(0).unwrap().hyperlinks;
+        assert_eq!(links.len(), 1);
+        let link = &links[&at("C1")];
+        assert_eq!((link.target.as_str(), link.external, link.tooltip.as_deref()), ("", false, Some("Empty")));
+        let saved = crate::write_xlsx(&wb).unwrap();
+        assert_eq!(written_links(&saved), [("C1".into(), None, Some(String::new()))]);
+        wb = read_xlsx(&saved).unwrap().0;
+    }
 }
 
 #[test]
@@ -779,6 +1063,156 @@ fn with_drawing(drawing: &str) -> Vec<u8> {
     minimal(r#"<sheetData/><drawing r:id="rId1"/>"#, &[("xl/worksheets/_rels/sheet1.xml.rels", srels), ("xl/drawings/drawing1.xml", drawing)], "", "")
 }
 
+#[test]
+fn drawing_anchor_spelling_survives_metric_changes_and_two_saves() {
+    use crate::XlsxKind;
+    use gridcraft_model::{ObjKind, ObjRef};
+    const NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+    let marker = |tag, col, col_off, row, row_off| {
+        format!(
+            "<xdr:{tag}><xdr:col>{col}</xdr:col><xdr:colOff>{col_off}</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>{row_off}</xdr:rowOff></xdr:{tag}>"
+        )
+    };
+    let from = marker("from", 2, -125987, 3, 990077);
+    let to = marker("to", 9, 2990011, 10, -313117);
+    let placements = [
+        ("twoCellAnchor", "", format!("{from}{to}")),
+        ("twoCellAnchor", " editAs=\"twoCell\"", format!("{from}{to}")),
+        ("twoCellAnchor", " editAs=\"oneCell\"", format!("{from}{to}")),
+        ("twoCellAnchor", " editAs=\"absolute\"", format!("{from}{to}")),
+        ("oneCellAnchor", "", format!("{from}<xdr:ext cx=\"1990333\" cy=\"1770111\"/>")),
+        ("absoluteAnchor", "", "<xdr:pos x=\"-113987\" y=\"2990199\"/><xdr:ext cx=\"1990333\" cy=\"1770111\"/>".into()),
+    ];
+    let mut drawing = format!(r#"<xdr:wsDr xmlns:xdr="{NS}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#);
+    for (i, (tag, attrs, fields)) in placements.iter().enumerate() {
+        let id = 90 - i;
+        drawing.push_str(&format!(r#"<xdr:{tag}{attrs}>{fields}<xdr:sp><xdr:nvSpPr><xdr:cNvPr id="{id}" name="Fixture &amp; {i}"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:prstGeom prst="rect"/></xdr:spPr></xdr:sp><xdr:clientData/></xdr:{tag}>"#));
+    }
+    drawing.push_str("</xdr:wsDr>");
+    let original = with_drawing(&drawing);
+    for kind in [XlsxKind::Workbook, XlsxKind::MacroWorkbook] {
+        let (mut wb, _) = read_xlsx(&original).unwrap();
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.default_col_width = 113.0;
+        sh.default_row_height = 31.0;
+        let read_part = |bytes: &[u8]| crate::package::Package::open(bytes).unwrap().read_xml("xl/drawings/drawing1.xml").unwrap().unwrap();
+        let source = read_part(&original);
+        let verify = |bytes: &[u8]| {
+            let part = read_part(bytes);
+            assert_eq!(part.children.len(), placements.len());
+            for (i, (src, out)) in source.children.iter().zip(&part.children).enumerate() {
+                assert_eq!(out.name, src.name);
+                assert_eq!(out.attr("editAs"), src.attr("editAs"));
+                for tag in ["from", "to"] {
+                    for field in ["col", "colOff", "row", "rowOff"] {
+                        let field = |a: &crate::xml::El| a.path(&[tag, field]).map(|e| e.text.clone());
+                        assert_eq!(field(out), field(src));
+                    }
+                }
+                for (tag, attrs) in [("pos", ["x", "y"]), ("ext", ["cx", "cy"])] {
+                    for attr in attrs {
+                        assert_eq!(out.child(tag).and_then(|e| e.attr(attr)), src.child(tag).and_then(|e| e.attr(attr)));
+                    }
+                }
+                let nv = out.path(&["sp", "nvSpPr", "cNvPr"]).unwrap();
+                assert_eq!(nv.attr("id").unwrap().parse::<usize>().unwrap(), 90 - i);
+                assert_eq!(nv.attr("name").unwrap(), format!("Fixture & {i}"));
+            }
+        };
+        let saved = crate::write_xlsx_as(&wb, kind).unwrap();
+        verify(&saved);
+        let (mut wb, _) = read_xlsx(&saved).unwrap();
+        verify(&crate::write_xlsx_as(&wb, kind).unwrap());
+
+        let sh = wb.sheet_mut(0).unwrap();
+        let object = ObjRef::new(ObjKind::Shape, sh.shapes[4].id);
+        let original = sh.object_anchor(object).unwrap();
+        sh.object_anchor_mut(object).unwrap().width += 20.0;
+        *sh.object_anchor_mut(object).unwrap() = original;
+        let edited = read_part(&crate::write_xlsx_as(&wb, kind).unwrap());
+        assert_eq!(edited.children[4].name, "twoCellAnchor", "an edit must not revive the old one-cell encoding");
+        assert_eq!(edited.children[5].name, "absoluteAnchor", "the unrelated object was not edited");
+    }
+}
+
+#[test]
+fn drawing_anchor_preserves_nested_transform_presence_and_precision() {
+    use gridcraft_model::{ObjKind, ObjRef};
+    let drawing = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <xdr:oneCellAnchor><xdr:from><xdr:col>2</xdr:col><xdr:colOff>-117</xdr:colOff><xdr:row>4</xdr:row><xdr:rowOff>771113</xdr:rowOff></xdr:from><xdr:ext cx="1990333" cy="1770111"/>
+        <xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="8" name="Outer"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>
+          <xdr:grpSpPr><a:xfrm><a:off x="-3" y="75"/><a:ext cx="1990333" cy="1770111"/></a:xfrm></xdr:grpSpPr>
+          <xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="21" name="Inner"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>
+            <xdr:grpSpPr><a:xfrm><a:off x="1234" y="5678"/><a:ext cx="1340000" cy="989911"/><a:chOff x="-9007199254740993" y="-147"/><a:chExt cx="9007199254740993" cy="2325011"/></a:xfrm></xdr:grpSpPr>
+            <xdr:sp><xdr:nvSpPr><xdr:cNvPr id="9" name="Leaf"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="-8507199254740993" y="100"/><a:ext cx="3000000000000000" cy="1000011"/></a:xfrm><a:prstGeom prst="rect"/></xdr:spPr></xdr:sp>
+          </xdr:grpSp>
+        </xdr:grpSp><xdr:clientData/></xdr:oneCellAnchor>
+    </xdr:wsDr>"#;
+    let read_part = |bytes: &[u8]| crate::package::Package::open(bytes).unwrap().read_xml("xl/drawings/drawing1.xml").unwrap().unwrap();
+    let bytes = with_drawing(drawing);
+    let source = read_part(&bytes);
+    let exact = |bytes: &[u8]| {
+        let part = read_part(bytes);
+        assert_eq!(part.children[0].name, "oneCellAnchor");
+        let mut want = source.children[0].child("grpSp").unwrap();
+        let mut actual = part.children[0].child("grpSp").unwrap();
+        for depth in 0..2 {
+            let wx = want.path(&["grpSpPr", "xfrm"]).unwrap();
+            let ax = actual.path(&["grpSpPr", "xfrm"]).unwrap();
+            for tag in ["off", "ext", "chOff", "chExt"] {
+                assert_eq!(ax.child(tag).map(|_| xfrm_at(ax, tag)), wx.child(tag).map(|_| xfrm_at(wx, tag)), "{tag}");
+            }
+            let nv = |e: &crate::xml::El| e.path(&["nvGrpSpPr", "cNvPr"]).unwrap().attr_u32("id");
+            assert_eq!(nv(actual), nv(want));
+            if depth == 0 {
+                (want, actual) = (want.child("grpSp").unwrap(), actual.child("grpSp").unwrap());
+            }
+        }
+    };
+    let (mut wb, _) = read_xlsx(&bytes).unwrap();
+    wb.sheet_mut(0).unwrap().default_row_height = 31.0;
+    let saved = crate::write_xlsx(&wb).unwrap();
+    exact(&saved);
+    let (mut back, _) = read_xlsx(&saved).unwrap();
+    exact(&crate::write_xlsx(&back).unwrap());
+
+    // A direct edit to the effective default child space also invalidates placement.
+    let mut edited = back.clone();
+    edited.sheet_mut(0).unwrap().groups.iter_mut().find(|g| g.name == "Outer").unwrap().child_offset.0 += 1;
+    assert_eq!(read_part(&crate::write_xlsx(&edited).unwrap()).children[0].name, "twoCellAnchor");
+
+    let sh = back.sheet_mut(0).unwrap();
+    let member = ObjRef::new(ObjKind::Shape, sh.shapes[0].id);
+    sh.object_anchor_mut(member).unwrap().width += 12.0;
+    let edited = read_part(&crate::write_xlsx(&back).unwrap());
+    assert_eq!(edited.children[0].name, "twoCellAnchor");
+    let group = edited.children[0].child("grpSp").unwrap().child("grpSp").unwrap();
+    assert_ne!(xfrm_at(group.path(&["grpSpPr", "xfrm"]).unwrap(), "ext"), (1340000, 989911));
+}
+
+/// A shape whose nonvisual ID is the placeholder 0 keeps its name (macros and the Selection
+/// Pane find shapes by name) and gets a fresh, unique ID.
+#[test]
+fn drawing_name_survives_a_placeholder_nonvisual_id() {
+    let shape = |id: u32, name: &str, row: u32| {
+        format!(
+            r#"<xdr:oneCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:ext cx="381000" cy="381000"/><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="{id}" name="{name}"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:prstGeom prst="rect"/></xdr:spPr></xdr:sp><xdr:clientData/></xdr:oneCellAnchor>"#
+        )
+    };
+    let drawing = format!(
+        r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">{}{}</xdr:wsDr>"#,
+        shape(0, "InputBox", 1),
+        shape(2, "Other", 5)
+    );
+    let (wb, _) = read_xlsx(&with_drawing(&drawing)).unwrap();
+    let part = crate::package::Package::open(&crate::write_xlsx(&wb).unwrap()).unwrap().read_xml("xl/drawings/drawing1.xml").unwrap().unwrap();
+    let nv: Vec<_> = part.children.iter().map(|a| a.path(&["sp", "nvSpPr", "cNvPr"]).unwrap()).collect();
+    assert_eq!(nv.iter().map(|e| e.attr("name").unwrap()).collect::<Vec<_>>(), ["InputBox", "Other"]);
+    let ids: Vec<u32> = nv.iter().map(|e| e.attr_u32("id").unwrap()).collect();
+    assert_eq!(ids[1], 2);
+    assert!(ids[0] != 0 && ids[0] != ids[1], "{ids:?}");
+}
+
 /// The box of the shape with text `text`.
 fn shape_box(s: &gridcraft_model::Sheet, text: &str) -> (f64, f64, f64, f64) {
     let id = s.shapes.iter().find(|sh| sh.text == text).unwrap().id;
@@ -866,10 +1300,9 @@ fn a_group_of_horizontal_lines_maps_each_axis_on_its_own() {
 
 #[test]
 fn a_flipped_group_mirrors_its_members_and_keeps_its_transform() {
-    // The anchor spans B2:F12 (x 64, y 20, 256 × 200 px) and the group maps its child box 1:1.
-    // It is flipped horizontally (and rotated a quarter turn, which isn't laid out): its members
-    // are mirrored about the group's box. The nested group isn't flipped itself, but everything
-    // in it is mirrored with the outer group.
+    // B2:F12 is the turned box (x 64, y 20, 256 × 200 px). Mirror in the unturned
+    // 200 × 256 px frame, then turn about its centre. The nested group has no flip
+    // of its own but is mirrored with its parent.
     let rect = |name: &str, x: i64, y: i64, cx: i64, cy: i64| {
         format!(
             r#"<xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="3" name="R"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr><xdr:txBody><a:bodyPr/><a:p><a:r><a:t>{name}</a:t></a:r></a:p></xdr:txBody></xdr:sp>"#
@@ -893,13 +1326,13 @@ fn a_flipped_group_mirrors_its_members_and_keeps_its_transform() {
     );
     let (wb, rep) = read_xlsx(&with_drawing(&drawing)).unwrap();
     let s = wb.sheet(0).unwrap();
-    // A at the left end and B at the right end swap ends; C keeps its place in the mirrored
-    // nested group (x 120..220), mirrored too.
-    assert!(near_box(shape_box(s, "A"), (270.0, 20.0, 50.0, 40.0)), "{:?}", shape_box(s, "A"));
-    assert!(near_box(shape_box(s, "B"), (64.0, 120.0, 60.0, 20.0)), "{:?}", shape_box(s, "B"));
-    assert!(near_box(shape_box(s, "C"), (190.0, 170.0, 30.0, 50.0)), "{:?}", shape_box(s, "C"));
-    // The rotation and the unmirrored content are reported, not silently dropped.
-    assert_eq!(rep.warnings.iter().filter(|w| w.contains("group")).count(), 2, "{:?}", rep.warnings);
+    assert!(near_box(shape_box(s, "A"), (268.8, 180.9375, 51.2, 39.0625)), "{:?}", shape_box(s, "A"));
+    assert!(near_box(shape_box(s, "B"), (166.4, 20.0, 25.6, 46.875)), "{:?}", shape_box(s, "B"));
+    assert!(near_box(shape_box(s, "C"), (64.0, 118.4375, 64.0, 23.4375)), "{:?}", shape_box(s, "C"));
+    // The quarter turn affects layout, but the unturned and unmirrored content is reported.
+    let content = ["aren't drawn rotated", "aren't drawn mirrored"];
+    assert!(content.iter().all(|c| rep.warnings.iter().any(|w| w.contains(c))), "{:?}", rep.warnings);
+    assert!(!rep.warnings.iter().any(|w| w.contains("without its rotation")), "{:?}", rep.warnings);
     let outer = s.groups.iter().find(|g| g.name == "Flipped").unwrap();
     assert_eq!((outer.flip, outer.rotation), ((true, false), 5400000));
 
@@ -947,7 +1380,7 @@ fn sp_named<'a>(g: &'a crate::xml::El, text: &str) -> &'a crate::xml::El {
 
 #[test]
 fn a_rotated_group_keeps_its_box_when_a_member_is_dropped() {
-    // A group turned a quarter over B2:F12 (x 64, y 20, 256 × 200 px), its child box mapped 1:1,
+    // A group turned a quarter over B2:F12 (x 64, y 20, 256 × 200 px in sheet space)
     // holds a SmartArt frame in its left half (dropped) and rectangle A in its right half. It
     // turns about the centre of its own box, so saving it with the box around A alone would
     // move A in Excel: the group's box and child box are kept.
@@ -983,7 +1416,7 @@ fn a_rotated_group_keeps_its_box_when_a_member_is_dropped() {
     };
     let (from, off, ext, ch_off, ch_ext, a) = saved_group(&wb);
     assert_eq!(from, (1, 0, 1, 0));
-    assert!(close_emu(off, (609600, 190500)) && close_emu(ext, (2438400, 1905000)), "{off:?} {ext:?}");
+    assert!(close_emu(off, (876300, -76200)) && close_emu(ext, (2438400, 1905000)), "{off:?} {ext:?}");
     assert!(close_emu(ch_off, (0, 0)) && close_emu(ch_ext, (2438400, 1905000)), "{ch_off:?} {ch_ext:?}");
     assert!(close_emu(a, (1219200, 0)), "{a:?}");
 
@@ -994,9 +1427,44 @@ fn a_rotated_group_keeps_its_box_when_a_member_is_dropped() {
     s.transform_group(gid, r, gridcraft_model::ObjectRect { x: r.x + 64.0, ..r });
     let (from, off, ext, ch_off, ch_ext, a) = saved_group(&wb);
     assert_eq!(from, (2, 0, 1, 0));
-    assert!(close_emu(off, (1219200, 190500)) && close_emu(ext, (2438400, 1905000)), "{off:?} {ext:?}");
+    assert!(close_emu(off, (1485900, -76200)) && close_emu(ext, (2438400, 1905000)), "{off:?} {ext:?}");
     assert!(close_emu(ch_off, (0, 0)) && close_emu(ch_ext, (2438400, 1905000)), "{ch_off:?} {ch_ext:?}");
     assert!(close_emu(a, (1219200, 0)), "{a:?}");
+}
+
+#[test]
+fn equivalent_quarter_turn_angles_read_the_root_anchor_as_the_turned_box() {
+    // B2:F12 is the on-screen box (x 64, y 20, 256 × 200 px); its unturned frame is
+    // (92, -8, 200 × 256). Rectangle A fills the child box's top right quarter, which turns
+    // into the lower right (90°) or upper left (270°) quarter of the on-screen box, however the
+    // angle is written. The angle goes back to the file as written.
+    for (rot, expected) in [
+        ("5400000", (192.0, 120.0, 128.0, 100.0)),
+        ("27000000", (192.0, 120.0, 128.0, 100.0)),
+        ("-16200000", (192.0, 120.0, 128.0, 100.0)),
+        ("16200000", (64.0, 20.0, 128.0, 100.0)),
+        ("-5400000", (64.0, 20.0, 128.0, 100.0)),
+    ] {
+        let drawing = format!(
+            r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>11</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+        <xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="2" name="Turned"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>
+          <xdr:grpSpPr><a:xfrm rot="{rot}"><a:off x="876300" y="-76200"/><a:ext cx="1905000" cy="2438400"/><a:chOff x="0" y="0"/><a:chExt cx="2438400" cy="1905000"/></a:xfrm></xdr:grpSpPr>
+          <xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="4" name="R"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="1219200" y="0"/><a:ext cx="1219200" cy="952500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr><xdr:txBody><a:bodyPr/><a:p><a:r><a:t>A</a:t></a:r></a:p></xdr:txBody></xdr:sp>
+        </xdr:grpSp><xdr:clientData/></xdr:twoCellAnchor>
+    </xdr:wsDr>"#
+        );
+        let (wb, _) = read_xlsx(&with_drawing(&drawing)).unwrap();
+        let s = wb.sheet(0).unwrap();
+        assert!(near_box(shape_box(s, "A"), expected), "rot {rot}: {:?}", shape_box(s, "A"));
+        let saved = crate::write_xlsx(&wb).unwrap();
+        let mut pkg = crate::package::Package::open(&saved).unwrap();
+        let x = pkg.read_xml("xl/drawings/drawing1.xml").unwrap().unwrap();
+        let xf = x.children[0].child("grpSp").unwrap().path(&["grpSpPr", "xfrm"]).unwrap().clone();
+        assert_eq!(xf.attr("rot"), Some(rot));
+        let (back, _) = read_xlsx(&saved).unwrap();
+        assert!(near_box(shape_box(back.sheet(0).unwrap(), "A"), expected), "rot {rot} reopened");
+    }
 }
 
 #[test]
@@ -1397,13 +1865,20 @@ fn custom_widths_equal_to_the_default_round_trip() {
     for c in 3..=6 {
         assert_eq!(s.cols.get(&c).and_then(|i| i.size), Some(64.0), "read col {c}");
     }
-    assert_eq!(s.cols.get(&7), None, "a width without customWidth equal to the default stays the default");
+    assert_eq!(s.cols.get(&7).and_then(|i| i.size), None, "a width without customWidth equal to the default stays inherited for layout");
     let bytes = crate::write_xlsx(&wb).unwrap();
     let mut pkg = crate::package::Package::open(&bytes).unwrap();
     let sheet = pkg.read_xml("xl/worksheets/sheet1.xml").unwrap().unwrap();
-    let cols: Vec<_> =
-        sheet.child("cols").unwrap().kids("col").map(|c| (c.attr_u32("min"), c.attr_u32("max"), c.flag("customWidth", false))).collect();
-    assert_eq!(cols, [(Some(4), Some(7), true)]);
+    let cols: Vec<_> = sheet
+        .child("cols")
+        .unwrap()
+        .kids("col")
+        .map(|c| (c.attr_u32("min"), c.attr_u32("max"), c.attr("width").unwrap().parse::<f64>().unwrap(), c.flag("customWidth", false)))
+        .collect();
+    assert_eq!(
+        cols,
+        [(Some(4), Some(5), 9.08, true), (Some(6), Some(6), 9.140625, true), (Some(7), Some(7), 9.2, true), (Some(8), Some(8), 9.140625, false)]
+    );
 }
 
 #[test]
@@ -1448,10 +1923,30 @@ fn inline_dxf_number_formats_are_shared() {
     let styles =
         format!(r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dxfs count="3">{dxfs}</dxfs></styleSheet>"#);
     let root = crate::xml::parse(styles.as_bytes()).unwrap();
-    let read = crate::styles::read_styles(&root, &[], "Calibri");
+    let read = crate::styles::read_styles(&root, &[], &Default::default());
     assert_eq!(read.dxfs.len(), 3);
     assert_eq!(read.dxfs[0].num_fmt.as_str(), code);
-    assert!(read.dxfs.iter().all(|d| std::sync::Arc::ptr_eq(&d.num_fmt.0, &read.dxfs[0].num_fmt.0)));
+    let gridcraft_model::NumFmt::Code(first) = &read.dxfs[0].num_fmt else { panic!("expected literal code") };
+    assert!(read.dxfs.iter().all(|d| matches!(&d.num_fmt, gridcraft_model::NumFmt::Code(code) if std::sync::Arc::ptr_eq(code, first))));
+}
+
+#[test]
+fn differential_number_formats_keep_regional_identity_without_overriding_literals() {
+    let styles = br#"<styleSheet><numFmts count="1"><numFmt numFmtId="15" formatCode="0.0000"/></numFmts><dxfs>
+        <dxf><numFmt numFmtId="14"/></dxf>
+        <dxf><numFmt numFmtId="22" formatCode="m/d/yyyy h:mm"/></dxf>
+        <dxf><numFmt numFmtId="14" formatCode="0.00%"/></dxf>
+        <dxf><numFmt numFmtId="15"/></dxf>
+    </dxfs></styleSheet>"#;
+    let input = crate::styles::read_styles(&crate::xml::parse(styles).unwrap(), &[], &Default::default());
+    let mut wb = gridcraft_model::Workbook::new();
+    wb.region = gridcraft_core::region::lookup("en-CA");
+    let (saved, _) = crate::styles::write_styles(&wb, &input.dxfs, &[], Default::default());
+    assert!(saved.contains("numFmtId=\"14\" formatCode=\"m/d/yyyy\""));
+    assert!(saved.contains("numFmtId=\"22\" formatCode=\"m/d/yyyy h:mm\""));
+    let output = crate::styles::read_styles(&crate::xml::parse(saved.as_bytes()).unwrap(), &[], &Default::default());
+    let formats: Vec<_> = output.dxfs.iter().map(|d| (d.num_fmt.builtin_id(), d.num_fmt.display_code(wb.region))).collect();
+    assert_eq!(formats, [(Some(14), "yyyy-mm-dd"), (Some(22), "yyyy-mm-dd h:mm"), (None, "0.00%"), (None, "0.0000")]);
 }
 
 #[test]

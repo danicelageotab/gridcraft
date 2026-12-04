@@ -200,6 +200,46 @@ fn filters_and_report_filter_rows() {
     assert!(s.execute("pivot.filter", json!({"field": "Product", "selected": []})).is_err());
 }
 
+#[test]
+fn unicode_filters_match_interned_labels_and_survive_xlsx_refresh() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let records = json!([
+        ["Bucket", "Item", "Amount"],
+        ["North", "Éclair", 1],
+        ["North", "éclair", 2],
+        ["North", "Café", 4],
+        ["North", "CAFÉ", 8],
+        ["North", "ΑΘΗΝΑΣ", 16],
+        ["North", "αθηνας", 32],
+        ["North", "МОСКВА", 64],
+        ["North", "москва", 128],
+        ["North", "東京", 256],
+        ["North", "東京", 512],
+        ["North", "东京", 1024]
+    ]);
+    s.execute("range.setValues", json!({"range": "A1", "values": records})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A1:C12", "rows": ["Bucket"], "filters": ["Item"], "values": ["Amount"]})).unwrap();
+
+    for (label, total) in [("éCLAIR", 3.0), ("CAFé", 12.0), ("αθηνας", 48.0), ("москва", 192.0), ("東京", 768.0), ("东京", 1024.0)]
+    {
+        s.execute("pivot.filter", json!({"field": "Item", "selected": [label]})).unwrap();
+        assert_eq!(text(&s, "B1"), label);
+        assert_eq!(shown(&s, "Grand Total"), Value::Number(total), "{label}");
+    }
+
+    // The XLSX row field stores the complement as hidden items, by cache index.
+    s.execute("pivot.moveField", json!({"field": "Item", "from": "filters", "to": "rows"})).unwrap();
+    s.execute("pivot.filter", json!({"field": "Item", "selected": ["éCLAIR", "CAFé"]})).unwrap();
+    reopen(&mut s);
+    s.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(shown(&s, "Éclair"), Value::Number(3.0));
+    assert_eq!(shown(&s, "Café"), Value::Number(12.0));
+    assert_eq!(shown(&s, "Grand Total"), Value::Number(15.0));
+    s.execute("pivot.filter", json!({"field": "Item", "selected": null})).unwrap();
+    assert_eq!(shown(&s, "Grand Total"), Value::Number(2047.0));
+}
+
 /// A selection of the most labels allowed (100,000) is looked up once per record, not scanned: the
 /// report still filters case-insensitively.
 #[test]
@@ -422,6 +462,28 @@ fn collapsed_item_puts_values_in_the_values_column() {
 }
 
 #[test]
+fn unicode_case_variants_collapse_and_expand_the_same_item() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let records = json!([["Item", "Detail", "Amount"], ["Éclair", "First", 1], ["éclair", "Second", 2], ["Café", "Third", 8]]);
+    s.execute("range.setValues", json!({"range": "A1", "values": records})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A1:C4", "rows": ["Item", "Detail"], "values": ["Amount"]})).unwrap();
+
+    let out = s.execute("pivot.collapse", json!({"field": "Item", "items": ["éclair", "ÉCLAIR"]})).unwrap();
+    assert_eq!(out["collapsed"], json!(["éclair"]));
+    assert!(find_row(&s, "First").is_none());
+    assert!(find_row(&s, "Second").is_none());
+    assert_eq!(shown(&s, "Éclair"), Value::Number(3.0));
+    assert_eq!(shown(&s, "Third"), Value::Number(8.0));
+    assert_eq!(shown(&s, "Grand Total"), Value::Number(11.0));
+
+    s.execute("pivot.collapse", json!({"field": "Item", "items": ["ÉCLAIR"], "collapse": false})).unwrap();
+    assert_eq!(shown(&s, "First"), Value::Number(1.0));
+    assert_eq!(shown(&s, "Second"), Value::Number(2.0));
+    assert_eq!(shown(&s, "Grand Total"), Value::Number(11.0));
+}
+
+#[test]
 fn values_stay_last_in_columns() {
     let mut s = sales();
     s.execute("insert.pivotTable", json!({"rows": ["Product"], "columns": ["Region"], "values": ["Sales", "Units"]})).unwrap();
@@ -449,6 +511,47 @@ fn change_source_keeps_values_ahead_of_its_field() {
     assert_eq!(p.values_position, Some(0));
     assert_eq!(text(&s, "A4"), "Sum of Sales");
     assert_eq!(text(&s, "A5"), "Apples");
+}
+
+#[test]
+fn change_source_recovers_after_deleting_the_source_sheet() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    s.execute("home.insertSheet", json!({"name": "Replacement"})).unwrap();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Sales"], ["East", 12], ["West", 8]]})).unwrap();
+    s.execute("sheet.activate", json!({"sheet": "Sheet2"})).unwrap();
+    s.execute("home.deleteSheet", json!({"sheet": "Sheet1"})).unwrap();
+
+    let broken = pt(&s).source;
+    assert!(s.execute("pivot.refresh", json!({})).is_err());
+    assert!(s.execute("pivot.changeSource", json!({"source": "Replacement!A2:C3"})).is_err());
+    assert_eq!(pt(&s).source, broken);
+    assert_eq!(shown(&s, "Grand Total"), Value::Number(TOTAL));
+
+    s.execute("pivot.changeSource", json!({"source": "Replacement!A1:B3"})).unwrap();
+    assert_eq!(shown(&s, "East"), Value::Number(12.0));
+    assert_eq!(shown(&s, "West"), Value::Number(8.0));
+    assert_eq!(shown(&s, "Grand Total"), Value::Number(20.0));
+
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(pt(&s).source, broken);
+    assert_eq!(shown(&s, "Grand Total"), Value::Number(TOTAL));
+}
+
+#[test]
+fn change_source_recalculates_calculated_values_and_prunes_missing_columns() {
+    let mut s = sales();
+    s.execute("range.setValues", json!({"range": "G1", "values": [["Region", "Units", "Sales"], ["East", 2, 10], ["East", 3, 30], ["West", 3, 12]]}))
+        .unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A1:E13", "rows": ["Region"], "values": ["Sales", "Date"]})).unwrap();
+    s.execute("pivot.calculatedField", json!({"name": "Price", "formula": "Sales / Units"})).unwrap();
+
+    let out = s.execute("pivot.changeSource", json!({"source": "Sheet1!G1:I4"})).unwrap();
+    assert_eq!(out["dropped"], json!(["Date"]));
+    assert_eq!(text(&s, "C3"), "Sum of Price");
+    assert_eq!(shown(&s, "East"), Value::Number(8.0));
+    assert_eq!(shown(&s, "West"), Value::Number(4.0));
+    assert_eq!(shown(&s, "Grand Total"), Value::Number(6.5));
 }
 
 fn assert_values_between_compact_rows(s: &Session) {
@@ -1709,12 +1812,12 @@ fn collapsed_column_items_count_as_one_column_group() {
     let mut s = Session::new();
     s.new_workbook();
     let mut records: Vec<Json> = vec![json!(["Grp", "Sub", "V"])];
-    records.extend((0..64).map(|c| json!(["g", format!("s{c}"), 1.0])));
+    records.extend((0..64).map(|c| json!(["Café", format!("s{c}"), 1.0])));
     s.execute("range.setValues", json!({"range": "A1", "values": records})).unwrap();
     let values: Vec<Json> = (0..256).map(|_| json!({"field": "V"})).collect();
     s.execute("insert.pivotTable", json!({"source": "A1:C65", "columns": ["Grp"], "values": values})).unwrap();
-    s.execute("pivot.collapse", json!({"field": "Grp"})).unwrap();
-    // 64 Sub items under the collapsed "g" show as one column group: (1 + grand total) x 256 columns fit.
+    s.execute("pivot.collapse", json!({"field": "Grp", "items": ["CAFÉ"]})).unwrap();
+    // 64 Sub items under the collapsed "Café" show as one column group: (1 + grand total) x 256 columns fit.
     s.execute("pivot.addField", json!({"field": "Sub", "area": "columns"})).unwrap();
 }
 
@@ -1728,7 +1831,7 @@ fn add_pivot_slicer(s: &mut Session, id: u32, field: &str, pivots: &[&str]) {
     sh.slicers.push(Slicer {
         id,
         source: SlicerSource::Pivot {
-            pivots: pivots.iter().map(|n| SlicerPivot { sheet: sheet.clone(), name: n.to_string() }).collect(),
+            pivots: pivots.iter().map(|n| SlicerPivot { sheet: sheet.clone(), name: n.to_string(), id: None }).collect(),
             field: field.into(),
             sort: PivotSort::Asc,
             cross_filter: SlicerCrossFilter::default(),
@@ -1740,6 +1843,7 @@ fn add_pivot_slicer(s: &mut Session, id: u32, field: &str, pivots: &[&str]) {
         name: String::new(),
         style: String::new(),
         row_height: None,
+        imported_cache: Default::default(),
     });
 }
 
@@ -1778,6 +1882,7 @@ fn pivot_slicer_selects_items_of_its_pivot_tables() {
 
     // A field the table doesn't show: a hidden filter, with no report filter cell.
     let anchor = pt(&s).anchor;
+    assert!(s.execute("slicer.toggle", json!({"slicer": 2, "value": " Apples "})).is_err(), "PivotTable item keys must not be trimmed");
     s.execute("slicer.toggle", json!({"slicer": 2, "value": "Apples"})).unwrap();
     let f = pt(&s).filters.into_iter().find(|f| f.source_col == "Product").unwrap();
     assert_eq!((f.selected, f.hidden), (Some(vec!["Apples".to_string()]), true));
@@ -1908,6 +2013,31 @@ fn reopen_bytes(s: &mut Session, bytes: &[u8]) {
     s.execute("sheet.activate", json!({"sheet": "Sheet2"})).unwrap();
     s.execute("data.refreshAll", json!({})).unwrap();
 }
+/// A copied sheet's slicers get caches of their own: the original keeps its imported cache name.
+#[test]
+fn a_copied_slicer_does_not_take_the_original_cache_name() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({})).unwrap();
+    s.execute("pivot.addField", json!({"field": "Region", "area": "rows"})).unwrap();
+    s.execute("pivot.addField", json!({"field": "Sales", "area": "values"})).unwrap();
+    add_pivot_slicer(&mut s, 1, "Region", &["PivotTable1"]);
+    let mut bytes = save(&s);
+    for part in ["xl/workbook.xml", "xl/slicerCaches/slicerCache1.xml", "xl/slicers/slicer1.xml"] {
+        bytes = edit_part(&bytes, part, |x| x.replace("Slicer_Region", "Slicer_Custom"));
+    }
+    reopen_bytes(&mut s, &bytes);
+    let original = s.doc().unwrap().wb.active_sheet();
+    assert_eq!(s.doc().unwrap().wb.sheets[original].slicers[0].imported_cache.name, "Slicer_Custom");
+    s.execute("sheet.move", json!({"sheet": original, "to": 0, "copy": true})).unwrap();
+    let bytes = save(&s);
+    reopen_bytes(&mut s, &bytes);
+    let wb = &s.doc().unwrap().wb;
+    let at = wb.sheet_index("Sheet2").unwrap();
+    assert_eq!(wb.sheets[at].slicers[0].imported_cache.name, "Slicer_Custom");
+    assert_eq!(wb.sheets[0].slicers.len(), 1);
+    assert_ne!(wb.sheets[0].slicers[0].imported_cache.name, "Slicer_Custom");
+}
+
 /// The active sheet's first slicer.
 fn first_slicer(s: &Session) -> u32 {
     s.doc().unwrap().wb.active().unwrap().slicers[0].id
@@ -2720,7 +2850,7 @@ fn a_table_rename_moves_a_pivot_source_a_defined_name_shadows() {
     s.execute("selection.set", json!({"range": "B2"})).unwrap();
     s.execute("table.summarizePivot", json!({"rows": ["Product"], "values": ["Units"]})).unwrap();
     assert_eq!(pt(&s).source, "Table1");
-    s.execute("formulas.defineName", json!({"name": "Table1", "refersTo": "=Sheet1!$A$1:$B$3"})).unwrap();
+    crate::tests::seed_name(&mut s, "Table1", None, "Sheet1!$A$1:$B$3");
     s.execute("table.rename", json!({"table": "Table1", "name": "Data"})).unwrap();
     assert_eq!(pt(&s).source, "Data");
     s.execute("pivot.refresh", json!({})).unwrap();
@@ -2735,7 +2865,7 @@ fn a_table_rename_moves_a_pivot_source_a_defined_name_shadows() {
 fn renaming_a_defined_name_leaves_a_table_source_on_its_table() {
     let mut s = sales();
     s.execute("insert.table", json!({"range": "A1:E13", "name": "Data"})).unwrap();
-    s.execute("formulas.defineName", json!({"name": "Data", "refersTo": "=Sheet1!$A$1:$E$3"})).unwrap();
+    crate::tests::seed_name(&mut s, "Data", None, "Sheet1!$A$1:$E$3");
     s.execute("selection.set", json!({"range": "B2"})).unwrap();
     s.execute("table.summarizePivot", json!({"rows": ["Product"], "values": ["Units"]})).unwrap();
     assert_eq!(pt(&s).source, "Data");

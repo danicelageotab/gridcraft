@@ -377,9 +377,13 @@ pub struct Ctx<'a> {
     pub sel: &'a mut Selection,
     /// Rows whose automatic height should be recomputed (sheet, row).
     pub fit_rows: Vec<(usize, u32)>,
+    /// This command already chose its fit rows; don't infer additional rows from changed cells.
+    pub explicit_fit_rows: bool,
     /// The command applied sheet protection itself (row/column inserts and deletes the
     /// protection allows), so cells it shifts aren't refused as edits of locked cells.
     pub protection_checked: bool,
+    /// This command renders or clears a PivotTable, or shifts whole lines and their report metadata.
+    pivot_write_allowed: bool,
     /// Names (lowercase) whose references a structural edit only moved, so they read what they
     /// did (see `edit::rewrite_all_formulas`).
     pub moved_names: Vec<String>,
@@ -399,13 +403,21 @@ pub struct Ctx<'a> {
     pub entry: bool,
     /// Structural edits recorded for macro range following (sheet name, edit), in rewrite order.
     pub edits: Vec<(String, gridcraft_formula::adjust::Edit)>,
+    /// Floating objects the command placed itself on the lines it leaves (sheet uid, object,
+    /// every shape as an `ObjKind::Shape`): following the command's own line changes leaves
+    /// them alone, but the row fit after the command still moves them.
+    pub placed: Vec<(u64, gridcraft_model::ObjRef)>,
 }
 
 pub(crate) fn edit<R>(s: &mut Session, f: impl FnOnce(&mut Ctx) -> Result<R>) -> Result<R> {
     let d = s.doc_mut()?;
+    let before = d.wb.clone();
     commit(d, |cx| {
         let r = f(cx)?;
         crate::tables::auto_expand_tables(cx);
+        if cx.structural {
+            slicer::remove_orphaned_table_slicers(&before, &mut cx.wb);
+        }
         crate::tables::sync_headers(cx);
         Ok(r)
     })
@@ -475,13 +487,16 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         recalc_all: false,
         sel: &mut sel,
         fit_rows: Vec::new(),
+        explicit_fit_rows: false,
         protection_checked: false,
+        pivot_write_allowed: false,
         moved_names: Vec::new(),
         changed_names: Vec::new(),
         edits: Vec::new(),
         rebuild_deps: false,
         grown: Vec::new(),
         entry: false,
+        placed: Vec::new(),
     };
     let r = f(&mut ctx)?;
     let Ctx {
@@ -490,14 +505,26 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         structural,
         recalc_all,
         mut fit_rows,
+        explicit_fit_rows,
         protection_checked,
+        pivot_write_allowed,
         moved_names,
         changed_names: rewrite_changed_names,
         edits,
         rebuild_deps,
         grown,
+        placed,
         ..
     } = ctx;
+    // Sheets whose lines an insert or delete shifted: their objects were re-anchored then, so
+    // only the row fit that follows still moves lines under them.
+    let restructured: Vec<u64> = edits
+        .iter()
+        .filter(|(_, e)| matches!(e, gridcraft_formula::adjust::Edit::Insert { .. } | gridcraft_formula::adjust::Edit::Delete { .. }))
+        .filter_map(|(s, _)| wb.sheet_index(s).and_then(|i| wb.sheet(i)).map(|sh| sh.uid.get()))
+        .collect();
+    let shifted: Vec<u64> =
+        restructured.iter().copied().filter(|&uid| wb.sheets.iter().any(|sh| sh.uid.get() == uid && !sh.drawing_files.is_empty())).collect();
     if let Some(log) = d.edits.as_mut() {
         log.extend(edits);
     }
@@ -513,6 +540,9 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     if wb.calc.precision_as_displayed {
         round_edited_as_displayed(&d.wb, &mut wb, &mut changed, structural);
     }
+    if !pivot_write_allowed {
+        check_pivot_content(&d.wb, &wb)?;
+    }
     if let Some(log) = d.touched.as_mut() {
         for (si, c) in changed.iter().take(TOUCH_LOG_LIMIT.saturating_sub(log.len())) {
             if let Some(sh) = wb.sheet(*si) {
@@ -520,7 +550,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
             }
         }
     }
-    if changed.len() <= 200_000 {
+    if !explicit_fit_rows && changed.len() <= 200_000 {
         fit_rows.extend(changed.iter().map(|(s, c)| (*s, c.row)));
     }
     if let Some(t0) = t0 {
@@ -545,25 +575,75 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     if let Some(t0) = t0 {
         eprintln!("commit: + recalc {:?}", since(t0));
     }
+    // The command's own line changes (sizes, sorted row heights) move what sits on them, apart
+    // from what it placed itself; the row fit below then moves everything on its sheet.
+    sheet::follow_line_changes(&d.wb, &mut wb, &restructured, &placed);
     fit_rows.sort_unstable();
     fit_rows.dedup();
     let mut sweep: Option<(usize, MergeSweep)> = None;
     let mut cf = crate::cf::CfCache::new();
+    let mut shifted_fit = None::<(usize, sheet::ShiftedDrawingFit)>;
+    // The rows the fit changed on the sheet being fitted, each with its line before the fit, to
+    // re-place that sheet's objects over the fitted rows; `track` when the sheet has objects.
+    let mut fitted = (0usize, Vec::<(u32, Option<gridcraft_model::LineInfo>)>::new());
+    let mut track = false;
+    let follow_fit = |wb: &mut Workbook, (si, rows): &mut (usize, Vec<(u32, Option<gridcraft_model::LineInfo>)>)| {
+        if rows.is_empty() {
+            return;
+        }
+        if let Some(sh) = wb.sheet_mut(*si) {
+            let mut lines = sh.line_geometry();
+            for &(row, info) in rows.iter() {
+                match info {
+                    Some(info) => lines.rows.insert(row, info),
+                    None => lines.rows.remove(&row),
+                };
+            }
+            sh.follow_line_sizes(&lines, &|_| false);
+        }
+        rows.clear();
+    };
     let mut left = MERGE_FIT_WORK;
     for (si, row) in fit_rows {
         if sweep.as_ref().is_none_or(|(at, _)| *at != si) {
+            follow_fit(&mut wb, &mut fitted);
+            if let Some((prev, fit)) = shifted_fit.take() {
+                fit.finish(&mut wb, prev);
+            }
+            if let Some(sh) = wb.sheet(si).filter(|sh| !shifted.is_empty() && shifted.contains(&sh.uid.get())) {
+                shifted_fit = Some((si, sheet::ShiftedDrawingFit::new(sh)));
+            }
+            fitted.0 = si;
+            track = wb.sheet(si).is_some_and(|sh| sh.object_anchors().next().is_some());
             if let Some((_, old)) = &sweep {
                 left = old.left();
             }
             sweep = Some((si, MergeSweep::new(left)));
         }
         if let Some((_, sw)) = sweep.as_mut() {
+            let before = shifted_fit.as_ref().and_then(|_| wb.sheet(si)).map(|sh| sh.row_height(row));
+            let line = if track { wb.sheet(si).map(|sh| sh.rows.get(&row).copied()) } else { None };
             fit_row_height(&mut wb, si, row, sw, &mut cf);
+            if let Some(line) = line
+                && wb.sheet(si).is_some_and(|sh| sh.rows.get(&row) != line.as_ref())
+            {
+                fitted.1.push((row, line));
+            }
+            if let Some((_, fit)) = shifted_fit.as_mut()
+                && let (Some(before), Some(sh)) = (before, wb.sheet(si))
+            {
+                fit.note(row, before, sh.row_height(row));
+            }
         }
+    }
+    follow_fit(&mut wb, &mut fitted);
+    if let Some((si, fit)) = shifted_fit {
+        fit.finish(&mut wb, si);
     }
     if let Some(t0) = t0 {
         eprintln!("commit: + rows {:?}", since(t0));
     }
+    sheet::discard_placement_after_line_changes(&d.wb, &mut wb, &shifted);
     d.wb = std::sync::Arc::new(wb);
     d.selection = sel;
     Ok(r)
@@ -657,8 +737,7 @@ pub(crate) fn round_all_constants_as_displayed(wb: &mut Workbook) {
 }
 
 /// The constants among `cells` on sheet `si` whose value the option changes, with their rounded
-/// values. A locked constant on a protected sheet keeps its value: protection keeps its content,
-/// and rounding it by its format would change the content that the sheet protects.
+/// values. Locked constants on a protected sheet and PivotTable results keep their stored values.
 fn displayed_updates(
     prec: &mut gridcraft_calc::DisplayedPrecision,
     wb: &Workbook,
@@ -671,7 +750,7 @@ fn displayed_updates(
         .filter_map(|c| {
             let cell = sh.cell(c)?;
             match cell.value {
-                gridcraft_core::Value::Number(n) if cell.formula.is_none() => {
+                gridcraft_core::Value::Number(n) if cell.formula.is_none() && edit::pivot_edit_message(sh, RangeRef::cell(c)).is_none() => {
                     let r = prec.round(wb, si, c, n);
                     (r.to_bits() != n.to_bits()).then_some((c, r))
                 }
@@ -711,6 +790,24 @@ fn check_protection(old: &Workbook, new: &Workbook, unlocked: &[(String, String)
                 return Err(EngineError::Other(m));
             }
         }
+    }
+    Ok(())
+}
+
+pub(crate) const PROTECTION_FLAGS: &str = "You can't change cell protection on a protected sheet. Unprotect it first.";
+
+/// Refuses changes to the stored content of an existing PivotTable report, regardless of which
+/// command wrote the cells or whether it recorded them in `changed`. Match sheet identities so
+/// renaming, moving, copying or removing a sheet isn't itself an edit of its report cells.
+fn check_pivot_content(old: &Workbook, new: &Workbook) -> Result<()> {
+    for (si, sh) in old.sheets.iter().enumerate().filter(|(_, sh)| !sh.pivots.is_empty()) {
+        let same_sheet = |other: &&std::sync::Arc<gridcraft_model::Sheet>| other.uid.get() == sh.uid.get();
+        let Some(after) = new.sheets.get(si).filter(same_sheet).or_else(|| new.sheets.iter().find(same_sheet)) else { continue };
+        if std::sync::Arc::ptr_eq(sh, after) {
+            continue;
+        }
+        let changed = sh.cells.diff(&after.cells).into_iter().filter(|&c| !same_content(sh.cell(c), after.cell(c))).map(RangeRef::cell);
+        edit::check_pivot_writes(Some(sh), changed)?;
     }
     Ok(())
 }
@@ -795,12 +892,11 @@ fn same_content(a: Option<&gridcraft_model::Cell>, b: Option<&gridcraft_model::C
     }
 }
 
-/// Lines a single text line needs when word-wrapped into `width` points. The grid wraps whole
-/// words (egui's LayoutJob), so dividing the total width by the column width undercounts: each
-/// drawn line ends early at the last word that fits. A word wider than the column breaks
-/// mid-word, the way egui does. (#1969)
-fn wrapped_line_count(line: &str, width: f32, size: f32, bold: bool) -> f32 {
-    let word_w = |w: &str| crate::cmd::format::approx_text_width(w, size, bold);
+/// Lines a single text line needs when word-wrapped into `width`, measuring words with `word_w`
+/// in the same unit. The grid wraps whole words (egui's LayoutJob), so dividing the total width
+/// by the column width undercounts: each drawn line ends early at the last word that fits. A word
+/// wider than the column breaks mid-word, the way egui does. (#1969)
+fn wrapped_line_count(line: &str, width: f32, word_w: impl Fn(&str) -> f32, mac: bool) -> f32 {
     let space_w = word_w(" ");
     let mut lines = 1.0f32;
     let mut used = 0.0f32;
@@ -811,7 +907,7 @@ fn wrapped_line_count(line: &str, width: f32, size: f32, bold: bool) -> f32 {
             if used > 0.0 {
                 lines += 1.0;
             }
-            let chunks = (w / width).ceil();
+            let chunks = if mac { (w / width).ceil().min(word.chars().count() as f32) } else { (w / width).ceil() };
             lines += chunks - 1.0;
             used = w - (chunks - 1.0) * width;
             continue;
@@ -916,7 +1012,42 @@ impl MergeSweep {
     }
 }
 
-/// [`auto_row_height`] with the sheet's merges taken from `sweep` and conditional-format cache `cf`.
+/// On a triggered sheet, fit automatic rows with cells or a saved `<row>` element, bare ones
+/// included. Row numbers without a `<row>` element keep the sheet default.
+fn mac_fits_automatic_row(sh: &gridcraft_model::Sheet, row: u32) -> bool {
+    sh.saved_geometry.is_some_and(|g| g.fit_automatic_rows)
+        // An entry holding only a fitted size is this function's own, not a saved `<row>`.
+        && (sh.rows.get(&row).is_some_and(|info| gridcraft_model::LineInfo { size: None, ..*info } != gridcraft_model::LineInfo::default())
+            || sh.row_has_cells(row))
+}
+
+/// The font a cell's row fits to: its style's `font`, or for rich text the font of the run with
+/// the tallest line (by its Mac line height on `mac` sheets, its size otherwise). Each run shows
+/// its own font, a run without properties the cell's; [inference] Excel fits a row to the runs
+/// shown, not to the cell font under them.
+fn fit_font<'a>(
+    wb: &Workbook,
+    cell: &gridcraft_model::Cell,
+    font: &'a gridcraft_model::Font,
+    mac: bool,
+) -> std::borrow::Cow<'a, gridcraft_model::Font> {
+    let Some(rich) = wb.cell_runs(cell) else { return std::borrow::Cow::Borrowed(font) };
+    let height = |f: &gridcraft_model::Font| if mac { gridcraft_model::geometry::mac_line_height_pt(f) } else { f.size };
+    let mut best: Option<(f32, std::borrow::Cow<'a, gridcraft_model::Font>)> = None;
+    for r in rich.runs.iter().filter(|r| !r.text.is_empty()) {
+        let f = match &r.font {
+            Some(rf) => std::borrow::Cow::Owned(rf.over(font, &wb.theme)),
+            None => std::borrow::Cow::Borrowed(font),
+        };
+        let h = height(&f);
+        if best.as_ref().is_none_or(|(b, _)| h > *b) {
+            best = Some((h, f));
+        }
+    }
+    best.map_or(std::borrow::Cow::Borrowed(font), |(_, f)| f)
+}
+
+/// [`auto_row_height`] with a caller-owned merge sweep and conditional-format cache.
 pub(crate) fn fit_row_height(wb: &mut Workbook, si: usize, row: u32, sweep: &mut MergeSweep, cf: &mut crate::cf::CfCache) {
     // Out of budget: the row keeps the height it has.
     if sweep.left() == 0 {
@@ -926,27 +1057,54 @@ pub(crate) fn fit_row_height(wb: &mut Workbook, si: usize, row: u32, sweep: &mut
     if sh.rows.get(&row).is_some_and(|i| i.custom) {
         return;
     }
+    let mac = sh.geometry != gridcraft_model::Geometry::Legacy;
+    let custom_sheet_height = mac && sh.saved_geometry.and_then(|g| g.effective_custom_row_height_pt()).is_some();
+    let edges = sh.rows.get(&row).map_or(0, |i| u8::from(i.thick_edges.0) + u8::from(i.thick_edges.1));
     let default = sh.default_row_height;
-    // Fast path: rows of default-size, unwrapped content keep the default height.
-    let plain = sh.cells.row(row, 0, gridcraft_core::MAX_COLS - 1).all(|(_, cell)| {
-        let st = wb.styles.get(cell.style);
-        st.font.size <= gridcraft_model::DEFAULT_FONT_SIZE && !st.align.wrap
-    });
+    // Rows that inherit the sheet height must also discard any previous fit.
+    let plain = if custom_sheet_height {
+        !mac_fits_automatic_row(sh, row)
+    } else {
+        !mac && sh.cells.row(row, 0, gridcraft_core::MAX_COLS - 1).all(|(_, cell)| {
+            let st = wb.styles.get(cell.style);
+            fit_font(wb, cell, &st.font, false).size <= gridcraft_model::DEFAULT_FONT_SIZE && !st.align.wrap
+        })
+    };
     if plain {
         if sh.rows.get(&row).is_some_and(|i| i.size.is_some())
             && let Some(shm) = wb.sheet_mut(si)
             && let Some(e) = shm.rows.get_mut(&row)
         {
-            {
-                e.size = None;
-                if *e == gridcraft_model::LineInfo::default() {
-                    shm.rows.remove(&row);
-                }
+            e.size = None;
+            // A Legacy edit must not save the old `ht` after changing the displayed height.
+            if !mac {
+                e.saved_size = None;
+            }
+            if *e == gridcraft_model::LineInfo::default() {
+                shm.rows.remove(&row);
             }
         }
         return;
     }
-    let mut need: f32 = default;
+    // Excel for Mac floors the fit at the font of the column-style default (the style of a
+    // `<col>` range reaching the last column) when one is set, on custom-height sheets too
+    // (measured once there: Segoe UI 8 column style under a Calibri 11 Normal font reads the
+    // 12 pt sheet height, not 15 pt; [inference] the row might instead be left unfitted). Without
+    // one, custom-height sheets floor at the Normal font and other sheets at their default height.
+    let floor_style = if mac { sh.cols.get(&(gridcraft_core::MAX_COLS - 1)).and_then(|i| i.style) } else { None };
+    let mut need = if let Some(style) = floor_style {
+        gridcraft_model::geometry::mac_line_height_pt(&wb.styles.get(style).font) * (4.0 / 3.0)
+    } else if custom_sheet_height {
+        gridcraft_model::geometry::mac_line_height_pt(&wb.styles.get(gridcraft_model::StyleId::DEFAULT).font) * (4.0 / 3.0)
+    } else {
+        default
+    };
+    // Excel for Mac fits a row to the larger of its row format's font (`s` with `customFormat`;
+    // without it the reader keeps no row style) and its styled cell's font, valued or not
+    // (measured with one styled cell; several cells take the tallest, unmeasured).
+    if mac && let Some(style) = sh.rows.get(&row).and_then(|i| i.style) {
+        need = need.max((gridcraft_model::geometry::mac_line_height_pt(&wb.styles.get(style).font) * (4.0 / 3.0)).min(546.0));
+    }
     // The cell loop must not rescan every merge per cell: the merges touching this row are
     // picked out once, and per cell the candidates are re-checked (normally none or a couple;
     // a sheet with many merges and many saved columns would otherwise scan all of them per
@@ -959,39 +1117,73 @@ pub(crate) fn fit_row_height(wb: &mut Workbook, si: usize, row: u32, sweep: &mut
         if !sweep.charge(row_merges.len()) {
             return;
         }
-        // Merged cells never auto-fit their rows, like Excel (column autofit skips them too).
-        if row_merges.iter().any(|m| m.contains(CellRef::new(row, c))) {
+        // Merged cells never auto-fit their rows on Legacy (column autofit skips them too). Excel
+        // for Mac counts the anchor and covered cells of a one-row merge at their unwrapped font
+        // height; taller merges stay out of the fit.
+        let merged = row_merges.iter().find(|m| m.contains(CellRef::new(row, c)));
+        if merged.is_some_and(|m| !mac || m.start.row != m.end.row) {
             continue;
         }
         let st = wb.styles.get(cell.style);
-        let size = st.font.size;
-        // Scaled from an 11pt row's height, not the sheet's default: a sheet whose default
-        // already fits a bigger font (21pt rows for 16pt text) would otherwise scale it twice.
-        let line = (size * 1.8).round().max(gridcraft_model::DEFAULT_ROW_HEIGHT * size / gridcraft_model::DEFAULT_FONT_SIZE);
+        let wrap = merged.is_none() && st.align.wrap;
+        let font = fit_font(wb, cell, &st.font, mac);
+        let size = font.size;
         let mut lines = 1.0f32;
         if !cell.value.is_empty() || cell.formula.is_some() {
             // Only a wrapping cell is laid out over several lines: each explicit line break
             // starts one, and each line folds at the column width.
-            if st.align.wrap {
+            if wrap {
                 // Hidden columns return 0.0 from col_width(); wrapping at 0px clamps to 1px
                 // and inflates the row to 546px (409.5pt). Measure at the column's stored
                 // unhidden width (matching Excel AutoFit), skipping wrap only if that is <= 0.
                 let col_w = sh.cols.get(&c).and_then(|i| i.size).unwrap_or(sh.default_col_width);
                 if col_w > 0.0 {
                     let text = crate::display::cell_text_with_cf(wb, si, sh, CellRef::new(row, c), cf);
-                    let w = (col_w - 6.0).max(1.0);
-                    lines = text.lines().map(|l| wrapped_line_count(l, w, size, st.font.bold)).sum::<f32>().max(1.0);
+                    let bold = font.bold;
+                    lines = match (mac, if mac { crate::cmd::format::mac_wrap_face(&font) } else { None }) {
+                        // Measured faces wrap in points at Excel for Mac's whole-point advances.
+                        (true, Some(face)) => {
+                            let width = (col_w * 0.75 - crate::cmd::format::MAC_WRAP_INSET_PT).max(1.0);
+                            let word_w = |w: &str| crate::cmd::format::mac_wrap_width(w, face, size);
+                            text.split('\n').map(|l| wrapped_line_count(l, width, word_w, true)).sum::<f32>()
+                        }
+                        (true, None) => {
+                            let word_w = |w: &str| crate::cmd::format::approx_text_width(w, size, bold);
+                            text.split('\n').map(|l| wrapped_line_count(l, (col_w - 6.0).max(1.0), word_w, true)).sum::<f32>()
+                        }
+                        (false, _) => {
+                            let word_w = |w: &str| crate::cmd::format::approx_text_width(w, size, bold);
+                            text.lines().map(|l| wrapped_line_count(l, (col_w - 6.0).max(1.0), word_w, false)).sum::<f32>().max(1.0)
+                        }
+                    };
                 }
             }
-        } else if st.font.size <= gridcraft_model::DEFAULT_FONT_SIZE {
+        } else if !mac && font.size <= gridcraft_model::DEFAULT_FONT_SIZE {
             continue;
         }
-        let h = if lines > 1.0 { (size * 96.0 / 72.0 * 1.22 * lines + 5.0).ceil() } else { line };
+        let h = if mac {
+            let points = gridcraft_model::geometry::mac_line_height_pt(&font);
+            let text = !cell.value.is_empty() || cell.formula.is_some();
+            let points = if wrap && text { (points + 1.0) * lines } else { points };
+            points * (4.0 / 3.0)
+        } else if lines > 1.0 {
+            (size * 96.0 / 72.0 * 1.22 * lines + 5.0).ceil()
+        } else {
+            // Scale from an 11 pt row so a larger sheet default does not scale twice.
+            (size * 1.8).round().max(gridcraft_model::DEFAULT_ROW_HEIGHT * size / gridcraft_model::DEFAULT_FONT_SIZE)
+        };
         need = need.max(h.min(546.0));
+    }
+    if mac {
+        need = (need + f32::from(edges) * (4.0 / 3.0)).min(546.0);
     }
     let Some(shm) = wb.sheet_mut(si) else { return };
     let e = shm.rows.entry(row).or_default();
-    e.size = if (need - default).abs() < 0.5 { None } else { Some(need) };
+    let fitted = if (need - default).abs() < 0.5 { None } else { Some(need) };
+    if !mac && e.size != fitted {
+        e.saved_size = None;
+    }
+    e.size = fitted;
     if *e == gridcraft_model::LineInfo::default() {
         shm.rows.remove(&row);
     }
@@ -1007,11 +1199,97 @@ impl Ctx<'_> {
     pub fn touch(&mut self, sheet: usize, c: CellRef) {
         self.changed.push((sheet, c));
     }
+
+    /// Render a PivotTable before authorizing its report writes at commit time.
+    fn refresh_pivot_report(&mut self, sheet: usize, pivot: usize, replace: bool) -> std::result::Result<RangeRef, String> {
+        let area = crate::pivot::refresh(&mut self.wb, sheet, pivot, replace)?;
+        self.pivot_write_allowed = true;
+        self.structural = true;
+        Ok(area)
+    }
 }
 
 #[cfg(test)]
 mod merge_sweep_tests {
     use super::*;
+
+    #[test]
+    fn mac_fit_uses_wrapped_line_height_and_preserves_custom_height() {
+        // H1, H5, H8 and H10: custom height, fixed sheet default, wrap and thick edges.
+        use gridcraft_core::Value;
+        use gridcraft_model::{Cell, Geometry, LineInfo, SavedSheetGeometry, Style};
+
+        let mut wb = Workbook::new();
+        let wrapped = wb.styles.intern(Style { align: gridcraft_model::Alignment { wrap: true, ..Default::default() }, ..Default::default() });
+        {
+            let sh = wb.sheet_mut(0).unwrap();
+            sh.geometry = Geometry::Mac { digit_pt: 6 };
+            for row in 0..3 {
+                sh.cells.set(CellRef::new(row, 0), Cell::styled(Value::Text("a\nb\nc".into()), wrapped));
+            }
+            sh.rows.insert(1, LineInfo { size: Some(28.0), custom: true, saved_size: Some(21.75), ..LineInfo::default() });
+        }
+        let mut sweep = MergeSweep::new(MERGE_FIT_WORK);
+        let mut cf = crate::cf::CfCache::new();
+        fit_row_height(&mut wb, 0, 0, &mut sweep, &mut cf);
+        fit_row_height(&mut wb, 0, 1, &mut sweep, &mut cf);
+        let sh = wb.sheet_mut(0).unwrap();
+        assert_eq!(sh.row_height(0), 64.0);
+        assert_eq!(sh.row_height(1), 28.0);
+        assert_eq!(sh.rows[&1].saved_size, Some(21.75));
+        sh.default_row_height = 28.0;
+        sh.saved_geometry = Some(SavedSheetGeometry { custom_height: Some(true), default_row_height: Some(21.75), ..Default::default() });
+        fit_row_height(&mut wb, 0, 2, &mut sweep, &mut cf);
+        assert_eq!(wb.sheet(0).unwrap().row_height(2), 28.0);
+    }
+
+    #[test]
+    fn mac_custom_sheet_floors_at_the_column_style_font_else_the_normal_font() {
+        use gridcraft_core::Value;
+        use gridcraft_model::{Geometry, LineInfo, SavedSheetGeometry, StyleId};
+
+        // Measured shape (Excel for Mac 16.115.2): a 12 pt custom-height sheet whose
+        // `<col min="1" max="16384">` and cells are Segoe UI 8 reads 12 pt, under a Calibri 11
+        // Normal font whose floor would be 15 pt.
+        let mut wb = Workbook::new();
+        let small = wb.styles.derive(StyleId::DEFAULT, |s| {
+            s.font.name = "Segoe UI".into();
+            s.font.size = 8.0;
+        });
+        let header = wb.styles.derive(small, |s| {
+            s.font.bold = true;
+            s.align.wrap = true;
+        });
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.geometry = Geometry::Mac { digit_pt: 6 };
+        sh.default_row_height = 16.0;
+        sh.saved_geometry =
+            Some(SavedSheetGeometry { custom_height: Some(true), default_row_height: Some(12.0), fit_automatic_rows: true, ..Default::default() });
+        sh.cols.insert(gridcraft_core::MAX_COLS - 1, LineInfo { style: Some(small), ..Default::default() });
+        for row in [0, 1] {
+            sh.set_value(CellRef::new(row, 0), Value::text("Header A"));
+            sh.set_style(CellRef::new(row, 0), header);
+        }
+        sh.rows.insert(0, LineInfo { size: Some(14.0), saved_size: Some(10.5), ..Default::default() });
+        sh.rows.insert(1, LineInfo { size: Some(32.0), custom: true, ..Default::default() });
+        let mut sweep = MergeSweep::new(MERGE_FIT_WORK);
+        let mut cf = crate::cf::CfCache::new();
+        fit_row_height(&mut wb, 0, 0, &mut sweep, &mut cf);
+        fit_row_height(&mut wb, 0, 1, &mut sweep, &mut cf);
+        let sh = wb.sheet(0).unwrap();
+        assert_eq!(sh.row_height(0), 16.0); // column-style Segoe UI 8 floor: 12 pt
+        assert_eq!(sh.row_height(1), 32.0); // manual row height
+        assert_eq!(sh.row_height(2), 16.0); // inherited sheet height
+
+        // Without a column style the custom-height sheet keeps its Normal-font floor.
+        wb.sheet_mut(0).unwrap().cols.clear();
+        fit_row_height(&mut wb, 0, 0, &mut sweep, &mut cf);
+        fit_row_height(&mut wb, 0, 1, &mut sweep, &mut cf);
+        let sh = wb.sheet(0).unwrap();
+        assert_eq!(sh.row_height(0), 20.0); // Calibri 11 Normal-font floor: 15 pt
+        assert_eq!(sh.row_height(1), 32.0);
+        assert_eq!(sh.row_height(2), 16.0);
+    }
 
     #[test]
     fn the_budget_carries_from_one_sheets_sweep_to_the_next() {

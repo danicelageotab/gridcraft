@@ -1052,7 +1052,7 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
                 .filter(|e| e.child("trendlineType").and_then(|c| c.attr("val")).and_then(TrendlineType::from_xml).is_some());
             let values_el = sel.and_then(|e| e.child("val").or_else(|| e.child("yVal")));
             let series = Series {
-                name: s.refs.name.as_deref().map(chart_ref_from_file).or_else(|| (!s.name.is_empty()).then_some(s.name)),
+                name: s.refs.name.as_deref().map(chart_ref_from_file).or_else(|| literal_series_title(s.name)),
                 categories: s
                     .refs
                     .categories
@@ -1336,6 +1336,26 @@ fn is_ref(f: &str) -> bool {
     matches!(gridcraft_formula::parse(f), Ok(Expr::Ref(_)))
 }
 
+pub(crate) fn is_structured_ref(f: &str) -> bool {
+    matches!(gridcraft_formula::parse(f), Ok(Expr::Struct(r)) if !r.table.is_empty())
+}
+
+/// A series title that is a structured reference to one of the workbook's tables. Bare text the
+/// model holds as a literal (from older files and other formats) can spell a structured
+/// reference to no table: that stays literal text.
+pub(crate) fn is_table_ref(wb: &Workbook, f: &str) -> bool {
+    matches!(gridcraft_formula::parse(f), Ok(Expr::Struct(r)) if !r.table.is_empty() && wb.table(&r.table).is_some())
+}
+
+/// The series model also accepts quoted text. Keep a literal imported title from being
+/// interpreted as a formula if it spells a structured reference.
+pub(crate) fn literal_series_title(title: String) -> Option<String> {
+    if title.is_empty() {
+        return None;
+    }
+    Some(if is_structured_ref(&title) || title.starts_with('"') { format!("\"{}\"", title.replace('"', "\"\"")) } else { title })
+}
+
 /// The items of an array constant (`{1,"a";#N/A,2}`), row-major; nothing for anything else.
 fn array_items(f: &str) -> Vec<Expr> {
     match gridcraft_formula::parse(f) {
@@ -1376,7 +1396,7 @@ fn chart_ref_to_file(wb: &Workbook, si: usize, f: &str) -> String {
 }
 
 /// A series name that refers to a defined name (as opposed to literal text that parses as one).
-fn is_defined_name(wb: &Workbook, si: usize, f: &str) -> bool {
+pub(crate) fn is_defined_name(wb: &Workbook, si: usize, f: &str) -> bool {
     chart_name(wb, si, f).is_some_and(|(_, _, d)| d.is_some())
 }
 
@@ -1542,7 +1562,7 @@ fn series_xml(s: &Series, idx: usize, g: G, own: ChartKind, labels: bool, wb: &W
     };
     let mut x = format!("<c:ser><c:idx val=\"{idx}\"/><c:order val=\"{idx}\"/>");
     if let Some(n) = &s.name {
-        if is_ref(n) || is_defined_name(wb, si, n) {
+        if is_ref(n) || is_table_ref(wb, n) || is_defined_name(wb, si, n) {
             x.push_str(&str_data("tx", n, wb, si));
         } else {
             let _ = write!(x, "<c:tx><c:v>{}</c:v></c:tx>", esc(&literal_text(n)));
@@ -1903,8 +1923,81 @@ fn strip_book(link: &str) -> &str {
     link.strip_prefix('[').and_then(|r| r.split_once(']')).map_or(link, |(_, rest)| rest)
 }
 
+/// Locate the pivot source name's text without reserializing a kept chart or its extensions.
+fn pivot_source_name(xml: &[u8]) -> Option<(std::ops::Range<usize>, String)> {
+    use quick_xml::events::Event;
+
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut depth = 0;
+    let mut in_source = false;
+    loop {
+        let start = reader.buffer_position() as usize;
+        match reader.read_event().ok()? {
+            Event::Start(e) => {
+                match (depth, e.local_name().as_ref()) {
+                    (0, b"chartSpace") => {}
+                    (0, _) | (1, b"chart") => return None,
+                    (1, b"pivotSource") => in_source = true,
+                    (2, b"name") if in_source => {
+                        let span = reader.read_to_end(e.name()).ok()?;
+                        let end = reader.buffer_position() as usize;
+                        let name = crate::xml::parse(&xml[start..end]).ok()?.text;
+                        return Some((span.start as usize..span.end as usize, name));
+                    }
+                    _ => {}
+                }
+                depth += 1;
+            }
+            Event::End(_) if depth <= 2 => {
+                if depth == 1 || in_source {
+                    return None;
+                }
+                depth -= 1;
+            }
+            Event::End(_) => depth -= 1,
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+
+/// Patch just the link's text when its original PivotTable has a unique renamed target.
+pub(crate) fn rebind_pivot_source<'a>(data: &mut Vec<u8>, book_name: &str, rename: impl FnOnce(&str, &str) -> Option<&'a str>) -> Option<()> {
+    use std::borrow::Cow;
+
+    let xml = crate::xml::to_utf8(data);
+    let (span, link) = pivot_source_name(&xml)?;
+    let (qualifier, original) = strip_book(link.trim()).rsplit_once('!')?;
+    let name = rename(&gridcraft_core::unquote_sheet(qualifier), original.trim())?;
+    let link = format!("[{}]{}!{}", esc(book_name), esc(qualifier), esc(name));
+    match xml {
+        Cow::Borrowed(xml) => {
+            let bom = data.len() - xml.len();
+            data.splice(span.start + bom..span.end + bom, link.bytes());
+        }
+        Cow::Owned(xml) => {
+            // A kept UTF-16 chart retains both its original encoding and declaration.
+            let (bom, little_endian) = match data.as_slice() {
+                [0xFF, 0xFE, ..] => (2, true),
+                [0xFE, 0xFF, ..] => (2, false),
+                [0, ..] => (0, false),
+                _ => (0, true),
+            };
+            let offset = |i| Some(bom + 2 * std::str::from_utf8(&xml[..i]).ok()?.encode_utf16().count());
+            let units = link.encode_utf16().flat_map(|u| if little_endian { u.to_le_bytes() } else { u.to_be_bytes() });
+            data.splice(offset(span.start)?..offset(span.end)?, units);
+        }
+    }
+    Some(())
+}
+
+#[cfg(test)]
 /// Chart part XML for a model chart on sheet `si`.
 pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart, book_name: &str) -> String {
+    write_chart_with_user_shapes(wb, si, ch, book_name, None)
+}
+
+pub(crate) fn write_chart_with_user_shapes(wb: &Workbook, si: usize, ch: &Chart, book_name: &str, user_shapes: Option<&str>) -> String {
     let mut s = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><c:roundedCorners val=\"0\"/>",
     );
@@ -2077,6 +2170,10 @@ pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart, book_name: &str) -> Str
         let _ = write!(s, "<c:legend><c:legendPos val=\"{p}\"/><c:overlay val=\"0\"/></c:legend>");
     }
     let sp = area_style_xml(&ch.area_style, wb);
-    let _ = write!(s, "<c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"gap\"/></c:chart>{sp}</c:chartSpace>");
+    let _ = write!(s, "<c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"gap\"/></c:chart>{sp}");
+    if let Some(rid) = user_shapes {
+        let _ = write!(s, "<c:userShapes r:id=\"{rid}\"/>");
+    }
+    s.push_str("</c:chartSpace>");
     s
 }

@@ -863,3 +863,13 @@ fn get_data_key_tips_open_its_menu_and_arrows_move_through_it() {
     let message = format!("{:?}", h.state().message);
     assert!(message.contains("can't read the clipboard"), "{message}");
 }
+
+#[test]
+fn slicer_keytip_reports_when_selection_has_no_source() {
+    let mut h = harness(blank());
+    sequence(&mut h, &[Key::N, Key::S, Key::F], false);
+    assert_eq!(
+        h.state().message.as_ref().map(|(_, text)| text.as_str()),
+        Some("Select a cell inside a Table or PivotTable to insert a slicer.")
+    );
+}

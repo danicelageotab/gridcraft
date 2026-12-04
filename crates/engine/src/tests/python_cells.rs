@@ -16,7 +16,7 @@ fn plant(s: &mut Session, sheet: usize, cell: &str, code: &str) {
     let sh = wb.sheet_mut(sheet).unwrap();
     let at = CellRef::parse(cell).unwrap();
     let style = sh.style_id(at);
-    sh.set_cell(at, Cell { value: Value::Number(1.0), formula: None, style, py: Some(Arc::new(PyCode::new(code))) });
+    sh.set_cell(at, Cell { value: Value::Number(1.0), formula: None, style, rich: Default::default(), py: Some(Arc::new(PyCode::new(code))) });
     d.wb = Arc::new(wb);
 }
 
@@ -363,7 +363,7 @@ fn save_model_asks_before_it_writes_over_a_python_cell_that_shows_nothing() {
         let sh = wb.sheet_mut(0).unwrap();
         sh.set_cell(
             CellRef::parse("H2").unwrap(),
-            Cell { value: Value::Empty, formula: None, style: Default::default(), py: Some(Arc::new(PyCode::new("None"))) },
+            Cell { value: Value::Empty, formula: None, style: Default::default(), rich: Default::default(), py: Some(Arc::new(PyCode::new("None"))) },
         );
     }
     let model = json!({"objective": "B1", "variables": "A1:A2", "constraints": ["B2 <= 24"]});

@@ -675,8 +675,7 @@ fn size_combo(app: &mut SheetApp, ui: &mut Ui, st: &Style) {
 }
 
 fn number_combo(app: &mut SheetApp, ui: &mut Ui, st: &Style) {
-    let code = st.num_fmt.as_str().to_string();
-    let kind = gridcraft_engine::display::number_format(&code).kind();
+    let kind = gridcraft_engine::display::number_format(st.num_fmt.as_str()).kind();
     let current = format!("{kind:?}");
     let lang = app.ui.language;
     let sample = app.session.active().and_then(|d| d.wb.active().map(|sh| sh.value(d.selection.active))).unwrap_or_default();
@@ -687,8 +686,14 @@ fn number_combo(app: &mut SheetApp, ui: &mut Ui, st: &Style) {
     let items: Vec<(&str, String)> = names
         .iter()
         .map(|n| {
-            let code = gridcraft_engine::cmd::format::format_code_for(n);
-            let preview = app.session.active().map(|d| gridcraft_engine::display::format(&sample, code, &d.wb).text).unwrap_or_default();
+            let preview = app
+                .session
+                .active()
+                .map(|d| {
+                    let code = if *n == "Short Date" { d.wb.region.short_date } else { gridcraft_engine::cmd::format::format_code_for(n) };
+                    gridcraft_engine::display::format(&sample, code, &d.wb).text
+                })
+                .unwrap_or_default();
             (*n, format!("{:<12}   {preview}", lang.tr(n)))
         })
         .chain(std::iter::once(("__more", format!("{:>12}", lang.tr("More Number Formats…")))))

@@ -1,5 +1,5 @@
 use super::graph::{HashMap, HashSet, Key};
-use super::{Evaluator, Host, Workbook, reads_linked, stack_position};
+use super::{Evaluator, Host, OneCellReading, Workbook, reads_linked, stack_position};
 use crate::eval::PivotIndexState;
 use crate::spill_index::{Cover, SpillIndex};
 use gridcraft_core::{Array, CellError, CellRef, RangeRef, Value};
@@ -110,6 +110,9 @@ pub(super) struct PassHost<'a> {
     /// result is laid out (an array spills from the cell, as a formula's does). Each one is in
     /// `pending` until it is laid out, so a formula that reads it first gets its new value.
     python: HashMap<Key, Value>,
+    /// How SUMPRODUCT reads a reference that holds one cell: the current Excel's, unless
+    /// [`evaluate_expr_as`](super::evaluate_expr_as) reads an older Excel's cache again.
+    pub(super) reading: OneCellReading,
     /// Memoized lazy pivot-index build outcomes per `(sheet, pivot_idx)` for this pass so
     /// repeated `GETPIVOTDATA` formulas against a stale/unindexable pivot do not rebuild the
     /// pivot index on every call.
@@ -165,6 +168,7 @@ impl<'a> PassHost<'a> {
             out_of_stack: false,
             sums: HashMap::default(),
             python: HashMap::default(),
+            reading: OneCellReading::default(),
             pivot_index_state: HashMap::default(),
         }
     }
@@ -229,6 +233,7 @@ fn spill_blocked(host: &PassHost<'_>, (sheet, anchor): Key, a: &Array) -> bool {
     end.row >= gridcraft_core::MAX_ROWS
         || end.col >= gridcraft_core::MAX_COLS
         || sh.merges.iter().any(|m| m.intersects(&range))
+        || sh.pivots.iter().filter_map(|pt| pt.last_range).any(|report| report.intersects(&range))
         || (a.data.len() > 1 && sh.tables.iter().any(|t| t.range.contains(anchor)))
         || sh.cells.iter_range(range).any(|(c, cell)| c != anchor && (!cell.value.is_empty() || cell.formula.is_some()))
         || sh.spill.range(range.start..=range.end).any(|(c, _)| range.contains(*c) && spilled_over(*c))
@@ -421,8 +426,9 @@ impl PassHost<'_> {
         }
         let outer_unknown = std::mem::replace(&mut self.unknown_link, false);
         let outer_out_of_stack = std::mem::replace(&mut self.out_of_stack, false);
+        let legacy = self.wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.formula.as_ref()).and_then(|f| f.array);
         let v = {
-            let mut ev = Evaluator::with_shift(self, k.0, k.1, shift);
+            let mut ev = Evaluator::with_shift(self, k.0, k.1, shift).with_legacy_array(legacy.is_some());
             ev.value_root(&expr)
         };
         let out_of_stack = std::mem::replace(&mut self.out_of_stack, outer_out_of_stack);
@@ -454,7 +460,6 @@ impl PassHost<'_> {
         // until the formula has to be calculated again.
         let v = if unknown && !self.reached.is_some_and(|r| r.contains(&k)) { self.saved_value(k).unwrap_or(v) } else { v };
         // A legacy array formula fills the range it was entered in.
-        let legacy = self.wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.formula.as_ref()).and_then(|f| f.array);
         let v = match legacy {
             Some(range) => fit_to_range(v, range),
             None => v,
@@ -474,7 +479,7 @@ impl PassHost<'_> {
         // A blank cell shows as 0 in a formula's result, inside an array as well (`=A1:A3`,
         // FILTER or SORT of a range with blanks). GROUPBY and PIVOTBY lay out blank cells
         // of their own, which stay blank.
-        let keep_blanks = matches!(&*expr, Expr::Call(n, _) if matches!(n.as_str(), "GROUPBY" | "PIVOTBY"));
+        let keep_blanks = matches!(&*expr, Expr::Call(n, _) if n.eq_ignore_ascii_case("GROUPBY") || n.eq_ignore_ascii_case("PIVOTBY"));
         let v = match v {
             Value::Array(a) => {
                 let a = if keep_blanks || !a.data.iter().any(|x| matches!(x, Value::Empty)) {
@@ -713,6 +718,9 @@ impl Host for PassHost<'_> {
             return !arr.get(dr, dc).is_none_or(Value::is_empty);
         }
         self.wb.sheet(sheet).is_some_and(|s| s.cell(c).is_some_and(|cell| cell.formula.is_some() || cell.py.is_some()) || !s.value(c).is_empty())
+    }
+    fn one_cell_reading(&self) -> OneCellReading {
+        self.reading
     }
     fn spill_range(&mut self, sheet: usize, anchor: CellRef) -> Option<RangeRef> {
         let k = (sheet, anchor);

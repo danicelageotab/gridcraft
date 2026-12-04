@@ -12,6 +12,8 @@ pub struct KeptOut {
     vml_blocks: u32,
     /// Package-root relationships (type, target, external), added when `_rels/.rels` is written.
     root: Vec<(String, String, bool)>,
+    /// Whether the kept cell and value metadata is written (see [`KeptOut::use_metadata`]).
+    metadata: bool,
     /// Names of the workbook's kept parts, which sheets' kept parts can refer to (the cache of a
     /// kept PivotTable).
     pub(super) wb_names: NameMap,
@@ -28,11 +30,12 @@ impl KeptOut {
         self.used.insert(name.to_ascii_lowercase())
     }
 
-    /// Reserves the VML shape blocks the kept header and footer drawings of `wb` use, so that the
-    /// notes drawings GridCraft writes don't reuse their shape ids.
+    /// Reserves the VML shape blocks the kept header and footer drawings of `wb` use (and those of
+    /// its kept dialog sheets), so that the notes drawings GridCraft writes don't reuse their shape
+    /// ids.
     pub fn reserve_vml_blocks(&mut self, wb: &Workbook) {
-        let vmls =
-            wb.sheets.iter().filter_map(|s| s.preserved.as_deref()).flat_map(|p| &p.parts).filter(|q| q.content_type.eq_ignore_ascii_case(CT_VML));
+        let owners = wb.sheets.iter().filter_map(|s| s.preserved.as_deref()).chain(wb.preserved.as_deref());
+        let vmls = owners.flat_map(|p| &p.parts).filter(|q| q.content_type.eq_ignore_ascii_case(CT_VML));
         let max = vmls.map(|q| vml_block_max(&String::from_utf8_lossy(&q.data))).max().unwrap_or(0);
         self.vml_blocks = u32::try_from(max).unwrap_or(u32::MAX);
     }
@@ -175,13 +178,14 @@ pub(super) fn part_rels_xml(rels: &[PreservedRel], names: &NameMap) -> String {
     s
 }
 
-pub(super) fn write_parts(out: &mut Out, parts: &[PreservedPart]) -> NameMap {
+pub(super) fn write_parts<'a>(out: &mut Out, parts: impl IntoIterator<Item = &'a PreservedPart, IntoIter: Clone>) -> NameMap {
     write_parts_named(out, parts, NameMap::new())
 }
 
 /// [`write_parts`] with some parts' new names already chosen in `names`.
-fn write_parts_named(out: &mut Out, parts: &[PreservedPart], mut names: NameMap) -> NameMap {
-    for p in parts {
+fn write_parts_named<'a>(out: &mut Out, parts: impl IntoIterator<Item = &'a PreservedPart, IntoIter: Clone>, mut names: NameMap) -> NameMap {
+    let parts = parts.into_iter();
+    for p in parts.clone() {
         names.entry(normalize(&p.name)).or_insert_with(|| out.kept.claim(&p.name));
     }
     let own: HashSet<String> = names.values().cloned().collect();
@@ -260,6 +264,8 @@ impl SheetIds {
 pub struct WorkbookKept {
     /// Workbook XML elements that go right after `<sheets>` (`<externalReferences>`).
     pub elements: String,
+    /// The `<definedName>` elements scoped to the kept sheets, with their sheets' positions.
+    pub names: String,
     sheets: Vec<KeptSheet>,
     /// Kept pivot caches: (`cacheId`, new relationship id).
     pivot_caches: Vec<(u32, String)>,
@@ -304,10 +310,15 @@ impl WorkbookKept {
 }
 
 /// The part names reachable from `root` through kept parts' relationships (normalized).
-pub(super) fn reachable(p: &Preserved, root: &PreservedRel) -> HashSet<String> {
-    let by_name: HashMap<String, &PreservedPart> = p.parts.iter().map(|q| (normalize(&q.name), q)).collect();
+fn reachable(p: &Preserved, root: &PreservedRel) -> HashSet<String> {
+    reachable_in(&p.parts, std::iter::once(root))
+}
+
+/// The part names reachable from the roots through kept parts' relationships (normalized).
+pub(super) fn reachable_in<'a>(parts: &[PreservedPart], roots: impl Iterator<Item = &'a PreservedRel>) -> HashSet<String> {
+    let by_name: HashMap<String, &PreservedPart> = parts.iter().map(|q| (normalize(&q.name), q)).collect();
     let mut seen = HashSet::new();
-    let mut queue = VecDeque::from([normalize(&root.target)]);
+    let mut queue: VecDeque<_> = roots.map(|r| normalize(&r.target)).collect();
     while let Some(n) = queue.pop_front() {
         if !seen.insert(n.clone()) {
             continue;
@@ -347,7 +358,9 @@ fn chart_formulas(el: &xml::El, out: &mut Vec<String>) {
 }
 
 /// The sheet names a formula such as `'My Sheet'!$A$1:$A$9,Data!$B$1` refers to. References to
-/// other workbooks (`[1]Sheet!A1`) are not sheets of this one and are left out.
+/// other workbooks (`[1]Sheet!A1`) are not sheets of this one and are left out, and neither are
+/// the error literals that end in `!` (`#REF!` in `Data!#REF!`, a reference to deleted cells): an
+/// unquoted sheet name never starts with `#`.
 pub(crate) fn sheet_names_in(formula: &str) -> Vec<String> {
     let mut names = vec![];
     let chars: Vec<char> = formula.chars().collect();
@@ -356,7 +369,8 @@ pub(crate) fn sheet_names_in(formula: &str) -> Vec<String> {
     while let Some(c) = at(i) {
         let mut name = String::new();
         let start = i;
-        if c == '\'' {
+        let quoted = c == '\'';
+        if quoted {
             i += 1;
             while let Some(c) = at(i) {
                 if c == '\'' {
@@ -378,7 +392,7 @@ pub(crate) fn sheet_names_in(formula: &str) -> Vec<String> {
             }
         }
         if at(i) == Some('!') {
-            if !name.is_empty() && !name.starts_with('[') {
+            if !name.is_empty() && !name.starts_with('[') && (quoted || !name.starts_with('#')) {
                 names.push(name);
             }
             i += 1;
@@ -389,51 +403,145 @@ pub(crate) fn sheet_names_in(formula: &str) -> Vec<String> {
     names
 }
 
-/// Whether a kept chart sheet can be written back: its chart's series must still refer to sheets
-/// that exist under the same names (the chart is kept as it was, so a series on a deleted or
-/// renamed sheet would be left pointing at nothing), and no worksheet may have taken its name.
-///
-/// `usable` caches, by the normalized target of the chart sheet's relationship, whether its graph
-/// refers only to sheets that exist (`false` when the relationship is missing): entries sharing one
-/// graph, under the same or different relationship ids, are analysed once, and only the verdict is
-/// kept, not the references it came from.
-fn chart_sheet_usable(wb: &Workbook, p: &Preserved, s: &PreservedSheet, usable: &mut HashMap<String, bool>) -> bool {
-    let same = |a: &str, b: &str| a.chars().take(31).collect::<String>().eq_ignore_ascii_case(&b.chars().take(31).collect::<String>());
-    if wb.sheets.iter().any(|w| same(&w.name, &s.name)) {
+/// The sheets plotted by the charts behind each kept sheet, by the normalized target of the
+/// sheet's relationship: entries sharing one graph, under the same or different relationship ids,
+/// are analysed once. A sheet whose relationship is missing has no entry.
+fn chart_sources(p: &Preserved) -> HashMap<String, Vec<String>> {
+    let mut sources = HashMap::new();
+    for s in p.sheets.iter().filter(|s| s.kind != PreservedSheetKind::Module) {
+        let Some(root) = p.rels.iter().find(|r| r.id == s.rel_id) else { continue };
+        sources.entry(normalize(&root.target)).or_insert_with(|| {
+            let parts = reachable(p, root);
+            let mut formulas = vec![];
+            for q in p.parts.iter().filter(|q| parts.contains(&normalize(&q.name)) && q.content_type.contains("chart")) {
+                if let Ok(x) = xml::parse(&q.data) {
+                    chart_formulas(&x, &mut formulas);
+                }
+            }
+            formulas.iter().flat_map(|f| sheet_names_in(f)).collect()
+        });
+    }
+    sources
+}
+
+/// The kept sheets of `p` that are written back, and those left out. A kept sheet is left out
+/// when a worksheet took its name, when it is a macro sheet and the package isn't macro-enabled
+/// (`macros`), and when its charts plot a sheet that isn't written under the same name: the chart
+/// is kept as it was, so a series on a deleted or renamed sheet would be left pointing at nothing.
+/// A chart may plot a worksheet or another kept sheet that is written (a macro sheet's own cells).
+fn live_sheets<'p>(wb: &Workbook, p: &'p Preserved, macros: bool) -> (Vec<&'p PreservedSheet>, Vec<&'p PreservedSheet>) {
+    let graphs = chart_sources(p);
+    let sources: Vec<Option<&[String]>> = p
+        .sheets
+        .iter()
+        .map(|s| {
+            if s.kind == PreservedSheetKind::Module {
+                return Some(&[][..]);
+            }
+            let root = p.rels.iter().find(|r| r.id == s.rel_id)?;
+            graphs.get(&normalize(&root.target)).map(Vec::as_slice)
+        })
+        .collect();
+    let mut live: Vec<bool> = p
+        .sheets
+        .iter()
+        .zip(&sources)
+        .map(|(s, src)| src.is_some() && (macros || s.kind != PreservedSheetKind::Macro) && !wb.sheets.iter().any(|w| same_sheet(&w.name, &s.name)))
+        .collect();
+    // Leaving a sheet out can leave out the sheets whose charts plot it.
+    loop {
+        let written = |n: &str, live: &[bool]| {
+            wb.sheets.iter().any(|w| same_sheet(&w.name, n)) || p.sheets.iter().zip(live).any(|(k, &l)| l && same_sheet(&k.name, n))
+        };
+        let Some(i) = (0..live.len()).find(|&i| {
+            live.get(i).copied().unwrap_or(false) && sources.get(i).copied().flatten().is_some_and(|src| !src.iter().all(|n| written(n, &live)))
+        }) else {
+            break;
+        };
+        if let Some(l) = live.get_mut(i) {
+            *l = false;
+        }
+    }
+    let (kept, gone): (Vec<_>, Vec<_>) = p.sheets.iter().zip(live).partition(|(_, l)| *l);
+    (kept.into_iter().map(|(s, _)| s).collect(), gone.into_iter().map(|(s, _)| s).collect())
+}
+
+/// One owner for chart annotations: the kept chart, a graft onto a rewritten chart, or the
+/// live worksheet mirrors. The chart paths suppress mirrors only for the part they write.
+pub(crate) enum ChartSave<'a> {
+    Kept(&'a PreservedChart),
+    /// The original annotation part `root` and every part it reaches, written with the chart.
+    Graft {
+        root: &'a PreservedPart,
+        closure: Vec<&'a PreservedPart>,
+    },
+    Mirrors,
+}
+
+impl ChartSave<'_> {
+    /// Whether this plan writes the annotation part `target` with its chart.
+    fn writes(&self, target: &str) -> bool {
+        let target = normalize(target);
+        match self {
+            Self::Kept(k) => k.parts.iter().any(|q| normalize(&q.name) == target),
+            Self::Graft { root, .. } => normalize(&root.name) == target,
+            Self::Mirrors => false,
+        }
+    }
+}
+
+/// The save plan of each chart of `sheet`, in order; empty (every chart [`ChartSave::Mirrors`])
+/// when the sheet keeps nothing. Adds to `mirrored` the drawing objects that mirror annotations a
+/// plan writes with its chart: the sheet's own drawing leaves them out.
+pub(crate) fn chart_save_plans<'a>(wb: &Workbook, sheet: &'a Sheet, mirrored: &mut HashSet<gridcraft_model::DrawingRef>) -> Vec<ChartSave<'a>> {
+    use gridcraft_model::DrawingRef;
+    let Some(p) = sheet.preserved.as_deref() else { return Vec::new() };
+    // Each annotation record is parsed once for the sheet, then grouped by chart (a stable sort,
+    // so each chart's records stay in file order).
+    let mut metas: Vec<UserShapesMeta<'a>> =
+        p.elements.iter().filter(|e| e.slot == SLOT_CHART_USER_SHAPES).filter_map(|e| parse_user_shapes_meta(&e.xml)).collect();
+    metas.sort_by_key(|m| m.chart_id);
+    sheet
+        .charts
+        .iter()
+        .map(|ch| {
+            let start = metas.partition_point(|m| m.chart_id < ch.id);
+            let annotations = &metas[start..start + metas[start..].partition_point(|m| m.chart_id == ch.id)];
+            let plan = chart_save(wb, sheet, p, ch, annotations);
+            for m in annotations.iter().filter(|m| plan.writes(m.target)) {
+                mirrored.extend(m.mirrored_images.iter().map(|&(id, _)| DrawingRef::Image(id)));
+                mirrored.extend(m.mirrored_shapes.iter().map(|&(id, _)| DrawingRef::Shape(id)));
+            }
+            plan
+        })
+        .collect()
+}
+
+/// The plan of chart `ch`, whose annotation records are `annotations`.
+fn chart_save<'a>(wb: &Workbook, sheet: &Sheet, p: &'a Preserved, ch: &Chart, annotations: &[UserShapesMeta<'a>]) -> ChartSave<'a> {
+    if crate::chartex::is_chartex(ch.kind) || !annotations.iter().all(|m| mirrors_unmodified(sheet, m)) {
+        return ChartSave::Mirrors;
+    }
+    if let Some(k) = p.charts.iter().find(|k| k.id == ch.id) {
+        if unplaced(ch) != k.chart {
+            return ChartSave::Mirrors;
+        }
+        if kept_chart_parts_are_valid(wb, k) {
+            return ChartSave::Kept(k);
+        }
+    }
+    annotations.first().and_then(|m| annotation_graft(p, m.target)).unwrap_or(ChartSave::Mirrors)
+}
+
+/// Structural checks only: an edited chart must not graft annotations from its original snapshot.
+fn kept_chart_parts_are_valid(wb: &Workbook, k: &PreservedChart) -> bool {
+    if !k.parts.iter().any(|q| normalize(&q.name) == normalize(&k.part)) {
         return false;
     }
-    let Some(root) = p.rels.iter().find(|r| r.id == s.rel_id) else { return false };
-    *usable.entry(normalize(&root.target)).or_insert_with(|| {
-        let parts = reachable(p, root);
-        let mut formulas = vec![];
-        for q in p.parts.iter().filter(|q| parts.contains(&normalize(&q.name)) && q.content_type.contains("chart")) {
-            if let Ok(x) = xml::parse(&q.data) {
-                chart_formulas(&x, &mut formulas);
-            }
-        }
-        formulas.iter().flat_map(|f| sheet_names_in(f)).all(|n| wb.sheets.iter().any(|w| same(&w.name, &n)))
-    })
+    k.parts.iter().all(|part| plotted_sheets(part).is_some_and(|names| names.iter().all(|n| wb.sheets.iter().any(|w| same_sheet(&w.name, n)))))
 }
 
-/// The kept original of the embedded chart `ch` of `sheet`, when it can be written in place of
-/// GridCraft's chart part: the chart is unchanged since it was read (moving or resizing it only
-/// changes the drawing, which GridCraft writes), every sheet the kept formulas name still exists
-/// under the same name (a rename or delete would leave them pointing at nothing), and the kept
-/// XML still parses. `None` means: write the chart from the model.
-pub fn kept_chart<'a>(wb: &Workbook, sheet: &'a Sheet, ch: &Chart) -> Option<&'a PreservedChart> {
-    let p = sheet.preserved.as_deref()?;
-    let k = p.charts.iter().find(|k| k.id == ch.id)?;
-    if unplaced(ch) != k.chart || !k.parts.iter().any(|q| normalize(&q.name) == normalize(&k.part)) {
-        return None;
-    }
-    if !user_shapes_unmodified(sheet, p, ch.id) {
-        return None;
-    }
-    let names: Vec<Vec<String>> = k.parts.iter().map(plotted_sheets).collect::<Option<_>>()?;
-    names.iter().flatten().all(|n| wb.sheets.iter().any(|w| same_sheet(&w.name, n))).then_some(k)
-}
-
-/// Writes a kept chart (see [`kept_chart`]): the chart part as `name` (the name GridCraft's writer
+/// Writes a kept chart: the chart part as `name` (the name GridCraft's writer
 /// gives that chart), the parts behind it under fresh names. Returns the id of the drawing's new
 /// relationship to it.
 pub fn write_kept_chart(k: &PreservedChart, name: &str, drawing_rels: &mut Rels, out: &mut Out) -> String {
@@ -441,15 +549,18 @@ pub fn write_kept_chart(k: &PreservedChart, name: &str, drawing_rels: &mut Rels,
     drawing_rels.add("chart", &format!("/{name}"))
 }
 
-/// Writes the workbook's kept parts and relationships. Chart sheets that can't be written back
-/// (see [`chart_sheet_usable`]) are left out with the parts only they reach.
-pub fn write_workbook(wb: &Workbook, wb_rels: &mut Rels, out: &mut Out) -> WorkbookKept {
+/// Writes the workbook's kept parts and relationships. Kept sheets that can't be written back (see
+/// [`live_sheets`]) are left out with the parts only they reach.
+pub fn write_workbook(wb: &Workbook, wb_rels: &mut Rels, out: &mut Out, macros: bool) -> WorkbookKept {
     let Some(p) = wb.preserved.as_deref() else { return WorkbookKept::default() };
-    let (live, dropped): (Vec<&PreservedSheet>, Vec<&PreservedSheet>) = {
-        let mut refs = HashMap::new();
-        p.sheets.iter().partition(|s| chart_sheet_usable(wb, p, s, &mut refs))
-    };
+    let (live, dropped) = live_sheets(wb, p, macros);
     let root_of = |s: &PreservedSheet| p.rels.iter().find(|r| r.id == s.rel_id);
+    if dropped.iter().any(|s| s.kind == PreservedSheetKind::Macro && !macros) {
+        out.warn("Excel 4.0 macro sheets were left out: only a macro-enabled workbook (.xlsm) can hold them.");
+    }
+    if dropped.iter().any(|s| s.kind != PreservedSheetKind::Macro || macros) {
+        out.warn("Chart, dialog and macro sheets kept from the file were left out where a worksheet took their name or their charts plot sheets no longer in the workbook.");
+    }
     // Pivot caches no kept PivotTable of a sheet uses any more (their sheets were deleted).
     let sheet_parts = || wb.sheets.iter().filter_map(|s| s.preserved.as_deref()).flat_map(|q| q.parts.iter());
     let mut used_caches: HashSet<String> = sheet_parts()
@@ -487,7 +598,13 @@ pub fn write_workbook(wb: &Workbook, wb_rels: &mut Rels, out: &mut Out) -> Workb
             gone.remove(&n);
         }
     }
-    let parts: Vec<PreservedPart> = p.parts.iter().filter(|q| !gone.contains(&normalize(&q.name))).cloned().collect();
+    let mut parts: Vec<PreservedPart> = p.parts.iter().filter(|q| !gone.contains(&normalize(&q.name))).cloned().collect();
+    // A macro sheet's cells take the indexes of their strings and formats in the tables written.
+    for s in live.iter().filter(|s| !s.indexes.is_empty()) {
+        let Some(root) = root_of(s) else { continue };
+        let Some(q) = parts.iter_mut().find(|q| normalize(&q.name) == normalize(&root.target)) else { continue };
+        q.data = Arc::from(with_indexes(&q.data, &s.indexes, out));
+    }
     let rels: Vec<PreservedRel> = p.rels.iter().filter(|r| !dropped_ids.contains(r.id.as_str())).cloned().collect();
     let names = write_parts(out, &parts);
     let ids = attach(wb_rels, &rels, &names);
@@ -507,28 +624,153 @@ pub fn write_workbook(wb: &Workbook, wb_rels: &mut Rels, out: &mut Out) -> Workb
         .collect();
     out.kept.wb_names = names;
     out.kept.cache_ids = pivot_caches.iter().map(|(id, _)| *id).collect();
-    WorkbookKept {
+    let mut kept = WorkbookKept {
         pivot_caches,
         elements: p.elements.iter().filter(|e| e.slot == "externalReferences").filter_map(|e| remap(&e.xml, &ids)).collect(),
-        sheets: live
-            .iter()
-            .filter_map(|s| {
-                Some(KeptSheet {
-                    before: s.before,
-                    name: s.name.clone(),
-                    visibility: s.visibility,
-                    rid: ids.get(&s.rel_id)?.clone(),
-                    sheet_id: s.sheet_id,
-                })
-            })
-            .collect(),
+        ..WorkbookKept::default()
+    };
+    for s in live {
+        // A module sheet has no part: Excel writes its entry with an empty `r:id`.
+        let rid = if s.kind == PreservedSheetKind::Module {
+            String::new()
+        } else {
+            let Some(id) = ids.get(&s.rel_id) else { continue };
+            id.clone()
+        };
+        // Its place among the written sheets: after the worksheets it follows and the kept sheets
+        // before it.
+        let position = s.before.min(wb.sheets.len()) + kept.sheets.len();
+        for n in &s.names {
+            let (name, attrs, formula) = (esc_attr(&n.name), &n.attrs, xml::esc(&n.formula));
+            let _ = write!(kept.names, "<definedName localSheetId=\"{position}\" name=\"{name}\"{attrs}>{formula}</definedName>");
+        }
+        kept.sheets.push(KeptSheet { before: s.before, name: s.name.clone(), visibility: s.visibility, rid, sheet_id: s.sheet_id });
     }
+    kept
+}
+
+/// The bytes of a kept sheet part with each of its `indexes` replaced by the index of what it
+/// refers to in the shared strings and formats being written: a cell format's is its model
+/// style's (`styles.xml` has one cell format per model style, in order). A cell's `vm` and `cm`
+/// stay while the kept metadata they index is written, and go when it isn't.
+fn with_indexes(data: &[u8], indexes: &[PreservedIndex], out: &mut Out) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(data.len());
+    let mut copied = 0;
+    for x in indexes {
+        let Some(before) = data.get(copied..x.at.start) else { continue };
+        bytes.extend_from_slice(before);
+        let i = match &x.to {
+            PreservedIndexed::String { text, reading: Some(r) } => out.sst.index_with(text, *r),
+            PreservedIndexed::String { text, reading: None } => out.sst.index(text),
+            PreservedIndexed::Style(id) => id.0,
+            PreservedIndexed::Dxf(style) => crate::styles::dxf_id(&mut out.dxfs, style),
+            PreservedIndexed::Metadata => {
+                if out.kept.metadata {
+                    bytes.extend_from_slice(data.get(x.at.clone()).unwrap_or_default());
+                }
+                copied = x.at.end;
+                continue;
+            }
+        };
+        bytes.extend_from_slice(i.to_string().as_bytes());
+        copied = x.at.end;
+    }
+    bytes.extend_from_slice(data.get(copied..).unwrap_or_default());
+    bytes
 }
 
 /// The workbook's kept elements of `slot` that refer to no part (`fileVersion`, `ext`).
 pub fn workbook_elements(wb: &Workbook, slot: &str) -> String {
     let Some(p) = wb.preserved.as_deref() else { return String::new() };
     p.elements.iter().filter(|e| e.slot == slot).map(|e| e.xml.as_str()).collect()
+}
+
+/// Writes the kept theme part as `part` with its relationships and the parts behind them, when the
+/// model's theme is still the one the part describes: the format scheme, its picture fills and
+/// everything else GridCraft doesn't model come back as they were. `false` when there is no kept
+/// theme, or the theme was changed since (it is then written from the model, as a new theme).
+pub fn write_theme(wb: &Workbook, part: &str, content_type: &str, out: &mut Out) -> bool {
+    let Some(t) = wb.preserved.as_deref().and_then(|p| p.theme.as_ref()) else { return false };
+    if !xml::parse(&t.data).is_ok_and(|x| crate::theme::read_theme(&x) == wb.theme) {
+        return false;
+    }
+    out.part(part, Some(content_type), t.data.to_vec());
+    if !t.rels.is_empty() {
+        let names = write_parts(out, &t.parts);
+        out.part(&rels_part_name(part), None, part_rels_xml(&t.rels, &names).into_bytes());
+    }
+    true
+}
+
+// ---------------------------------------------------------------- cell and value metadata
+
+/// Whether `cell` still holds what the value metadata of `m` describes: its value and its formula.
+/// The value is compared as the model holds it, not as the file caches it: #SPILL! and #CALC! are
+/// both cached as #VALUE!, but the metadata of a #CALC! error doesn't describe a #VALUE! or a
+/// #SPILL! one.
+pub fn cell_meta_holds(m: &PreservedCellMeta, cell: Option<&Cell>) -> bool {
+    let Some(c) = cell else { return false };
+    c.value.scalar() == m.value && c.formula.as_ref().map(|f| f.text()).as_deref() == m.formula.as_deref()
+}
+
+/// Whether the kept cell and value metadata ([`PreservedMetadata`]) goes back into the file with
+/// `wb`: when cells that carry value metadata GridCraft doesn't model still hold their values, or
+/// a kept macro sheet written with it (`macros`: into a macro-enabled package) has cells that name
+/// it, and the workbook has no cell pictures, which GridCraft writes with a metadata part of its
+/// own (a picture deleted from the workbook doesn't come back from the kept parts).
+pub fn metadata_in_use(wb: &Workbook, macros: bool) -> bool {
+    let Some(p) = wb.preserved.as_deref() else { return false };
+    let kept = p.metadata.as_ref().is_some_and(|m| m.values);
+    let in_macro_sheets = || live_sheets(wb, p, macros).0.iter().any(|s| s.indexes.iter().any(|x| x.to == PreservedIndexed::Metadata));
+    let in_worksheets =
+        || wb.sheets.iter().any(|s| s.preserved.as_deref().is_some_and(|p| p.cell_meta.iter().any(|m| cell_meta_holds(m, s.cells.get(m.cell)))));
+    kept && wb.sheets.iter().all(|s| s.cell_pictures.is_empty()) && (in_worksheets() || in_macro_sheets())
+}
+
+impl KeptOut {
+    /// Decides whether the kept cell and value metadata of `wb` is written (`allowed`: the caller
+    /// has not turned it off; `macros`: the package is macro-enabled). Before any sheet is: it
+    /// puts `vm` on the cells.
+    pub fn use_metadata(&mut self, wb: &Workbook, allowed: bool, macros: bool) {
+        self.metadata = allowed && metadata_in_use(wb, macros);
+    }
+
+    /// Whether the kept cell and value metadata is written.
+    pub fn metadata(&self) -> bool {
+        self.metadata
+    }
+}
+
+/// Whether the kept metadata of `wb` can sit next to GridCraft's dynamic-array formulas, which
+/// are marked `cm="1"`: its entry 1 of cell metadata must be the dynamic-array flag.
+pub fn metadata_fits_dynamic_arrays(wb: &Workbook) -> bool {
+    wb.preserved.as_deref().and_then(|p| p.metadata.as_ref()).is_some_and(|m| m.dynamic_arrays)
+}
+
+/// The kept value metadata of `sheet` by cell, when the kept metadata is written.
+pub fn cell_meta_index<'a>(sheet: &'a Sheet, out: &Out) -> HashMap<CellRef, &'a PreservedCellMeta> {
+    if !out.kept.metadata {
+        return HashMap::new();
+    }
+    sheet.preserved.as_deref().map(|p| p.cell_meta.iter().map(|m| (m.cell, m)).collect()).unwrap_or_default()
+}
+
+/// Writes the kept cell and value metadata: the metadata part and the rich-value parts behind it,
+/// with the workbook's relationships to them.
+pub fn write_metadata(wb: &Workbook, wb_rels: &mut Rels, out: &mut Out) {
+    let Some(m) = wb.preserved.as_deref().and_then(|p| p.metadata.as_ref()) else { return };
+    let names = write_parts(out, &m.parts);
+    attach(wb_rels, &m.rels, &names);
+}
+
+/// Writes the kept rich-value types part, next to the rich values of GridCraft's own cell
+/// pictures. Nothing in it depends on the values: it holds the flags of the rich-value keys.
+pub fn write_rich_types(wb: &Workbook, wb_rels: &mut Rels, out: &mut Out) {
+    let Some(m) = wb.preserved.as_deref().and_then(|p| p.metadata.as_ref()) else { return };
+    let Some(root) = m.rels.iter().find(|r| !r.external && is_kind(r, &[KIND_RICH_TYPES])) else { return };
+    let Some(part) = m.parts.iter().find(|q| normalize(&q.name) == normalize(&root.target)) else { return };
+    let names = write_parts(out, std::slice::from_ref(part));
+    attach(wb_rels, std::slice::from_ref(root), &names);
 }
 
 /// Adds the kept package-root relationships (custom properties…) to `_rels/.rels`.
@@ -716,40 +958,106 @@ fn parse_user_shapes_meta(xml: &str) -> Option<UserShapesMeta<'_>> {
     Some(UserShapesMeta { chart_id, target, mirrored_images, mirrored_shapes })
 }
 
+/// The pictures and shapes drawn inside a chart (its imported `userShapes`), each with the id of
+/// that chart. The sheet lists them as its own drawings; only charts still on the sheet count.
+pub fn chart_drawing_parents(sheet: &Sheet) -> impl Iterator<Item = (gridcraft_model::DrawingRef, u32)> + '_ {
+    use gridcraft_model::DrawingRef;
+    sheet
+        .preserved
+        .iter()
+        .flat_map(|p| &p.elements)
+        .filter(|e| e.slot == SLOT_CHART_USER_SHAPES)
+        .filter_map(|e| parse_user_shapes_meta(&e.xml))
+        .filter(|m| sheet.charts.iter().any(|c| c.id == m.chart_id))
+        .flat_map(|m| {
+            let chart = m.chart_id;
+            m.mirrored_images
+                .into_iter()
+                .map(move |(id, _)| (DrawingRef::Image(id), chart))
+                .chain(m.mirrored_shapes.into_iter().map(move |(id, _)| (DrawingRef::Shape(id), chart)))
+        })
+}
+
 fn parse_svg_blip_meta(xml: &str) -> Option<(u32, &str)> {
     let (id, target) = xml.split_once('\t')?;
     Some((id.parse::<u32>().ok()?, target))
 }
 
-fn user_shapes_unmodified(sheet: &Sheet, p: &Preserved, chart_id: u32) -> bool {
-    p.elements
-        .iter()
-        .filter(|e| e.slot == SLOT_CHART_USER_SHAPES)
-        .filter_map(|e| parse_user_shapes_meta(&e.xml))
-        .filter(|m| m.chart_id == chart_id)
-        .all(|m| {
-            m.mirrored_images.iter().all(|&(id, fp)| sheet.images.iter().find(|i| i.id == id).is_some_and(|i| fingerprint_image(i) == fp))
-                && m.mirrored_shapes.iter().all(|&(id, fp)| sheet.shapes.iter().find(|s| s.id == id).is_some_and(|s| fingerprint_shape(s) == fp))
-        })
+fn mirrors_unmodified(sheet: &Sheet, m: &UserShapesMeta<'_>) -> bool {
+    m.mirrored_images.iter().all(|&(id, fp)| sheet.images.iter().find(|i| i.id == id).is_some_and(|i| fingerprint_image(i) == fp))
+        && m.mirrored_shapes.iter().all(|&(id, fp)| sheet.shapes.iter().find(|s| s.id == id).is_some_and(|s| fingerprint_shape(s) == fp))
 }
 
-fn active_user_shapes<'a>(sheet: &Sheet, p: &'a Preserved) -> Vec<UserShapesMeta<'a>> {
-    p.elements
-        .iter()
-        .filter(|e| e.slot == SLOT_CHART_USER_SHAPES)
-        .filter_map(|e| parse_user_shapes_meta(&e.xml))
-        .filter(|m| {
-            let key = normalize(m.target);
-            let Some(ch) = sheet.charts.iter().find(|c| c.id == m.chart_id && !crate::chartex::is_chartex(c.kind)) else {
-                return false;
-            };
-            let chart_kept_ok = p.charts.iter().find(|k| k.id == m.chart_id).is_none_or(|k| unplaced(ch) == k.chart);
-            chart_kept_ok
-                && p.parts.iter().any(|q| normalize(&q.name) == key)
-                && m.mirrored_images.iter().all(|&(id, fp)| sheet.images.iter().find(|i| i.id == id).is_some_and(|i| fingerprint_image(i) == fp))
-                && m.mirrored_shapes.iter().all(|&(id, fp)| sheet.shapes.iter().find(|s| s.id == id).is_some_and(|s| fingerprint_shape(s) == fp))
-        })
-        .collect()
+/// Places imported drawings on the fitted grid and rebases the original fingerprints of any
+/// chart annotations that were still unmodified before placement. A later user edit still
+/// invalidates the original chart drawing, just as it would without an open-time fit.
+pub fn place_after_open_sizing(sheet: &mut Sheet, before: &Sheet) {
+    let mut annotations = Vec::new();
+    if let Some(p) = &sheet.preserved
+        && p.elements.iter().any(|e| e.slot == SLOT_CHART_USER_SHAPES)
+        && sheet.lines_differ(before)
+    {
+        for (index, element) in p.elements.iter().enumerate().filter(|(_, e)| e.slot == SLOT_CHART_USER_SHAPES) {
+            if let Some(meta) = parse_user_shapes_meta(&element.xml)
+                && mirrors_unmodified(sheet, &meta)
+            {
+                annotations.push((index, meta.chart_id, meta.mirrored_images, meta.mirrored_shapes));
+            }
+        }
+    }
+    sheet.place_after_open_sizing(before);
+    for (index, chart_id, mut images, mut shapes) in annotations {
+        let Some(images_changed) = refresh_mirror_fingerprints(&mut images, |id| sheet.images.iter().find(|i| i.id == id).map(fingerprint_image))
+        else {
+            continue;
+        };
+        let Some(shapes_changed) = refresh_mirror_fingerprints(&mut shapes, |id| sheet.shapes.iter().find(|s| s.id == id).map(fingerprint_shape))
+        else {
+            continue;
+        };
+        if (images_changed || shapes_changed)
+            && let Some(kept) = &mut sheet.preserved
+        {
+            let old = &kept.elements[index].xml;
+            let Some(target) = old.split('\t').nth(1) else { continue };
+            let xml = format_user_shapes_meta(chart_id, target, &images, &shapes);
+            Arc::make_mut(kept).elements[index].xml = xml;
+        }
+    }
+}
+
+fn refresh_mirror_fingerprints(entries: &mut [(u32, u128)], fingerprint: impl Fn(u32) -> Option<u128>) -> Option<bool> {
+    let mut changed = false;
+    for (id, old) in entries {
+        let new = fingerprint(*id)?;
+        changed |= new != *old;
+        *old = new;
+    }
+    Some(changed)
+}
+
+pub(super) fn format_user_shapes_meta(chart: u32, target: &str, images: &[(u32, u128)], shapes: &[(u32, u128)]) -> String {
+    let mut xml = format!("{chart}\t{target}");
+    for entries in [images, shapes] {
+        xml.push('\t');
+        for (i, (id, fp)) in entries.iter().enumerate() {
+            if i != 0 {
+                xml.push(',');
+            }
+            let _ = write!(xml, "{id}:{fp:032x}");
+        }
+    }
+    xml
+}
+
+fn annotation_graft<'a>(p: &'a Preserved, target: &str) -> Option<ChartSave<'a>> {
+    let key = normalize(target);
+    let root = p.parts.iter().find(|q| normalize(&q.name) == key)?;
+    xml::parse(&root.data).ok().filter(|x| x.name == "userShapes")?;
+    let mut keys = reachable_in(&p.parts, root.rels.iter().filter(|r| !r.external));
+    keys.remove(&key);
+    let parts = p.parts.iter().filter(|q| keys.remove(&normalize(&q.name))).collect();
+    keys.is_empty().then_some(ChartSave::Graft { root, closure: parts })
 }
 
 /// Sheet-level kept parts (excluding drawing SVG companions and chart `userShapes` graphs, which
@@ -765,22 +1073,6 @@ pub(super) fn sheet_owned_parts(p: &Preserved) -> Vec<PreservedPart> {
         keep.extend(reachable(p, r));
     }
     p.parts.iter().filter(|q| keep.contains(&normalize(&q.name))).cloned().collect()
-}
-
-/// Model drawing objects mirrored from preserved chart `userShapes` drawings on `sheet`, omitted
-/// from the sheet's own drawing XML so the chart drawing can round-trip without duplicating them.
-pub fn mirrored_user_shape_refs(sheet: &Sheet) -> HashSet<gridcraft_model::DrawingRef> {
-    let Some(p) = sheet.preserved.as_deref() else { return HashSet::new() };
-    let mut out = HashSet::new();
-    for m in active_user_shapes(sheet, p) {
-        for (id, _) in m.mirrored_images {
-            out.insert(gridcraft_model::DrawingRef::Image(id));
-        }
-        for (id, _) in m.mirrored_shapes {
-            out.insert(gridcraft_model::DrawingRef::Shape(id));
-        }
-    }
-    out
 }
 
 fn parse_rels_bytes(bytes: &[u8]) -> Vec<(String, String, String, bool)> {
@@ -816,19 +1108,11 @@ fn next_rid_num(items: &[(String, String, String, bool)]) -> u32 {
     items.iter().filter_map(|(id, _, _, _)| id.strip_prefix("rId").and_then(|n| n.parse::<u32>().ok())).max().unwrap_or(0).saturating_add(1)
 }
 
-fn write_user_shapes_subparts(p: &Preserved, root_part: &PreservedPart, out: &mut Out) -> NameMap {
-    let mut sub_keys: HashSet<String> = HashSet::new();
-    for r in &root_part.rels {
-        sub_keys.extend(reachable(p, r));
-    }
-    sub_keys.remove(&normalize(&root_part.name));
+fn write_user_shapes_subparts(parts: &[&PreservedPart], out: &mut Out) -> NameMap {
     let mut names = NameMap::new();
-    let mut non_media: Vec<PreservedPart> = Vec::new();
-    for q in &p.parts {
+    let mut non_media = Vec::new();
+    for &q in parts {
         let key = normalize(&q.name);
-        if !sub_keys.contains(&key) {
-            continue;
-        }
         if key.starts_with("xl/media/") {
             let ext = crate::drawing::image_ext(&q.content_type, &q.data);
             out.default_type(ext, crate::drawing::image_content_type(ext));
@@ -836,7 +1120,7 @@ fn write_user_shapes_subparts(p: &Preserved, root_part: &PreservedPart, out: &mu
             names.insert(key, format!("xl/media/{file}"));
         } else {
             names.entry(key).or_insert_with(|| out.kept.claim(&q.name));
-            non_media.push(q.clone());
+            non_media.push(q);
         }
     }
     let mut written = HashSet::new();
@@ -853,10 +1137,13 @@ fn write_user_shapes_subparts(p: &Preserved, root_part: &PreservedPart, out: &mu
     names
 }
 
-fn attach_svg_blips(sheet: &Sheet, p: &Preserved, drawing_num: u32, omitted_imgs: &HashSet<u32>, out: &mut Out) {
+/// Adds the kept SVG companions of the pictures written in drawing `drawing_num`; `images` gives
+/// each written picture's id with the relationship id its `<a:blip>` was written with.
+pub(crate) fn attach_svg_blips<'r>(sheet: &Sheet, drawing_num: u32, images: impl Iterator<Item = (u32, &'r str)>, out: &mut Out) {
+    let Some(p) = sheet.preserved.as_deref() else { return };
     let svg_map: HashMap<u32, &str> =
         p.elements.iter().filter(|e| e.slot == SLOT_DRAWING_SVG_BLIP).filter_map(|e| parse_svg_blip_meta(&e.xml)).collect();
-    if svg_map.is_empty() && omitted_imgs.is_empty() {
+    if svg_map.is_empty() {
         return;
     }
     let drawing_part = format!("xl/drawings/drawing{drawing_num}.xml");
@@ -865,9 +1152,8 @@ fn attach_svg_blips(sheet: &Sheet, p: &Preserved, drawing_num: u32, omitted_imgs
     let mut next_rid = next_rid_num(&rel_items);
     let mut rels_changed = false;
     let mut svg_patches: Vec<(String, String)> = Vec::new();
-    for (idx, img) in sheet.images.iter().filter(|i| !i.data.is_empty() && !omitted_imgs.contains(&i.id)).enumerate() {
-        let img_rid = format!("rId{}", idx + 1);
-        let Some(&target) = svg_map.get(&img.id) else { continue };
+    for (img_id, img_rid) in images {
+        let Some(&target) = svg_map.get(&img_id) else { continue };
         let key = normalize(target);
         let Some(svg_part) = p.parts.iter().find(|q| normalize(&q.name) == key) else { continue };
         out.default_type("svg", "image/svg+xml");
@@ -875,7 +1161,7 @@ fn attach_svg_blips(sheet: &Sheet, p: &Preserved, drawing_num: u32, omitted_imgs
         let svg_rid = format!("rId{next_rid}");
         next_rid = next_rid.saturating_add(1);
         rel_items.push((svg_rid.clone(), format!("{NS_REL}/image"), format!("../media/{file}"), false));
-        svg_patches.push((img_rid, svg_rid));
+        svg_patches.push((img_rid.to_string(), svg_rid));
         rels_changed = true;
     }
     if rels_changed {
@@ -903,55 +1189,17 @@ fn attach_svg_blips(sheet: &Sheet, p: &Preserved, drawing_num: u32, omitted_imgs
     }
 }
 
-fn attach_chart_user_shapes(sheet: &Sheet, p: &Preserved, user_shapes: &[UserShapesMeta<'_>], chart_before: u32, out: &mut Out) {
-    for meta in user_shapes {
-        if p.charts.iter().any(|k| k.id == meta.chart_id) {
-            continue;
-        }
-        let Some(chart_idx) = sheet.charts.iter().position(|c| c.id == meta.chart_id) else { continue };
-        let chart_num = chart_before + chart_idx as u32 + 1;
-        let chart_part = format!("xl/charts/chart{chart_num}.xml");
-        if !out.has_part(&chart_part) {
-            continue;
-        }
-        let key = normalize(meta.target);
-        let Some(us_part_data) = p.parts.iter().find(|q| normalize(&q.name) == key) else { continue };
-        let sub_names = write_user_shapes_subparts(p, us_part_data, out);
-        out.drawings += 1;
-        let us_dn = out.drawings;
-        let us_part = format!("xl/drawings/drawing{us_dn}.xml");
-        out.part(&us_part, Some(&us_part_data.content_type), us_part_data.data.to_vec());
-        if !us_part_data.rels.is_empty() {
-            out.part(&rels_part_name(&us_part), None, part_rels_xml(&us_part_data.rels, &sub_names).into_bytes());
-        }
-        let crels_part = format!("xl/charts/_rels/chart{chart_num}.xml.rels");
-        let mut crels = out.part_mut(&crels_part).map(|b| parse_rels_bytes(b)).unwrap_or_default();
-        let us_rid = format!("rId{}", next_rid_num(&crels));
-        crels.push((us_rid.clone(), REL_CHART_USER_SHAPES.to_string(), format!("../drawings/drawing{us_dn}.xml"), false));
-        let crels_bytes = format_rels_xml(&crels).into_bytes();
-        if let Some(slot) = out.part_mut(&crels_part) {
-            *slot = crels_bytes;
-        } else {
-            out.part(&crels_part, None, crels_bytes);
-        }
-        if let Some(bytes) = out.part_mut(&chart_part)
-            && let Ok(mut xml) = String::from_utf8(std::mem::take(bytes))
-        {
-            if let Some(pos) = xml.rfind("</c:chartSpace>") {
-                let tag = format!("<c:userShapes r:id=\"{us_rid}\"/>");
-                xml.insert_str(pos, &tag);
-            }
-            *bytes = xml.into_bytes();
-        }
+/// Writes the annotation closure for a regenerated chart and returns its relationship id.
+pub(crate) fn attach_chart_user_shapes(part: &PreservedPart, parts: &[&PreservedPart], chart_num: u32, out: &mut Out) -> String {
+    let sub_names = write_user_shapes_subparts(parts, out);
+    out.drawings += 1;
+    let drawing = format!("xl/drawings/drawing{}.xml", out.drawings);
+    out.part(&drawing, Some(&part.content_type), part.data.to_vec());
+    if !part.rels.is_empty() {
+        out.part(&rels_part_name(&drawing), None, part_rels_xml(&part.rels, &sub_names).into_bytes());
     }
-}
-
-/// Attaches preserved drawing SVG companions (`asvg:svgBlip`) and chart `userShapes` drawings for
-/// the sheet whose drawing was just written as `xl/drawings/drawing{drawing_num}.xml`.
-pub fn attach_sheet_drawing_companions(sheet: &Sheet, drawing_num: u32, chart_before: u32, out: &mut Out) {
-    let Some(p) = sheet.preserved.as_deref() else { return };
-    let user_shapes = active_user_shapes(sheet, p);
-    let omitted_imgs: HashSet<u32> = user_shapes.iter().flat_map(|m| m.mirrored_images.iter().map(|&(id, _)| id)).collect();
-    attach_svg_blips(sheet, p, drawing_num, &omitted_imgs, out);
-    attach_chart_user_shapes(sheet, p, &user_shapes, chart_before, out);
+    let mut rels = Rels::default();
+    let rid = rels.add_uri(REL_CHART_USER_SHAPES, &format!("../drawings/drawing{}.xml", out.drawings));
+    out.part(&format!("xl/charts/_rels/chart{chart_num}.xml.rels"), None, rels.xml().into_bytes());
+    rid
 }

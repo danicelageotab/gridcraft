@@ -81,7 +81,19 @@ pub fn look(style: &str) -> TableLook {
         }
         ("Medium", 0) => {
             let line = Some(a(400, black));
-            TableLook { header_fill: Some(main), header_font: white, band1: Some(a(800, grey)), top: line, sides: line, bottom: line, ..plain }
+            // The Medium2 wholeTable border includes horizontal rules as well as the frame.
+            let horizontal = if n == 2 { line } else { None };
+            TableLook {
+                header_fill: Some(main),
+                header_font: white,
+                band1: Some(a(800, grey)),
+                top: line,
+                header_bottom: horizontal,
+                inner_h: horizontal,
+                sides: line,
+                bottom: line,
+                ..plain
+            }
         }
         ("Medium", 1) => TableLook {
             header_fill: Some(main),
@@ -183,10 +195,12 @@ pub fn cell_look(lk: &TableLook, p: TableParts, row: u32, col: u32, rows: u32, c
     }
     b.bottom = thin(if row == last_row {
         lk.bottom
+    } else if p.totals_row && row.saturating_add(1) == last_row {
+        // The totals row draws its own top rule, even under the header: ECMA-376 applies
+        // Total Row after Whole Table and Header Row.
+        None
     } else if is_header {
         lk.header_bottom
-    } else if p.totals_row && row.saturating_add(1) == last_row {
-        None // the totals row draws its own top rule
     } else {
         lk.inner_h
     });
@@ -388,8 +402,33 @@ pub(crate) fn sync_headers(cx: &mut crate::cmd::Ctx) {
     if renames.is_empty() {
         return;
     }
-    // Structured references follow the new names.
+    // Slicers and structured references follow the new names.
     for i in 0..cx.wb.sheets.len() {
+        let slicers = cx.wb.sheets[i]
+            .slicers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, sl)| {
+                let gridcraft_model::SlicerSource::Table { table, column, .. } = &sl.source else { return None };
+                let mut updated = column.as_str();
+                for (_, renamed_table, _, old, new) in &renames {
+                    if table.eq_ignore_ascii_case(renamed_table) && updated.eq_ignore_ascii_case(old) {
+                        updated = new;
+                    }
+                }
+                (updated != column).then(|| (index, updated.to_owned()))
+            })
+            .collect::<Vec<_>>();
+        if !slicers.is_empty()
+            && let Some(sh) = cx.wb.sheet_mut(i)
+        {
+            for (index, new) in slicers {
+                if let gridcraft_model::SlicerSource::Table { column, .. } = &mut sh.slicers[index].source {
+                    *column = new;
+                }
+            }
+        }
+
         let formulas: Vec<(CellRef, std::sync::Arc<Formula>)> =
             cx.wb.sheets.get(i).map(|s| s.cells.iter().filter_map(|(c, x)| x.formula.clone().map(|f| (c, f))).collect()).unwrap_or_default();
         for (c, f) in formulas {
@@ -610,10 +649,10 @@ fn grow_down(
             });
             if let Some(shifted) = shifted {
                 let formula = Some(std::sync::Arc::new(shifted));
-                sh_mut.set_cell(target_cell, Cell { value: gridcraft_core::Value::Empty, formula, style, py: None });
+                sh_mut.set_cell(target_cell, Cell { formula, style, ..Default::default() });
                 filled.insert(target_cell);
             } else if style != own_style {
-                sh_mut.set_cell(target_cell, Cell { value: gridcraft_core::Value::Empty, formula: None, style, py: None });
+                sh_mut.set_cell(target_cell, Cell::styled(gridcraft_core::Value::Empty, style));
             }
         }
     }

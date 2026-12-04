@@ -50,9 +50,15 @@ pub(super) fn delete_sheet(s: &mut Session, p: &Json) -> Result<Json> {
     }
     let name = d.wb.sheet(i).map(|s| s.name.clone()).unwrap_or_default();
     let order: Vec<String> = d.wb.sheets.iter().map(|s| s.name.clone()).collect();
+    let before = Arc::clone(&d.wb);
     let d = s.doc_mut()?;
     edit_doc(d, |cx| {
+        // Rewrite drop-down sources while a deleted source still resolves to its old length.
+        // References to the deleted sheet become #REF!, like formulas; the deleted sheet's own
+        // objects are not rewritten. Charts and linked cells follow `rewrite_references` below.
+        crate::cmd::edit::rewrite_cell_links(&mut cx.wb, Some(i), |_, e| gridcraft_formula::adjust::delete_sheet(e, &name, &order));
         cx.wb.sheets.remove(i);
+        super::super::slicer::remove_orphaned_table_slicers(&before, &mut cx.wb);
         let new_order: Vec<String> = cx.wb.sheets.iter().map(|s| s.name.clone()).collect();
         let mut forgotten = Vec::new();
         for (si, sh) in cx.wb.sheets.iter().enumerate() {
@@ -68,6 +74,7 @@ pub(super) fn delete_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                 }
             }
         }
+
         cx.wb.names.retain(|n| n.scope != Some(i));
         // Every reference into the deleted sheet becomes #REF!.
         cx.wb.rewrite_references(&|_, e| gridcraft_formula::adjust::delete_sheet(e, &name, &order));
@@ -126,25 +133,59 @@ pub(super) fn rename_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                     ch.pivot = Some(crate::pivot::chart_link(&name, &pivot));
                 }
             }
-            // So does a slicer.
-            for sl in sh.slicers.iter_mut() {
-                if let gridcraft_model::SlicerSource::Pivot { pivots, .. } = &mut sl.source {
-                    for p in pivots.iter_mut().filter(|p| p.sheet.eq_ignore_ascii_case(&old)) {
-                        p.sheet = name.clone();
+            // A PivotTable's source names the sheet (`Data!$A$1:$C$9`, `Data!rData`): it follows,
+            // still bound to what it was.
+            for pt in sh.pivots.iter_mut() {
+                let (sheet, body) = gridcraft_core::split_sheet(&pt.source);
+                if sheet.is_some_and(|s| s.eq_ignore_ascii_case(&old)) {
+                    let source = format!("{}!{body}", gridcraft_core::quote_sheet(&name));
+                    if let Some(b) = pt.binding.0.as_mut().filter(|b| b.text == pt.source) {
+                        b.text.clone_from(&source);
                     }
+                    pt.source = source;
                 }
             }
         }
+        crate::cmd::edit::rewrite_cell_links(&mut cx.wb, None, |_, e| gridcraft_formula::adjust::rename_sheet(e, &old, &name));
         for n in &cx.wb.names {
             if gridcraft_formula::parse_name(&n.formula).is_ok() {
                 // The same cells, under the sheet's new name.
                 cx.moved_names.push(n.name.to_lowercase());
             }
         }
+        for sh in &mut cx.wb.sheets {
+            if sh.slicers.iter().any(|sl| crate::cmd::slicer::follows_report_sheet(sl, &old)) {
+                crate::cmd::slicer::rename_report_sheet(&mut Arc::make_mut(sh).slicers, &old, &name);
+            }
+        }
         crate::cmd::edit::rewrite_python_refs(&mut cx.wb, &|_, e| gridcraft_formula::adjust::rename_sheet(e, &old, &name))?;
         cx.structural = true;
         Ok(Json::Null)
     })
+}
+
+/// Points a copied sheet's chart references at the copy: text naming `base` names `copy`.
+/// Text that names no other sheet is kept as written (a leading `=` included).
+fn retarget_copied_charts(sh: &mut gridcraft_model::Sheet, base: &str, copy: &str) {
+    let fix = |t: &mut String| {
+        let Ok(e) = gridcraft_formula::parse(t.trim_start_matches('=')) else { return };
+        let before = gridcraft_formula::print(&e);
+        let after = gridcraft_formula::print(&gridcraft_formula::adjust::rename_sheet(e, base, copy));
+        if after != before {
+            *t = if t.starts_with('=') { format!("={after}") } else { after };
+        }
+    };
+    for ch in &mut sh.charts {
+        for se in &mut ch.series {
+            fix(&mut se.values);
+            for t in [&mut se.categories, &mut se.name, &mut se.bubble_sizes].into_iter().flatten() {
+                fix(t);
+            }
+        }
+        if let Some(t) = ch.source.as_mut() {
+            fix(t);
+        }
+    }
 }
 
 pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
@@ -162,71 +203,123 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
             let mut sh = (*src).clone();
             // The copy is a sheet of its own, not the one it was copied from.
             sh.uid = gridcraft_model::SheetUid::fresh();
+            sh.copied_in_session = true;
             let base = sh.name.clone();
-            // `Name (2)`: the name is shortened so the suffix fits in Excel's 31 characters.
-            let name = (2..)
-                .map(|k| {
-                    let suffix = format!(" ({k})");
-                    let keep = 31usize.saturating_sub(suffix.chars().count());
-                    format!("{}{suffix}", base.chars().take(keep).collect::<String>().trim_end())
-                })
-                .find(|nm| cx.wb.sheet_index(nm).is_none())
-                .unwrap_or(base.clone());
-            sh.name = name;
+            sh.name = copied_sheet_name(&cx.wb, &base);
             // A copied sheet's charts plot the copy's own data, as Excel's do (its formulas keep
             // what they name).
-            // Text that names no other sheet is kept as written (a leading `=` included).
-            let copy = sh.name.clone();
-            let fix = |t: &mut String| {
-                let Ok(e) = gridcraft_formula::parse(t.trim_start_matches('=')) else { return };
-                let before = gridcraft_formula::print(&e);
-                let after = gridcraft_formula::print(&gridcraft_formula::adjust::rename_sheet(e, &base, &copy));
-                if after != before {
-                    *t = if t.starts_with('=') { format!("={after}") } else { after };
-                }
-            };
-            for ch in &mut sh.charts {
-                for se in &mut ch.series {
-                    fix(&mut se.values);
-                    for t in [&mut se.categories, &mut se.name, &mut se.bubble_sizes].into_iter().flatten() {
-                        fix(t);
-                    }
-                }
-                if let Some(t) = ch.source.as_mut() {
-                    fix(t);
-                }
-            }
-            sh.tables.clear(); // table names must be unique
+            let copy_name = sh.name.clone();
+            crate::cmd::slicer::rename_report_sheet(&mut sh.slicers, &base, &copy_name);
+            retarget_copied_charts(&mut sh, &base, &copy_name);
+            // The tables come along under names of their own (table names are unique).
+            let renames = copied_table_names(&cx.wb, &sh.tables);
             sh.preserved = None; // kept file content (form controls, OLE objects…) stays with the original
             // Object ids are unique across the workbook (selection and the `{kind, id}` commands
             // rely on it), so the copied objects get fresh ones (free ones, even when a file used
             // the largest id).
-            let count = sh.charts.len() + sh.images.len() + sh.shapes.len() + sh.slicers.len() + sh.controls.len();
+            let count =
+                sh.charts.len() + sh.images.len() + sh.shapes.len() + sh.tables.len() + sh.slicers.len() + sh.controls.len() + sh.groups.len();
             let ids = cx.wb.free_object_ids(count);
             if ids.len() < count {
                 return Err(bad("sheet.move", "no free object ids are left for the copied objects"));
             }
             let mut ids = ids.into_iter();
             let mut fresh = || ids.next().unwrap_or(u32::MAX);
-            sh.charts.iter_mut().for_each(|o| o.id = fresh());
-            sh.images.iter_mut().for_each(|o| o.id = fresh());
-            sh.shapes.iter_mut().for_each(|o| o.id = fresh());
-            sh.slicers.iter_mut().for_each(|o| o.id = fresh());
+            use gridcraft_model::DrawingRef;
+            let mut remap = std::collections::HashMap::new();
+            let mut reassign = |id: &mut u32, reference: fn(u32) -> DrawingRef| {
+                let old = reference(*id);
+                *id = fresh();
+                remap.insert(old, reference(*id));
+            };
+            sh.charts.iter_mut().for_each(|o| reassign(&mut o.id, DrawingRef::Chart));
+            sh.images.iter_mut().for_each(|o| reassign(&mut o.id, DrawingRef::Image));
+            sh.shapes.iter_mut().for_each(|o| reassign(&mut o.id, DrawingRef::Shape));
+            sh.groups.iter_mut().for_each(|g| reassign(&mut g.id, DrawingRef::Group));
+            for g in &mut sh.groups {
+                g.members.retain_mut(|r| {
+                    remap.get(r).is_some_and(|&new| {
+                        *r = new;
+                        true
+                    })
+                });
+                g.member_rotations.retain_mut(|(r, _)| {
+                    remap.get(r).is_some_and(|&new| {
+                        *r = new;
+                        true
+                    })
+                });
+                if let Some(file) = &mut g.file {
+                    for member in &mut file.members {
+                        if let Some(&new) = remap.get(&member.reference) {
+                            member.reference = new;
+                        }
+                    }
+                    for (r, _) in &mut file.member_rotations {
+                        if let Some(&new) = remap.get(r) {
+                            *r = new;
+                        }
+                    }
+                }
+            }
+            for slicer in &mut sh.slicers {
+                let old = slicer.id;
+                slicer.id = fresh();
+                slicer.imported_cache = Default::default();
+                remap.insert(DrawingRef::Slicer(old), DrawingRef::Slicer(slicer.id));
+            }
+            sh.drawing_files = sh.drawing_files.drain().filter_map(|(r, f)| remap.get(&r).map(|&new| (new, f))).collect();
+            sh.drawing_names = sh.drawing_names.drain().filter_map(|(r, name)| remap.get(&r).map(|&new| (new, name))).collect();
+            sh.drawing_order = sh.drawing_order.drain().filter_map(|(r, order)| remap.get(&r).map(|&new| (new, order))).collect();
+            // Tables of their own: nothing bound to the original's (a PivotTable's source) is bound to them.
+            let mut retargets = Vec::with_capacity(renames.len());
+            for (t, name) in sh.tables.iter_mut().zip(renames) {
+                t.id = fresh();
+                t.uid = Default::default();
+                t.xlsx_name = None;
+                retargets.push((std::mem::replace(&mut t.name, name), t.name.clone()));
+            }
             sh.controls.iter_mut().for_each(|o| o.id = fresh());
             let at = to.min(n);
-            // The copy gets its own copies of the sheet's names, referring to the copy.
-            let copies: Vec<gridcraft_model::DefinedName> = cx
-                .wb
-                .names
-                .iter()
-                .filter(|nm| nm.scope == Some(i))
-                .map(|nm| {
+            // The copy gets its own copies of the sheet's names, referring to the copy, and of
+            // the workbook's names that refer to the sheet (`Data (2)!Global` beside workbook
+            // `Global`), unless a name of the sheet shadows them there.
+            // A legacy-grid `.xls` name's copy stays on the BIFF8 grid: its relative parts are the
+            // same offsets from the cell using it.
+            let local_copy = |nm: &gridcraft_model::DefinedName, formula: String| gridcraft_model::DefinedName {
+                name: nm.name.clone(),
+                scope: Some(at),
+                formula,
+                comment: nm.comment.clone(),
+                hidden: nm.hidden,
+                uid: Default::default(),
+                legacy_grid: nm.legacy_grid,
+            };
+            let rename = |e| gridcraft_formula::adjust::rename_sheet(e, &base, &sh.name);
+            let mut seen = std::collections::HashSet::new();
+            let mut copies = Vec::new();
+            // Source locals take priority regardless of where they occur in the workbook's list.
+            // Readers can retain duplicate definitions; as in Workbook::name, the first wins.
+            for nm in cx.wb.names.iter().filter(|nm| nm.scope == Some(i)) {
+                if seen.insert(nm.name.to_ascii_lowercase()) {
                     let formula = gridcraft_formula::parse_name(&nm.formula)
-                        .map(|e| gridcraft_formula::print(&gridcraft_formula::adjust::rename_sheet(e, &base, &sh.name)))
+                        .map(|e| gridcraft_formula::print(&rename(e)))
                         .unwrap_or_else(|_| nm.formula.clone());
-                    gridcraft_model::DefinedName { scope: Some(at), formula, ..nm.clone() }
-                })
-                .collect();
+                    copies.push(local_copy(nm, formula));
+                }
+            }
+            // Names inherited from an in-session copy keep their original table bindings.
+            let retarget_from = if src.copied_in_session { copies.len() } else { 0 };
+            for nm in cx.wb.names.iter().filter(|nm| nm.scope.is_none()) {
+                if nm.name.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("_xl")) || !seen.insert(nm.name.to_ascii_lowercase()) {
+                    continue;
+                }
+                if let Ok(e) = gridcraft_formula::parse_name(&nm.formula)
+                    && refers_to_copied_sheet(&e, &base, &retargets)
+                {
+                    copies.push(local_copy(nm, gridcraft_formula::print(&rename(e))));
+                }
+            }
             for nm in cx.wb.names.iter_mut() {
                 if let Some(sc) = nm.scope.as_mut()
                     && *sc >= at
@@ -234,9 +327,13 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                     *sc += 1;
                 }
             }
-            cx.wb.names.extend(copies);
             cx.wb.sheets.insert(at, Arc::new(sh));
             cx.wb.set_active_sheet(at);
+            // Cells and other table consumers still follow the newest copy's tables.
+            for (old, new) in &retargets {
+                cx.wb.retarget_table_on_sheet(at, old, new, &mut copies[retarget_from..]);
+            }
+            cx.wb.names.extend(copies);
         } else {
             let sh = cx.wb.sheets.remove(i);
             let at = to.min(n - 1);
@@ -273,6 +370,139 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
         cx.structural = true;
         Ok(Json::Null)
     })
+}
+
+/// A copy starts at ` (2)` or increments the source's trailing `(n)`, keeping its separator
+/// if the candidate fits. Otherwise shorten the base to fit a spaced suffix in 31 characters,
+/// then trim trailing whitespace. Skip occupied candidates and use `Sheet` for a blank base.
+fn copied_sheet_name(wb: &gridcraft_model::Workbook, source: &str) -> String {
+    use std::fmt::Write;
+
+    let (mut base, mut separator, mut k) = copy_number(source);
+    let mut candidate = String::new();
+    loop {
+        let keep = 31usize.saturating_sub(k.ilog10() as usize + " (1)".len());
+        let mut chars = base.char_indices();
+        let (prefix, suffix_separator) = match chars.nth(keep) {
+            // With a glued suffix, one more base character fits without shortening.
+            Some((end, _)) if separator == " " || chars.next().is_some() => (base[..end].trim_end(), " "),
+            _ => (base, separator),
+        };
+        candidate.clear();
+        candidate.push_str(if prefix.trim_start().is_empty() { "Sheet" } else { prefix });
+        let tail = candidate.len();
+        let _ = write!(candidate, "{suffix_separator}({k})");
+        let collides = |name: &str| name.ends_with(&candidate[tail..]) && gridcraft_formula::same_name(name, &candidate);
+        // Kept chart, dialog and macro tabs are absent from `wb.sheets`. A worksheet with the
+        // same name would displace the kept tab on export.
+        let kept_collision = wb.preserved.as_deref().is_some_and(|p| {
+            p.sheets.iter().any(|s| {
+                let end = s.name.char_indices().nth(31).map_or(s.name.len(), |(i, _)| i);
+                collides(&s.name[..end])
+            })
+        });
+        if !wb.sheets.iter().any(|sh| collides(&sh.name)) && !kept_collision {
+            break;
+        }
+        if let Some(next) = k.checked_add(1) {
+            k = next;
+        } else {
+            // The numbered sequence does not fit in u64. Fall back to the ordinary suffix.
+            (base, separator, k) = (source, " ", 2);
+        }
+    }
+    candidate
+}
+
+/// Parse a final decimal suffix without confusing an unnumbered sheet with a copy.
+fn copy_number(name: &str) -> (&str, &'static str, u64) {
+    if let Some((stem, digits)) = name.strip_suffix(')').and_then(|s| s.rsplit_once('('))
+        && !stem.trim().is_empty()
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        let (base, separator) = stem.strip_suffix(' ').map_or((stem, ""), |base| (base, " "));
+        if !digits.starts_with('0')
+            && let Ok(n) = digits.parse::<u64>()
+            && let Some(next) = n.checked_add(1)
+        {
+            return (base, separator, next);
+        }
+        // Keep the previous behavior for padded and out-of-range spaced suffixes.
+        if separator == " " {
+            return (base, separator, 2);
+        }
+    }
+    (name, " ", 2)
+}
+
+/// Whether a workbook name explicitly uses the source sheet or one of its tables. Match the
+/// sheet selectors rewritten by `rename_sheet`, and the structured tokens retargeted by X23.
+fn refers_to_copied_sheet(e: &gridcraft_formula::Expr, source: &str, retargets: &[(String, String)]) -> bool {
+    use gridcraft_formula::{Expr, SheetSel};
+    let matches_source = |name: &str| name.eq_ignore_ascii_case(source);
+    let mut found = false;
+    let uses_source = |x: &Expr| match x {
+        Expr::Ref(r) => match &r.sheet {
+            SheetSel::Named(n) => matches_source(n),
+            SheetSel::Span(a, b) if !a.starts_with('[') => matches_source(a) || matches_source(b),
+            _ => false,
+        },
+        Expr::Name(n) => n.rsplit_once('!').is_some_and(|(sheet, _)| matches_source(sheet)),
+        Expr::Struct(r) => retargets.iter().any(|(old, _)| r.table.eq_ignore_ascii_case(old)),
+        _ => false,
+    };
+    e.walk(&mut |x| found = found || uses_source(x));
+    found
+}
+
+/// Names for the copies of `tables` (the tables of a sheet being copied), in order.
+///
+/// In two Excel-saved public files, copied names append one more than the copy's saved table
+/// id: `Table6` became `Table69` (id 8) and `Table610` (id 9), and `Table3` became `Table38`
+/// (id 7). GridCraft doesn't retain Excel's table ids and writes them in sheet order, so the
+/// suffix starts at `N + k + 1` for `N` existing tables and the `k`th copy (from 1).
+///
+/// The synthetic Excel for Mac probes confirm this order for successive multi-table copies and
+/// a skip over a taken defined name. Gapped ids and multi-table collisions remain unmeasured.
+fn copied_table_names(wb: &gridcraft_model::Workbook, tables: &[gridcraft_model::Table]) -> Vec<String> {
+    if tables.is_empty() {
+        return Vec::new();
+    }
+    use gridcraft_core::valid_table_name;
+    use gridcraft_formula::fold_name;
+    // Names given to earlier tables of this copy.
+    let mut allocated = std::collections::HashSet::new();
+    let mut next = wb.sheets.iter().map(|s| s.tables.len()).sum::<usize>() + 1;
+    tables
+        .iter()
+        .map(|t| {
+            next += 1;
+            let base = if valid_table_name(&t.name) && !gridcraft_model::workbook::reserved_name(&t.name) { t.name.as_str() } else { "Table" };
+            let normalized_r = base.eq_ignore_ascii_case("R_");
+            let base_len = base.chars().count();
+            let fit = |tail: String| {
+                // P4: a full-length source was shortened to 254 characters including the suffix.
+                let keep = if base_len + tail.len() > 255 { 254 - tail.len() } else { base_len };
+                let mut name: String = base.chars().take(keep).collect();
+                name.push_str(&tail);
+                name
+            };
+            (next..)
+                .map(|n| {
+                    // P3: Excel's formula-visible name R_ copied as R__3, not R_3.
+                    if !normalized_r {
+                        let name = fit(n.to_string());
+                        if valid_table_name(&name) {
+                            return name;
+                        }
+                    }
+                    fit(format!("_{n}"))
+                })
+                .find(|name| !wb.table_name_taken(name, None) && allocated.insert(fold_name(name)))
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 pub(super) fn tab_color(s: &mut Session, p: &Json) -> Result<Json> {

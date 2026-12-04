@@ -1,6 +1,6 @@
 //! Reading worksheet parts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_xlsx::SheetPart as CraftSheetPart;
@@ -14,11 +14,11 @@ use gridcraft_model::{
 };
 
 use crate::IoError;
-use crate::fmla::{from_file, unwrap_google_sheets};
+use crate::fmla::{formula_bar_text, from_file, unwrap_google_sheets};
 use crate::package::{Rel, craft_error};
 use crate::read::Ctx;
 use crate::styles::read_color;
-use crate::tables::{col_width_to_px, paper_name, pt_to_px};
+use crate::tables::{paper_name, pt_to_px};
 use crate::xml::{self, El};
 
 mod parts;
@@ -219,11 +219,15 @@ fn to_range_ref(r: craft_xlsx::Range) -> RangeRef {
 /// Reads the sheet part `part`, with the VML shape numbers of the form controls read into the
 /// model (pass-through keeps the other controls).
 pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, crate::controls::ReadControls), IoError> {
-    let Some(bytes) = cx.pkg.read(part)? else {
+    let Some(bytes) = cx.pkg.read_required(part)? else {
         return Err(IoError::Format(format!("missing part {part}")));
     };
     let rels = cx.pkg.rels(part)?;
     let mut sheet = Sheet::new(name);
+    sheet.geometry = cx.geometry;
+    // Rows are read as they stream, before `sheetFormatPr` is applied: they compare their heights
+    // with the workbook's normal row height.
+    sheet.default_row_height = cx.normal_row_height_px;
     let mut st = RowState::default();
     let streamed = stream::stream_worksheet(&bytes, cx, &mut sheet, &mut st)?;
     drop(bytes);
@@ -242,8 +246,16 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
     sheet.cells.shrink_to_fit();
 
     let root = streamed.root;
-    apply_sheet_root_xml(cx, &root, &rels, name, &mut sheet)?;
-    let read_controls = read_form_controls(cx, &root, &rels, &mut sheet);
+    apply_sheet_root_xml(cx, &root, &rels, name, &mut sheet, streamed.has_trailing_col)?;
+    // Read the controls first to separate their stand-ins from editable DrawingML shapes.
+    let mut read_controls = read_form_controls(cx, &root, &rels, &mut sheet);
+    read_controls.recovered_sheet &= streamed.metadata_complete;
+    if let Some(id) = root.child("drawing").and_then(|d| d.attr("id"))
+        && let Some(rel) = rels.iter().find(|r| r.id == id)
+    {
+        let target = rel.target.clone();
+        crate::drawing::read_drawing(cx, &target, &mut read_controls, &mut sheet)?;
+    }
 
     // Build a minimal CraftSheetPart shell (table_parts + legacy_drawing + rels) for tables/comments/note shapes.
     let mut sp = CraftSheetPart { part: part.to_string(), ..Default::default() };
@@ -260,31 +272,19 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
     Ok((sheet, read_controls))
 }
 
-fn apply_sheet_root_xml(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], name: &str, sheet: &mut Sheet) -> Result<(), IoError> {
-    let mut rel_by_id: HashMap<&str, &Rel> = HashMap::with_capacity(rels.len());
-    for r in rels {
-        rel_by_id.entry(r.id.as_str()).or_insert(r);
-    }
-    if let Some(fmt) = root.child("sheetFormatPr") {
-        if let Some(h) = fmt.attr_f64("defaultRowHeight") {
-            let px = pt_to_px(h);
-            if px > 0.0 {
-                sheet.default_row_height = px;
-            }
-        }
-        sheet.default_row_height_custom = Some(fmt.flag("customHeight", false));
-        if let Some(w) = fmt.attr_f64("defaultColWidth") {
-            let px = col_width_to_px(w);
-            if px > 0.0 {
-                sheet.default_col_width = px;
-            }
-        } else if let Some(b) = fmt.attr_u32("baseColWidth") {
-            let px = ((f64::from(b.min(255)) * 7.0 + 5.0) / 8.0).ceil() * 8.0;
-            sheet.default_col_width = px as f32;
-        }
-    }
-    let mut remaining_cols = MAX_COLUMN_ASSIGNMENTS;
-    for cols in root.kids("cols") {
+fn apply_sheet_columns(
+    cx: &Ctx<'_>,
+    root: &El,
+    children: &[El],
+    remaining: &mut u64,
+    sheet: &mut Sheet,
+    has_trailing_col: &mut bool,
+) -> Result<(), IoError> {
+    let format = root.child("sheetFormatPr");
+    let base = format.and_then(|f| f.attr_u32("baseColWidth"));
+    let width = format.and_then(|f| f.attr_f64("defaultColWidth"));
+    let default_width = sheet.geometry.inherited_width_px(format.is_some(), base, width);
+    for cols in children.iter().filter(|e| e.name == "cols") {
         for c in cols.kids("col") {
             let raw = RawCol {
                 min: c.attr_u32("min").unwrap_or(0),
@@ -297,9 +297,67 @@ fn apply_sheet_root_xml(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], name: &str, s
                 collapsed: c.flag("collapsed", false),
                 style: c.attr_u32("style"),
             };
-            apply_col_entry(cx, raw, &mut remaining_cols, sheet)?;
+            let max = raw.max;
+            if apply_col_entry(cx, raw, remaining, sheet, default_width)? && max >= MAX_COLS {
+                *has_trailing_col = max == MAX_COLS;
+            }
         }
     }
+    Ok(())
+}
+
+fn apply_sheet_root_xml(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], name: &str, sheet: &mut Sheet, has_trailing_col: bool) -> Result<(), IoError> {
+    let mut rel_by_id: HashMap<&str, &Rel> = HashMap::with_capacity(rels.len());
+    for r in rels {
+        rel_by_id.entry(r.id.as_str()).or_insert(r);
+    }
+    let format = root.child("sheetFormatPr");
+    let base = format.and_then(|f| f.attr_u32("baseColWidth"));
+    let width = format.and_then(|f| f.attr_f64("defaultColWidth"));
+    sheet.xlsx_base_col_width = base.filter(|_| width.is_none()).map(|b| b.min(255) as u8);
+    let height = format.and_then(|f| f.attr_f64("defaultRowHeight"));
+    let custom = format.and_then(|f| f.attr("customHeight")).map(|v| matches!(v.trim(), "1" | "true"));
+    sheet.default_row_height_custom = format.map(|_| custom.unwrap_or(false));
+    sheet.default_col_width = sheet.geometry.inherited_width_px(format.is_some(), base, width);
+
+    let mut saved = gridcraft_model::SavedSheetGeometry {
+        has_format: format.is_some(),
+        base_col_width: base,
+        default_col_width: width,
+        default_row_height: height,
+        custom_height: custom,
+        ..Default::default()
+    };
+    if sheet.geometry == gridcraft_model::Geometry::Legacy {
+        if let Some(ht) = height.filter(|h| h.is_finite() && *h > 0.0) {
+            sheet.default_row_height = pt_to_px(ht);
+        }
+    } else if let Some(ht) = saved.effective_custom_row_height_pt() {
+        sheet.default_row_height = sheet.geometry.custom_height_px(ht);
+        // H5: any saved row `ht`, regardless of value, contents or `customHeight`,
+        // switches a custom sheet default to fitting its automatic rows.
+        saved.fit_automatic_rows = sheet.rows.values().any(|info| info.saved_size.is_some());
+    }
+    // On Mac, the last column's stored width takes precedence over sheetFormatPr.
+    // Its font supplies the automatic height instead of cellXfs[0] (H4).
+    if sheet.geometry != gridcraft_model::Geometry::Legacy
+        && has_trailing_col
+        && let Some(info) = sheet.cols.get(&(MAX_COLS - 1))
+    {
+        if let Some(px) = info.size {
+            sheet.default_col_width = px;
+            sheet.xlsx_base_col_width = None;
+        }
+        if saved.effective_custom_row_height_pt().is_none()
+            && let Some(id) = info.style
+        {
+            let font = &cx.styles.get(id).font;
+            sheet.default_row_height = gridcraft_model::geometry::mac_line_height_pt(font) * (4.0 / 3.0);
+        }
+    }
+    saved.original_width_px = sheet.default_col_width;
+    saved.original_height_px = sheet.default_row_height;
+    sheet.saved_geometry = Some(saved);
     if let Some(mc) = root.child("mergeCells") {
         let count = mc.kids("mergeCell").count();
         if count > crate::xml::MAX_XML_NODES {
@@ -320,7 +378,7 @@ fn apply_sheet_root_xml(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], name: &str, s
     let mut fit_to_page = false;
     let mut cf_kept_ranges = 0usize;
     cx.cf_ext_ids.clear();
-    read_sheet_slicer_defs(cx, rels)?;
+    crate::slicer::read_sheet_parts(cx, rels, name)?;
     for cf in root.kids("conditionalFormatting") {
         read_cf(cx, cf, sheet, &mut cf_kept_ranges);
     }
@@ -334,6 +392,7 @@ fn apply_sheet_root_xml(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], name: &str, s
     for child in &root.children {
         match child.name.as_str() {
             "sheetPr" => {
+                sheet.transition_evaluation = child.flag("transitionEvaluation", false);
                 if let Some(t) = child.child("tabColor") {
                     sheet.tab_color = Some(read_color(t, &cx.palette));
                 }
@@ -364,10 +423,7 @@ fn apply_sheet_root_xml(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], name: &str, s
             }
             "protectedRanges" => read_protected_ranges(child, sheet),
             "autoFilter" => sheet.autofilter = read_autofilter(cx, child),
-            "extLst" => {
-                read_ext(cx, child, sheet, &mut cf_kept_ranges);
-                crate::slicer::read_sheet_ext(cx, child, rels, name);
-            }
+            "extLst" => read_ext(cx, child, rels, sheet, &mut cf_kept_ranges),
             _ => {}
         }
     }
@@ -382,12 +438,6 @@ fn apply_sheet_root_xml(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], name: &str, s
         }
     }
     apply_xml_print(root, fit_to_page, sheet);
-    if let Some(id) = root.child("drawing").and_then(|d| d.attr("id"))
-        && let Some(rel) = rel_by_id.get(id).copied()
-    {
-        let target = rel.target.clone();
-        crate::drawing::read_drawing(cx, &target, sheet)?;
-    }
     Ok(())
 }
 
@@ -492,6 +542,7 @@ pub(super) fn apply_streamed_cell(
     raw_formula: Option<StreamedFormula<'_>>,
     value_metadata: Option<u32>,
     cell_metadata: Option<u32>,
+    rich: gridcraft_model::RichId,
 ) {
     let style = cx.style((raw_style != 0).then_some(raw_style));
     let picture = value_metadata.and_then(|vm| {
@@ -500,7 +551,8 @@ pub(super) fn apply_streamed_cell(
         }
         let picture = (vm as usize).checked_sub(1).and_then(|n| cx.cell_pictures.get(n)).cloned().flatten();
         if picture.is_none() {
-            cx.warn("some cells have unsupported or missing value metadata; kept their scalar fallback (cell pictures may be missing)");
+            // Value metadata GridCraft doesn't model is kept by pass-through.
+            cx.value_meta.push((pos, vm));
         }
         picture
     });
@@ -553,7 +605,9 @@ pub(super) fn apply_streamed_cell(
     {
         sheet.spill_ranges.insert(pos, *r);
     }
-    sheet.cells.set(pos, Cell { value, formula: formula.map(Arc::new), style, py });
+    // Runs belong to a constant text; a formula's cached text has none.
+    let rich = if formula.is_none() && py.is_none() { rich } else { gridcraft_model::RichId::NONE };
+    sheet.set_cell_record(pos, Cell { value, formula: formula.map(Arc::new), style, rich, py });
 }
 
 /// Whether `e` contains no `Name`, `Struct`, or `LinkedRefError` whose identifier case is
@@ -717,7 +771,10 @@ fn read_streamed_formula_text(
     dynamic: bool,
     unwrapped: &mut bool,
 ) -> Option<Formula> {
-    let mut model = from_file(f.text);
+    // An unprefixed call of a newer function that shares a workbook LAMBDA's name calls the name.
+    let bound = crate::fmla::bind_name_calls(f.text, &cx.name_calls);
+    let file_text = bound.as_deref().unwrap_or(f.text);
+    let mut model = from_file(file_text);
     if let Some(known) = cx.known_function
         && let Some(u) = unwrap_google_sheets(&model, known)
     {
@@ -736,7 +793,7 @@ fn read_streamed_formula_text(
                     None => Formula::new(text),
                 };
                 st.shared.insert(si, Shared { anchor: pos, expr, text: text.to_string(), unwrapped: *unwrapped, cost });
-                Some(out)
+                Some(with_bar_text(out, file_text, text, *unwrapped))
             } else {
                 let Some(sh) = st.shared.get(&si) else {
                     cx.warn("a shared formula refers to a missing master cell; kept the cached value");
@@ -785,7 +842,7 @@ fn read_streamed_formula_text(
             if !dynamic {
                 fm.array = Some(range);
             }
-            Some(fm)
+            Some(with_bar_text(fm, file_text, text, *unwrapped))
         }
         StreamedFormulaKind::DataTable => {
             cx.warn("what-if data tables are not supported; kept their values");
@@ -795,18 +852,47 @@ fn read_streamed_formula_text(
             if text.is_empty() {
                 None
             } else {
-                Some(parse_or_dedup_formula(st, pos, text))
+                Some(with_bar_text(parse_or_dedup_formula(st, pos, text), file_text, text, *unwrapped))
             }
         }
     }
 }
 
+/// `fm` (read from `file_text`, whose model spelling is `text`) with the formula bar's spelling
+/// of the file's layout ([`formula_bar_text`]) when it differs from the canonical text. Only a
+/// file text that the model spelling changed, or that has whitespace, can differ: the canonical
+/// text is printed only for those.
+fn with_bar_text(mut fm: Formula, file_text: &str, text: &str, unwrapped: bool) -> Formula {
+    if unwrapped || !fm.has_cached_expr() || (file_text == text && !file_text.bytes().any(|b| b.is_ascii_whitespace())) {
+        return fm;
+    }
+    let bar = {
+        let canonical = fm.text();
+        if canonical == file_text { None } else { formula_bar_text(file_text, &canonical) }
+    };
+    if let Some(bar) = bar {
+        fm.set_display_text(bar);
+    }
+    fm
+}
+
 fn read_sheet_notes_and_tables(cx: &mut Ctx<'_>, sp: &CraftSheetPart, rels: &[Rel], sheet: &mut Sheet) -> Result<(), IoError> {
     let tables = cx.pkg.craft_mut().tables(sp).map_err(craft_error)?;
     for (_, t) in tables {
-        let mut model = parts::from_craft_table(cx, &t);
-        record_file_table(cx, &t, &model);
+        let (mut model, filter_range) = parts::from_craft_table(cx, &t);
+        // The row flag has no provenance. Repair only an active, exact full-table ref;
+        // a correctly bounded filter cannot explain a hidden totals row.
+        if model.totals_row && model.autofilter_range().is_some() {
+            let stale_native = filter_range == Some(model.range) && !model.filter.is_empty();
+            let stale_sheet = sheet.autofilter.as_ref().is_some_and(|af| af.range == model.range && !af.criteria.is_empty());
+            if (stale_native || stale_sheet)
+                && let Some(row) = sheet.rows.get_mut(&model.range.end.row)
+            {
+                row.hidden = false;
+            }
+        }
         model.id = cx.next_object_id();
+        record_file_table(cx, &t, model.id);
         sheet.tables.push(model);
     }
     if let Some(comments) = cx.pkg.craft_mut().comments(sp).map_err(craft_error)? {
@@ -838,19 +924,19 @@ struct RawCol {
     style: Option<u32>,
 }
 
-fn apply_col_entry(cx: &Ctx<'_>, c: RawCol, remaining: &mut u64, sheet: &mut Sheet) -> Result<(), IoError> {
+fn apply_col_entry(cx: &Ctx<'_>, c: RawCol, remaining: &mut u64, sheet: &mut Sheet, default_width: f32) -> Result<bool, IoError> {
     let min = c.min;
     let max = c.max.min(MAX_COLS);
     if min == 0 || min > MAX_COLS || max < min {
-        return Ok(());
+        return Ok(false);
     }
-    let mut info = LineInfo::default();
+    let mut info = LineInfo { saved_size: c.width.filter(|w| w.is_finite()), ..Default::default() };
     if let Some(w) = c.width {
-        let px = col_width_to_px(w);
+        let px = sheet.geometry.stored_width_px(w);
         // Excel writes customWidth for every width it stores, and bestFit as well for one that
         // AutoFit or a number format sized: only customWidth without bestFit was set by hand.
         info.custom = c.custom_width && !c.best_fit;
-        if c.custom_width || px != sheet.default_col_width {
+        if c.custom_width || px != default_width || matches!(sheet.geometry, gridcraft_model::Geometry::Mac { .. }) {
             info.size = Some(px);
         }
     }
@@ -863,16 +949,17 @@ fn apply_col_entry(cx: &Ctx<'_>, c: RawCol, remaining: &mut u64, sheet: &mut She
             info.style = Some(id);
         }
     }
-    if info == LineInfo::default() {
-        return Ok(());
+    if info == LineInfo::default() && !c.custom_width && !c.best_fit {
+        return Ok(false);
     }
+    info.saved_col_flags = Some((c.custom_width, c.best_fit));
     *remaining = remaining
         .checked_sub(u64::from(max - min + 1))
         .ok_or_else(|| IoError::TooLarge(format!("sheet \"{}\": more than {MAX_COLUMN_ASSIGNMENTS} expanded column assignments", sheet.name)))?;
     for col in (min - 1)..max {
         sheet.cols.insert(col, info);
     }
-    Ok(())
+    Ok(true)
 }
 
 struct RawHyperlink<'a> {
@@ -882,25 +969,52 @@ struct RawHyperlink<'a> {
     tooltip: Option<&'a str>,
 }
 
+/// Canonical XLSX location and model target for an internal link. Quote literal hash sheet
+/// names so the leading hash cannot be mistaken for another marker when reading or following.
+/// Otherwise preserve an opaque doubled-marker target unless its location is an error token.
+pub(crate) fn internal_link_location(target: &str) -> String {
+    let location = gridcraft_core::link_location(target);
+    if let Some((sheet, body)) = gridcraft_core::addr::hash_sheet_location(location) {
+        format!("{}!{body}", gridcraft_core::quote_sheet(sheet))
+    } else if location.starts_with('#') && CellError::parse(location).is_none() {
+        target.to_owned()
+    } else {
+        location.to_owned()
+    }
+}
+
+/// Model target of a link read from `location` alone. The text is [`internal_link_location`],
+/// with a `#` marker when scheme or network-path text would otherwise be opened externally or
+/// refused by navigation (`http://a.example` → `#http://a.example`).
+fn internal_model_target(location: &str) -> String {
+    let target = internal_link_location(location);
+    let bare = target.trim();
+    if !bare.starts_with('#') && (gridcraft_core::is_network_link(bare) || gridcraft_core::link_scheme(bare).is_some()) {
+        format!("#{target}")
+    } else {
+        target
+    }
+}
+
 fn push_hyperlink(cx: &mut Ctx<'_>, name: &str, h: RawHyperlink<'_>, rels: &HashMap<&str, &Rel>, sheet: &mut Sheet, budget: &mut LinkBudget) -> bool {
     let rel_target = h.rel_id.and_then(|id| rels.get(id)).map(|r| r.target.as_str()).unwrap_or("");
-    let location = h.location.filter(|l| !l.is_empty());
-    if rel_target.len().saturating_add(location.map_or(0, str::len)) > MAX_HYPERLINK_TARGET {
+    if rel_target.len().saturating_add(h.location.map_or(0, str::len)) > MAX_HYPERLINK_TARGET {
         cx.warn(format!("sheet \"{name}\": hyperlinks longer than {MAX_HYPERLINK_TARGET} characters were dropped"));
         return true;
     }
-    let mut target = rel_target.to_string();
-    let external = !target.is_empty();
-    if let Some(loc) = location {
-        if target.is_empty() {
-            target = loc.trim_start_matches('#').to_string();
-        } else {
-            target = format!("{target}#{loc}");
+    // The structure decides the kind: a relationship is outside the workbook, a `location` alone
+    // is a place in it, whatever either text looks like.
+    let external = !rel_target.is_empty();
+    let target = if external {
+        match h.location.filter(|loc| !loc.is_empty()) {
+            Some(loc) => format!("{rel_target}#{loc}"),
+            None => rel_target.to_owned(),
         }
-    }
-    if target.is_empty() {
+    } else if let Some(loc) = h.location {
+        internal_model_target(loc)
+    } else {
         return true;
-    }
+    };
     let tooltip = h.tooltip.map(|t| truncate_chars(t, MAX_TOOLTIP_CHARS));
     let link_bytes = (target.len() + tooltip.as_ref().map_or(0, String::len)) as u64;
     let link = Hyperlink { target, tooltip, external };
@@ -920,14 +1034,19 @@ fn push_hyperlink(cx: &mut Ctx<'_>, name: &str, h: RawHyperlink<'_>, rels: &Hash
     true
 }
 
-/// Buttons, scroll bars and spin buttons: the `<controls>` list (also inside
+/// Buttons, scroll bars, spin buttons and drop-downs: the `<controls>` list (also inside
 /// `mc:AlternateContent`) with its properties parts, else the shapes of the VML drawing that
 /// `<legacyDrawing r:id>` names (not the header and footer drawing of `<legacyDrawingHF>`).
 /// Returns the VML shape numbers read, so pass-through keeps only the others.
 fn read_form_controls(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], sheet: &mut Sheet) -> crate::controls::ReadControls {
     let controls = root.children.iter().filter_map(crate::controls::controls_of).next_back();
     let vml = root.child("legacyDrawing").and_then(|e| e.attr("id"));
-    if controls.is_some() || vml.is_some() { crate::controls::read(cx, controls, vml, rels, sheet) } else { Default::default() }
+    let mut read = if controls.is_some() || vml.is_some() { crate::controls::read(cx, controls, vml, rels, sheet) } else { Default::default() };
+    read.recovered_sheet = root.name == "worksheet";
+    read.vml = vml.map(str::to_string);
+    read.header_footer_vml = root.child("legacyDrawingHF").and_then(|e| e.attr("id")).filter(|id| Some(*id) != vml).map(str::to_string);
+    read.custom_sheet_views = root.child("customSheetViews").is_some();
+    read
 }
 
 /// A protection password hash: the iterated attributes (`algorithmName`, `hashValue`,
@@ -1074,10 +1193,13 @@ pub fn parse_sqref(s: Option<&str>) -> Vec<RangeRef> {
     s.unwrap_or("").split_whitespace().filter_map(RangeRef::parse).collect()
 }
 
-/// Worksheet extensions: x14 data validations and sparklines.
-fn read_ext(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, cf_kept_ranges: &mut usize) {
+/// Worksheet extensions: x14 data validations and sparklines. `rels` are the sheet's
+/// relationships (the slicer parts a table slicer list names).
+fn read_ext(cx: &mut Ctx<'_>, e: &El, rels: &[Rel], sheet: &mut Sheet, cf_kept_ranges: &mut usize) {
+    let slicer_parts: HashSet<&str> =
+        rels.iter().filter(|r| !r.external && r.kind.eq_ignore_ascii_case("slicer") && cx.pkg.has(&r.target)).map(|r| r.id.as_str()).collect();
     for ext in e.kids("ext") {
-        crate::extlist::read_sheet_ext(cx, ext);
+        crate::extlist::read_sheet_ext(cx, ext, &slicer_parts);
         for c in &ext.children {
             match c.name.as_str() {
                 "dataValidations" => {
@@ -1111,33 +1233,12 @@ fn read_ext(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, cf_kept_ranges: &mut us
     }
 }
 
-/// Reads worksheet-level `slicer` parts and stores their `(cache, caption, columnCount)` definitions on `cx`.
-fn read_sheet_slicer_defs(cx: &mut Ctx<'_>, rels: &[crate::package::Rel]) -> Result<(), IoError> {
-    cx.sheet_slicer_defs.clear();
-    cx.sheet_slicer_frames.clear();
-    for rel in rels.iter().filter(|r| r.kind.eq_ignore_ascii_case("slicer")) {
-        if let Some(x) = cx.optional_xml(&rel.target)? {
-            for s in x.kids("slicer") {
-                if let Some(sname) = s.attr("name").filter(|n| !n.is_empty()) {
-                    let cache = s.attr("cache").unwrap_or("").to_string();
-                    let caption = xml::decode_xstring(s.attr("caption").unwrap_or(""));
-                    let cols = s.attr_u32("columnCount").unwrap_or(1).max(1);
-                    cx.sheet_slicer_defs.insert(sname.to_string(), (cache, caption, cols));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Records a table's numeric `id`, name, and `tableColumn` id-to-name map on `cx` for `x15:tableSlicerCache` resolution.
-fn record_file_table(cx: &mut Ctx<'_>, t: &craft_xlsx::Table, model: &gridcraft_model::Table) {
-    if model.id == 0 {
-        return;
-    }
+/// Records file-to-model table and column identity for `x15:tableSlicerCache` resolution.
+fn record_file_table(cx: &mut Ctx<'_>, t: &craft_xlsx::Table, model_id: u32) {
+    let Some(id) = t.id.filter(|&id| id != 0) else { return };
     let col_map: HashMap<u32, String> =
         t.columns.iter().filter_map(|c| Some((c.id?, xml::decode_xstring(c.name.as_deref().unwrap_or(""))))).collect();
-    cx.file_tables.insert(model.id, (model.name.clone(), col_map));
+    cx.file_tables.insert(id, (model_id, col_map));
 }
 
 #[cfg(test)]
@@ -1194,20 +1295,29 @@ mod tests {
             report: Default::default(),
             sst: vec![],
             phonetics: vec![],
+            si_phonetics: vec![],
+            sst_rich: vec![],
+            rich_texts: Default::default(),
             xf_map: vec![],
             dxfs: vec![],
             palette: vec![],
             date_system: DateSystem::D1900,
+            geometry: gridcraft_model::Geometry::Legacy,
+            normal_row_height_px: gridcraft_model::DEFAULT_ROW_HEIGHT,
             styles: Default::default(),
             persons: Default::default(),
             next_id: 1,
             num_fmts: Default::default(),
+            scheme_faces: Default::default(),
             cell_pictures: vec![],
+            value_meta: vec![],
+            rich_errors: vec![],
             cf_ext_ids: vec![],
             sheet_exts: vec![],
             sheet_exts_dropped: vec![],
             known_function: None,
             format_value: None,
+            name_calls: Default::default(),
             python: Default::default(),
             chart_parts: vec![],
             cells: 0,
@@ -1215,12 +1325,10 @@ mod tests {
             legacy_formulas: vec![],
             pivot_charts: vec![],
             chart_budget: crate::chart::ChartReadBudget::new(),
+            drawing_kept: Default::default(),
+            pivot_parts: vec![],
             slicers: Default::default(),
             file_tables: Default::default(),
-            slicer_caches: Default::default(),
-            sheet_slicer_defs: Default::default(),
-            sheet_slicer_frames: Default::default(),
-            pending_slicers: Default::default(),
             sheet_svg_blips: vec![],
             sheet_chart_user_shapes: vec![],
             pivot_index_retained_bytes: 0,

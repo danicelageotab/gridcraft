@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gridcraft_core::CellRef;
-use gridcraft_formula::{BinOp, Expr, RefKind, SheetSel, StructItem, UnOp};
+use gridcraft_formula::{BinOp, Expr, RefKind, Reference, SheetSel, StructItem, UnOp, ast::split_external_name};
 use gridcraft_model::{Formula, Workbook};
 
 use crate::FunctionInfo;
@@ -295,9 +295,11 @@ pub(crate) fn apply_legacy(wb: &mut Workbook, cells: Vec<(usize, Vec<CellRef>)>,
     }
 }
 
-/// The dynamic-array reading of a legacy formula, when it differs.
+/// The dynamic-array reading of a legacy formula, when it differs. A formula over a linked
+/// workbook is read like any other: Excel intersects a linked range where one value is expected
+/// (`='[1]Totals'!$B$1:$P$1` in column C shows `'[1]Totals'!C1`).
 fn legacy(wb: &Workbook, sheet: usize, at: CellRef, formula: &Formula, functions: FunctionInfo, names: &mut NameCache) -> Option<Formula> {
-    if formula.array.is_some() || crate::external::saved_as_read(formula) {
+    if formula.array.is_some() {
         return None;
     }
     formula.with_expr(|expr| legacy_expr(wb, sheet, at, expr, functions, names).0).flatten().map(Formula::from_expr)
@@ -331,7 +333,16 @@ fn legacy_expr(wb: &Workbook, sheet: usize, at: CellRef, expr: &Expr, functions:
 /// the same expression, so a dropped `@` never takes parentheses the text needs with it. An `@`
 /// of a bare union has no such text, so its formula is saved as a dynamic one.
 fn reads_back(e: Expr) -> Option<Expr> {
-    gridcraft_formula::parse(&gridcraft_formula::print(&e)).is_ok_and(|p| p == e).then_some(e)
+    let p = gridcraft_formula::parse(&gridcraft_formula::print(&e)).ok()?;
+    if p == e {
+        return Some(e);
+    }
+    // The parser uppercases function names, but imported UDF calls spell the bound name.
+    let normalized = e.clone().map(&mut |x| match x {
+        Expr::Call(n, args) if gridcraft_formula::user_defined_name(&n).is_some() => Expr::Call(gridcraft_formula::normalize_function_name(&n), args),
+        other => other,
+    });
+    (p == normalized).then_some(e)
 }
 
 /// The operand of an `@` without the parentheses [`at`] adds.
@@ -396,6 +407,8 @@ type NameKey = (String, usize, bool);
 #[derive(Default)]
 pub(crate) struct NameCache {
     map: HashMap<NameKey, NameInfo>,
+    /// A linked definition's syntax is independent of the workbook and scope it resolves in.
+    external_refs: HashMap<String, Option<Reference>>,
     /// Shared-formula export decisions keyed by `(sheet, Arc::as_ptr(base))`.
     shared_export: HashMap<(usize, usize), SharedExportEntry>,
     /// How many names were analysed (not found in the cache).
@@ -653,6 +666,9 @@ impl<'a> Legacy<'a> {
         if let Some((_, kind)) = self.locals.iter().rev().find(|(key, _)| key.eq_ignore_ascii_case(n)) {
             return *kind;
         }
+        if let Some((book, scope, name)) = split_external_name(n) {
+            return self.external_name(book, scope, name);
+        }
         let (scope, bare) = match n.rsplit_once('!') {
             Some((s, name)) => (self.wb.sheet_index(&gridcraft_core::unquote_sheet(s)).unwrap_or(sheet), name),
             None => (sheet, n),
@@ -734,15 +750,56 @@ impl<'a> Legacy<'a> {
         if self.wb.table(bare).is_some() { Kind::Ref } else { Kind::Scalar }
     }
 
-    fn call(&mut self, name: String, args: Vec<Expr>, sheet: usize, ctx: Ctx, depth: usize) -> (Expr, Kind) {
-        if name == "LET" && args.len() >= 3 {
-            return self.let_(args, sheet, ctx, depth);
+    fn external_name(&mut self, book: usize, scope: &str, name: &str) -> Kind {
+        let Some(book) = book.checked_sub(1).and_then(|i| self.wb.external_books.get(i)) else { return Kind::Scalar };
+        if book.opaque {
+            // A bare-book DDE item can be an array value, not a reference. An opaque link
+            // never falls through to the host workbook's names.
+            return if scope.is_empty() && matches!(book.item(name), Some(gridcraft_core::Value::Array(_))) { Kind::Array } else { Kind::Scalar };
         }
-        let lambda_name = !(self.functions.is_builtin)(&name) && !host_function(&name) && self.wb.name(&name, sheet).is_some();
-        if args.len() > 255
-            || lambda_name
-            || matches!(name.as_str(), "LAMBDA" | "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY" | "ISOMITTED")
-        {
+        let Some(def) = book.name(name, (!scope.is_empty()).then_some(scope)) else { return Kind::Scalar };
+        let parse_ref = || match gridcraft_formula::parse(&def.refers_to) {
+            Ok(Expr::Ref(r)) => Some(r),
+            _ => None,
+        };
+        let fresh;
+        let reference = if let Some(cached) = self.shared.external_refs.get(&def.refers_to) {
+            cached.as_ref()
+        } else if self.shared.external_refs.len() < MAX_CACHED_NAMES {
+            self.shared.external_refs.entry(def.refers_to.clone()).or_insert_with(parse_ref).as_ref()
+        } else {
+            fresh = parse_ref();
+            fresh.as_ref()
+        };
+        let Some(r) = reference else { return Kind::Scalar };
+        // MS-OI29500 restricts refersTo to references in the linked book. An unavailable
+        // definition keeps the formula's existing saved-value behavior.
+        let sheet = match &r.sheet {
+            SheetSel::Named(s) => book.sheet(s),
+            SheetSel::Current => def.sheet.and_then(|i| book.sheets.get(i)),
+            SheetSel::Span(..) => None,
+        };
+        if sheet.is_none_or(|s| s.missing) {
+            return Kind::Scalar;
+        }
+        let single = r.range().is_single();
+        let one_cell_range = single && matches!(r.kind, RefKind::Range(..));
+        self.one_cell_range |= one_cell_range;
+        if !single || (self.collapsed && one_cell_range) { Kind::Ref } else { Kind::Scalar }
+    }
+
+    fn call(&mut self, name: String, args: Vec<Expr>, sheet: usize, ctx: Ctx, depth: usize) -> (Expr, Kind) {
+        // A built-in qualified against a LET variable (`_xlfn.VSTACK`) has the built-in's shape.
+        let key = gridcraft_formula::builtin_identity(&name);
+        if key == "LET" && args.len() >= 3 {
+            return self.let_(name, args, sheet, ctx, depth);
+        }
+        let lambda_name = if let Some(bare) = gridcraft_formula::user_defined_name(&name) {
+            self.wb.name(bare, sheet).is_some_and(|n| gridcraft_model::workbook::starts_with_lambda(n.formula.trim_start_matches('=').trim_start()))
+        } else {
+            user_function(key, self.functions) && gridcraft_formula::file_prefix(key).is_none() && self.wb.name(key, sheet).is_some()
+        };
+        if args.len() > 255 || lambda_name || matches!(key, "LAMBDA" | "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY" | "ISOMITTED") {
             self.certain = false;
             return (Expr::Call(name, args), Kind::Array);
         }
@@ -750,7 +807,7 @@ impl<'a> Legacy<'a> {
         let mut kinds = Vec::with_capacity(args.len());
         let mut out = Vec::with_capacity(args.len());
         for (i, arg) in args.into_iter().enumerate() {
-            let param = param(&name, i, self.functions);
+            let param = param(key, i, self.functions);
             let arg_ctx = match param {
                 Param::Value | Param::Single => Ctx::Value,
                 Param::Ref | Param::First => Ctx::Ref,
@@ -779,7 +836,7 @@ impl<'a> Legacy<'a> {
             out.push(arg);
         }
         let first = kinds.first().copied().unwrap_or(Kind::Scalar);
-        let kind = match name.as_str() {
+        let kind = match key {
             "IF" | "CHOOSE" if !lifted => kinds.iter().skip(1).fold(Kind::Scalar, |k, x| k.join(*x)),
             "ROW" | "COLUMN" => {
                 if first == Kind::Scalar {
@@ -914,7 +971,7 @@ impl Legacy<'_> {
         (acc, kind)
     }
 
-    fn let_(&mut self, args: Vec<Expr>, sheet: usize, ctx: Ctx, depth: usize) -> (Expr, Kind) {
+    fn let_(&mut self, name: String, args: Vec<Expr>, sheet: usize, ctx: Ctx, depth: usize) -> (Expr, Kind) {
         let saved = self.locals.len();
         let count = args.len();
         let mut out = Vec::with_capacity(count);
@@ -941,7 +998,7 @@ impl Legacy<'_> {
             }
         }
         self.locals.truncate(saved);
-        (Expr::Call("LET".into(), out), kind)
+        (Expr::Call(name, out), kind)
     }
 }
 
@@ -950,7 +1007,9 @@ fn positive(e: &Expr) -> bool {
 }
 fn positive_index(e: &Expr, kind: Option<Kind>) -> bool {
     // MATCH returns a one-based position or an error, never INDEX's zero whole-row selector.
-    positive(e) || (matches!(e, Expr::Call(name, _) if matches!(name.as_str(), "MATCH" | "XMATCH")) && kind.is_some_and(|k| k != Kind::Ref))
+    positive(e)
+        || (matches!(e, Expr::Call(name, _) if matches!(gridcraft_formula::builtin_identity(name), "MATCH" | "XMATCH"))
+            && kind.is_some_and(|k| k != Kind::Ref))
 }
 
 fn one(e: &Expr) -> bool {
@@ -1080,5 +1139,16 @@ mod tests {
         let result = export(&wb, 0, CellRef::new(1, 1), &f, FunctionInfo::default(), &mut names);
         assert!(matches!(result, Export::Dynamic));
         assert_eq!(names.shared_export.len(), MAX_CACHED_NAMES);
+    }
+
+    #[test]
+    fn qualified_binders_and_indices_keep_the_builtin_shape() {
+        let wb = Workbook::new();
+        let mut names = NameCache::default();
+        let mut analyzer = Legacy::new(&wb, CellRef::parse("B1").unwrap(), FunctionInfo::default(), &mut names);
+        let text = "LET(let,0,xmatch,0,_xlfn.LET(local,INDEX(A1:A3,_xlfn.XMATCH(1,A1:A3)),local+1))";
+        let expr = analyzer.formula(gridcraft_formula::parse(text).unwrap(), 0);
+        assert_eq!(gridcraft_formula::print(&expr), text);
+        assert_eq!(analyzer.top, Kind::Scalar);
     }
 }

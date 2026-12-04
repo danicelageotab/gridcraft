@@ -97,6 +97,253 @@ fn filter_by_inside_a_table_installs_the_autofilter_and_keeps_the_button() {
 }
 
 #[test]
+fn table_autofilter_reapplies_to_data_but_not_totals() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Amount"], ["East", 10], ["West", 20]]})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:B3", "name": "Sales", "header": true})).unwrap();
+    s.execute("table.totalRow", json!({"table": "Sales", "on": true})).unwrap();
+    let bytes = crate::io::save_bytes(&s.doc().unwrap().wb, "sales.xlsx").unwrap();
+    let (mut wb, _) = crate::io::open_bytes("sales.xlsx", &bytes).unwrap();
+    wb.sheet_mut(0).unwrap().tables[0].filter = vec![(0, FilterCriterion::Values { values: vec!["East".into()], blanks: false, identities: vec![] })];
+    s.add_document(crate::DocState::new(wb, None, "Sales".into(), crate::Trust::FromFile));
+    s.execute("data.reapply", json!({})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert_eq!((0..4).filter(|&r| sh.is_row_hidden(r)).collect::<Vec<_>>(), [2]);
+    assert_eq!(sh.filter_row_spans(), [(1, 2)]);
+}
+
+#[test]
+fn worksheet_filter_over_table_omits_totals_from_samples_and_dropdown() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Amount"], ["East", 10], ["West", 20]]})).unwrap();
+    s.execute("data.filter", json!({"range": "A1:B4"})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:B3", "name": "Sales", "header": true})).unwrap();
+    s.execute("table.totalRow", json!({"table": "Sales", "on": true})).unwrap();
+    let wb = &s.doc().unwrap().wb;
+    assert_eq!(filter_values(wb, 0, 1), [("10".into(), true), ("20".into(), true)]);
+    s.execute("data.filterBy", json!({"column": "B", "top": {"count": 1}})).unwrap();
+    let wb = &s.doc().unwrap().wb;
+    let sh = wb.active().unwrap();
+    assert!(sh.is_row_filtered(1));
+    assert!(!sh.is_row_hidden(2));
+    assert!(!sh.is_row_hidden(3));
+    let bytes = crate::io::save_bytes(wb, "sales.xlsx").unwrap();
+    let (wb, _) = crate::io::open_bytes("sales.xlsx", &bytes).unwrap();
+    s.add_document(crate::DocState::new(wb, None, "Sales".into(), crate::Trust::FromFile));
+    s.execute("data.reapply", json!({})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert!(sh.is_row_filtered(1));
+    assert!(!sh.is_row_hidden(2));
+    assert!(!sh.is_row_hidden(3));
+    s.execute("data.clearFilter", json!({})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert!((0..4).all(|row| !sh.is_row_hidden(row)));
+    assert!(sh.tables[0].filter.is_empty());
+}
+
+#[test]
+fn totals_toggle_keeps_a_full_table_worksheet_filter_on_the_table() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Amount"], ["East", 10], ["West", 20], ["East", 30]]})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:B4", "name": "Sales", "header": true})).unwrap();
+    s.execute("table.totalRow", json!({"table": "Sales", "on": true})).unwrap();
+    // The table dropdown installs a worksheet filter over the whole table.
+    s.execute("selection.set", json!({"range": "E1"})).unwrap();
+    s.execute("data.filter", json!({"range": "A1:B5"})).unwrap();
+    s.execute("data.filterBy", json!({"column": "A", "values": ["East"]})).unwrap();
+    let assert_proxy = |s: &Session, totals: bool| {
+        let sh = s.doc().unwrap().wb.active().unwrap();
+        let table = &sh.tables[0];
+        assert_eq!(table.totals_row, totals);
+        assert_eq!(table.range.a1(), if totals { "A1:B5" } else { "A1:B4" });
+        assert_eq!(sh.autofilter.as_ref().unwrap().range, table.range);
+        assert_eq!((0..6).filter(|&r| sh.is_row_hidden(r)).collect::<Vec<_>>(), [2]);
+        assert_eq!(filter_values(&s.doc().unwrap().wb, 0, 0), [("East".into(), true), ("West".into(), false)]);
+    };
+    assert_proxy(&s, true);
+
+    s.execute("table.totalRow", json!({"table": "Sales", "on": false})).unwrap();
+    assert_proxy(&s, false);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_proxy(&s, true);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_proxy(&s, false);
+    s.execute("data.reapply", json!({})).unwrap();
+    assert_proxy(&s, false);
+    let bytes = crate::io::save_bytes(&s.doc().unwrap().wb, "sales.xlsx").unwrap();
+    let (back, _) = crate::io::open_bytes("sales.xlsx", &bytes).unwrap();
+    assert!(back.sheets[0].is_row_filtered(2), "the criterion survives the save");
+
+    s.execute("table.totalRow", json!({"table": "Sales", "on": true})).unwrap();
+    assert_proxy(&s, true);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_proxy(&s, false);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_proxy(&s, true);
+    s.execute("data.reapply", json!({})).unwrap();
+    assert_proxy(&s, true);
+}
+
+#[test]
+fn totals_toggle_leaves_worksheet_filter_over_headerless_table_unchanged() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["East"], ["West"], ["East"]]})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:A3", "name": "Sales", "header": true})).unwrap();
+    // Imported tables can have no header; an exact-range worksheet filter is not their proxy.
+    // `data.filter` refuses a new filter over a table, so the imported filter is seeded directly.
+    let sh = Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap();
+    sh.tables[0].header_row = false;
+    sh.autofilter = Some(AutoFilter { range: RangeRef::parse("A1:A3").unwrap(), criteria: vec![] });
+    s.execute("selection.set", json!({"range": "E1"})).unwrap();
+    s.execute("data.filterBy", json!({"column": "A", "values": ["East"]})).unwrap();
+    let assert_filter = |s: &Session, hidden_rows: &[u32]| {
+        let sh = s.doc().unwrap().wb.active().unwrap();
+        assert_eq!(sh.autofilter.as_ref().unwrap().range.a1(), "A1:A3");
+        assert_eq!((0..5).filter(|&r| sh.is_row_hidden(r)).collect::<Vec<_>>(), hidden_rows);
+    };
+    assert_filter(&s, &[1]);
+    s.execute("table.totalRow", json!({"table": "Sales", "on": true})).unwrap();
+    s.execute("data.reapply", json!({})).unwrap();
+    assert_filter(&s, &[1]);
+    s.execute("table.totalRow", json!({"table": "Sales", "on": false})).unwrap();
+    assert_filter(&s, &[1]);
+    let err = s.execute("data.filterBy", json!({"table":"Sales", "column":"A", "clear":true})).unwrap_err();
+    assert!(err.to_string().contains("no table named `Sales` with filter buttons"), "{err}");
+    assert_filter(&s, &[1]);
+}
+
+#[test]
+fn filter_by_table_changes_only_that_tables_own_filter() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Name"], ["Ann"], ["Ben"]]})).unwrap();
+    s.execute("data.filter", json!({"range": "A1:A3"})).unwrap();
+    s.execute("range.setValues", json!({"range": "A6", "values": [["Region", "Amount"], ["East", 10], ["West", 20]]})).unwrap();
+    s.execute("insert.table", json!({"range": "A6:B8", "name": "Sales", "header": true})).unwrap();
+    s.execute("table.totalRow", json!({"table": "Sales", "on": true})).unwrap();
+    s.execute("selection.set", json!({"range": "E1"})).unwrap();
+    let hidden = |s: &Session| (0..12).filter(|&r| s.doc().unwrap().wb.active().unwrap().is_row_hidden(r)).collect::<Vec<_>>();
+    let depth = s.doc().unwrap().undo.len();
+    s.execute("data.filterBy", json!({"table": "sales", "column": "B", "values": ["20"]})).unwrap();
+    assert_eq!(s.doc().unwrap().undo.len(), depth + 1, "one undo step");
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert_eq!(sh.tables[0].filter, [(1, FilterCriterion::Values { values: vec!["20".into()], blanks: false, identities: vec![] })]);
+    assert!(sh.autofilter.as_ref().unwrap().criteria.is_empty(), "the worksheet AutoFilter is untouched");
+    assert_eq!(hidden(&s), [6], "East's row only; the totals row 9 shows");
+    // Saved in the table part and read back as the table's own criteria.
+    let bytes = crate::io::save_bytes(&s.doc().unwrap().wb, "sales.xlsx").unwrap();
+    let (back, _) = crate::io::open_bytes("sales.xlsx", &bytes).unwrap();
+    assert_eq!(back.sheets[0].tables[0].filter, sh.tables[0].filter);
+    assert_eq!(back.sheets[0].autofilter.as_ref().map(|af| (af.range.a1(), af.criteria.len())), Some(("A1:A3".into(), 0)));
+    // A column offset counts from the table, and Clear clears only that column of the table.
+    s.execute("data.filterBy", json!({"column": "A", "values": ["Ben"]})).unwrap();
+    assert_eq!(hidden(&s), [1, 6]);
+    s.execute("data.filterBy", json!({"table": "Sales", "column": 1, "clear": true})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert!(sh.tables[0].filter.is_empty());
+    assert_eq!(sh.autofilter.as_ref().unwrap().criteria.len(), 1);
+    assert_eq!(hidden(&s), [1]);
+    assert_eq!(s.doc().unwrap().undo.len(), depth + 3, "Clear adds one step");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(hidden(&s), [1, 6]);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(hidden(&s), [1]);
+    s.execute("edit.undo", json!({})).unwrap();
+    let e = s.execute("data.filterBy", json!({"table": "Sales", "column": "C", "values": ["x"]})).unwrap_err();
+    assert!(e.to_string().contains("outside the filter range"), "{e}");
+    let e = s.execute("data.filterBy", json!({"table": 7, "column": "A", "values": ["x"]})).unwrap_err();
+    assert!(e.to_string().contains("`table` must be a name"), "{e}");
+    let e = s.execute("data.filterBy", json!({"table": "Nope", "column": "A", "values": ["x"]})).unwrap_err();
+    assert!(e.to_string().contains("no table named `Nope`"), "{e}");
+    assert_eq!(hidden(&s), [1, 6], "refused targets change nothing");
+}
+
+#[test]
+fn filter_by_null_or_empty_table_requires_an_existing_worksheet_filter() {
+    for table in [Json::Null, json!(""), json!("  ")] {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range":"A1", "values":[["Name"], ["Ann"], ["Ben"]]})).unwrap();
+        let depth = s.doc().unwrap().undo.len();
+        let err = s.execute("data.filterBy", json!({"table":table, "column":"A", "values":["Ann"]})).unwrap_err();
+        assert!(err.to_string().contains("no worksheet AutoFilter"), "{err}");
+        assert_eq!(s.doc().unwrap().undo.len(), depth);
+        assert!(s.doc().unwrap().wb.active().unwrap().autofilter.is_none());
+
+        s.execute("data.filterBy", json!({"column":"A", "values":["Ann"]})).unwrap();
+        assert!(s.doc().unwrap().wb.active().unwrap().is_row_hidden(2), "omitting table still installs a filter");
+        s.execute("data.filterBy", json!({"table":table, "column":"A", "clear":true})).unwrap();
+        let sh = s.doc().unwrap().wb.active().unwrap();
+        assert!(sh.autofilter.as_ref().unwrap().criteria.is_empty());
+        assert!(!sh.is_row_hidden(2));
+    }
+}
+
+#[test]
+fn filter_by_table_adopts_a_worksheet_proxy_over_the_table() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Amount"], ["East", 10], ["West", 20], ["East", 30]]})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:B4", "name": "Sales", "header": true})).unwrap();
+    s.execute("table.totalRow", json!({"table": "Sales", "on": true})).unwrap();
+    // Older GridCraft versions filtered a table through a worksheet AutoFilter over all of it.
+    s.execute("selection.set", json!({"range": "E1"})).unwrap();
+    s.execute("data.filter", json!({"range": "A1:B5"})).unwrap();
+    s.execute("data.filterBy", json!({"column": "A", "values": ["East"]})).unwrap();
+    let state = |s: &Session| {
+        let sh = s.doc().unwrap().wb.active().unwrap();
+        (sh.autofilter.clone(), sh.tables[0].filter.clone(), (0..6).filter(|&r| sh.is_row_hidden(r)).collect::<Vec<_>>())
+    };
+    let proxy = state(&s);
+    let depth = s.doc().unwrap().undo.len();
+    s.execute("data.filterBy", json!({"table": "Sales", "column": "B", "top": {"count": 1}})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert!(sh.autofilter.is_none(), "the proxy is folded into the table");
+    assert_eq!(sh.tables[0].filter.first(), proxy.0.as_ref().unwrap().criteria.first(), "the old criterion moves unchanged");
+    assert_eq!(sh.tables[0].filter.len(), 2);
+    let applied = state(&s);
+    assert_eq!(applied.2, [1, 2], "East 30 shows, and the totals row");
+    assert_eq!(s.doc().unwrap().undo.len(), depth + 1);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(state(&s), proxy, "undo restores the exact worksheet proxy and row visibility");
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(state(&s), applied, "redo restores the exact table filter and row visibility");
+
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("data.filterBy", json!({"table": "Sales", "column": "A", "clear": true})).unwrap();
+    let cleared = state(&s);
+    assert_eq!(cleared, (None, vec![], vec![]));
+    assert_eq!(s.doc().unwrap().undo.len(), depth + 1);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(state(&s), proxy);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(state(&s), cleared);
+}
+
+#[test]
+fn filtering_a_table_does_not_adopt_other_overlapping_worksheet_ranges() {
+    for range in ["A1:B3", "A1:B5"] {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range":"A1", "values":[["Region", "Amount"], ["East", 10], ["West", 20], ["East", 30], ["West", 40]]}))
+            .unwrap();
+        s.execute("data.filter", json!({"range":range})).unwrap();
+        s.execute("data.filterBy", json!({"column":"A", "values":["East"]})).unwrap();
+        s.execute("insert.table", json!({"range":"A1:B4", "name":"Sales", "header":true})).unwrap();
+        let worksheet = s.doc().unwrap().wb.active().unwrap().autofilter.clone();
+        assert!(worksheet.is_some());
+        s.execute("data.filterBy", json!({"table":"Sales", "column":"B", "values":["30"]})).unwrap();
+        let sh = s.doc().unwrap().wb.active().unwrap();
+        assert_eq!(sh.autofilter, worksheet, "{range} is not the table's proxy");
+        assert_eq!(sh.tables[0].filter, [(1, FilterCriterion::Values { values: vec!["30".into()], blanks: false, identities: vec![] })]);
+    }
+}
+
+#[test]
 fn autofilter_range_grows_when_a_value_is_entered_in_the_row_below() {
     let mut s = Session::new();
     s.new_workbook();
@@ -212,7 +459,7 @@ fn table_dropdown_setup_outside_the_table_keeps_manually_hidden_rows() {
     s.execute("home.hideRows", json!({"rows": "3:3"})).unwrap();
     s.execute("home.hideRows", json!({"rows": "10:10"})).unwrap();
     s.execute("selection.set", json!({"range": "E1"})).unwrap();
-    // The table filter dropdown installs an AutoFilter on demand by toggling `data.filter` twice.
+    // Toggling an empty worksheet proxy must not reveal manually hidden data rows.
     s.execute("data.filter", json!({"range": "A1:A4"})).unwrap();
     s.execute("data.filter", json!({"range": "A1:A4"})).unwrap();
     let sh = s.doc().unwrap().wb.active().unwrap();
@@ -359,6 +606,208 @@ fn changing_the_summary_direction_moves_collapsed_marks() {
     s.execute("data.outlineSettings", json!({"summaryBelow": false})).unwrap();
     s.execute("data.hideDetail", json!({"rows": "1:3"})).unwrap();
     assert_eq!(row_state(&s, 0..=3), [(true, false), (true, false), (true, false), (false, false)]);
+}
+
+/// A sorted row takes its row format with it, and an empty Normal record that overrode that
+/// format still overrides it on the row it lands on.
+#[test]
+fn row_sort_keeps_an_explicit_normal_blank_over_its_row_format() {
+    use gridcraft_model::{Cell, LineInfo, NumFmt, StyleId};
+
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [[2], [1]]})).unwrap();
+    let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+    let row_style = wb.styles.derive(StyleId::DEFAULT, |st| st.num_fmt = NumFmt::new("0.00"));
+    let sheet = wb.sheet_mut(0).unwrap();
+    sheet.rows.insert(0, LineInfo { style: Some(row_style), ..Default::default() });
+    sheet.set_cell(CellRef::new(0, 1), Cell::default());
+    assert!(sheet.cells.get(CellRef::new(0, 1)).is_some());
+
+    s.execute("data.sort", json!({"range": "A1:B2", "header": false, "keys": [{"column": "A"}]})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert_eq!(sh.value(CellRef::new(1, 0)), Value::Number(2.0));
+    assert_eq!(sh.rows.get(&1).and_then(|i| i.style), Some(row_style));
+    assert_eq!(sh.cells.get(CellRef::new(1, 1)), Some(&Cell::default()));
+    assert_eq!(sh.style_id(CellRef::new(1, 1)), StyleId::DEFAULT);
+    assert!(sh.cells.get(CellRef::new(0, 1)).is_none());
+}
+
+/// Sorting rows leaves a hidden row where it is, with its cells, note, link, format and height
+/// ("Sort data in a range or table": hidden rows are not moved when you sort rows); the rows
+/// showing are sorted among the positions they hold, formulas following their rows.
+#[test]
+fn row_sort_leaves_hidden_rows_in_place() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let rows = json!([["Key", "Twice"], [4, "=A2*2"], [1, "=A3*2"], [5, "=A4*2"], [3, "=A5*2"], [2, "=A6*2"]]);
+    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    s.execute("review.newNote", json!({"cell": "A4", "text": "hidden", "author": "Example"})).unwrap();
+    s.execute("insert.link", json!({"cell": "B4", "target": "https://example.org/hidden"})).unwrap();
+    s.execute("home.bold", json!({"range": "A4:B4", "on": true})).unwrap();
+    s.execute("home.rowHeight", json!({"rows": "4:4", "height": 40})).unwrap();
+    s.execute("home.rowHeight", json!({"rows": "6:6", "height": 30})).unwrap();
+    s.execute("home.hideRows", json!({"rows": "4:4"})).unwrap();
+    let before = s.doc().unwrap().wb.sheets[0].clone();
+
+    s.execute("data.sort", json!({"range": "A1:B6", "header": true, "keys": [{"column": "A"}]})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    let keys = [1.0, 2.0, 5.0, 3.0, 4.0];
+    for (row, key) in (1..6).zip(keys) {
+        assert_eq!(sh.value(CellRef::new(row, 0)), Value::Number(key), "row {}", row + 1);
+        assert_eq!(sh.value(CellRef::new(row, 1)), Value::Number(2.0 * key), "row {}", row + 1);
+    }
+    let hidden = |c: CellRef| (sh.cell(c).cloned(), sh.comments.get(&c).cloned(), sh.hyperlinks.get(&c).cloned());
+    let was = |c: CellRef| (before.cell(c).cloned(), before.comments.get(&c).cloned(), before.hyperlinks.get(&c).cloned());
+    for col in 0..2 {
+        assert_eq!(hidden(CellRef::new(3, col)), was(CellRef::new(3, col)), "the hidden row keeps its cells");
+    }
+    assert_eq!(sh.rows.get(&3), before.rows.get(&3), "the hidden row keeps its height and stays hidden");
+    assert_eq!(sh.value(CellRef::new(0, 0)), Value::from("Key"));
+    assert_eq!(sh.comments.len(), 1);
+    assert_eq!(sh.hyperlinks.len(), 1);
+    // Key 2 came from row 6 with its height; row 2's key 4 went to row 6 with the default.
+    assert!(before.rows.get(&5).and_then(|l| l.size).is_some());
+    assert_eq!(sh.rows.get(&2).and_then(|l| l.size), before.rows.get(&5).and_then(|l| l.size));
+    assert_eq!(sh.rows.get(&5).and_then(|l| l.size), None);
+
+    let after = s.doc().unwrap().wb.sheets[0].clone();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.sheets[0], before, "undo restores the sheet");
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.sheets[0], after, "redo restores the sort");
+}
+
+#[test]
+fn row_sort_replaces_each_moved_line_record_including_absence() {
+    use gridcraft_model::LineInfo;
+
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Key"], [3], [9], [null], [1], [2], [100]]})).unwrap();
+    s.execute("home.fillColor", json!({"range": "2:2", "color": "#FFFF00"})).unwrap();
+    let sh = Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap();
+    let styled = LineInfo { size: Some(40.0), saved_size: Some(30.0), custom: true, thick_edges: (true, true), ..sh.rows[&1] };
+    assert!(styled.style.is_some());
+    let bare = LineInfo { saved_element: true, ..Default::default() };
+    let hidden = LineInfo { size: Some(32.0), hidden: true, outline: 1, custom: true, ..Default::default() };
+    let untouched = LineInfo { size: Some(28.0), custom: true, collapsed: true, ..Default::default() };
+    sh.rows.extend([(0, untouched), (1, styled), (2, hidden), (3, bare), (6, untouched)]);
+    for row in [4, 5] {
+        assert!(!sh.rows.contains_key(&row));
+    }
+
+    s.execute("data.sort", json!({"range": "A1:A6", "header": true, "keys": [{"column": "A"}]})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    let keys = [1, 2, 3, 4, 5, 6].map(|row| sh.value(CellRef::new(row, 0)));
+    assert_eq!(keys, [Value::Number(1.), Value::Number(9.), Value::Number(2.), Value::Number(3.), Value::Empty, Value::Number(100.)]);
+    assert_eq!(sh.rows.get(&1), None, "the recordless source does not inherit a style, edges or custom height");
+    assert_eq!(sh.rows.get(&3), None, "the bare marker does not stay on its old row");
+    assert_eq!(sh.rows.get(&4), Some(&styled));
+    assert_eq!(sh.rows.get(&5), Some(&bare));
+    assert_eq!(sh.rows.get(&2), Some(&hidden));
+    assert_eq!(sh.rows.get(&0), Some(&untouched), "the header is outside the sort body");
+    assert_eq!(sh.rows.get(&6), Some(&untouched), "the row below the range does not change");
+}
+
+/// Sorting left to right leaves hidden columns where they are, a column shown with no width
+/// included, the way the row sort treats rows. Derived from Microsoft's "Sort data in a range or
+/// table" ("hidden columns are not moved when you sort columns"); not measured in Excel.
+#[test]
+fn column_sort_leaves_hidden_columns_in_place() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [[3, 1, 5, 2, 4], [30, 10, 50, 20, 40]]})).unwrap();
+    s.execute("home.hideColumns", json!({"cols": "C:C"})).unwrap();
+    {
+        let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+        wb.sheet_mut(0).unwrap().cols.insert(4, gridcraft_model::LineInfo { size: Some(0.0), ..Default::default() });
+    }
+    let before = s.doc().unwrap().wb.sheets[0].clone();
+
+    s.execute("data.sort", json!({"range": "A1:E2", "header": false, "orientation": "columns", "keys": [{"row": 1}]})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    for (col, key) in (0..5).zip([1.0, 2.0, 5.0, 3.0, 4.0]) {
+        assert_eq!(sh.value(CellRef::new(0, col)), Value::Number(key), "column {col}");
+        assert_eq!(sh.value(CellRef::new(1, col)), Value::Number(10.0 * key), "column {col}");
+    }
+    assert_eq!(sh.cols, before.cols);
+
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.sheets[0], before, "undo restores the sheet");
+}
+
+/// Quick sort, also used by the filter menu, preserves filtered-out rows inside its target.
+/// The menu does not explicitly pass a filter range or header; this fixture makes the selection
+/// and the ordinary header guess unambiguous. Filtered sorting is not measured in Excel.
+#[test]
+fn quick_sort_preserves_filtered_out_rows_inside_its_target() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let rows = json!([["Key", "Status"], [4, "Active"], [5, "Inactive"], [2, "Active"], [1, "Inactive"], [3, "Active"]]);
+    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    s.execute("selection.set", json!({"cell": "A1"})).unwrap();
+    s.execute("data.filter", json!({})).unwrap();
+    s.execute("data.filterBy", json!({"column": "B", "values": ["Active"]})).unwrap();
+    let before = s.doc().unwrap().wb.sheets[0].clone();
+    s.execute("data.sortAscending", json!({"column": "A"})).unwrap();
+    let after = s.doc().unwrap().wb.sheets[0].clone();
+    let values: Vec<Value> = (1..6).map(|r| after.value(CellRef::new(r, 0))).collect();
+    assert_eq!(values, [2.0, 5.0, 3.0, 1.0, 4.0].map(Value::Number));
+    assert_eq!(after.value(CellRef::new(0, 0)), Value::from("Key"));
+    assert_eq!(after.autofilter, before.autofilter);
+    assert_eq!((1..6).map(|r| after.is_row_hidden(r)).collect::<Vec<_>>(), [false, true, false, true, false]);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.sheets[0], before);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.sheets[0], after);
+}
+
+/// The auto-fit after a real sort still fits visible rows that kept their rank. Excluded
+/// rows, including zero-height rows without a custom height flag, keep their height.
+#[test]
+fn row_sort_fits_even_fixed_visible_rows_but_not_excluded_rows() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [[3], [2], [1], [0], [5]]})).unwrap();
+    {
+        let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+        let large = wb.styles.derive(gridcraft_model::StyleId::DEFAULT, |st| st.font.size = 36.0);
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.set_style(CellRef::new(1, 0), large);
+        sh.rows.insert(3, gridcraft_model::LineInfo { size: Some(0.0), ..Default::default() });
+        sh.rows.insert(4, gridcraft_model::LineInfo { size: Some(30.0), hidden: true, ..Default::default() });
+    }
+    let before = s.doc().unwrap().wb.sheets[0].clone();
+    s.execute("data.sort", json!({"range": "A1:A5", "header": false, "keys": [{"column": "A"}]})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert_eq!((0..5).map(|r| sh.value(CellRef::new(r, 0))).collect::<Vec<_>>(), [1.0, 2.0, 3.0, 0.0, 5.0].map(Value::Number));
+    assert!(sh.row_height(1) > before.row_height(1), "the fixed visible row is still fitted");
+    assert_eq!(sh.rows.get(&3), before.rows.get(&3));
+    assert_eq!(sh.rows.get(&4), before.rows.get(&4));
+    let after = s.doc().unwrap().wb.sheets[0].clone();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.sheets[0], before);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.sheets[0], after);
+}
+
+/// Two moved lines do not trigger automatic fitting if the sort body is over the fit limit.
+#[test]
+fn sort_does_not_fit_a_large_body_with_few_moves() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [[2], [1]]})).unwrap();
+    {
+        let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+        let large = wb.styles.derive(gridcraft_model::StyleId::DEFAULT, |st| st.font.size = 36.0);
+        wb.sheet_mut(0).unwrap().set_style(CellRef::new(0, 0), large);
+    }
+    let height = s.doc().unwrap().wb.active().unwrap().row_height(0);
+    s.execute("data.sort", json!({"range": "A1:XFD13", "header": false, "keys": [{"column": "A"}]})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert_eq!(sh.value(CellRef::new(1, 0)), Value::Number(2.0));
+    assert_eq!(sh.row_height(1), height, "a large sort does not auto-fit");
 }
 
 #[test]

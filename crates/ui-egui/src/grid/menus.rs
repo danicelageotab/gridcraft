@@ -1,36 +1,76 @@
 use super::editor::popup_dismissed;
 use super::geo::Geo;
-use super::tables::filter_table_range;
-use super::{Arc, Drag, FillTag, RangeRef, Rect, Sense, Sheet, SheetApp, Stroke, Tokens, col_to_letters, json, pos2, vec2};
+use super::tables::filter_table;
+use super::{
+    CellRef, Drag, FillTag, FilterMenu, FilterMenuOwner, Pos2, RangeRef, Rect, Sense, Sheet, SheetApp, Stroke, Tokens, col_to_letters, json, pos2,
+    vec2,
+};
 
-/// Draws the filter-header popup: sort, search/select-all, apply/clear, a lazily installed table autofilter, new-open search focus and dismissal.
+/// Drops the popup's pending checkbox edits, search and button ids.
+fn forget_filter_menu(app: &mut SheetApp) {
+    app.grid.filter_checks = None;
+    app.grid.filter_search.clear();
+    app.grid.filter_buttons.clear();
+}
+
+fn worksheet_filter_at(sh: &Sheet, header: CellRef) -> Option<RangeRef> {
+    sh.autofilter.as_ref().map(|af| af.range).filter(|r| r.start.row == header.row && r.contains(header))
+}
+
+pub(crate) fn open_filter_menu(app: &mut SheetApp, sh: &Sheet, header: CellRef, at: Pos2) {
+    let Some(d) = app.session.active() else { return };
+    let owner = match filter_table(sh, header) {
+        Some(t) => FilterMenuOwner::Table(t.uid.get()),
+        None => {
+            let Some(range) = worksheet_filter_at(sh, header) else { return };
+            FilterMenuOwner::Worksheet(range)
+        }
+    };
+    let menu = FilterMenu { header, at, home: (d.uid, sh.uid.get()), owner };
+    if app.grid.filter_menu != Some(menu) {
+        forget_filter_menu(app);
+        app.grid.filter_menu = Some(menu);
+    }
+}
+
+/// Draws the filter-header popup: sort, search/select-all, apply/clear, new-open search focus and dismissal.
+/// Every action targets the filter that owned the header when the popup opened: a table's own
+/// filter, or the worksheet AutoFilter.
 pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_open: bool) {
-    let Some((col, row, at)) = app.grid.filter_menu else { return };
+    let Some(FilterMenu { header, at, home, owner }) = app.grid.filter_menu else { return };
+    let col = header.col;
     let Some(d) = app.session.active() else { return };
     let wb = d.wb.clone();
     let si = wb.active_sheet();
     let Some(sh) = wb.sheet(si) else { return };
-    let _ = geo;
-    // Tables get an autofilter on demand.
-    let table_range = filter_table_range(sh, col, row);
-    if sh.autofilter.is_none()
-        && let Some(r) = table_range
-    {
-        let _ = app.session.run("data.filter", json!({"range": r.a1()}));
-        let _ = app.session.run("data.filter", json!({"range": r.a1()}));
-        if let Some(sh2) = app.session.active().and_then(|d| d.wb.active()).map(|s| s.autofilter.is_some())
-            && !sh2
-        {
-            let d = app.session.active_mut();
-            if let Some(d) = d {
-                let wbm = Arc::make_mut(&mut d.wb);
-                if let Some(s) = wbm.sheet_mut(si) {
-                    s.autofilter = Some(gridcraft_engine::model::AutoFilter { range: r, criteria: vec![] });
-                }
-            }
-        }
+    // The active sheet can change before the first draw, e.g. in a batched keyboard input.
+    if home != (d.uid, sh.uid.get()) {
+        forget_filter_menu(app);
+        app.grid.filter_menu = None;
+        return;
     }
-    let wb = app.session.active().map(|d| d.wb.clone()).unwrap_or(wb);
+    let _ = geo;
+    let table = filter_table(sh, header);
+    let worksheet = worksheet_filter_at(sh, header);
+    // Close before drawing buttons or consuming Enter if the header's owner changed.
+    let owned = match table {
+        Some(t) => owner == FilterMenuOwner::Table(t.uid.get()),
+        None => worksheet.is_some_and(|range| owner == FilterMenuOwner::Worksheet(range)),
+    };
+    if !owned {
+        forget_filter_menu(app);
+        app.grid.filter_menu = None;
+        return;
+    }
+    let sort_range = match table {
+        Some(t) => t.autofilter_range(),
+        None => worksheet,
+    };
+    let table_name = table.map(|t| t.name.as_str());
+    let filter_owner = match table_name {
+        Some(name) => gridcraft_engine::cmd::data::FilterOwner::Table(name),
+        None => gridcraft_engine::cmd::data::FilterOwner::Worksheet,
+    };
     // Enter is the menu's OK, as in Excel: taken before the search box (which would only drop its
     // focus) and the value checkboxes (which would toggle) see it. A focused button keeps it as its click.
     let on_button = ui.ctx().memory(|m| m.focused()).is_some_and(|f| app.grid.filter_buttons.contains(&f));
@@ -41,18 +81,20 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_width(230.0);
             let ascending = ui.button("↑  Sort Ascending");
-            if ascending.clicked() {
-                let _ = app.run("data.sortAscending", json!({"column": col_to_letters(col)}));
-                close = true;
-            }
             let descending = ui.button("↓  Sort Descending");
-            if descending.clicked() {
-                let _ = app.run("data.sortDescending", json!({"column": col_to_letters(col)}));
+            if ascending.clicked() || descending.clicked() {
+                // A filter with only its header has nothing to sort.
+                if let Some(range) = sort_range.filter(|r| r.end.row > r.start.row) {
+                    let order = if descending.clicked() { "desc" } else { "asc" };
+                    let _ =
+                        app.run("data.sort", json!({"range": range.a1(), "header": true, "keys": [{"column": col_to_letters(col), "order": order}]}));
+                }
                 close = true;
             }
             ui.separator();
             ui.label(egui::RichText::new("Filter").strong());
-            let mut checks = app.grid.filter_checks.clone().unwrap_or_else(|| gridcraft_engine::cmd::data::filter_choices(&wb, si, col));
+            let mut checks =
+                app.grid.filter_checks.clone().unwrap_or_else(|| gridcraft_engine::cmd::data::filter_choices_for(&wb, si, filter_owner, col));
             // A search narrows the list; Select All and Apply then only cover the matches.
             let mut search = app.grid.filter_search.clone();
             let field = ui.add(egui::TextEdit::singleline(&mut search).hint_text("Search").desired_width(f32::INFINITY));
@@ -90,7 +132,7 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
             ui.horizontal(|ui| {
                 let clear = ui.button("Clear Filter");
                 if clear.clicked() {
-                    let _ = app.run("data.filterBy", json!({"column": col_to_letters(col), "clear": true}));
+                    let _ = app.run("data.filterBy", json!({"column": col_to_letters(col), "clear": true, "table": table_name}));
                     close = true;
                 }
                 // Nothing checked would hide every row, so Enter (unlike a click on Apply) does nothing then.
@@ -98,12 +140,13 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
                 let apply = ui.button("Apply");
                 app.grid.filter_buttons = vec![ascending.id, descending.id, clear.id, apply.id];
                 if apply.clicked() || (enter && any) {
-                    let mut merged = gridcraft_engine::cmd::data::filter_choices_selection(&wb, si, col, &visible_checks);
+                    let mut merged = gridcraft_engine::cmd::data::filter_choices_selection_for(&wb, si, filter_owner, col, &visible_checks);
                     for c in &mut merged {
                         c.checked &= matches(&c.label);
                     }
                     let active_checks: Vec<_> = merged.iter().map(|c| (c, c.checked)).collect();
-                    let p = gridcraft_engine::cmd::data::filter_choices_params(&col_to_letters(col), &active_checks);
+                    let mut p = gridcraft_engine::cmd::data::filter_choices_params(&col_to_letters(col), &active_checks);
+                    p["table"] = json!(table_name);
                     let _ = app.run("data.filterBy", p);
                     close = true;
                 }
@@ -111,9 +154,7 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
         });
     });
     if close || popup_dismissed(&response.response, was_open) {
-        app.grid.filter_checks = None;
-        app.grid.filter_search.clear();
-        app.grid.filter_buttons.clear();
+        forget_filter_menu(app);
         app.grid.filter_menu = None;
     }
 }
@@ -201,18 +242,38 @@ pub(super) fn context_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
                         }
                         "ui:pickList" => app.open_dialog("pickList", json!({})),
                         "ui:filterValue" => {
-                            if let Some(d) = app.session.active() {
+                            if let Some(d) = app.session.active()
+                                && let Some(sh) = d.wb.active()
+                            {
                                 let a = d.selection.active;
-                                let col = col_to_letters(a.col);
-                                let params =
-                                    d.wb.active()
-                                        .map(|sh| gridcraft_engine::cmd::data::filter_by_cell_params(&d.wb, sh, a, &col))
-                                        .unwrap_or_else(|| json!({"column": col, "values": [], "blanks": true}));
-                                let has = d.wb.active().is_some_and(|sh| sh.autofilter.is_some());
-                                if !has {
-                                    let _ = app.run("data.filter", json!({}));
+                                let column = col_to_letters(a.col);
+                                let params = gridcraft_engine::cmd::data::filter_by_cell_params(&d.wb, sh, a, &column);
+                                let for_table = |t: &str| {
+                                    let mut p = params.clone();
+                                    p["table"] = json!(t);
+                                    p
+                                };
+                                if let Some(t) = sh.table_at(a).filter(|t| t.filter_button && t.header_row) {
+                                    app.run_or_alert("data.filterBy", for_table(&t.name));
+                                } else if sh.autofilter.is_some() {
+                                    app.run_or_alert("data.filterBy", params.clone());
+                                } else {
+                                    // Keep the legacy target and setup, but undo them together with the criterion, under
+                                    // the criterion's own undo label as in the branches above. If the criterion fails, the
+                                    // group rolls the setup back too: the alert leaves the sheet as it was. In a table
+                                    // the setup turns its filter buttons on, and the criterion goes to the table's own
+                                    // filter, as in the first branch.
+                                    let table = sh.table_at(a).filter(|t| t.header_row).map(|t| for_table(&t.name));
+                                    let step = gridcraft_engine::find_command("data.filterBy").map_or(label, |c| c.label);
+                                    let result = app.session.grouped(step, |s| {
+                                        let _ = s.execute("data.filter", json!({}));
+                                        s.execute("data.filterBy", table.unwrap_or(params))
+                                    });
+                                    app.after_engine();
+                                    if let Err(e) = result {
+                                        app.alert(e.to_string());
+                                    }
                                 }
-                                app.run_or_alert("data.filterBy", params);
                             }
                         }
                         "edit.copy" | "edit.cut" => {

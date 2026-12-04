@@ -1225,35 +1225,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "craft-odf"
-version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21#8fa4db64a9bb943520259ea95331a303ba788f21"
-dependencies = [
- "aes",
- "base64 0.23.1",
- "craft-xml",
- "craft-zip",
- "flate2",
- "getrandom 0.3.4",
- "hmac",
- "sha1 0.11.0",
- "sha2 0.11.1",
- "thiserror 2.0.21",
- "zeroize",
-]
-
-[[package]]
-name = "craft-ods"
-version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21#8fa4db64a9bb943520259ea95331a303ba788f21"
-dependencies = [
- "craft-odf",
- "craft-sheet",
- "craft-xml",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "craft-offcrypto"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21#8fa4db64a9bb943520259ea95331a303ba788f21"
@@ -2869,6 +2840,7 @@ dependencies = [
  "muda",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "pollster 1.0.1",
  "rfd",
  "serde_json",
@@ -2907,8 +2879,11 @@ dependencies = [
  "gridcraft-engine",
  "gridcraft-mcp",
  "gridcraft-sandbox",
+ "gridcraft-ui-egui",
+ "gridcraft-xlsx",
  "log",
  "quick-xml 0.42.0",
+ "serde",
  "serde_json",
  "zip",
 ]
@@ -2944,6 +2919,7 @@ dependencies = [
  "gridcraft-calc",
  "gridcraft-chart",
  "gridcraft-core",
+ "gridcraft-fontmetrics",
  "gridcraft-formula",
  "gridcraft-functions",
  "gridcraft-math",
@@ -2960,6 +2936,10 @@ dependencies = [
  "web-time",
  "zip",
 ]
+
+[[package]]
+name = "gridcraft-fontmetrics"
+version = "0.20.0"
 
 [[package]]
 name = "gridcraft-formula"
@@ -3004,6 +2984,7 @@ version = "0.20.0"
 dependencies = [
  "gridcraft-core",
  "gridcraft-formula",
+ "gridcraft-functions",
  "gridcraft-math",
  "serde",
  "serde_json",
@@ -3060,6 +3041,7 @@ dependencies = [
  "epaint_default_fonts",
  "gridcraft-chart",
  "gridcraft-engine",
+ "gridcraft-fontmetrics",
  "gridcraft-xlsx",
  "image",
  "log",
@@ -3101,12 +3083,13 @@ dependencies = [
  "craft-csv",
  "craft-drawingml",
  "craft-math",
- "craft-ods",
  "craft-offcrypto",
  "craft-opc",
  "craft-xls",
  "craft-xlsx",
  "craft-xml",
+ "crc32fast",
+ "flate2",
  "gridcraft-core",
  "gridcraft-formula",
  "gridcraft-functions",
@@ -8276,6 +8259,8 @@ version = "0.20.0"
 dependencies = [
  "gridcraft-engine",
  "serde_json",
+ "tempfile",
+ "zip",
 ]
 
 [[package]]

@@ -3,10 +3,17 @@ use super::{
     SheetSel, Value, Workbook,
 };
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
+pub(super) use gridcraft_formula::ast::split_external_name as external_name;
+use gridcraft_functions::is_known_function;
 
 /// SUMIF and AVERAGEIF with a sum range: Excel sizes the sum range like the criteria range.
 pub(super) fn resizes_sum_range(name: &str, args: usize) -> bool {
-    args == 3 && matches!(name, "SUMIF" | "AVERAGEIF")
+    args == 3 && (name.eq_ignore_ascii_case("SUMIF") || name.eq_ignore_ascii_case("AVERAGEIF"))
+}
+
+/// Calls whose dependencies cannot in general be determined from their argument references.
+fn has_dynamic_precedents(name: &str) -> bool {
+    ["INDIRECT", "OFFSET", "NOW", "TODAY", "RAND", "RANDBETWEEN", "RANDARRAY", "CELL", "INFO"].iter().any(|f| f.eq_ignore_ascii_case(name))
 }
 
 /// Height and width of a single-area reference or an array argument.
@@ -28,16 +35,6 @@ pub fn resized_sum_range(sum: RangeRef, height: u32, width: u32) -> RangeRef {
     let row = sum.start.row.saturating_add(height.saturating_sub(1)).min(MAX_ROWS - 1);
     let col = sum.start.col.saturating_add(width.saturating_sub(1)).min(MAX_COLS - 1);
     RangeRef::new(sum.start, CellRef::new(row, col))
-}
-
-/// `[2]!Rates` → linked workbook 2, no sheet, `Rates`; `[2]Prices!Rates` → sheet `Prices`.
-pub(super) fn external_name(name: &str) -> Option<(usize, &str, &str)> {
-    let (book, rest) = name.strip_prefix('[')?.split_once(']')?;
-    let (sheet, bare) = rest.split_once('!')?;
-    if book.is_empty() || !book.bytes().all(|b| b.is_ascii_digit()) || bare.is_empty() {
-        return None;
-    }
-    Some((book.parse().ok()?, sheet, bare))
 }
 
 /// Whether argument `i` of `name` is a range parameter that takes only a reference.
@@ -84,21 +81,22 @@ pub(crate) fn used_range_of(wb: &Workbook, sheet: usize) -> Option<RangeRef> {
 
 /// Whether a linked workbook's name `def` (parsed as `expr`) can be calculated from the values
 /// saved with the link: no `#REF!` in it, and only the link's saved sheets and names. A sheet
-/// range, a sheetless reference in a workbook-level name and a table can't be read either.
+/// range, a sheetless reference in a workbook-level name, a table and a sheet the link saved no
+/// cells for can't be read either.
 pub(super) fn linked_definition_readable(b: &ExternalBook, def: &ExternalName, expr: &Expr) -> bool {
-    let scope = def.sheet.and_then(|i| b.sheets.get(i)).map(|s| s.name.as_str());
+    let scope = def.sheet.and_then(|i| b.sheets.get(i));
     let mut readable = true;
     expr.walk(&mut |e| {
         readable &= match e {
             Expr::Error(CellError::Ref) | Expr::Struct(_) | Expr::LinkedRefError(_) => false,
             Expr::Ref(r) => match &r.sheet {
-                SheetSel::Named(s) => b.sheet_index(s).is_some(),
-                SheetSel::Current => scope.is_some(),
+                SheetSel::Named(s) => b.sheet(s).is_some_and(|s| !s.missing),
+                SheetSel::Current => scope.is_some_and(|s| !s.missing),
                 SheetSel::Span(..) => false,
             },
-            Expr::Name(n) => match n.split_once('!') {
-                Some((s, bare)) => b.name(bare, Some(s.trim_matches('\''))).is_some(),
-                None => b.name(n, scope).is_some(),
+            Expr::Name(n) => match n.rsplit_once('!') {
+                Some((s, bare)) => b.name(bare, Some(s)).is_some(),
+                None => b.name(n, scope.map(|s| s.name.as_str())).is_some(),
             },
             _ => true,
         };
@@ -107,10 +105,17 @@ pub(super) fn linked_definition_readable(b: &ExternalBook, def: &ExternalName, e
 }
 
 /// A value read from a linked sheet's saved cells. When the last update of the link failed for
-/// the sheet (`refreshError`), Excel keeps the values it had and shows `#REF!` for anything it
-/// hadn't saved.
-pub fn linked_value(s: &ExternalSheet, v: Value) -> Value {
-    if v.is_empty() && s.refresh_error { Value::Error(CellError::Ref) } else { v }
+/// the sheet (`refreshError`), the cells it hadn't saved read as `#REF!`. That is what Excel's
+/// caches show for them in some files and not in others (0 in others, as if blank), and nothing
+/// in the link part tells the two apart. The evaluator can note a scalar read to the host so it
+/// keeps the formula's saved value, even on a full recalculation, until the formula is re-entered
+/// or a precedent is edited. Excel's recalculation behavior here is unmeasured.
+pub fn linked_value(s: &ExternalSheet, v: Option<&Value>) -> Value {
+    match v {
+        Some(v) => v.clone(),
+        None if s.refresh_error => Value::Error(CellError::Ref),
+        None => Value::Empty,
+    }
 }
 
 /// Most expression nodes [`precedents`] visits before giving up and marking the formula dynamic.
@@ -185,12 +190,10 @@ impl PrecedentTemplate {
                 Expr::Struct(_) | Expr::Binary(BinOp::Range, ..) => {
                     ok = false;
                 }
-                Expr::Call(n, args) if resizes_sum_range(n, args.len()) || n == "GETPIVOTDATA" => {
+                Expr::Call(n, args) if resizes_sum_range(n, args.len()) || n.eq_ignore_ascii_case("GETPIVOTDATA") => {
                     ok = false;
                 }
-                Expr::Call(n, _)
-                    if matches!(n.as_str(), "INDIRECT" | "OFFSET" | "NOW" | "TODAY" | "RAND" | "RANDBETWEEN" | "RANDARRAY" | "CELL" | "INFO") =>
-                {
+                Expr::Call(n, _) if has_dynamic_precedents(gridcraft_formula::builtin_identity(n)) => {
                     dynamic = true;
                 }
                 Expr::Name(n) => {
@@ -211,7 +214,7 @@ impl PrecedentTemplate {
                         ));
                     }
                 }
-                Expr::Call(n, _) if gridcraft_functions::lookup(n).is_none() && !is_special(n) => {
+                Expr::Call(n, _) if !is_known_function(gridcraft_formula::builtin_identity(n)) => {
                     dynamic = true;
                 }
                 _ => {}
@@ -357,7 +360,7 @@ impl Precedents<'_> {
             },
             // GETPIVOTDATA reads the report cells, so it depends on the whole report its reference
             // points into (pivot commands recalculate everything). Any other reference is dynamic.
-            Expr::Call(n, args) if n == "GETPIVOTDATA" => match args.get(1) {
+            Expr::Call(n, args) if n.eq_ignore_ascii_case("GETPIVOTDATA") => match args.get(1) {
                 Some(Expr::Ref(r)) => {
                     let range = if self.shift == (0, 0) {
                         Some(r.range())
@@ -380,14 +383,7 @@ impl Precedents<'_> {
                 }
                 _ => self.dynamic = true,
             },
-            Expr::Call(n, _)
-                if matches!(
-                    n.as_str(),
-                    "INDIRECT" | "OFFSET" | "GETPIVOTDATA" | "NOW" | "TODAY" | "RAND" | "RANDBETWEEN" | "RANDARRAY" | "CELL" | "INFO"
-                ) =>
-            {
-                self.dynamic = true
-            }
+            Expr::Call(n, _) if has_dynamic_precedents(n) => self.dynamic = true,
             Expr::Name(n) => {
                 self.dynamic = true;
                 if !n.starts_with('[')
@@ -406,7 +402,7 @@ impl Precedents<'_> {
                     self.add(area, boxes);
                 }
             }
-            Expr::Call(n, _) if gridcraft_functions::lookup(n).is_none() && !is_special(n) => self.dynamic = true,
+            Expr::Call(n, _) if !is_known_function(n) => self.dynamic = true,
             // A range ending in a function's result (`A1:INDEX(B1:B9,n)`), or a chain of plain
             // references the parser can't fold into one (`A1:B2:C3`), covers the cells between the
             // references inside it, not only those references. Both operands are visited once,
@@ -509,100 +505,17 @@ fn collect_dynamic_reads(wb: &Workbook, sheet: usize, e: &Expr, out: &mut Dynami
                 tables(out, si, ti);
             }
         }
-        Expr::Call(n, _)
-            if matches!(n.as_str(), "INDIRECT" | "OFFSET" | "CELL" | "INFO" | "NOW" | "TODAY" | "RAND" | "RANDBETWEEN" | "RANDARRAY") =>
-        {
-            known = false
-        }
+        Expr::Call(n, _) if has_dynamic_precedents(n) => known = false,
         Expr::Call(n, args)
             if resizes_sum_range(n, args.len()) && !matches!(args.first(), Some(Expr::Ref(_))) && matches!(args.get(2), Some(Expr::Ref(_))) =>
         {
             known = false;
         }
-        // A function defined by a name (a LAMBDA).
-        Expr::Call(n, _) if gridcraft_functions::lookup(n).is_none() && !is_special(n) => known &= name(out, n),
+        // A function defined by a name (a LAMBDA), also called as `_xludf.Name`.
+        Expr::Call(n, _) if !is_known_function(n) && gridcraft_formula::file_prefix(n).is_none() => {
+            known &= name(out, gridcraft_formula::user_defined_name(n).unwrap_or(n));
+        }
         _ => {}
     });
     known
-}
-
-pub(super) fn is_special(n: &str) -> bool {
-    matches!(
-        n,
-        "IF" | "IFS"
-            | "IFERROR"
-            | "IFNA"
-            | "CHOOSE"
-            | "SWITCH"
-            | "ROW"
-            | "COLUMN"
-            | "ROWS"
-            | "COLUMNS"
-            | "AREAS"
-            | "ISREF"
-            | "ISFORMULA"
-            | "FORMULATEXT"
-            | "SHEET"
-            | "SHEETS"
-            | "OFFSET"
-            | "INDIRECT"
-            | "INDEX"
-            | "CELL"
-            | "TRIMRANGE"
-            | "GETPIVOTDATA"
-            | "SUBTOTAL"
-            | "AGGREGATE"
-            | "TEXT"
-            | "LET"
-            | "LAMBDA"
-            | "ISOMITTED"
-            | "MAP"
-            | "REDUCE"
-            | "SCAN"
-            | "BYROW"
-            | "BYCOL"
-            | "MAKEARRAY"
-    )
-}
-
-/// Names of functions the evaluator implements itself (merged into the function list for UI).
-pub const SPECIAL_FUNCTIONS: &[&str] = &[
-    "IF",
-    "IFS",
-    "IFERROR",
-    "IFNA",
-    "CHOOSE",
-    "SWITCH",
-    "ROW",
-    "COLUMN",
-    "ROWS",
-    "COLUMNS",
-    "AREAS",
-    "ISREF",
-    "ISFORMULA",
-    "FORMULATEXT",
-    "SHEET",
-    "SHEETS",
-    "OFFSET",
-    "INDIRECT",
-    "INDEX",
-    "CELL",
-    "TRIMRANGE",
-    "GETPIVOTDATA",
-    "SUBTOTAL",
-    "AGGREGATE",
-    "TEXT",
-    "LET",
-    "LAMBDA",
-    "ISOMITTED",
-    "MAP",
-    "REDUCE",
-    "SCAN",
-    "BYROW",
-    "BYCOL",
-    "MAKEARRAY",
-];
-
-pub fn is_known_function(n: &str) -> bool {
-    is_special(&n.to_ascii_uppercase()) || gridcraft_functions::lookup(n).is_some()
 }

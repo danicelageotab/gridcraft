@@ -1,6 +1,6 @@
 use super::MAX_LAMBDA_CALLS;
 use super::array::{broadcast_len, single};
-use super::special::is_special;
+use super::call::bound_future_lambda;
 use super::{Array, BinOp, CellError, Ev, Evaluator, Expr, Lambda, MAX_CELLS, MAX_TAIL_CALLS, Tail, Value, err};
 use std::sync::Arc;
 
@@ -53,11 +53,20 @@ impl<'h> Evaluator<'h> {
                     Err(x) => Tail::Done(err(x)),
                 }
             }
-            Expr::Call(name, args) if gridcraft_functions::lookup(name).is_none() && !is_special(name) => match self.name(name) {
-                Ev::L(l) => self.tail_call(l, args),
-                Ev::V(Value::Error(x)) => Tail::Done(err(x)),
-                _ => Tail::Done(err(CellError::Name)),
-            },
+            Expr::Call(name, args) => {
+                if let Some(l) = bound_future_lambda(&self.env, name) {
+                    let l = Arc::clone(l);
+                    self.tail_call(l, args)
+                } else if !gridcraft_functions::is_known_function(name) && gridcraft_formula::qualified_builtin(name).is_none() {
+                    match self.non_builtin_callee(name) {
+                        Ev::L(l) => self.tail_call(l, args),
+                        Ev::V(Value::Error(x)) => Tail::Done(err(x)),
+                        _ => Tail::Done(err(CellError::Name)),
+                    }
+                } else {
+                    Tail::Done(self.eval(e))
+                }
+            }
             Expr::Invoke(callee, args) => match self.eval(callee) {
                 Ev::L(l) => self.tail_call(l, args),
                 Ev::V(Value::Error(x)) => Tail::Done(err(x)),

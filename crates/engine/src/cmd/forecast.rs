@@ -296,7 +296,7 @@ fn forecast_sheet(s: &mut Session, p: &Json) -> Result<Json> {
     let fmt_of = |c: Option<&CellRef>| c.map(|c| d.wb.styles.get(sh.style_id(*c)).num_fmt.clone()).unwrap_or_default();
     let (tfmt, vfmt) = (fmt_of(tcells.get(skip)), fmt_of(vcells.get(skip)));
     let sheet_name = d.wb.next_sheet_name();
-    let table_name = (1..).map(|n| format!("Table{n}")).find(|n| d.wb.table(n).is_none()).unwrap_or_else(|| "Table".into());
+    let table_name = d.wb.next_table_name();
     let chart_id = d.wb.next_object_id();
     let table_id = chart_id.saturating_add(1);
 
@@ -340,7 +340,7 @@ fn forecast_sheet(s: &mut Session, p: &Json) -> Result<Json> {
         let vstyle = cx.wb.styles.derive(StyleId::DEFAULT, |st| st.num_fmt = vfmt.clone());
         let mut sheet = Sheet::new(sheet_name.clone());
         let put = |sheet: &mut Sheet, row: u32, col: u32, v: Value, style: StyleId| {
-            sheet.set_cell(CellRef::new(row, col), Cell { value: v, formula: None, style, py: None });
+            sheet.set_cell(CellRef::new(row, col), Cell { value: v, formula: None, style, rich: Default::default(), py: None });
         };
         let formula = |sheet: &mut Sheet, row: u32, col: u32, text: String, style: StyleId| {
             let mut cell = Cell::formula(Formula::new(&text));
@@ -408,6 +408,7 @@ fn forecast_sheet(s: &mut Session, p: &Json) -> Result<Json> {
         sheet.tables.push(Table {
             id: table_id,
             name: table_name.clone(),
+            xlsx_name: None,
             range,
             header_row: true,
             totals_row: false,
@@ -424,6 +425,7 @@ fn forecast_sheet(s: &mut Session, p: &Json) -> Result<Json> {
             filter: vec![],
             table_type: None,
             connection_id: None,
+            uid: Default::default(),
         });
         let q = gridcraft_formula::quote_sheet(&sheet_name);
         let col_ref = |c: u32| format!("{q}!${0}$2:${0}${end_row}", col_letters(c));

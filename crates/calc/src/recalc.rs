@@ -16,7 +16,7 @@ use gridcraft_core::{Array, CellError, CellRef, RangeRef, Value};
 use gridcraft_formula::Expr;
 use gridcraft_model::{CalcMode, Workbook};
 
-use crate::eval::{Area, Evaluator, Host, precedents_at, stack_position};
+use crate::eval::{Area, Evaluator, Host, OneCellReading, precedents_at, stack_position};
 use crate::spill_index::{SpillIndex, indexing_pays};
 
 /// Whether a formula reads a linked workbook (`[1]Data!B:B`, `[1]!Rates`, `[1]Data!#REF!`),
@@ -39,8 +39,10 @@ fn reads_linked_expr(wb: &Workbook, sheet: usize, expr: &Expr, seen: &mut Vec<(O
         Expr::LinkedRefError(_) => linked = true,
         Expr::Name(n) if n.starts_with('[') => linked = true,
         Expr::Name(n) => names.push(n.as_str()),
-        // A defined name that holds a LAMBDA, called like a function.
-        Expr::Call(n, _) if gridcraft_functions::lookup(n).is_none() => names.push(n.as_str()),
+        // A defined name that holds a LAMBDA, called like a function (also as `_xludf.Name`).
+        Expr::Call(n, _) if !gridcraft_functions::is_known_function(n) && gridcraft_formula::file_prefix(n).is_none() => {
+            names.push(gridcraft_formula::user_defined_name(n).unwrap_or(n));
+        }
         _ => {}
     });
     linked || names.into_iter().any(|n| reads_linked_name(wb, sheet, n, seen))
@@ -964,6 +966,7 @@ fn spill_is_blocked(
         || end.col >= gridcraft_core::MAX_COLS
         || range.iter().any(|cell| cell != anchor.1 && (sheet.cells.has(cell) || (sheet.spill.contains_key(&cell) && !outranked(cell))))
         || sheet.merges.iter().any(|merge| merge.intersects(&range))
+        || sheet.pivots.iter().filter_map(|pt| pt.last_range).any(|report| report.intersects(&range))
         || (array_len > 1 && sheet.tables.iter().any(|table| table.range.contains(anchor.1)))
 }
 
@@ -992,19 +995,27 @@ pub fn evaluate(wb: &Workbook, sheet: usize, at: CellRef, formula: &str) -> Valu
 }
 
 pub fn evaluate_expr(wb: &Workbook, sheet: usize, at: CellRef, expr: &Expr) -> Value {
-    evaluate_expr_at(wb, sheet, at, expr, true)
+    evaluate_expr_as(wb, sheet, at, expr, OneCellReading::default())
+}
+
+/// [`evaluate_expr`] with SUMPRODUCT reading a reference that holds one cell as `reading` says: as
+/// the current Excel does ([`OneCellReading::Array`]) or as Excel 2013 and earlier did
+/// ([`OneCellReading::Scalar`]), to read such a cache again from the values it was saved with.
+pub fn evaluate_expr_as(wb: &Workbook, sheet: usize, at: CellRef, expr: &Expr, reading: OneCellReading) -> Value {
+    evaluate_expr_at(wb, sheet, at, expr, reading, true)
 }
 
 /// Like [`evaluate_expr`] for a sub-expression of a larger formula (Evaluate Formula's steps): Excel's
 /// snap to zero applies at a formula's root only, so an inner `A1-B1` keeps its IEEE residue.
 pub fn evaluate_inner_expr(wb: &Workbook, sheet: usize, at: CellRef, expr: &Expr) -> Value {
-    evaluate_expr_at(wb, sheet, at, expr, false)
+    evaluate_expr_at(wb, sheet, at, expr, OneCellReading::default(), false)
 }
 
-fn evaluate_expr_at(wb: &Workbook, sheet: usize, at: CellRef, expr: &Expr, root: bool) -> Value {
+fn evaluate_expr_at(wb: &Workbook, sheet: usize, at: CellRef, expr: &Expr, reading: OneCellReading, root: bool) -> Value {
     let exprs = HashMap::default();
     let mut rng = 0x1234_5678_9ABC_DEF0u64;
     let mut host = PassHost::new(wb, &exprs, &mut rng, now_serial(), None);
+    host.reading = reading;
     let mut ev = Evaluator::new(&mut host, sheet, at);
     if root { ev.value_root(expr) } else { ev.value(expr) }
 }

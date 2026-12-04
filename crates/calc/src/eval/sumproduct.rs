@@ -104,18 +104,17 @@ impl SpNode {
                     &v,
                     &|n| match op {
                         UnOp::Neg => Value::number(-n),
-                        UnOp::Plus => Value::number(n),
                         UnOp::Percent => Value::number(n / 100.0),
-                        UnOp::At | UnOp::Spill | UnOp::Trim(_) => Value::number(n),
+                        UnOp::Plus | UnOp::At | UnOp::Spill | UnOp::Trim(_) => Value::number(n),
                     },
-                    *op == UnOp::Plus,
                     sys,
+                    false,
                 )
             }
             SpNode::Binary(op, l, r) => {
                 let a = l.eval_row(row, sys);
                 let b = r.eval_row(row, sys);
-                binary_scalar(*op, &a, &b, sys)
+                binary_scalar(*op, &a, &b, sys, false)
             }
         }
     }
@@ -194,7 +193,7 @@ impl Evaluator<'_> {
     /// arrays (`>= 64` rows). Falls back to [`Evaluator::builtin`] for 2D arrays, mismatched
     /// inner broadcast dimensions, small ranges, or arbitrary function subexpressions.
     pub(super) fn sumproduct_call(&mut self, args: &[Expr]) -> Ev {
-        if args.is_empty() || !args.iter().all(can_fuse) || !args.iter().any(has_range_ref) {
+        if self.transition || args.is_empty() || !args.iter().all(can_fuse) || !args.iter().any(has_range_ref) {
             return self.builtin("SUMPRODUCT", args);
         }
         let mut compiled = Vec::with_capacity(args.len());
@@ -266,6 +265,7 @@ impl Evaluator<'_> {
                     v => Some(CompiledArg { node: SpNode::Scalar(v), rows: 1 }),
                 }
             }
+            Expr::Unary(UnOp::Plus, inner) => self.compile_sp_node(inner),
             Expr::Unary(op, inner) => {
                 let child = self.compile_sp_node(inner)?;
                 Some(CompiledArg { node: SpNode::Unary(*op, Box::new(child.node)), rows: child.rows })

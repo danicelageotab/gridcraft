@@ -92,7 +92,7 @@ This improves series preparation; it does not change the model-fitting or season
 | IMSQRT and the other IM* functions against Excel's text | IMSQRT follows Excel's polar route, so a negative real gives Excel's stray real part: `IMSQRT("-4")` is `1.22514845490862E-16+2i` (checked in Excel 16.0 on 79 inputs). Differences kept: IMSQRT of a number with a part above about 1E154 or below about 1E-155 gives the exact root (Excel gives `#NUM!` or 0); IMPOWER, IMEXP, IMSIN, IMCOS, IMSINH and IMCOSH keep exact results where Excel shows the same kind of noise (`IMPOWER("-4",2)` is `16-3.92047505570758E-15i`) or different trailing digits near multiples of pi/2; IMCSC and IMCSCH differ by one unit in the 15th digit; IMARGUMENT returns 16–17 digits where Excel returns 15; the text of IM* and COMPLEX results differs for some magnitudes (Excel writes `COMPLEX(1E-10,1)` as `0.0000000001+i` but `COMPLEX(0.000000123456789012345,1)` as `1.23456789012345E-07+i`, and an integer past 15 digits rounded and zero-padded) |
 | MOD quotient limit | done: Excel 16.0 returns `#NUM!` when `ABS(number/divisor) >= 1.1259E12`; lower quotients retain the remainder |
 | PERCENTRANK significance and precision | done: Excel 16.0 returns `#DIV/0!` from significance 309, and rounds to 15 significant digits for significance 15–308 |
-| External workbook references (`[Book.xlsx]Sheet1!A1`) | parsed; links dropped on open, no update |
+| External workbook references (`[1]Sheet1!A1`, `[1]!Rates`) | XLSX reads linked cells and defined names from the link's saved values, without opening or updating the source workbook. Legacy scalar positions implicitly intersect a linked name defined over a range; reference and array positions can still consume the whole range. Quoted scopes can contain a literal `!`. See [MS-XLSX formula grammar](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-xlsx/3d025add-118d-4413-9856-ab65712ec1b0) and [MS-OI29500 external defined names](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/74770f15-dc8b-4cc0-bf1a-4fbcefdee941). |
 | Localized function names and `;` separators | **missing** (#45); en-US only |
 | Long flat operator chains (`=A1+A2+…`, `-`, `*`, `/`, `^`, `&`, comparisons) | done: no operand limit below Excel's 8,192-character formula limit (Excel, observed: `=1+1+…` with 4,096 operands is exactly 8,192 characters with the `=` and calculates; one more character is refused). Evaluated (#484), printed (#628), stored, copied, adjusted, saved and reopened without recursing once per operand, on a 1 MiB stack (#916); written to XLSX as plain formulas, not dynamic arrays; Spanish entry accepts them |
 | Error values | the seven classic errors plus `#SPILL!`, `#CALC!`, `#GETTING_DATA`, and the Python errors `#PYTHON!`, `#BUSY!`, `#TIMEOUT!`, `#BLOCKED!` done; `#FIELD!`, `#CONNECT!`, `#UNKNOWN!` missing (minor: they come from data types and cloud features). `ERROR.TYPE` gives 11 for `#BLOCKED!` as Excel does; Microsoft documents no number for `#PYTHON!`, `#BUSY!` or `#TIMEOUT!`, and GridCraft gives them 19, 20 and 21 |
@@ -122,6 +122,22 @@ fraction sections with literal text (`#\:#=/=#`, `#_#/#`), zero fractions, zero-
 denominators, `?` placeholders padding the thousands separator, and booleans through the text
 section (`TEXT(TRUE,";;;\@@\@")` = `@TRUE@`).
 
+Format rules taken from Excel-authored fixtures (poi `GeneralFormatTests.xlsx` and
+`ElapsedFormatTests.xlsx`, ironcalc `TEXT.xlsx`):
+
+- `TEXT(x,"General")` keeps 11 characters for the digits and puts the minus sign on top
+  (`TEXT(-1/3,"General")` = `-0.333333333`), and writes fixed or scientific notation, whichever
+  shows more significant digits, fixed on a tie (`1E-9` is `0.000000001`, `1E-10` is `1E-10`). A
+  cell shown as General counts the sign in its width.
+- `m`/`mm` right after `h` or `s`, or right before `s`, is minutes (`s:m`). An `h` or `s` after an
+  elapsed `[h]` or `[s]` shows the elapsed total too (`[s]" ("ss")"`); an `m` after `[m]` is the
+  minute of the hour (`[mm]:mm:ss` of 1 day 1 minute is `1441:01:00`). In the 1900 date system
+  no date or time code, elapsed or not, has a value before day 0 (`#VALUE!` in `TEXT`, `########`
+  in a cell); the 1904 system shows any negative value as `-` plus the absolute value
+  (`TEXT(-0.5,"h:mm")` is `-12:00`, `TEXT(-1.5,"m/d/yyyy")` is `-1/2/1904`).
+- A date or time code that also holds digit placeholders (`mm###`) is invalid: `TEXT` gives
+  `#VALUE!`. Only the zeros of a fraction of a second (`ss.00`) belong to a time code.
+
 `MEDIAN` and `AGGREGATE` function number 12 use an overflow-safe midpoint for even-sized
 inputs, so large finite middle values do not become `#NUM!` merely because their sum overflows (#1579).
 Sorting, argument coercion and error propagation are unchanged; this is a numerical correction
@@ -136,11 +152,67 @@ fractions such as `-0.5` return `#NUM!`, including inside ranges and beside a ze
 Positive fractional inputs still truncate, and signed zero remains valid. Covered by
 `gcd_and_lcm_reject_negative_fractions_before_truncation`; function counts and estimates are unchanged.
 
+`CELL("prefix")` uses horizontal alignment for nonempty typed text; a formula's text result
+has no prefix, as public caches show for centered formula cells. XIRR treats a blank cash flow
+as zero without dropping its date. WEEKNUM rejects Boolean dates and return types. AND, OR
+and XOR ignore nonlogical text without suppressing cell errors. GCD and LCM accept numeric
+and date text and distinguish missing arguments, blank single cells and blanks inside ranges.
+LOGEST reports invalid known-y error values as `#VALUE!`, without changing LINEST or its
+predictor-error behavior. CONCAT still flattens ranges and enforces the 32,767-character limit.
+`CELL("width")` reads the XLSX base column width for a default-width column when no explicit
+sheet default width overrides it. This does not affect layout or the XLSX writer.
+
+**Residuals:** the XLS (BIFF) reader keeps no base column width, so `CELL("width")` of a
+default-width column in an `.xls` file still comes from the pixel width (9 public cells
+differ). XNPV still returns `#VALUE!` for blank, text or logical cash flows, and a result for
+a negative rate, where public caches show `#NUM!`. 15 public cells cache `#VALUE!` for a
+legacy-calculated `CONCAT` over a range; GridCraft returns the joined text.
+
+**ACCRINT residual:** The public IronCalc cases include 30 matched TRUE/FALSE pairs with
+settlement after first interest. In 27 pairs, the FALSE cache is equal to or higher than the
+TRUE cache. This conflicts with [Microsoft's calc_method description][accrint], under which
+FALSE skips the accrued period from issue to first interest. The accrual algorithm is unchanged.
+
+[accrint]: https://support.microsoft.com/en-us/excel/functions/accrint-function
+
+FORMULATEXT can return the original layout of an imported XLSX formula: its spacing and line
+breaks, with compatibility functions shown as the formula-bar operators public Excel caches
+show (`@-A1:A3`, `@(A1:A3*2)`, `OFFSET(G4,1,1)#`, `F5:INDEX(F5:F14, 3)#`). A formula holding
+a file-only spelling the formula bar shows otherwise (`Table1[[#This Row],[Col]]`,
+`_xleta.SUM`, `_xludf.`, `_xlfn._TRO_ALL(…)`, a `_xlfn.` call kept against a LET variable)
+falls back to canonical text, as do the cells
+of a shared formula after its first. Evaluation and XLSX output use canonical text. The
+layout is dropped when an edit changes the expression (a fill or move that shifts
+references, a sheet or name rename) and when different text is entered.
+Other names starting with `_xl` (`_xlBudget`) and table column labels containing an escaped
+`'#This Row` are not file-only tokens and keep their imported spelling; the compatibility
+prefixes and items above are matched in any letter case.
+Only `_xlfn._TRO_*` calls are read as trim references; bare `_TRO_*` calls resolve as ordinary
+names and keep their imported spelling in FORMULATEXT. The writer still uses `_xlfn.TRIMRANGE`
+for trim references. ODS keeps the compatibility marker on `COM.MICROSOFT._TRO_*`
+and `_xlfn._TRO_*` calls.
+
+**Known `.xls` limit:** `craft-xls` returns formula text without `_xlfn.` or the identity of
+the referenced [Lbl record][ms-xls-lbl]. After decoding, a compatibility call and a user call
+with the same spelling are indistinguishable. The importer treats a `_TRO_*` call as a trim
+reference unless a case-insensitive match exists among defined names in any scope. A matching
+name therefore also suppresses trim interpretation on other sheets. MS-XLS reserves Lbl bit
+`0x1000` and uses `fFunc` to mark XLM macros; neither bit identifies future functions.
+
+[ms-xls-lbl]: https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-xls/d148e898-4504-4841-a793-ee85f3ea9eef
+
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
 | 2026-11-28 | minor | In a shared formula, a tail-called defined-name LAMBDA uses its own reference shift, just as in a non-tail call. `FILTER` evaluates volatile include expressions once, even when the include has the shape of an indexed match (#4836) |
+| 2026-11-28 | minor | An explicitly qualified newer function inside a LET or LAMBDA that binds its name is the built-in: XML `_xlfn.LET(_xlpm.vstack,_xlfn.LAMBDA(_xlpm.x,5),_xlfn.VSTACK(1))` gives 1, as measured in Excel, where the lexical LAMBDA gave 5 before. The model keeps the call as `_xlfn.VSTACK(1)` only there; the formula bar shows `VSTACK(1)`, confirming it unchanged keeps the qualification, and XLSX saves `_xlfn.VSTACK(1)`. The unprefixed call in the same LET still takes the variable (5). |
+| 2026-11-28 | minor | In Excel for Mac 16.115.2, a VLOOKUP hit on an array constant with a union index gave `#REF!` throughout the fixed legacy array range; GridCraft previously lifted the index into separate results. A separate VLOOKUP probe read `"-0.5"` and `"1.5"` from index cells: they gave `#VALUE!` and the first column, respectively (both previously `#REF!`). GridCraft applies the same rules to HLOOKUP and rejects other multi-area index expressions on legacy array hits by inference. Misses, dynamic-array index lifting, and direct linked tables keep their previous behavior. See `docs/parity/INTEGRATION_NOTES.md` (legacy lookup index edges). |
+| 2026-11-27 | minor | Legacy approximate VLOOKUP/HLOOKUP/LOOKUP/MATCH continue below the midpoint when a backward fallback probe sorts after the needle; previously they continued below that fallback entry. The new order matches a saved Excel result of 9,800 rather than 0 for one whole-linked-column VLOOKUP in the public fuse corpus. Its applicability to local mixed-type ranges and other lookup functions is inferred, not measured. SUMIF/COUNTIF/SUMIFS over a linked workbook still return `#VALUE!`, consistent with [Microsoft's documentation for closed workbooks](https://learn.microsoft.com/en-us/office/troubleshoot/excel/sumif-countif-countblank-return-error) and 12,016 public cached results. |
+| 2026-11-26 | minor | Local VLOOKUP/HLOOKUP (Batch 5, Excel for Mac 16.115.2) return an index expression's error ahead of an invalid, non-error mode such as `"x"`. With a valid mode, a miss returns `#N/A` before an index read from a cell is validated, even when that cell holds an error (previously `#REF!`). On a hit, an index cell holding an error still gives `#REF!`, and numeric text in [0, 1) such as `"0.9"` now gives `#VALUE!` (previously `#REF!`). Direct linked tables keep their existing precedence, which Batch 5 did not measure. Precedence order and unmeasured cases: `docs/parity/INTEGRATION_NOTES.md` (X15/X41). |
+| 2026-11-25 | minor | Empirical, not documented: the Excel caches in the public opspackage workbook show `#N/A` for VLOOKUP/HLOOKUP into a failed, empty linked sheet when the index evaluates to `#REF!`. [ISO/IEC 29500-1 §18.14.13](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.spreadsheet.externalsheetdata?view=openxml-3.0.1#remarks) defines `refreshError` only as failure of the last refresh. Those examples do not measure other index errors, invalid search modes, or failed sheets with saved cells; GridCraft keeps its ordinary argument-error precedence for those cases. VLOOKUP, HLOOKUP and LOOKUP approximate searches over a whole column or row of a linked workbook bisect over the full reference, skipping uncached trailing positions without materializing them; this workbook's own whole columns still search the used range |
+| 2026-11-25 | minor | Review fixes: `CELL("prefix")` of a formula cell is empty text; FORMULATEXT falls back to canonical text for formulas with file-only spellings (`[#This Row]`, `_xleta.`, `_xludf.`, trim-reference calls); BIFF width, XNPV and legacy CONCAT residuals recorded |
+| 2026-11-24 | minor | Corrected corpus-backed argument and reference behavior for CELL, XIRR, WEEKNUM, logical folds, GCD/LCM, LOGEST and FORMULATEXT |
 | 2026-11-04 | minor | GCD and LCM reject negative fractional arguments before truncation; scalar and range regressions in the extracted math tests preserve positive truncation and signed-zero behavior; estimates unchanged |
 | 2026-11-03 | minor | IRR's Newton solver checks its scaled polynomial residual before accepting a small step; a tiny step with a large residual continues iterating |
 | 2026-11-03 | minor | GROUPBY: a total depth of 2 or more adds a subtotal line for each group of the leading key columns (after the group, or before it for a negative depth) and labels the last line Grand Total; a depth past the key columns, or above 1 with `field_relationship` 1, is `#VALUE!`, as in Excel (#1456 item 1) |

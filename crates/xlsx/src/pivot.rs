@@ -6,6 +6,8 @@
 //! `refreshOnLoad="1"` so a reader recomputes the report from the source on open. Fields used on
 //! an axis get shared items (or, for date grouping, `fieldGroup` group items) so the table's
 //! `<items>` can refer to them. The report cells the engine wrote stay on the sheet as plain cells.
+//! A PivotTable whose cache can't be rebuilt from the model (a source in another workbook, or a
+//! defined name) goes back as the file had it while it is unchanged (`passthrough::pivots`).
 //!
 //! Distinct Count: SpreadsheetML's subtotal list has no distinct count (Excel has one only for
 //! PivotTables on its Data Model, whose binary model part we don't write). Such a value field is
@@ -20,7 +22,8 @@
 //! (OLAP sources, calculated fields, numeric grouping…) becomes a warning.
 //!
 //! A PivotTable whose source is a range or name in another workbook (its cache's
-//! `worksheetSource` has an `r:id` to an `externalLinkPath` relationship), a data connection or
+//! `worksheetSource` has an `r:id` to a workbook path relationship, see
+//! [`crate::package::is_external_workbook_path`]), a data connection or
 //! the workbook's Data Model (`cacheSource type="external"` with a `connectionId` in
 //! `xl/connections.xml`) is not modelled: GridCraft never opens the other workbook, runs the
 //! connection or loads the model, so it couldn't refresh it. [`read_pivots`] reports it instead,
@@ -45,12 +48,21 @@ use crate::xml::{El, esc_attr};
 mod read;
 mod write;
 
-pub use read::{CachesIn, ExternalPivot, KeptSource, NonSourceField, ReadPivotSource, read_pivots};
+pub use read::{CachesIn, ExternalPivot, KeptSource, NonSourceField, ReadPivotSource, bind_sources, read_pivots};
 pub use write::{PivotSlicerInfo, PivotWriter};
-pub(crate) use write::{can_share, resolve_source, slicer_field_ok};
+pub(crate) use write::{can_share, resolve_source, rewrite_preserved_pivot_table, slicer_field_ok};
 pub const CT_PIVOT_TABLE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml";
 pub const CT_PIVOT_CACHE_DEF: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml";
 pub const CT_PIVOT_CACHE_REC: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml";
+
+/// The parts of a PivotTable read into the model whose cache the writer may not rebuild (a source
+/// that is a defined name), noted for pass-through.
+pub struct PivotPartsIn {
+    /// The PivotTable's model id.
+    pub pivot: u32,
+    pub table_part: String,
+    pub cache_part: String,
+}
 
 /// Largest source block scanned for a cache (cells); bigger sources are not written.
 const MAX_SOURCE_CELLS: u64 = 10_000_000;
@@ -94,6 +106,11 @@ const NS_X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/m
 /// written as `subtotal="count"` as a Distinct Count (see the module documentation).
 const EXT_GC_DATA_FIELD: &str = "{80B1AD42-0C9F-45FF-B109-D57FB0F4F0B4}";
 const NS_GC: &str = "https://github.com/storytold/gridcraft/ns/pivot/2026";
+
+pub(crate) fn is_x14_cache_definition(ns: &quick_xml::name::NamespaceResolver, e: &quick_xml::events::BytesStart<'_>) -> bool {
+    let (resolved, name) = ns.resolve_element(e.name());
+    name.as_ref() == "pivotCacheDefinition" && matches!(resolved, quick_xml::name::ResolveResult::Bound(uri) if uri.as_ref() == NS_X14)
+}
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 

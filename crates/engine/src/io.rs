@@ -39,7 +39,7 @@ impl FileKind {
             "xlsx" | "xlsm" | "xltx" | "xltm" => FileKind::Xlsx,
             "xls" | "xlt" => FileKind::Xls,
             "xlsb" => FileKind::Xlsb,
-            "ods" => FileKind::Ods,
+            "ods" | "fods" => FileKind::Ods,
             "csv" => FileKind::Csv,
             "tsv" | "tab" | "txt" => FileKind::Tsv,
             ext if craft_gridcraft_format::is_extension(ext) => FileKind::Json,
@@ -99,41 +99,59 @@ pub fn open_bytes_with(name: &str, bytes: &[u8], password: Option<&str>, csv_as_
     Ok((wb, warnings))
 }
 
-/// Excel auto-fits rows to their tallest font when opening a file: rows without a user-set
-/// height grow to fit their content. Rows the file made taller keep their height — our
-/// line-height estimate can differ from Excel's, and shrinking files that already look
-/// right would be a visible regression. Custom-height rows are left alone entirely.
+/// Fit automatic rows on open. The Mac XLSX profile recomputes automatic heights without
+/// inheriting a saved `ht`. Other formats and hosts keep the legacy grow-only fit so that
+/// a saved automatic height cannot shrink. Manual heights are left alone in both cases.
+/// Floating objects are then placed over the fitted rows: the reader placed them over the
+/// heights the file saved.
 pub(crate) fn fit_imported_rows(wb: &mut Workbook) {
-    // Fast path: if no style in the workbook has a larger-than-default font or text wrapping,
-    // every row is plain and `fit_imported_rows` is an exact no-op (custom and taller explicit
-    // heights are preserved verbatim).
+    // Fast path: without rich text or a style with a large font or wrapping, fitting a Legacy
+    // sheet is a no-op. Mac-geometry sheets still fit: row styles, saved heights and thick edges
+    // affect their automatic heights.
     let any_tall_or_wrap = (0..wb.styles.len()).any(|i| {
         let st = wb.styles.get(gridcraft_model::StyleId(i as u32));
         st.font.size > gridcraft_model::DEFAULT_FONT_SIZE || st.align.wrap
     });
-    if !any_tall_or_wrap {
-        return;
-    }
     // The whole pass shares one budget of merge comparisons: later sheets keep their heights once it is spent.
     let mut left = crate::cmd::MERGE_FIT_WORK;
     for si in 0..wb.sheets.len() {
         let Some(sh) = wb.sheet(si) else { continue };
-        let rows = sh.cells.row_indices();
+        let mac = sh.geometry != gridcraft_model::Geometry::Legacy;
+        if !mac && !any_tall_or_wrap && wb.rich_texts.is_empty() {
+            continue;
+        }
+        let read = sh.object_anchors().next().is_some().then(|| sh.line_geometry());
+        let mut rows = sh.cells.row_indices();
+        if mac {
+            // Cell-less row elements also fit: saved heights (H5) and thick edges (H10).
+            rows.extend(sh.rows.keys().copied());
+            rows.sort_unstable();
+            rows.dedup();
+        }
         // One sweep over the sheet's merges and one shared CfCache for all rows on this sheet.
         let mut sweep = crate::cmd::MergeSweep::new(left);
         let mut cf = crate::cf::CfCache::new();
         for row in rows {
-            let before = wb.sheet(si).and_then(|sh| sh.rows.get(&row)).and_then(|i| i.size);
+            let before = if mac { None } else { wb.sheet(si).and_then(|sh| sh.rows.get(&row)).map(|i| (i.size, i.saved_size)) };
             crate::cmd::fit_row_height(wb, si, row, &mut sweep, &mut cf);
-            let Some(before) = before else { continue };
+            let Some((before, saved)) = before else { continue };
             let after = wb.sheet(si).and_then(|sh| sh.rows.get(&row)).and_then(|i| i.size);
-            if after.is_none_or(|a| before > a + 0.5)
+            let keep_before = before.is_some_and(|b| after.is_none_or(|a| b > a + 0.5));
+            if (keep_before || saved.is_some())
                 && let Some(sh) = wb.sheet_mut(si)
             {
-                sh.rows.entry(row).or_default().size = Some(before);
+                let e = sh.rows.entry(row).or_default();
+                if keep_before {
+                    e.size = before;
+                }
+                // Open may grow the layout, but only an edit invalidates the imported `ht`.
+                e.saved_size = saved;
             }
         }
         left = sweep.left();
+        if let (Some(read), Some(sh)) = (read, wb.sheet_mut(si)) {
+            gridcraft_xlsx::place_after_open_sizing(sh, &read);
+        }
     }
 }
 
@@ -149,8 +167,9 @@ fn decrypt_message(name: &str, e: gridcraft_xlsx::DecryptError) -> String {
 }
 
 /// Parses bytes that aren't encrypted, then takes the workbook's macros, and the button actions
-/// xlsx has no place for, out of their hidden names, and adopts the Python cells they hold (see
-/// [`adopt_python`]) within the limits of [`enforce_python_limits`].
+/// xlsx has no place for, out of their hidden names, and rebuilds the cached results of the
+/// Python cells the file holds (see [`adopt_python`]) within the limits of
+/// [`enforce_python_limits`].
 fn open_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, Vec<String>)> {
     let (mut wb, mut warnings) = read_plain(name, bytes, csv_as_text)?;
     warnings.extend(crate::macros::load(&mut wb));
@@ -165,29 +184,24 @@ fn open_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, 
 /// Python cells (each one is also limited to [`gridcraft_model::python::MAX_RESULT_CELLS`]).
 pub const MAX_ADOPTED_RESULT_CELLS: u64 = 4_000_000;
 
-/// Python cells from a file: a cell whose formula is `PY("…",0|1)` (a format that kept it as a
-/// formula) becomes a Python cell, and a Python cell whose spilled values the file cached gets
+/// The cached results of a file's Python cells: one whose spilled values the file cached gets
 /// them back as its result, so it shows them until it runs again. Results are rebuilt for at most
 /// [`MAX_ADOPTED_RESULT_CELLS`] cells in all; the rest keep only their own cached value, and the
 /// values they spilled stay as plain values. Returns the warnings.
+///
+/// No formula becomes a Python cell here, whatever the format: Python cells exist only in files
+/// that declare them, and of the formats read that is xlsx alone, whose reader takes them from
+/// the workbook's Python part and its `PY(…)` formulas ([MS-XLSX] 2.3.10, `xlsx::python_part`).
+/// In any other format a call to a function named `PY` is what the file says it is, such as the
+/// user-defined function of an `.xls` ([MS-XLS] 2.5.198.63 PtgFuncVar, iftab 255 over a PtgName
+/// of a function Lbl, 2.4.150): its formula, array and cached result stay, and a save to xlsx
+/// writes them back instead of turning them into code.
 pub fn adopt_python(wb: &mut Workbook) -> Vec<String> {
     let mut budget = MAX_ADOPTED_RESULT_CELLS;
     let mut skipped = 0usize;
     for si in 0..wb.sheets.len() {
         let Some(sh) = wb.sheets.get(si) else { continue };
-        let formulas: Vec<(CellRef, gridcraft_model::PyCode)> = sh
-            .cells
-            .iter()
-            .filter_map(|(c, cell)| {
-                let f = cell.formula.as_ref()?;
-                if let Some((base, _, _)) = f.expr_shifted()
-                    && !matches!(base.as_ref(), gridcraft_formula::Expr::Call(n, _) if n.eq_ignore_ascii_case("PY"))
-                {
-                    return None;
-                }
-                gridcraft_model::PyCode::from_formula(&f.text()).map(|p| (c, p))
-            })
-            .collect();
+
         let max = gridcraft_model::python::MAX_RESULT_CELLS as u64;
         let spills: Vec<(CellRef, RangeRef)> = sh
             .spill_ranges
@@ -195,16 +209,10 @@ pub fn adopt_python(wb: &mut Workbook) -> Vec<String> {
             .filter(|(a, r)| r.count() <= max && sh.cell(**a).and_then(|c| c.py.as_ref()).is_some_and(|p| p.output.is_none()))
             .map(|(a, r)| (*a, *r))
             .collect();
-        if formulas.is_empty() && spills.is_empty() {
+        if spills.is_empty() {
             continue;
         }
         let Some(sh) = wb.sheet_mut(si) else { continue };
-        for (c, py) in formulas {
-            if let Some(cell) = sh.cells.get_mut(c) {
-                cell.formula = None;
-                cell.py = Some(std::sync::Arc::new(py));
-            }
-        }
         for (anchor, range) in spills {
             let Some(left) = budget.checked_sub(range.count()) else {
                 skipped += 1;
@@ -358,8 +366,26 @@ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, 
         _ => kind.filter(|k| matches!(k, FileKind::Ods | FileKind::Xlsb)),
     };
     if let Some(import) = import {
-        let read = if import == FileKind::Ods { gridcraft_xlsx::read_ods } else { gridcraft_xlsx::read_xlsb };
-        let (wb, report) = read(bytes).map_err(|e| EngineError::Other(format!("We can't import '{name}': {e}")))?;
+        let read = |bytes: &[u8]| {
+            if import == FileKind::Ods {
+                // A formula calling a function GridCraft doesn't calculate keeps its saved result.
+                gridcraft_xlsx::read_ods_with(bytes, (XLSX_FUNCTIONS, &gridcraft_calc::is_known_function as &dyn Fn(&str) -> bool))
+            } else {
+                gridcraft_xlsx::read_xlsb(bytes)
+            }
+        };
+        let (mut wb, report) = read(bytes).map_err(|e| EngineError::Other(format!("We can't import '{name}': {e}")))?;
+        // A document that calculates with the values as displayed (`table:precision-as-shown`, ODF 1.3
+        // part 3, 19.696; part 4, 3.4) is Excel's "Set precision as displayed". Excel then keeps every
+        // number as its format shows it (Microsoft Support, "Change formula recalculation, iteration,
+        // or precision in Excel": it "permanently changes stored values in cells from full precision
+        // (15 digits) to whatever format, including decimal places, is displayed"). Formula results
+        // are rounded as they calculate; the constants are rounded here by the same sweep that turning
+        // the option on in a workbook uses, so a constant and a formula result of equal value under one
+        // format always store the same number.
+        if import == FileKind::Ods && wb.calc.precision_as_displayed {
+            crate::cmd::round_all_constants_as_displayed(&mut wb);
+        }
         return Ok((wb, report.warnings));
     }
     // Text named `.xlsx` is read as text.
@@ -564,19 +590,41 @@ fn set_first_sheet_name(wb: &mut Workbook, stem: &str) {
 
 /// Encodes a workbook in the format chosen by `path`'s extension.
 pub fn save_bytes(wb: &Workbook, path: &str) -> Result<Vec<u8>> {
+    save_bytes_for_path_reported(wb, path).map(|(bytes, _)| bytes)
+}
+
+pub(crate) fn save_bytes_for_path_reported(wb: &Workbook, path: &str) -> Result<(Vec<u8>, Vec<String>)> {
+    save_bytes_for_path_in(wb, path, wb.region)
+}
+
+pub(crate) fn save_bytes_for_path_in(wb: &Workbook, path: &str, region: &'static gridcraft_core::Region) -> Result<(Vec<u8>, Vec<String>)> {
     // An unknown or missing extension is refused rather than written as an XLSX under that name:
     // a typo like `.cvs` would otherwise produce a file no other app recognises.
     let Some(kind) = FileKind::from_path(path) else {
         let name = std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or(path);
         return Err(EngineError::Other(format!("{name}: unknown file format. Save as .xlsx, .csv, .tsv, .json or .html.")));
     };
-    save_bytes_as(wb, path, kind)
+    save_bytes_reported_in(wb, path, kind, region)
 }
 
 /// Encodes a workbook as `kind`, whatever `path`'s extension says.
 pub fn save_bytes_as(wb: &Workbook, path: &str, kind: FileKind) -> Result<Vec<u8>> {
+    save_bytes_reported(wb, path, kind).map(|(bytes, _)| bytes)
+}
+
+/// [`save_bytes_as`], with warnings about differences in the saved package (see `gridcraft_xlsx::WriteReport`).
+pub fn save_bytes_reported(wb: &Workbook, path: &str, kind: FileKind) -> Result<(Vec<u8>, Vec<String>)> {
+    save_bytes_reported_in(wb, path, kind, wb.region)
+}
+
+pub(crate) fn save_bytes_reported_in(
+    wb: &Workbook,
+    path: &str,
+    kind: FileKind,
+    region: &'static gridcraft_core::Region,
+) -> Result<(Vec<u8>, Vec<String>)> {
     let sheet = wb.active_sheet();
-    match kind {
+    let bytes = match kind {
         // The extension picks the package kind; only the macro-enabled kinds (.xlsm, .xltm) carry
         // the VBA project, so any other name saves without it, as Excel does.
         // Macros, and button actions xlsx has no place for, travel in hidden names.
@@ -587,8 +635,14 @@ pub fn save_bytes_as(wb: &Workbook, path: &str, kind: FileKind) -> Result<Vec<u8
                 None => named,
             };
             let book = std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or_default();
-            gridcraft_xlsx::write_xlsx_named_with(named.as_ref().unwrap_or(wb), gridcraft_xlsx::XlsxKind::from_path(path), book, XLSX_FUNCTIONS)
-                .map_err(|e| EngineError::Other(e.to_string()))
+            return gridcraft_xlsx::write_xlsx_named_with(
+                named.as_ref().unwrap_or(wb),
+                gridcraft_xlsx::XlsxKind::from_path(path),
+                book,
+                XLSX_FUNCTIONS,
+            )
+            .map(|(bytes, report)| (bytes, report.warnings))
+            .map_err(|e| EngineError::Other(e.to_string()));
         }
         FileKind::Xls => {
             Err(EngineError::Other("Excel 97-2003 (.xls) is supported for import only. Save as .xlsx or another supported export format.".into()))
@@ -600,20 +654,28 @@ pub fn save_bytes_as(wb: &Workbook, path: &str, kind: FileKind) -> Result<Vec<u8
         }
         // A workbook read from CSV keeps the separator it was read with (a `;` file stays `;`).
         FileKind::Csv => {
-            wb.sheet(sheet).map(|sh| csv(wb, sheet, sh, Some(wb.csv_delimiter.unwrap_or(b',')))).transpose().map(Option::unwrap_or_default)
+            wb.sheet(sheet).map(|sh| csv(wb, sheet, sh, Some(wb.csv_delimiter.unwrap_or(b',')), region)).transpose().map(Option::unwrap_or_default)
         }
-        FileKind::Tsv => wb.sheet(sheet).map(|sh| csv(wb, sheet, sh, None)).transpose().map(Option::unwrap_or_default),
+        FileKind::Tsv => wb.sheet(sheet).map(|sh| csv(wb, sheet, sh, None, region)).transpose().map(Option::unwrap_or_default),
         FileKind::Json => crate::macros::json_bytes(wb),
+        FileKind::Html if region != wb.region => {
+            // HTML also renders embedded charts, which resolve formats from their source workbook.
+            let mut view = wb.clone();
+            view.region = region;
+            to_html(&view, sheet).map(String::into_bytes)
+        }
         FileKind::Html => to_html(wb, sheet).map(String::into_bytes),
-    }
+    }?;
+    Ok((bytes, vec![]))
 }
 
 /// [`save_bytes`] for the file at `path`: relative paths to linked workbooks are rewritten for
-/// its folder, so they still name the same files.
-pub fn save_file_bytes(wb: &Workbook, path: &str) -> Result<Vec<u8>> {
+/// its folder, so they still name the same files. With the save's warnings
+/// (`gridcraft_xlsx::WriteReport`).
+pub fn save_file_bytes(wb: &Workbook, path: &str) -> Result<(Vec<u8>, Vec<String>)> {
     match source_dir(path).and_then(|f| gridcraft_xlsx::rebase_links(wb, &f)) {
-        Some(rebased) => save_bytes(&rebased, path),
-        None => save_bytes(wb, path),
+        Some(rebased) => save_bytes_for_path_reported(&rebased, path),
+        None => save_bytes_for_path_reported(wb, path),
     }
 }
 
@@ -637,9 +699,9 @@ pub fn source_path(path: &str) -> Option<std::path::PathBuf> {
 /// the same value (every integer below 1e16 exactly, so long identifiers survive); small numbers
 /// that `&` writes in scientific notation as their 15 digits in full.
 /// `delimiter` `None` writes a tab-separated file (`.tsv`, `.txt`).
-fn csv(wb: &Workbook, sheet: usize, sh: &Sheet, delimiter: Option<u8>) -> Result<Vec<u8>> {
+fn csv(wb: &Workbook, sheet: usize, sh: &Sheet, delimiter: Option<u8>, region: &gridcraft_core::Region) -> Result<Vec<u8>> {
     let mut cf = crate::cf::CfCache::new();
-    let text = |c| crate::display::value_text_with_cf(wb, sheet, sh, c, &mut cf);
+    let text = |c| crate::display::value_text_with_cf(wb, sheet, sh, c, &mut cf, region);
     match delimiter {
         Some(d) => gridcraft_xlsx::write_csv(sh, d, text),
         None => gridcraft_xlsx::write_tsv(sh, text),
@@ -1260,6 +1322,11 @@ pub fn image_size(data: &[u8]) -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+/// Picks the comma, semicolon or tab separator the CSV reader would use.
+pub fn guess_separator(text: &str) -> char {
+    char::from(craft_csv::sniff_delimiter(text, '"'))
 }
 
 #[cfg(test)]
