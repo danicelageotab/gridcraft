@@ -295,7 +295,11 @@ fn rebuilt_named_source_uses_only_unique_unqualified_attributes_and_keeps_x14_id
                         .collect::<Vec<_>>();
                     assert_eq!(
                         attrs,
-                        [("name".to_string(), "rData".to_string()), ("sheet".to_string(), "Data".to_string()), ("ref".to_string(), "A1:B3".to_string())]
+                        [
+                            ("name".to_string(), "rData".to_string()),
+                            ("sheet".to_string(), "Data".to_string()),
+                            ("ref".to_string(), "A1:B3".to_string())
+                        ]
                     );
                 }
                 quick_xml::events::Event::Eof => break,

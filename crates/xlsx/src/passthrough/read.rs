@@ -239,7 +239,7 @@ fn sheet_indexes(cx: &mut Ctx<'_>, q: &Preserved, root: &PreservedRel, name: &st
         .map(|(at, raw)| {
             let to = match raw {
                 RawIndex::String(i) => {
-                    let text = i.and_then(|i| cx.sst.get(i)).cloned();
+                    let text = i.and_then(|i| cx.sst.get(i)).and_then(Option::as_ref).cloned();
                     missing += usize::from(text.is_none());
                     let reading = i.and_then(|i| cx.si_phonetics.get(i).copied().flatten());
                     PreservedIndexed::String { text: text.unwrap_or_else(|| Arc::from("")), reading }
@@ -987,6 +987,15 @@ impl KeptReader {
             cx.warn(format!("sheet \"{sheet}\": {what} of {} was dropped: {why}", table.target));
             return;
         }
+        if x.attr("tableType") == Some("queryTable") && model.query_table.is_none() {
+            // A malformed query rejected by the model must not come back through pass-through.
+            // A valid query with its own relationships can still be kept as an opaque graph.
+            let query = q.rels.iter().find(|r| !r.external && is_kind(r, &["queryTable"]));
+            let root = query.and_then(|r| q.parts.iter().find(|p| normalize(&p.name) == normalize(&r.target)));
+            if !root.is_some_and(|p| crate::sheet_read::is_query_table_root(&xml::to_utf8(&p.data))) {
+                return;
+            }
+        }
         p.tables.push(PreservedTable {
             id: model.id,
             table_type: x.attr("tableType").map(str::to_string),
@@ -1422,7 +1431,8 @@ fn scan_sheet(bytes: &[u8]) -> Option<SheetScan> {
                 }
                 reader.read_to_end(e.name()).ok()?;
                 let end = usize::try_from(reader.buffer_position()).ok()?;
-                let wanted = matches!(local.as_str(), "picture" | "oleObjects" | "controls" | "customProperties" | "customSheetViews" | "AlternateContent");
+                let wanted =
+                    matches!(local.as_str(), "picture" | "oleObjects" | "controls" | "customProperties" | "customSheetViews" | "AlternateContent");
                 if wanted && end.saturating_sub(start) <= MAX_FRAGMENT {
                     let frag = text.get(start..end)?;
                     push_fragment(&mut out, frag, &local, &decls);

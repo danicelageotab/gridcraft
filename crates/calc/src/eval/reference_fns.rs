@@ -255,12 +255,17 @@ impl<'h> Evaluator<'h> {
                 && let ([l], [r]) = (look.as_slice(), ret.as_slice())
             {
                 let (l, r) = (*l, *r);
-                let key = self.deref(ev0);
                 let vertical = l.range.width() == 1 && l.range.height() > 1;
                 let horizontal = l.range.height() == 1 && l.range.width() > 1;
                 let same_len = if vertical { r.range.height() == l.range.height() } else { r.range.width() == l.range.width() };
-                if !matches!(key, Value::Array(_)) && (vertical || horizontal) && same_len {
-                    let mut xargs = vec![Arg::val(key), Arg::reference(self.area_value(&l))];
+                if !(vertical || horizontal) || !same_len {
+                    return self.builtin_with_pre("XLOOKUP", args, vec![(0, ev0), (1, ev1), (2, ev2)]);
+                }
+                let from_ref = matches!(&ev0, Ev::R(_));
+                let key = self.deref(ev0);
+                if !matches!(key, Value::Array(_)) {
+                    let blank_value = !from_ref && key.is_empty() && !matches!(args[0], Expr::Missing);
+                    let mut xargs = vec![Arg { value: key, from_ref, blank_value, full_shape: None }, Arg::reference(self.area_value(&l))];
                     // An empty match_mode before a given search_mode is the default (0), not the end.
                     let given = |i: usize| args.get(i).is_some_and(|e| !matches!(e, Expr::Missing));
                     let last = if given(5) {
@@ -1000,7 +1005,7 @@ fn filter_operand_may_be_volatile(expr: &Expr, env: &[(String, Ev)]) -> bool {
                             Some(spec) => spec.volatile || spec.category == gridcraft_functions::Category::Database,
                             None => !gridcraft_functions::is_known_function(builtin),
                         }
-                },
+                }
                 _ => false,
             };
         }

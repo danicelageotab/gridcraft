@@ -602,8 +602,15 @@ fn migration_preserves_manual_hidden_rows_and_sibling_table_filters_2943() {
     {
         let wb = std::sync::Arc::make_mut(&mut st.active_mut().unwrap().wb);
         let sh = wb.sheet_mut(0).unwrap();
-        let col =
-            |name: &str| TableColumn { name: name.into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None };
+        let col = |name: &str| TableColumn {
+            name: name.into(),
+            totals: TotalsFn::None,
+            totals_label: None,
+            formula: None,
+            unique_name: None,
+            query_field_id: None,
+            xml: None,
+        };
         sh.tables.push(Table {
             id: 1,
             name: "LeftTable".into(),
@@ -621,6 +628,7 @@ fn migration_preserves_manual_hidden_rows_and_sibling_table_filters_2943() {
             filter: vec![(0, FilterCriterion::Values { values: vec!["   ".into()], blanks: false, identities: vec![] })],
             table_type: None,
             connection_id: None,
+            query_table: None,
             uid: Default::default(),
         });
         sh.tables.push(Table {
@@ -640,6 +648,7 @@ fn migration_preserves_manual_hidden_rows_and_sibling_table_filters_2943() {
             filter: vec![(0, FilterCriterion::Values { values: vec!["East".into()], blanks: false, identities: vec![] })],
             table_type: None,
             connection_id: None,
+            query_table: None,
             uid: Default::default(),
         });
         sh.rows.entry(1).or_default().hidden = true;

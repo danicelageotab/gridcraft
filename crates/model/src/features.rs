@@ -62,6 +62,10 @@ pub struct TableColumn {
     /// `uniqueName`: the name XML maps know the column by.
     #[serde(default)]
     pub unique_name: Option<String>,
+    /// `queryTableFieldId`: the field of the table's query table this column shows. It moves with
+    /// the column; inserted columns have none.
+    #[serde(default)]
+    pub query_field_id: Option<u32>,
     /// Binding to an element of an XML map. It moves with the column and goes when the column is
     /// deleted; inserted columns are unmapped.
     #[serde(default)]
@@ -111,6 +115,10 @@ pub struct Table {
     /// The table's identity while the app runs ([`crate::DefinitionUid`]). Not in JSON or the file.
     #[serde(skip)]
     pub uid: crate::DefinitionUid,
+    /// The XML of the table's query table part (`xl/queryTables/…`), kept as read so the table
+    /// stays attached to its data connection. Never refreshed.
+    #[serde(default)]
+    pub query_table: Option<String>,
 }
 
 impl Table {
@@ -579,6 +587,7 @@ pub enum ChartKind {
     Bubble,
     Radar,
     Histogram,
+    Pareto,
     Waterfall,
     Funnel,
     Treemap,

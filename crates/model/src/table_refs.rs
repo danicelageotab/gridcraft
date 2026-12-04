@@ -458,6 +458,7 @@ mod tests {
             filter: vec![],
             table_type: None,
             connection_id: None,
+            query_table: None,
             uid: Default::default(),
         });
         wb

@@ -1669,8 +1669,6 @@ fn doughnut_writes_every_series_as_a_ring_with_hole_and_angle() {
     assert_eq!((ch.kind, ch.series.len(), ch.hole_size, ch.first_slice_angle), (ChartKind::Doughnut, 2, 25, 180));
 }
 
-/// #377: a WordArt-style text box keeps its run size, bold, typeface, text fill and outline, its
-/// centring (horizontal and vertical) and its "no outline" shape line, through a round trip.
 #[test]
 fn text_box_formatting_is_read_and_written() {
     let drawing = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><xdr:twoCellAnchor>
@@ -1882,6 +1880,54 @@ fn custom_widths_equal_to_the_default_round_trip() {
 }
 
 #[test]
+fn pareto_chartex_parts() {
+    use gridcraft_model::{Chart, ChartKind, LegendPos, Series};
+    let mut wb = gridcraft_model::Workbook::new();
+    let mut sheet = gridcraft_model::Sheet::new("Data");
+    sheet.charts.push(Chart {
+        id: 1,
+        kind: ChartKind::Pareto,
+        anchor: Default::default(),
+        title: None,
+        series: vec![Series {
+            name: Some("Data!$B$1".into()),
+            categories: Some("Data!$A$2:$A$5".into()),
+            values: "Data!$B$2:$B$5".into(),
+            ..Default::default()
+        }],
+        legend: LegendPos::None,
+        data_labels: false,
+        data_table: None,
+        gridlines: true,
+        style: 2,
+        hole_size: 75,
+        first_slice_angle: 0,
+        x_title: None,
+        y_title: None,
+        source: None,
+        by_rows: false,
+        pivot: None,
+        axis_number_formats: Default::default(),
+        pivot_label_formats: vec![],
+        area_style: Default::default(),
+        user_shapes: vec![],
+    });
+    wb.sheets = vec![std::sync::Arc::new(sheet)];
+    let bytes = crate::write_xlsx(&wb).unwrap();
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes.clone())).unwrap();
+    let mut cx = String::new();
+    std::io::Read::read_to_string(&mut z.by_name("xl/charts/chartEx1.xml").unwrap(), &mut cx).unwrap();
+    assert!(cx.contains("layoutId=\"clusteredColumn\""), "{cx}");
+    assert!(cx.contains("<cx:aggregation />") || cx.contains("<cx:aggregation/>"), "{cx}");
+    assert!(cx.contains("layoutId=\"paretoLine\" ownerIdx=\"0\""), "{cx}");
+    assert!(cx.contains("<cx:axisId val=\"1\"/>") && cx.contains("<cx:axisId val=\"2\"/>"), "{cx}");
+    assert!(cx.contains("<cx:units unit=\"percentage\"/>"), "{cx}");
+    assert!(cx.contains("<cx:valScaling max=\"1\" min=\"0\"/>"), "{cx}");
+    let (back, _) = crate::read_xlsx(&bytes).unwrap();
+    assert_eq!(back.sheet(0).unwrap().charts[0].kind, ChartKind::Pareto);
+}
+
+#[test]
 fn every_skipped_drawing_object_is_reported() {
     let frame = |row: u32, rid: &str| {
         format!(
@@ -1987,4 +2033,75 @@ fn two_column_groups_on_different_axes_preserve_secondary_and_kind() {
     assert!(!ch2.series[0].secondary);
     assert!(ch2.series[1].secondary);
     assert_eq!(ch2.series_kinds(), vec![gridcraft_model::ChartKind::ColumnClustered; 2]);
+}
+
+#[test]
+fn pareto_multi_series_keeps_one_hidden_column_per_extra_series() {
+    use gridcraft_model::{Chart, ChartKind, LegendPos, Series};
+    // Excel 365 keeps the second value column as a hidden clusteredColumn plus its own
+    // paretoLine (observed by opening and re-saving such a chart). The writer must match.
+    let mut wb = gridcraft_model::Workbook::new();
+    let mut sheet = gridcraft_model::Sheet::new("Data");
+    sheet.charts.push(Chart {
+        id: 1,
+        kind: ChartKind::Pareto,
+        anchor: Default::default(),
+        title: None,
+        series: vec![
+            Series {
+                name: Some("Data!$B$1".into()),
+                categories: Some("Data!$A$2:$A$5".into()),
+                values: "Data!$B$2:$B$5".into(),
+                ..Default::default()
+            },
+            Series {
+                name: Some("Data!$C$1".into()),
+                categories: Some("Data!$A$2:$A$5".into()),
+                values: "Data!$C$2:$C$5".into(),
+                ..Default::default()
+            },
+        ],
+        legend: LegendPos::None,
+        data_labels: false,
+        data_table: None,
+        gridlines: true,
+        style: 2,
+        hole_size: 75,
+        first_slice_angle: 0,
+        x_title: None,
+        y_title: None,
+        source: None,
+        by_rows: false,
+        pivot: None,
+        axis_number_formats: Default::default(),
+        pivot_label_formats: vec![],
+        area_style: Default::default(),
+        user_shapes: vec![],
+    });
+    wb.sheets = vec![std::sync::Arc::new(sheet)];
+    let bytes = crate::write_xlsx(&wb).unwrap();
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes.clone())).unwrap();
+    let mut cx = String::new();
+    std::io::Read::read_to_string(&mut z.by_name("xl/charts/chartEx1.xml").unwrap(), &mut cx).unwrap();
+    assert_eq!(cx.matches("layoutId=\"clusteredColumn\"").count(), 2, "{cx}");
+    assert_eq!(cx.matches("hidden=\"1\"").count(), 1, "one column hidden, as Excel writes it: {cx}");
+    assert_eq!(cx.matches("layoutId=\"paretoLine\"").count(), 2, "a cumulative line per column, as Excel writes it: {cx}");
+    assert!(cx.contains("ownerIdx=\"0\"") && cx.contains("ownerIdx=\"2\""), "{cx}");
+    assert!(cx.contains("<cx:data id=\"1\">"), "the hidden column keeps its data: {cx}");
+    let (back, _) = crate::read_xlsx(&bytes).unwrap();
+    let after = &back.sheet(0).unwrap().charts[0];
+    assert_eq!(after.series.len(), 2, "the hidden column still carries its value series");
+    assert_eq!(
+        (after.series[1].name.as_deref(), after.series[1].categories.as_deref(), after.series[1].values.as_str()),
+        (Some("Data!$C$1"), Some("Data!$A$2:$A$5"), "Data!$C$2:$C$5")
+    );
+    // An explicit false hidden value means visible: the chartEx reader must keep its XML
+    // entry index-aligned with the parsed series, so each series keeps its own name and data.
+    let cleared = cx.replace("hidden=\"1\"", "hidden=\"0\"");
+    let chart = crate::chartex::read_chartex(&crate::xml::parse(cleared.as_bytes()).unwrap()).unwrap();
+    assert_eq!(chart.series.len(), 2, "hidden=\"0\" stays visible, not a second hidden column");
+    // names surface as the cached `<cx:v>` text through the pinned parser; the formulas stay in tx
+    assert_eq!(chart.series[0].name.as_deref(), Some("_xlchart.v1.4"));
+    assert_eq!(chart.series[1].name.as_deref(), Some("_xlchart.v1.5"));
+    assert_eq!(chart.series[1].values, "_xlchart.v1.3");
 }

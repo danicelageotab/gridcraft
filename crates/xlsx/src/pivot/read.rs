@@ -8,8 +8,8 @@ use super::{
     PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions, PivotTable, PivotValue, RangeRef, VALUES_FIELD,
     abs_range, func_caption, func_from, number_to_text, quote_sheet, same, serial_from_iso_ymd,
 };
-use std::collections::HashSet;
 use gridcraft_model::{NumFmt, WorksheetSourceAttrs};
+use std::collections::HashSet;
 
 /// Cap on custom `<tableStyle>` definitions and elements read from `styles.xml`.
 const MAX_TABLE_STYLES: usize = 512;

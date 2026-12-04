@@ -43,7 +43,9 @@ impl<'h> Evaluator<'h> {
         // A LET or LAMBDA variable holding a LAMBDA comes before a newer (`_xlfn.`) function of
         // its name: Excel gives 5 for `LET(vstack,LAMBDA(x,5),vstack(1))` (Batch 5,
         // `x30-lambda-collisions` A6). Older functions keep the built-in (unmeasured).
-        if qualified.is_none() && let Some(l) = bound_future_lambda(&self.env, name) {
+        if qualified.is_none()
+            && let Some(l) = bound_future_lambda(&self.env, name)
+        {
             let l = Arc::clone(l);
             return self.apply_lambda(&l, args);
         }

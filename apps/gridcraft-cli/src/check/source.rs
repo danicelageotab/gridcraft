@@ -36,8 +36,7 @@ fn scan_preserved(xml: &[u8], si: usize, out: &mut HashSet<Key>) {
                     cell = e.attributes().with_checks(false).flatten().find(|a| a.key.as_ref() == "r").and_then(|a| CellRef::parse(a.value.trim()));
                 }
                 "v" => {
-                    let preserved =
-                        e.attributes().with_checks(false).flatten().any(|a| a.key.as_ref() == "xml:space" && a.value == "preserve");
+                    let preserved = e.attributes().with_checks(false).flatten().any(|a| a.key.as_ref() == "xml:space" && a.value == "preserve");
                     if let (true, Some(c)) = (preserved, cell) {
                         out.insert((si, c));
                     }

@@ -25,8 +25,8 @@ use crate::sheet_read::{MAX_SHARED_FORMULA_BYTES, shared_master_extra_cost};
 use crate::styles::{color_attrs, dxf_id, dxf_xml};
 use crate::tables::{paper_id, px_to_col_width, px_to_pt};
 use crate::write::{
-    CT_CHART, CT_COMMENTS, CT_DRAWING, CT_TABLE, CT_THREADED_COMMENTS, NS_MAIN, NS_REL, NS_THREADED, Out, REL_THREADED_COMMENT, Rels, XML_DECL,
-    x14_cf_rule_guid,
+    CT_CHART, CT_COMMENTS, CT_DRAWING, CT_QUERY_TABLE, CT_TABLE, CT_THREADED_COMMENTS, NS_MAIN, NS_REL, NS_THREADED, Out, REL_THREADED_COMMENT, Rels,
+    XML_DECL, x14_cf_rule_guid,
 };
 use crate::xml::{encode_xstring, esc, esc_attr, num, push_a1, push_esc, push_num, push_u64};
 /// The worksheet extension holding Excel 2010 conditional formats.
@@ -37,7 +37,8 @@ mod rules;
 
 pub(crate) use parts::password_attrs;
 use parts::{
-    autofilter_xml, comments_xml, protected_ranges_xml, table_column_id, table_columns, table_filter, table_xml, thread_ids, threaded_xml, vml_xml,
+    autofilter_xml, comments_xml, protected_ranges_xml, remap_query_fields, table_column_id, table_columns, table_filter, table_xml, thread_ids,
+    threaded_xml, vml_xml,
 };
 use rules::{cf_rule_xml, solid_bar_x14, validation_xml, x14_cf_rule_xml};
 
@@ -193,9 +194,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
         && (!omit_xfd_width
             || saved
                 .is_some_and(|g| sheet.geometry.inherited_width_px(g.has_format, g.base_col_width, g.default_col_width) == sheet.default_col_width));
-    let custom_height_unchanged = saved.is_some_and(|g| {
-        sheet.default_row_height_custom == g.has_format.then_some(g.custom_height.unwrap_or(false))
-    });
+    let custom_height_unchanged = saved.is_some_and(|g| sheet.default_row_height_custom == g.has_format.then_some(g.custom_height.unwrap_or(false)));
     if saved.is_none_or(|g| g.has_format)
         || !keep_format_width
         || !height_unchanged
@@ -215,7 +214,9 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
             custom_height: if height_unchanged && custom_height_unchanged {
                 saved.and_then(|g| g.custom_height)
             } else {
-                sheet.default_row_height_custom.unwrap_or((sheet.default_row_height - gridcraft_model::DEFAULT_ROW_HEIGHT).abs() > 0.01)
+                sheet
+                    .default_row_height_custom
+                    .unwrap_or((sheet.default_row_height - gridcraft_model::DEFAULT_ROW_HEIGHT).abs() > 0.01)
                     .then_some(true)
             },
             outline_level_row: (max_row_outline > 0).then_some(u32::from(max_row_outline)),
@@ -245,14 +246,22 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
             out.tables += 1;
             out.table_id += 1;
             let n = out.tables;
-            let bound = kept.table_binding(t.id, cols);
+            let bound = kept.table_binding(t, cols);
+            let query = t.query_table.as_deref().filter(|_| bound.is_some() || !kept.narrowed_table(t));
             let filter = table_filter(sheet, t);
-            let xml = table_xml(t, cols, name, out.table_id, &filter, bound.as_ref(), out);
+            let xml = table_xml(t, cols, name, out.table_id, &filter, bound.as_ref(), query.is_some(), out);
             out.slicers.table_written((si, *ti), out.table_id, cols, |i| table_column_id(bound.as_ref(), i));
             let path = format!("xl/tables/table{n}.xml");
             out.part(&path, Some(CT_TABLE), xml.into_bytes());
             if let Some(b) = &bound {
-                b.write(&path, out);
+                let query = query.map(|q| remap_query_fields(q, t, b.ids()));
+                b.write(&path, out, query, n);
+            } else if let Some(query) = query {
+                let query_path = out.kept.claim(&format!("xl/queryTables/queryTable{n}.xml"));
+                out.part(&query_path, Some(CT_QUERY_TABLE), remap_query_fields(query, t, &[]).into_owned().into_bytes());
+                let mut table_rels = Rels::default();
+                table_rels.add("queryTable", &format!("/{query_path}"));
+                out.part(&format!("xl/tables/_rels/table{n}.xml.rels"), None, table_rels.xml().into_bytes());
             }
             part.features.table_parts.push(rels.add("table", &format!("../tables/table{n}.xml")));
         }
@@ -740,8 +749,12 @@ fn build_sheet_printing(sheet: &Sheet, print: &mut CraftPrint, kept: &crate::pas
         footer: Some(m(5)),
         ..Default::default()
     });
+    let paper_size = paper_id(&p.paper);
+    let custom_paper = if paper_size.is_none() { gridcraft_model::paper::size_pt(&p.paper) } else { None };
     print.setup = Some(CraftPageSetup {
-        paper_size: paper_id(&p.paper).filter(|&id| id != 1),
+        paper_size: paper_size.filter(|&id| id != 1),
+        paper_width: custom_paper.map(|(w, _)| format!("{w}pt")),
+        paper_height: custom_paper.map(|(_, h)| format!("{h}pt")),
         scale: (p.scale != 100 && (10..=400).contains(&p.scale)).then_some(u32::from(p.scale)),
         first_page_number: p.first_page_number,
         fit_to_width: p.fit_to.map(|(w, _)| u32::from(w)).filter(|&w| w != 1),
@@ -1057,7 +1070,8 @@ fn collect_shared_runs(data: &SheetCellData<'_>, out: &mut Out) -> HashMap<u32, 
                 continue;
             }
             let presentation = f.display_text().is_some().then_some((f, legacy));
-            if let Some(prev) = open.insert(pos.col, OpenRun { base: base.into_owned(), dr, dc, start_row: pos.row, end_row: pos.row, presentation }) {
+            if let Some(prev) = open.insert(pos.col, OpenRun { base: base.into_owned(), dr, dc, start_row: pos.row, end_row: pos.row, presentation })
+            {
                 flush(pos.col, prev, &mut finished);
             }
         } else if let Some(prev) = open.remove(&pos.col) {

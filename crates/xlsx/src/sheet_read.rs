@@ -25,6 +25,7 @@ mod parts;
 mod rules;
 mod stream;
 
+pub(crate) use parts::is_query_table_root;
 pub use parts::read_autofilter;
 use parts::read_threaded;
 use rules::{read_cf, read_validation, read_x14_cf};
@@ -87,6 +88,19 @@ pub(super) struct RowState {
     /// The cell being read lost its shared formula to a copy limit: its cached value is kept, even
     /// inside an array range (where a formula's cached values otherwise give way to the spill).
     shared_copy_refused: bool,
+    /// Cells and row properties read again where one was already read.
+    repeated: u64,
+    /// Cells placed out of column order or in another row's element.
+    elsewhere: u64,
+    /// The furthest cell read so far, in row-major order.
+    furthest: Option<CellRef>,
+    /// One bit per column: the columns of its own row the row elements read since the row number
+    /// last changed have held.
+    seen: Vec<u64>,
+    /// The row number of the row elements whose cells `seen` holds.
+    seen_row: Option<u32>,
+    /// Cell texts longer than Excel allows, counted as they are read.
+    long: u64,
 }
 /// The known dynamic range `pos` lies in, when it isn't the range's anchor: the cell's cached
 /// value gives way to the formula that will fill it (or, for a Python cell, becomes its
@@ -209,7 +223,7 @@ fn from_craft_el(e: &craft_xml::El) -> El {
             craft_xml::Node::Pi { .. } | craft_xml::Node::Comment(_) => {}
         }
     }
-    El { name, attrs, children, text }
+    El { name, attrs, children, text, ..El::default() }
 }
 
 fn to_range_ref(r: craft_xlsx::Range) -> RangeRef {
@@ -243,6 +257,7 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
         cx.warn(format!("sheet \"{name}\": {} cells or rows outside the 1,048,576 × 16,384 grid were dropped", streamed.dropped));
     }
     settle_python_spills_past_budget(&st, &mut sheet);
+    warn_row_state(cx, name, &st);
     sheet.cells.shrink_to_fit();
 
     let root = streamed.root;
@@ -495,7 +510,15 @@ fn apply_xml_print(root: &El, fit_to_page: bool, sheet: &mut Sheet) {
         }
         sheet.print.page_order = ps.attr("pageOrder").and_then(PageOrder::parse).unwrap_or_default();
         sheet.print.first_page_number = if ps.flag("useFirstPageNumber", false) { ps.attr_u32("firstPageNumber") } else { None };
-        if let Some(p) = ps.attr_u32("paperSize").and_then(paper_name) {
+        let dimensions =
+            ps.attr("paperWidth").and_then(crate::tables::paper_dimension_pt).zip(ps.attr("paperHeight").and_then(crate::tables::paper_dimension_pt));
+        // Complete custom dimensions take precedence over a paper ID. An unrecognized custom
+        // size leaves the default rather than falling back to the ID.
+        let paper = match dimensions {
+            Some((w, h)) => gridcraft_model::paper::for_size(w, h),
+            None => ps.attr_u32("paperSize").and_then(paper_name),
+        };
+        if let Some(p) = paper {
             sheet.print.paper = p.to_string();
         }
         if let Some(s) = ps.attr_u32("scale") {
@@ -543,6 +566,7 @@ pub(super) fn apply_streamed_cell(
     value_metadata: Option<u32>,
     cell_metadata: Option<u32>,
     rich: gridcraft_model::RichId,
+    long: bool,
 ) {
     let style = cx.style((raw_style != 0).then_some(raw_style));
     let picture = value_metadata.and_then(|vm| {
@@ -589,6 +613,9 @@ pub(super) fn apply_streamed_cell(
     let python_anchor = spilled_from.is_some_and(|r| sheet.cells.get(r.start).is_some_and(|a| a.py.is_some()));
     let value = match spilled_from {
         Some(r) if python_anchor && r.count() <= gridcraft_model::python::MAX_RESULT_CELLS as u64 => {
+            if long {
+                st.long = st.long.saturating_add(1);
+            }
             if !value.is_empty() {
                 sheet.spill.insert(pos, value);
             }
@@ -604,6 +631,11 @@ pub(super) fn apply_streamed_cell(
         && let Some(r) = st.dynamic.last().filter(|r| r.start == pos)
     {
         sheet.spill_ranges.insert(pos, *r);
+    }
+    // Count the text actually retained, before a later occurrence can replace it. A parsed
+    // formula's cached value is recalculated; an array member's value was discarded above.
+    if long && formula.as_ref().is_none_or(|f| !f.has_cached_expr()) && matches!(value, Value::Text(_)) {
+        st.long = st.long.saturating_add(1);
     }
     // Runs belong to a constant text; a formula's cached text has none.
     let rich = if formula.is_none() && py.is_none() { rich } else { gridcraft_model::RichId::NONE };
@@ -878,8 +910,9 @@ fn with_bar_text(mut fm: Formula, file_text: &str, text: &str, unwrapped: bool) 
 
 fn read_sheet_notes_and_tables(cx: &mut Ctx<'_>, sp: &CraftSheetPart, rels: &[Rel], sheet: &mut Sheet) -> Result<(), IoError> {
     let tables = cx.pkg.craft_mut().tables(sp).map_err(craft_error)?;
-    for (_, t) in tables {
+    for (part, t) in tables {
         let (mut model, filter_range) = parts::from_craft_table(cx, &t);
+        parts::read_query_table(cx, &part, &t, &mut model);
         // The row flag has no provenance. Repair only an active, exact full-table ref;
         // a correctly bounded filter cannot explain a hidden totals row.
         if model.totals_row && model.autofilter_range().is_some() {
@@ -1092,6 +1125,33 @@ fn read_protected_ranges(e: &El, sheet: &mut Sheet) {
     }
 }
 
+/// Says what the rows of sheet `name` read twice, placed elsewhere or read past Excel's length.
+fn warn_row_state(cx: &mut Ctx<'_>, name: &str, st: &RowState) {
+    if st.repeated > 0 {
+        // A later cell or row is read again where the earlier one was, as on main, which mostly
+        // leaves the last one read; not always: a cell repeating a picture cell's address replaces
+        // the cell's value, but the picture stays and is what is saved, and an empty cell repeating
+        // a value in a Python cell's spill leaves that value.
+        cx.warn(format!(
+            "sheet \"{name}\": {} cell(s), or a row's properties, repeated an address or row already read; the later ones were read again",
+            st.repeated
+        ));
+    }
+    if st.elsewhere > 0 {
+        cx.warn(format!(
+            "sheet \"{name}\": {} cell(s) sat out of column order, or in another row's element, and were placed where their addresses say",
+            st.elsewhere
+        ));
+    }
+    if st.long > 0 {
+        cx.warn(format!(
+            "sheet \"{name}\": {} cell text(s) longer than Excel's limit of {} UTF-16 units were read; they were not cut to that length",
+            st.long,
+            gridcraft_core::MAX_CELL_CHARS
+        ));
+    }
+}
+
 /// Charges `n` cell elements against the workbook's [`MAX_CELLS`].
 fn charge_cells(cx: &mut Ctx<'_>, n: u64) -> Result<(), IoError> {
     cx.cells = cx.cells.saturating_add(n);
@@ -1246,6 +1306,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn custom_paper_dimensions_take_precedence_over_the_id() {
+        let mut sheet = Sheet::new("S");
+        let print = xml::parse(br#"<worksheet><pageSetup paperSize="9" paperWidth="140.315pc" paperHeight="198.6617pi"/></worksheet>"#).unwrap();
+        apply_xml_print(&print, false, &mut sheet);
+        assert_eq!(sheet.print.paper, "A1");
+        let print = xml::parse(br#"<worksheet><pageSetup paperSize="9" paperHeight="198.6617pi"/></worksheet>"#).unwrap();
+        apply_xml_print(&print, false, &mut sheet);
+        assert_eq!(sheet.print.paper, "A4");
+    }
+
+    #[test]
     fn shared_formula_budget_stops_expansion() {
         let expr = gridcraft_formula::parse("SUM(1,2,3)").ok();
         let cost = shared_cost("SUM(1,2,3)", expr.as_ref());
@@ -1294,6 +1365,7 @@ mod tests {
             pkg,
             report: Default::default(),
             sst: vec![],
+            long_strings: Default::default(),
             phonetics: vec![],
             si_phonetics: vec![],
             sst_rich: vec![],

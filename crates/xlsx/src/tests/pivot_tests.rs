@@ -66,7 +66,15 @@ fn workbook() -> Workbook {
         totals_row: false,
         columns: headers
             .iter()
-            .map(|h| TableColumn { name: (*h).into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None })
+            .map(|h| TableColumn {
+                name: (*h).into(),
+                totals: TotalsFn::None,
+                totals_label: None,
+                formula: None,
+                unique_name: None,
+                query_field_id: None,
+                xml: None,
+            })
             .collect(),
         style: "TableStyleMedium2".into(),
         banded_rows: true,
@@ -77,6 +85,7 @@ fn workbook() -> Workbook {
         filter: vec![],
         table_type: None,
         connection_id: None,
+        query_table: None,
         uid: Default::default(),
     });
     wb.names.push(DefinedName {

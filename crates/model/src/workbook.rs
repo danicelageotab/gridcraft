@@ -1516,6 +1516,7 @@ mod tests {
                 filter: vec![],
                 table_type: None,
                 connection_id: None,
+                query_table: None,
                 uid: Default::default(),
             });
             sh.set_cell(at, crate::Cell::formula(Formula::new("TRANSPOSE(Items[V])").with_array(Some(range("C1:D1")))));

@@ -455,7 +455,15 @@ fn a_pivot_whose_shared_cache_can_only_say_a_range_gets_its_own_and_the_save_say
 
 /// Table `name` over K/V in A1:B3.
 fn kv_table(name: &str) -> Table {
-    let col = |n: &str| TableColumn { name: n.into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None };
+    let col = |n: &str| TableColumn {
+        name: n.into(),
+        totals: TotalsFn::None,
+        totals_label: None,
+        formula: None,
+        unique_name: None,
+        query_field_id: None,
+        xml: None,
+    };
     Table {
         id: 1,
         name: name.into(),
@@ -473,6 +481,7 @@ fn kv_table(name: &str) -> Table {
         filter: vec![],
         table_type: None,
         connection_id: None,
+        query_table: None,
         uid: Default::default(),
     }
 }

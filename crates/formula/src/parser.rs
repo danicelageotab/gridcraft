@@ -246,9 +246,8 @@ fn significant_spaces(toks: Vec<Token>) -> Vec<Token> {
     for (i, t) in toks.iter().enumerate() {
         if t.tok == Tok::Space {
             // `Tok::Ref` only comes from another syntax's tokenizer (see `parse_tokens`).
-            let prev_end = out.last().is_some_and(|p| {
-                matches!(p.tok, Tok::Word(_) | Tok::RParen | Tok::Struct(_) | Tok::Error(_) | Tok::Ref(_) | Tok::Op("#"))
-            });
+            let prev_end =
+                out.last().is_some_and(|p| matches!(p.tok, Tok::Word(_) | Tok::RParen | Tok::Struct(_) | Tok::Error(_) | Tok::Ref(_) | Tok::Op("#")));
             let next_start = toks
                 .get(i + 1)
                 .is_some_and(|n| matches!(n.tok, Tok::Word(_) | Tok::Sheet(..) | Tok::LParen | Tok::Func(_) | Tok::Error(_) | Tok::Ref(_)));

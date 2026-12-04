@@ -675,17 +675,7 @@ impl<'a> FilterMatcher<'a> {
             })
             .collect();
         let stats = filter_stats(sh, &scope);
-        let mut matcher = Self {
-            wb,
-            sheet,
-            sh,
-            scope,
-            stats,
-            values,
-            default_values: HashMap::new(),
-            pre_migration: false,
-            cf,
-        };
+        let mut matcher = Self { wb, sheet, sh, scope, stats, values, default_values: HashMap::new(), pre_migration: false, cf };
         if wb.region != gridcraft_core::region::default_region() {
             matcher.prepare_default_values();
         }
@@ -754,9 +744,10 @@ impl<'a> FilterMatcher<'a> {
                 return row_matches_primary_identities(self.wb, self.sh, c, v, &shown, identities);
             }
         }
-        self.values.get(&i).is_some_and(|(set, _)| {
-            set.contains(&filter_case_key(v.display().trim())) || set.contains(&filter_case_key(self.cell_text(c).trim()))
-        }) || (!self.pre_migration && self.default_values.get(&i).is_some_and(|set| set.contains(&filter_case_key(self.identity_text(c, v).trim()))))
+        self.values
+            .get(&i)
+            .is_some_and(|(set, _)| set.contains(&filter_case_key(v.display().trim())) || set.contains(&filter_case_key(self.cell_text(c).trim())))
+            || (!self.pre_migration && self.default_values.get(&i).is_some_and(|set| set.contains(&filter_case_key(self.identity_text(c, v).trim()))))
     }
 
     fn criterion_matches(&self, row: u32, i: usize, off: u32, crit: &FilterCriterion) -> bool {

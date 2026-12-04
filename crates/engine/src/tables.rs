@@ -734,6 +734,7 @@ fn grow_right(
                 totals_label: None,
                 formula: None,
                 unique_name: None,
+                query_field_id: None,
                 xml: None,
             });
             cx.rebuild_deps = true;

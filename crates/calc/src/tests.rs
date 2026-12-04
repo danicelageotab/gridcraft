@@ -921,6 +921,8 @@ fn references_into_linked_workbooks_keep_their_position_and_size() {
         (t.num("G1"), t.num("G2"), t.num("G3"), t.num("G4"), t.num("G5"), t.num("G6"), t.get("G7")),
         (1_048_576.0, 100_000.0, 16_384.0, 12.0, 0.0, 72.0, Value::Bool(true))
     );
+    t.set("G8", "=SUM(TRIMRANGE([1]Data!B:B))");
+    assert_eq!(t.num("G8"), 60.0);
     // INDIRECT reads another workbook only while it is open.
     t.set("H1", "=INDIRECT(\"[1]Data!B2\")");
     assert_eq!(t.get("H1"), Value::Error(CellError::Ref));
@@ -2148,6 +2150,7 @@ fn arrays_do_not_spill_in_tables() {
         table_type: None,
         connection_id: None,
         uid: Default::default(),
+        query_table: None,
     });
     t.set("C4", "=SEQUENCE(2)");
     t.set("E1", "=SEQUENCE(4)");
@@ -2179,6 +2182,7 @@ fn one_value_array_in_a_table_is_not_a_spill() {
         filter: vec![],
         table_type: None,
         connection_id: None,
+        query_table: None,
     };
     let mut t = T::new();
     t.wb.sheet_mut(0).unwrap().tables.push(table("B3:C6"));
@@ -3333,6 +3337,7 @@ fn subtotal_skips_filtered_rows() {
             totals_label: None,
             formula: None,
             unique_name: None,
+            query_field_id: None,
             xml: None,
         }],
         style: String::new(),
@@ -3345,6 +3350,7 @@ fn subtotal_skips_filtered_rows() {
         table_type: None,
         connection_id: None,
         uid: Default::default(),
+        query_table: None,
     });
     sh.autofilter = Some(AutoFilter { range: gridcraft_core::RangeRef::parse("C1:C7").unwrap(), criteria: crit() });
     // Rows 3 and 5 are filtered out; row 9 (outside both filters) is hidden by hand.
@@ -4329,6 +4335,34 @@ fn cell_prefix_reports_the_alignment_of_text() {
         t.set("B1", &format!("=CELL(\"prefix\",{cell})"));
         assert_eq!(t.get("B1"), Value::text(want), "{cell}");
     }
+}
+
+#[test]
+fn written_blank_lookup_argument_is_numeric_zero() {
+    // #4044: `XMATCH(, array)` writes a blank argument, which Excel reads as numeric zero. Only a
+    // reference to a blank cell (B1 here) is a blank lookup value.
+    let mut t = T::new();
+    t.set("A1", "=XMATCH(,{0,1,3})");
+    t.set("A2", "=XMATCH(B1,{0,1,3})");
+    t.set("A3", "=XLOOKUP(,{0,1,3},{10,20,30})");
+    t.set("A4", "=XLOOKUP(B1,{0,1,3},{10,20,30},\"none\")");
+    assert_eq!(t.get("A1"), Value::Number(1.0));
+    assert_eq!(t.get("A2"), Value::Error(CellError::NA));
+    assert_eq!(t.get("A3"), Value::Number(10.0));
+    assert_eq!(t.get("A4"), Value::from("none"));
+
+    // With two range arguments XLOOKUP takes the reference-returning path.
+    t.set("C1", "0");
+    t.set("C2", "1");
+    t.set("D1", "10");
+    t.set("D2", "20");
+    t.set("D3", "30");
+    t.set("A5", "=CELL(\"address\",XLOOKUP(,C1:C3,D1:D3))");
+    t.set("A6", "=CELL(\"address\",XLOOKUP(B1,C1:C3,D1:D3))");
+    t.set("A7", "=XLOOKUP(B1,C1:C2,D1:D2,\"none\")");
+    assert_eq!(t.get("A5"), Value::from("$D$1"));
+    assert_eq!(t.get("A6"), Value::from("$D$3"));
+    assert_eq!(t.get("A7"), Value::from("none"));
 }
 
 #[test]
@@ -6993,6 +7027,7 @@ fn filter_on_a_transition_sheet_matches_numeric_zero_against_text() {
     }
     t.calc.recalc_all(&mut t.wb);
     assert_eq!((t.num("B1"), t.num("B2")), (2.0, 2.0));
+}
 
 #[test]
 fn countif_sumif_ifs_agree_between_scan_and_index_on_multichar_unicode_lowercase() {

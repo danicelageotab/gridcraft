@@ -1122,6 +1122,7 @@ mod tests {
             filter: vec![],
             table_type: None,
             connection_id: None,
+            query_table: None,
         });
         assert!(writer.prune_targets(&wb, &catalog));
         writer.finish_plan(&wb, &catalog);

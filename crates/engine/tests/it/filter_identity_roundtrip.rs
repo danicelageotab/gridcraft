@@ -204,7 +204,10 @@ fn conditional_builtin_date_slicer_keeps_its_selection_across_regions() {
         ranges: vec![RangeRef::parse("A2:A3").unwrap()],
         priority: 1,
         stop_if_true: false,
-        rule: CfRule::Expression { formula: "TRUE".into(), style: Box::new(Style { num_fmt: NumFmt::from_builtin_id(14).unwrap(), ..Style::default() }) },
+        rule: CfRule::Expression {
+            formula: "TRUE".into(),
+            style: Box::new(Style { num_fmt: NumFmt::from_builtin_id(14).unwrap(), ..Style::default() }),
+        },
     });
     s.execute("insert.slicer", json!({"table": "Days", "column": "When"})).unwrap();
     s.execute("slicer.toggle", json!({"value": "2001-02-10"})).unwrap();
