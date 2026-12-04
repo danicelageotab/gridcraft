@@ -47,8 +47,24 @@ fn t_inverse_mass(t: f64, v: f64, density_at_zero: f64, central: bool) -> f64 {
     }
 }
 
-/// t ≥ 0 with P(T > t) = q, q in (0, 0.5].
-fn t_inv_upper(q: f64, v: f64) -> f64 {
+/// ln P(T > t) for t ≥ 0. Below the beta fraction's pivot the tail is linear in its prefactor,
+/// so the prefactor stays in logs and tails beyond the subnormal range keep full precision.
+fn t_upper_ln(t: f64, v: f64, density_at_zero: f64) -> f64 {
+    let t2 = t * t;
+    let x = v / (v + t2);
+    let a = v / 2.0;
+    if t2 >= 3.0 * v / (v + 2.0) && x < (a + 1.0) / (a + 2.5) {
+        let ln_front = density_at_zero.ln() + t.ln() - 0.5 * (v + 1.0) * (t2 / v).ln_1p();
+        ln_front + (0.5 * reg_inc_beta_front(x, a, 0.5, 1.0)).ln()
+    } else {
+        t_inverse_mass(t, v, density_at_zero, false).ln()
+    }
+}
+
+/// t ≥ 0 with P(T > t) = q = p / tails, q in [0, 0.5]. Taking `p` and `tails` apart keeps
+/// `ln q` exact where halving the smallest subnormal probability rounds q to zero.
+fn t_inv_upper(p: f64, tails: f64, v: f64) -> f64 {
+    let q = p / tails;
     if q >= 0.5 {
         return 0.0;
     }
@@ -60,10 +76,10 @@ fn t_inv_upper(q: f64, v: f64) -> f64 {
         // already lost about 1e-12 relative in the tails.
         let z = if q > 0.25 {
             invert(|x| 0.5 * erf(x / std::f64::consts::SQRT_2), delta, 0.0, 1.0, 1.0)
-        } else if q > 0.0 && q < 1e-300 {
+        } else if q < 1e-300 {
             // Invert Q(1/2, x)/(2q), not the rounded subnormal normal tail. At x=600
             // this ratio is greater than one, and at x=800 it is less than one.
-            let ln_q = q.ln();
+            let ln_q = p.ln() - tails.ln();
             let x = invert(
                 |x| {
                     let front = (-x - ln_q + 0.5 * (x.ln() - std::f64::consts::PI.ln())).exp();
@@ -90,6 +106,12 @@ fn t_inv_upper(q: f64, v: f64) -> f64 {
     if q > 0.25 {
         // Sterbenz: 1/2 − q is exact, unlike the spacing of upper-tail values near 1/2.
         return invert(|t| t_inverse_mass(t, v, density_at_zero, true), delta, 0.0, 1.0, 1e60);
+    }
+    if q < 1e-310 {
+        // Compare in logs: below about 1e-310 a subnormal tail's rounding (5e-324 absolute)
+        // exceeds the rounding of ln q.
+        let ln_q = p.ln() - tails.ln();
+        return invert(|t| t_upper_ln(t, v, density_at_zero) - ln_q, 0.0, 0.0, 1.0, 1e60);
     }
     invert(|t| t_inverse_mass(t, v, density_at_zero, false), q, 0.0, 1.0, 1e60)
 }
@@ -457,7 +479,7 @@ pub(super) fn t_inv(a: &[Arg], _: C) -> R<Value> {
     if !(p > 0.0 && p < 1.0) {
         return Err(CellError::Num);
     }
-    num_val(if p < 0.5 { -t_inv_upper(p, v) } else { t_inv_upper(1.0 - p, v) })
+    num_val(if p < 0.5 { -t_inv_upper(p, 1.0, v) } else { t_inv_upper(1.0 - p, 1.0, v) })
 }
 
 pub(super) fn t_inv_2t(a: &[Arg], _: C) -> R<Value> {
@@ -466,7 +488,7 @@ pub(super) fn t_inv_2t(a: &[Arg], _: C) -> R<Value> {
     if !(p > 0.0 && p <= 1.0) {
         return Err(CellError::Num);
     }
-    num_val(t_inv_upper(p / 2.0, v))
+    num_val(t_inv_upper(p, 2.0, v))
 }
 
 pub(super) fn t_test(a: &[Arg], _: C) -> R<Value> {
@@ -922,7 +944,7 @@ pub(super) fn confidence_t(a: &[Arg], _: C) -> R<Value> {
     if n == 1.0 {
         return Err(CellError::Div0);
     }
-    num_val(t_inv_upper(al / 2.0, n - 1.0) * sd / n.sqrt())
+    num_val(t_inv_upper(al, 2.0, n - 1.0) * sd / n.sqrt())
 }
 
 pub(super) fn z_test(a: &[Arg], _: C) -> R<Value> {

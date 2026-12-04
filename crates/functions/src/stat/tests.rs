@@ -852,6 +852,21 @@ fn t_inverse_tails_stay_accurate_across_degree_regimes() {
 }
 
 #[test]
+fn t_inverse_keeps_subnormal_probabilities_on_both_paths() {
+    // 40-digit references. The beta path below 10⁶ degrees and the large-degree path agree in
+    // accuracy at the smallest probability; the two-tailed form halves it below binary64.
+    let tiny = f64::from_bits(1);
+    for (name, v, expected) in [
+        ("T.INV", 10.0, -5.490_711_096_791_307e32),
+        ("T.INV", 999_999.0, -38.481_650_097_816_605),
+        ("T.INV.2T", 100.0, 16_675.183_414_853_465),
+        ("T.INV.2T", 1e6, 38.499_672_805_659_27),
+    ] {
+        close_tol(ev(name, vec![n(tiny), n(v)]), expected, 1e-13);
+    }
+}
+
+#[test]
 fn student_t_inverse_matches_cached_callers() {
     // Excel's cached results in public test workbooks for the direct and scaled inverse.
     close_tol(ev("T.INV.2T", vec![n(0.5), n(10.0)]), 0.699_812_061_312_431_7, 1e-12);
