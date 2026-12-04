@@ -1444,8 +1444,7 @@ mod tests {
     #[test]
     fn distinct_column_duplicate_rules_do_not_starve_each_other() {
         let mut wb = Workbook::new();
-        let red_fill =
-            Style { fill: gridcraft_model::Fill { pattern: PatternType::Solid, fg: Color::Rgb(0xFF0000), bg: Color::Auto }, ..Default::default() };
+        let red_fill = Style { fill: gridcraft_model::Fill::solid(Color::Rgb(0xFF0000)), ..Default::default() };
         const ROWS: u32 = 700_000;
         let sh = wb.sheet_mut(0).unwrap();
         let fill_val = Value::text("fill");

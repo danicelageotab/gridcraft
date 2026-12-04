@@ -1324,11 +1324,6 @@ pub fn image_size(data: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-/// Picks the comma, semicolon or tab separator the CSV reader would use.
-pub fn guess_separator(text: &str) -> char {
-    char::from(craft_csv::sniff_delimiter(text, '"'))
-}
-
 #[cfg(test)]
 mod tests;
 

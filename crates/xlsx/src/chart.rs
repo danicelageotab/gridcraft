@@ -1935,10 +1935,10 @@ fn pivot_source_name(xml: &[u8]) -> Option<(std::ops::Range<usize>, String)> {
         match reader.read_event().ok()? {
             Event::Start(e) => {
                 match (depth, e.local_name().as_ref()) {
-                    (0, b"chartSpace") => {}
-                    (0, _) | (1, b"chart") => return None,
-                    (1, b"pivotSource") => in_source = true,
-                    (2, b"name") if in_source => {
+                    (0, "chartSpace") => {}
+                    (0, _) | (1, "chart") => return None,
+                    (1, "pivotSource") => in_source = true,
+                    (2, "name") if in_source => {
                         let span = reader.read_to_end(e.name()).ok()?;
                         let end = reader.buffer_position() as usize;
                         let name = crate::xml::parse(&xml[start..end]).ok()?.text;

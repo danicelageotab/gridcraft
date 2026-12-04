@@ -8,6 +8,7 @@ use gridcraft_core::{CellRef, DateSystem, RangeRef, Value};
 use gridcraft_formula::Expr;
 use serde::{Deserialize, Serialize};
 
+use crate::cell::Formula;
 use crate::sheet::Sheet;
 use crate::style::{StyleTable, Theme};
 
@@ -1497,6 +1498,7 @@ mod tests {
                 totals_label: None,
                 formula: None,
                 unique_name: None,
+                query_field_id: None,
                 xml: None,
             };
             sh.tables.push(crate::Table {

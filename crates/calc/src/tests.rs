@@ -5604,7 +5604,15 @@ fn vlookup_hlookup_and_lookup_do_not_trigger_false_circular_refs_across_unused_c
         style: String::new(),
         columns: ["k", "calc1", "base", "calc2"]
             .into_iter()
-            .map(|n| TableColumn { name: n.into(), totals: Default::default(), totals_label: None, formula: None, unique_name: None, xml: None })
+            .map(|n| TableColumn {
+                name: n.into(),
+                totals: Default::default(),
+                totals_label: None,
+                formula: None,
+                unique_name: None,
+                query_field_id: None,
+                xml: None,
+            })
             .collect(),
         banded_rows: false,
         banded_cols: false,
@@ -5614,6 +5622,7 @@ fn vlookup_hlookup_and_lookup_do_not_trigger_false_circular_refs_across_unused_c
         filter: vec![],
         table_type: None,
         connection_id: None,
+        query_table: None,
         uid: Default::default(),
     });
     for (c, h) in [("A1", "k"), ("B1", "calc1"), ("C1", "base"), ("D1", "calc2")] {

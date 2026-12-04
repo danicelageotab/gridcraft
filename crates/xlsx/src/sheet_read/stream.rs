@@ -458,11 +458,11 @@ fn decode_cell_value(
     sheet: &mut Sheet,
     acc: &CellAcc,
     val_buf: &str,
-    is_buf: &str,
-    parts: &InlineParts,
+    inline: (&str, &InlineParts),
     rich: &mut gridcraft_model::RichId,
     long: &mut bool,
 ) -> Value {
+    let (is_buf, parts) = inline;
     match acc.ty {
         CellType::Shared => {
             if !acc.has_v {
@@ -667,7 +667,7 @@ impl SheetStreamer {
         let (vb, ib, fb) = if empty { ("", "", "") } else { (self.val_buf.as_str(), self.is_buf.as_str(), self.fmla_buf.as_str()) };
         let mut rich = gridcraft_model::RichId::NONE;
         let mut long = false;
-        let value = decode_cell_value(cx, sheet, &self.cell_acc, vb, ib, &self.is_parts, &mut rich, &mut long);
+        let value = decode_cell_value(cx, sheet, &self.cell_acc, vb, (ib, &self.is_parts), &mut rich, &mut long);
         let formula = self.cell_acc.has_f.then_some(StreamedFormula {
             kind: self.cell_acc.f_kind,
             text: fb.trim(),

@@ -294,12 +294,12 @@ pub(super) fn table_xml(
     t: &Table,
     cols: &[String],
     name: &str,
-    id: u32,
     filter: &[(u32, FilterCriterion)],
     bound: Option<&TableBinding<'_>>,
     query: bool,
     out: &mut Out,
 ) -> String {
+    let id = out.table_id;
     let display_name = esc_attr(name);
     let xlsx_name = t.xlsx_name.as_deref().map(esc_attr);
     let name = xlsx_name.as_deref().unwrap_or(&display_name);

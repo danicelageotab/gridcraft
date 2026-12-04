@@ -1274,10 +1274,7 @@ mod tests {
     #[test]
     fn cf_budget_exhaustion_conservatively_retains_cf_only_trailing_page() {
         let mut wb = Workbook::new();
-        let fill = gridcraft_model::Style {
-            fill: gridcraft_model::Fill { pattern: PatternType::Solid, fg: gridcraft_model::Color::Rgb(0xFFCC00), bg: gridcraft_model::Color::Auto },
-            ..Default::default()
-        };
+        let fill = gridcraft_model::Style { fill: gridcraft_model::Fill::solid(gridcraft_model::Color::Rgb(0xFFCC00)), ..Default::default() };
         let sh = wb.sheet_mut(0).unwrap();
         // Sparse L-shaped sheet -> 2x2 bands with trailing page (1, 1) holding no cell values.
         for r in 0..60 {
@@ -1392,10 +1389,7 @@ mod tests {
     #[test]
     fn cf_budget_exhaustion_preserves_unscanned_cf_ranges_in_print_area() {
         let mut wb = Workbook::new();
-        let fill = gridcraft_model::Style {
-            fill: gridcraft_model::Fill { pattern: PatternType::Solid, fg: gridcraft_model::Color::Rgb(0xFFCC00), bg: gridcraft_model::Color::Auto },
-            ..Default::default()
-        };
+        let fill = gridcraft_model::Style { fill: gridcraft_model::Fill::solid(gridcraft_model::Color::Rgb(0xFFCC00)), ..Default::default() };
         let sh = wb.sheet_mut(0).unwrap();
         sh.set_value(CellRef::new(0, 0), gridcraft_core::Value::text("Top"));
         // Rule 1: 60,000 non-matching lookups (A100:T3099) exhaust the entire sheet CF look budget.

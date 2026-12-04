@@ -83,6 +83,38 @@ pub(crate) fn table_names(wb: &Workbook) -> Vec<Vec<Option<String>>> {
     wb.sheets.iter().map(|sheet| sheet.tables.iter().map(|t| writes_table(t).then(|| t.name.clone())).collect()).collect()
 }
 
+fn sheet_properties(sheet: &Sheet) -> Option<craft_xml::El> {
+    let fit = sheet.print.fit_to.is_some();
+    let summary = !sheet.summary_below || !sheet.summary_right;
+    if sheet.tab_color.is_none() && !fit && !summary && !sheet.transition_evaluation {
+        return None;
+    }
+    let mut pr = craft_xml::El::new("sheetPr");
+    if sheet.transition_evaluation {
+        pr.set_attr("transitionEvaluation", "1");
+    }
+    if let Some(c) = &sheet.tab_color {
+        let xml = format!("<tabColor {}/>", color_attrs(c));
+        if let Some(el) = parse_craft_fragment(&xml) {
+            pr.push(el);
+        }
+    }
+    if summary {
+        let mut outline = craft_xml::El::new("outlinePr");
+        if !sheet.summary_below {
+            outline.set_attr("summaryBelow", "0");
+        }
+        if !sheet.summary_right {
+            outline.set_attr("summaryRight", "0");
+        }
+        pr.push(outline);
+    }
+    if fit {
+        pr.push(craft_xml::El::new("pageSetUpPr").with_attr("fitToPage", "1"));
+    }
+    Some(pr)
+}
+
 pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Option<String>], out: &mut Out) -> (String, Rels) {
     let mut rels = Rels::default();
     let Some(sheet) = wb.sheet(si) else { return (String::new(), rels) };
@@ -147,33 +179,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
     }
 
     let mut part = CraftSheetPart { root: craft_xml::El::new("worksheet"), ..Default::default() };
-    // sheetPr
-    let fit = sheet.print.fit_to.is_some();
-    let summary = !sheet.summary_below || !sheet.summary_right;
-    if sheet.tab_color.is_some() || fit || summary || sheet.transition_evaluation {
-        let mut pr = craft_xml::El::new("sheetPr");
-        if sheet.transition_evaluation {
-            pr.set_attr("transitionEvaluation", "1");
-        }
-        if let Some(c) = &sheet.tab_color {
-            let xml = format!("<tabColor {}/>", color_attrs(c));
-            if let Some(el) = parse_craft_fragment(&xml) {
-                pr.push(el);
-            }
-        }
-        if summary {
-            let mut outline = craft_xml::El::new("outlinePr");
-            if !sheet.summary_below {
-                outline.set_attr("summaryBelow", "0");
-            }
-            if !sheet.summary_right {
-                outline.set_attr("summaryRight", "0");
-            }
-            pr.push(outline);
-        }
-        if fit {
-            pr.push(craft_xml::El::new("pageSetUpPr").with_attr("fitToPage", "1"));
-        }
+    if let Some(pr) = sheet_properties(sheet) {
         part.root.push(pr);
     }
 
@@ -249,7 +255,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
             let bound = kept.table_binding(t, cols);
             let query = t.query_table.as_deref().filter(|_| bound.is_some() || !kept.narrowed_table(t));
             let filter = table_filter(sheet, t);
-            let xml = table_xml(t, cols, name, out.table_id, &filter, bound.as_ref(), query.is_some(), out);
+            let xml = table_xml(t, cols, name, &filter, bound.as_ref(), query.is_some(), out);
             out.slicers.table_written((si, *ti), out.table_id, cols, |i| table_column_id(bound.as_ref(), i));
             let path = format!("xl/tables/table{n}.xml");
             out.part(&path, Some(CT_TABLE), xml.into_bytes());
@@ -1019,23 +1025,24 @@ fn shared_run_bounds(e: &Expr) -> Option<(i64, i64, i64, i64)> {
 /// Assigns `si = 0, 1, 2, ...` strictly monotonically in `(start_row, col)` order so
 /// every master appears in ascending `si` document order in `<sheetData>` (required by Excel).
 fn collect_shared_runs(data: &SheetCellData<'_>, out: &mut Out) -> HashMap<u32, Vec<SharedRun>> {
+    fn flush<'a>(col: u32, run: OpenRun<'a>, finished: &mut Vec<(u32, OpenRun<'a>)>) {
+        if run.end_row - run.start_row + 1 >= MIN_SHARED_RUN {
+            finished.push((col, run));
+        }
+    }
+
     let SheetCellData { workbook, index, sheet, overrides, dynamic, .. } = data;
     if !sheet.cells.iter().any(|(_, c)| c.formula.as_ref().is_some_and(|f| f.is_shared())) {
         return HashMap::new();
     }
     let mut finished: Vec<(u32, OpenRun)> = Vec::new();
     let mut open: HashMap<u32, OpenRun> = HashMap::new();
-    let flush = |col, run: OpenRun, finished: &mut Vec<_>| {
-        if run.end_row - run.start_row + 1 >= MIN_SHARED_RUN {
-            finished.push((col, run));
-        }
-    };
     let mut bounds_cache: HashMap<usize, Option<(i64, i64, i64, i64)>> = HashMap::new();
 
     for (pos, cell) in sheet.cells.iter() {
         let eligible = if overrides.contains_key(&pos) || sheet.cell_pictures.contains_key(&pos) || dynamic.contains_key(&pos) {
             None
-        } else if let Some(f) = cell.formula.as_ref()
+        } else if let Some(f) = cell.formula.as_deref()
             && f.is_shared()
             && f.array.is_none()
             && !f.dynamic
