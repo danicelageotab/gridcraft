@@ -956,7 +956,7 @@ impl<'h> Evaluator<'h> {
                 let mut acc = self.binary_operand(rest.last().map_or(op, |&(o, _)| o), left);
                 while let Some((o, r)) = rest.pop() {
                     let y = self.binary_operand(o, r);
-                    acc = array::binary_values_in(o, &acc, &y, sys, transition);
+                    acc = array::binary_values_in(o, &acc, &y, sys, transition, rest.is_empty() && self.depth == 1);
                 }
                 Ev::V(acc)
             }

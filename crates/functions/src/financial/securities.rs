@@ -205,7 +205,13 @@ fn mat_terms(a: &[Arg], sys: DateSystem) -> R<(f64, f64, f64, f64, f64)> {
 }
 
 pub(super) fn pricemat(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
-    let (dim, dsm, ai, rate, yld) = mat_terms(a, c.date_system())?;
+    let sys = c.date_system();
+    let (mut dim, dsm, mut ai, rate, yld) = mat_terms(a, sys)?;
+    if sys == DateSystem::D1900 && matches!(basis_arg(a, 5)?, 0 | 4) && date(a, 2)? == 0.0 {
+        // For a zero issue serial, 30/360 counts from January day 0, not January 1.
+        dim += 1.0 / 360.0;
+        ai += 1.0 / 360.0;
+    }
     num_val((100.0 + dim * rate * 100.0) / (1.0 + dsm * yld) - ai * rate * 100.0)
 }
 

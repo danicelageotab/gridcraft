@@ -187,9 +187,31 @@ fn coup_args(a: &[Arg], sys: DateSystem) -> R<(f64, f64, f64, u32, Coupon)> {
     let c = coupons(sys, s, m, f)?;
     Ok((s, m, f, b, c))
 }
+/// Excel treats an empty settlement as serial zero for these three day-count functions.
+/// The previous coupon is clamped to the epoch; the next keeps the maturity's schedule.
+fn coupon_at_1900_epoch(sys: DateSystem, settlement: f64, maturity: f64, freq: f64) -> R<Option<Coupon>> {
+    if sys != DateSystem::D1900 || settlement != 0.0 || maturity == 0.0 {
+        return Ok(None);
+    }
+    let anchor = ymd(sys, maturity)?;
+    let eom = anchor.2 == days_in_month(anchor.0, anchor.1);
+    let step = (12.0 / freq) as i64;
+    let months_since_january = i64::from(anchor.0 - 1900) * 12 + i64::from(anchor.1 - 1);
+    let ncd = shift_months(sys, anchor, -(months_since_january / step) * step, eom)?;
+    Ok(Some(Coupon { pcd: 0.0, ncd, num: (months_since_january / step + 1) as f64 }))
+}
+
+fn coupon_day_args(a: &[Arg], sys: DateSystem) -> R<(f64, f64, u32, Coupon)> {
+    let (s, m, f, b) = (date(a, 0)?, date(a, 1)?, freq_arg(a, 2)?, basis_arg(a, 3)?);
+    let c = match coupon_at_1900_epoch(sys, s, m, f)? {
+        Some(c) => c,
+        None => coupons(sys, s, m, f)?,
+    };
+    Ok((s, f, b, c))
+}
 
 pub(super) fn coupdaybs(a: &[Arg], cx: &mut dyn Ctx) -> R<Value> {
-    let (s, _, _, b, c) = coup_args(a, cx.date_system())?;
+    let (s, _, b, c) = coupon_day_args(a, cx.date_system())?;
     num_val(coup_daybs(cx.date_system(), &c, s, b)?)
 }
 
@@ -202,18 +224,24 @@ pub(super) fn coupdaybs(a: &[Arg], cx: &mut dyn Ctx) -> R<Value> {
 /// actual period. See `docs/parity/INTEGRATION_NOTES.md` (empirical).
 pub(super) fn coupdays(a: &[Arg], cx: &mut dyn Ctx) -> R<Value> {
     let sys = cx.date_system();
-    let (_, _, f, b, c) = coup_args(a, sys)?;
+    let (_, f, b, c) = coupon_day_args(a, sys)?;
     if b != 1 {
         return num_val(coup_days(&c, f, b));
     }
-    let (y, m, d) = ymd(sys, c.pcd)?;
+    // Serial zero (a blank settlement) is 1900 January day 0; `ymd` would report January 1.
+    let (y, m, d) = if sys == DateSystem::D1900 && c.pcd == 0.0 { (1900, 1, 0) } else { ymd(sys, c.pcd)? };
     let end = serial(sys, y, m + (12.0 / f) as u32, d)?;
     num_val(end - c.pcd)
 }
 
 pub(super) fn coupdaysnc(a: &[Arg], cx: &mut dyn Ctx) -> R<Value> {
-    let (s, _, f, b, c) = coup_args(a, cx.date_system())?;
-    num_val(coup_daysnc(cx.date_system(), &c, s, f, b)?)
+    let sys = cx.date_system();
+    let (s, f, b, c) = coupon_day_args(a, sys)?;
+    if sys == DateSystem::D1900 && s == 0.0 && matches!(b, 0 | 4) {
+        // Serial zero is 1900 January day 0, not January 1 as returned by `ymd`.
+        return num_val(day_count(sys, 0.0, c.ncd, b)? + 1.0);
+    }
+    num_val(coup_daysnc(sys, &c, s, f, b)?)
 }
 
 pub(super) fn coupncd(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {

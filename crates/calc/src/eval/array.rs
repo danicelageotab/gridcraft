@@ -175,12 +175,38 @@ pub(super) fn single(v: Value) -> Option<Value> {
 pub(super) const MAX_CONCAT_ARRAY_BYTES: usize = 512 * 1024 * 1024;
 
 pub fn binary_values(op: BinOp, x: &Value, y: &Value, sys: gridcraft_core::DateSystem) -> Value {
-    binary_values_in(op, x, y, sys, false)
+    binary_values_in(op, x, y, sys, false, false)
 }
 
-pub(super) fn binary_values_in(op: BinOp, x: &Value, y: &Value, sys: gridcraft_core::DateSystem, transition: bool) -> Value {
+pub(super) fn binary_values_in(op: BinOp, x: &Value, y: &Value, sys: gridcraft_core::DateSystem, transition: bool, final_operation: bool) -> Value {
     if op == BinOp::Concat && (matches!(x, Value::Array(_)) || matches!(y, Value::Array(_))) {
         return concat_arrays(x, y, sys, MAX_CONCAT_ARRAY_BYTES);
+    }
+    if final_operation && matches!(op, BinOp::Add | BinOp::Sub) {
+        return zip2(x, y, |a, b| {
+            let x = match operator_number(a, sys, transition) {
+                Ok(x) => x,
+                Err(e) => return Value::Error(e),
+            };
+            let y = match operator_number(b, sys, transition) {
+                Ok(y) => {
+                    if op == BinOp::Add {
+                        y
+                    } else {
+                        -y
+                    }
+                }
+                Err(e) => return Value::Error(e),
+            };
+            let sum = x + y;
+            // Microsoft documents near-zero compensation, but not the threshold. Don't
+            // quantize intermediate steps or independently small terms.
+            if sum != 0.0 && x.is_sign_negative() != y.is_sign_negative() && sum.abs() <= x.abs().max(y.abs()) * (2.0 * f64::EPSILON) {
+                Value::Number(0.0)
+            } else {
+                Value::number(sum)
+            }
+        });
     }
     zip2(x, y, |a, b| binary_scalar(op, a, b, sys, transition))
 }

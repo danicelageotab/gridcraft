@@ -159,7 +159,8 @@ pub(super) fn amordegrc(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     let mut rest = book - salvage;
     let mut n = 1.0;
     while n <= period {
-        dep = (r * book).round();
+        // Preserve the unrounded balance between full years; round the reported depreciation.
+        dep = r * book;
         rest -= dep;
         if rest < 0.0 {
             // The two final periods split what remains; afterwards nothing is left.
@@ -169,5 +170,5 @@ pub(super) fn amordegrc(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
         book -= dep;
         n += 1.0;
     }
-    num_val(dep)
+    num_val(dep.round())
 }
