@@ -538,12 +538,23 @@ fn bounded_whole_rows_and_row_column_of_values() {
 }
 
 #[test]
-fn whole_column_value_read_is_bounded_by_the_used_range() {
+fn whole_column_coordinate_and_value_reads_keep_distinct_shapes() {
     let mut t = T::new();
     t.set("A11", "1");
     t.set("D1", "=ROWS(A:C+0)");
     t.set("D2", "=COLUMNS(A:C+0)");
-    assert_eq!((t.num("D1"), t.num("D2")), (11.0, 3.0));
+    t.set("D3", "=COLUMNS(COLUMN(A:C))");
+    assert_eq!((t.num("D1"), t.num("D2"), t.num("D3")), (11.0, 1.0, 3.0));
+    for spill in ["A1", "A4"] {
+        let mut t = T::new();
+        t.set(spill, "=SEQUENCE(4200)");
+        t.set("D1", "1");
+        t.set("E2", "=ROWS(ROW(200:374))");
+        t.set("F2", "=COLUMNS(D:IZ+0)");
+        t.set("B2", "=COLUMNS(COLUMN(D:IZ))");
+        t.calc.recalc_all(&mut t.wb);
+        assert_eq!((t.num("E2"), t.num("F2"), t.num("B2")), (175.0, 4.0, 257.0), "spill at {spill}");
+    }
 }
 
 #[test]

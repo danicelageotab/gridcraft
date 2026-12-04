@@ -36,8 +36,7 @@ pub const MAX_CELLS: u64 = 16_000_000;
 /// References up to this many cells (one whole row) are always read at their full size.
 const FULL_SIZE_CELLS: u64 = 16_384;
 /// Bounded references up to this many cells (one column's worth) keep their full shape, as when
-/// `D3:AZ400*B3:B400` is 398 by 49 even when the data ends at column F. For an edge-reaching
-/// reference this also caps the proposed shape that retains the explicitly bounded dimension.
+/// `D3:AZ400*B3:B400` is 398 by 49 even when the data ends at column F.
 const FULL_SIZE_BOUNDED_CELLS: u64 = 1_048_576;
 const MAX_DEPTH: usize = 400;
 /// Areas in a linked workbook (`[2]Prices!A:A`) have sheet numbers from here up, so that they stay
@@ -631,27 +630,14 @@ impl<'h> Evaluator<'h> {
         Array::new(h, w, data).map(Value::from).unwrap_or(Value::Error(CellError::Value))
     }
 
-    /// The block that reading `a` gives. Large blocks are trimmed to the used range, retaining
-    /// the explicitly bounded dimension of an edge-reaching block if the result fits the cap.
+    /// The block that reading `a` gives: the full reference or the part inside the used range.
     pub(crate) fn read_range(&mut self, a: &Area) -> RangeRef {
         let cells = u64::from(a.range.height()) * u64::from(a.range.width());
         // `A:A`, `1:1` and `A2:A1048576` run to the edge of the sheet: they stand for "the rest of
         // the column", not for a block of a chosen size.
-        let (rows_to_edge, cols_to_edge) = (a.range.end.row == MAX_ROWS - 1, a.range.end.col == MAX_COLS - 1);
-        let to_edge = rows_to_edge || cols_to_edge;
+        let to_edge = a.range.end.row == MAX_ROWS - 1 || a.range.end.col == MAX_COLS - 1;
         let full_size = cells <= FULL_SIZE_CELLS || (!to_edge && cells <= FULL_SIZE_BOUNDED_CELLS);
-        if full_size {
-            return a.range;
-        }
-        let trimmed = self.trim(a);
-        // Only the direction that runs to the edge stops at the used range: whole rows `$1:$175`
-        // are 175 rows, as Excel reads them (its cached results in a public test workbook line
-        // `ROW($1:$175)` up with `$B$2:$B$176` past the data's last row), while small enough.
-        let kept = RangeRef::new(
-            trimmed.start,
-            CellRef::new(if rows_to_edge { trimmed.end.row } else { a.range.end.row }, if cols_to_edge { trimmed.end.col } else { a.range.end.col }),
-        );
-        if u64::from(kept.height()) * u64::from(kept.width()) <= FULL_SIZE_BOUNDED_CELLS { kept } else { trimmed }
+        if full_size { a.range } else { self.trim(a) }
     }
 
     /// Trims the bottom/right of an area to the sheet's used range (keeps the top-left so
