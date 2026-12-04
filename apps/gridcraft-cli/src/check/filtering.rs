@@ -50,15 +50,34 @@ struct PivotTarget {
     selection: PivotSelection,
 }
 
-#[derive(PartialEq, Eq)]
 enum PivotSelection {
     Missing,
     All,
     Items(PivotDateGroup, Vec<String>),
 }
 
-fn selected_items(items: &[String]) -> Vec<String> {
+impl PartialEq for PivotSelection {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Missing, Self::Missing) | (Self::All, Self::All) => true,
+            (Self::Items(g, a), Self::Items(h, b)) => g == h && a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y)),
+            _ => false,
+        }
+    }
+}
+
+/// Pivot tiles match labels ignoring ASCII case but preserve whitespace. Keep the original
+/// spelling for diagnostics; the XLSX cache may return another spelling of the same label.
+fn pivot_items(items: &[String]) -> Vec<String> {
     let mut items = items.to_vec();
+    items.sort_unstable_by(|a, b| a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase())).then_with(|| a.cmp(b)));
+    items.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    items
+}
+
+/// Match table tiles: trim surrounding whitespace and fold Unicode case.
+fn table_items(items: &[String]) -> Vec<String> {
+    let mut items: Vec<_> = items.iter().map(|s| s.trim().to_lowercase()).collect();
     items.sort_unstable();
     items.dedup();
     items
@@ -77,7 +96,7 @@ pub(super) fn slicer_snaps(sheets: &[Arc<Sheet>]) -> Vec<Vec<SlicerSnap>> {
             .iter()
             .find(|f| f.source_col.eq_ignore_ascii_case(field) && pt.filter_group(f) == group)
             .and_then(|f| f.selected.as_deref())
-            .map_or(PivotSelection::All, |items| PivotSelection::Items(group, selected_items(items)))
+            .map_or(PivotSelection::All, |items| PivotSelection::Items(group, pivot_items(items)))
     };
     sheets
         .iter()
@@ -87,7 +106,7 @@ pub(super) fn slicer_snaps(sheets: &[Arc<Sheet>]) -> Vec<Vec<SlicerSnap>> {
                 .map(|sl| {
                     let binding = match &sl.source {
                         SlicerSource::Table { table, column, selected } => {
-                            SlicerBinding::Table { table: table.clone(), column: column.clone(), selected: selected.as_deref().map(selected_items) }
+                            SlicerBinding::Table { table: table.clone(), column: column.clone(), selected: selected.as_deref().map(table_items) }
                         }
                         SlicerSource::Pivot { pivots, field, .. } => SlicerBinding::Pivot {
                             field: field.clone(),

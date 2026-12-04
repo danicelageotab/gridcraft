@@ -1364,6 +1364,20 @@ fn slicers_compare_binding_and_selection_by_name() {
         (*table, *column) = ("TABLE1".into(), "amount".into());
     }
     assert_eq!(slicers(&respelled), Vec::<String>::new());
+    let mut table_labels = a.clone();
+    let mut respelled_table_labels = a.clone();
+    for (workbook, label) in [(&mut table_labels, "Éast"), (&mut respelled_table_labels, " éAST ")] {
+        if let SlicerSource::Table { selected, .. } = &mut workbook.sheet_mut(0).unwrap().slicers[0].source {
+            *selected = Some(vec![label.into()]);
+        }
+    }
+    assert_eq!(category_examples(&table_labels, &respelled_table_labels, &["slicers"]), [Vec::<String>::new()]);
+
+    respelled.sheet_mut(0).unwrap().pivots[0].filters[0].selected = Some(vec!["EAST".into()]);
+    assert!(slicers(&respelled).is_empty());
+    // Unlike table tiles, PivotTable tiles do not trim selection labels.
+    respelled.sheet_mut(0).unwrap().pivots[0].filters[0].selected = Some(vec![" East ".into()]);
+    assert_eq!(slicers(&respelled), [r#"Sheet1!A1 (slicer Region selection): Sheet1!PT ["East"] → Sheet1!PT [" East "]"#]);
 
     let mut renamed = a.clone();
     renamed.sheet_mut(0).unwrap().slicers[0].name = "Amount 1".into();
