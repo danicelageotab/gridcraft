@@ -549,11 +549,13 @@ fn whole_column_coordinate_and_value_reads_keep_distinct_shapes() {
         let mut t = T::new();
         t.set(spill, "=SEQUENCE(4200)");
         t.set("D1", "1");
-        t.set("E2", "=ROWS(ROW(200:374))");
+        t.set("E2", "=MAX(ROW(D:D))");
         t.set("F2", "=COLUMNS(D:IZ+0)");
-        t.set("B2", "=COLUMNS(COLUMN(D:IZ))");
+        t.set("G2", "=ROWS(D:IZ+0)");
+        t.set("B2", "=ROWS(ROW(200:374))");
+        t.set("C2", "=COLUMNS(COLUMN(D:IZ))");
         t.calc.recalc_all(&mut t.wb);
-        assert_eq!((t.num("E2"), t.num("F2"), t.num("B2")), (175.0, 4.0, 257.0), "spill at {spill}");
+        assert_eq!((t.num("B2"), t.num("C2"), t.num("F2")), (175.0, 257.0, 4.0), "spill at {spill}");
     }
 }
 
