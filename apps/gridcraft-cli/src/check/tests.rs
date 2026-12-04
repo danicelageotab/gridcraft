@@ -1885,7 +1885,7 @@ fn roundtrip_name_aliases_fold_only_with_the_same_formula_and_scope() {
     wb.names.push(alternate);
     let saved = gridcraft_engine::io::save_bytes(&wb, "test.xlsx").unwrap();
     let (back, _) = gridcraft_engine::io::open_bytes("test.xlsx", &saved).unwrap();
-    let diffs = |source| diff_workbooks(source, &back, &Options::default()).into_iter().find(|c| c.name == "names").unwrap().diffs;
+    let diffs = |source: &Workbook| diff_workbooks(source, &back, &Options::default()).into_iter().find(|c| c.name == "names").unwrap().diffs;
     assert_eq!(diffs(&wb), 0);
     wb.names[1].formula = "456".into();
     assert_eq!(diffs(&wb), 1);
