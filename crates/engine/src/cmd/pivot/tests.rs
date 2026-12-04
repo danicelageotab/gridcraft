@@ -1210,6 +1210,144 @@ fn pivot_chart_errors() {
     assert!(s.doc().unwrap().wb.active().unwrap().charts.is_empty());
 }
 
+/// What the last chart on the active sheet draws: its categories and series.
+fn chart_data(s: &Session) -> gridcraft_chart::ChartData {
+    let d = s.doc().unwrap();
+    gridcraft_chart::resolve(&d.wb, d.wb.active_sheet(), &pivot_chart(s))
+}
+/// The sum of a series' plotted values.
+fn plotted_sum(x: &gridcraft_chart::SeriesData) -> f64 {
+    x.values.iter().flatten().sum()
+}
+
+/// Insert › Chart (the ribbon's chart types, the Insert Chart dialog, Alt+F1) with the active cell
+/// in a PivotTable charts the PivotTable: its date row items are the categories and the value
+/// field the one series, not a "Row Labels" series of date serials beside it.
+#[test]
+fn insert_chart_in_a_pivot_table_makes_its_pivot_chart() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Date"], "values": ["Sales"]})).unwrap();
+    // The report's dates are numbers under a "Row Labels" caption.
+    assert!(val(&s, "A4").as_f64().is_some());
+    s.execute("selection.set", json!({"range": "A6"})).unwrap();
+    let r = s.execute("insert.chart", json!({"type": "column"})).unwrap();
+    let ch = pivot_chart(&s);
+    // The result names the new chart, so the app selects it as after any insert.
+    assert_eq!(r["chart"], json!(ch.id));
+    assert_eq!(ch.pivot.as_deref(), Some("Sheet2!PivotTable1"));
+    assert_eq!(ch.kind, gridcraft_model::ChartKind::ColumnClustered);
+    // The categories are the dates the report shows, without the caption and the grand total.
+    let report = pt(&s).last_range.unwrap();
+    let d = s.doc().unwrap();
+    let sh = d.wb.active().unwrap();
+    let dates: Vec<String> =
+        (report.start.row + 1..report.end.row).map(|r| crate::display::cell_text(&d.wb, sh, CellRef::new(r, report.start.col))).collect();
+    let gridcraft_chart::ChartData { categories, series, .. } = chart_data(&s);
+    assert_eq!(categories, dates);
+    assert!(categories[0].contains("2026"), "{categories:?}");
+    assert_eq!(series.len(), 1);
+    assert_eq!(plotted_sum(&series[0]), TOTAL);
+    // The chart Insert › PivotChart makes.
+    s.execute("insert.pivotChart", json!({})).unwrap();
+    let twin = pivot_chart(&s);
+    assert_eq!((&twin.kind, &twin.series, &twin.pivot, &twin.title), (&ch.kind, &ch.series, &ch.pivot, &ch.title));
+}
+
+#[test]
+fn insert_chart_in_a_pivot_table_follows_its_layout() {
+    // Dates grouped by month, two value fields: the months are the categories, one series per
+    // value field, whichever report cell is active.
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Date"], "values": ["Sales", "Units"]})).unwrap();
+    s.execute("pivot.group", json!({"field": "Date", "by": "months"})).unwrap();
+    s.execute("selection.set", json!({"range": "C9"})).unwrap();
+    s.execute("insert.chart", json!({"type": "line", "subtype": "markers"})).unwrap();
+    assert_eq!(pivot_chart(&s).kind, gridcraft_model::ChartKind::LineMarkers);
+    let gridcraft_chart::ChartData { categories, series, .. } = chart_data(&s);
+    assert_eq!((categories.len(), categories.first().map(String::as_str)), (12, Some("Jan")));
+    let names: Vec<&str> = series.iter().map(|x| x.name.as_str()).collect();
+    assert_eq!(names, ["Sum of Sales", "Sum of Units"]);
+    assert_eq!(plotted_sum(&series[0]), TOTAL);
+}
+
+#[test]
+fn insert_chart_in_a_pivot_table_saves_a_pivot_chart() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Date"], "values": ["Sales"]})).unwrap();
+    s.execute("selection.set", json!({"range": "A5"})).unwrap();
+    s.execute("insert.chart", json!({})).unwrap();
+    let bytes = save(&s);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    let mut xml = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("xl/charts/chart1.xml").unwrap(), &mut xml).unwrap();
+    assert!(xml.contains("<c:pivotSource>") && xml.contains("PivotTable1</c:name>"), "{xml}");
+    reopen_bytes(&mut s, &bytes);
+    assert_eq!(pivot_chart(&s).pivot.as_deref(), Some("Sheet2!PivotTable1"));
+    let gridcraft_chart::ChartData { categories, series, .. } = chart_data(&s);
+    assert_eq!((categories.len(), series.len()), (12, 1));
+    assert_eq!(plotted_sum(&series[0]), TOTAL);
+}
+
+#[test]
+fn insert_chart_of_cells_stays_an_ordinary_chart() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Date"], "values": ["Sales"]})).unwrap();
+    s.execute("selection.set", json!({"range": "A5"})).unwrap();
+    // A range named explicitly is charted as cells, even inside the report.
+    s.execute("insert.chart", json!({"range": "A3:B16", "type": "column"})).unwrap();
+    let ch = pivot_chart(&s);
+    assert_eq!((ch.pivot.as_deref(), ch.source.as_deref()), (None, Some("Sheet2!A3:B16")));
+    // So is a selection outside every PivotTable.
+    s.execute("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
+    s.execute("selection.set", json!({"range": "D2"})).unwrap();
+    s.execute("insert.chart", json!({"type": "column"})).unwrap();
+    let ch = pivot_chart(&s);
+    assert_eq!((ch.pivot.as_deref(), ch.source.as_deref()), (None, Some("Sheet1!A1:E13")));
+}
+
+#[test]
+fn insert_chart_in_a_pivot_table_it_cannot_chart_says_why() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"]})).unwrap();
+    s.execute("selection.set", json!({"range": "A4"})).unwrap();
+    let charts = |s: &Session| s.doc().unwrap().wb.active().unwrap().charts.len();
+    // No Values: Insert › PivotChart's message, from every way in, and no chart.
+    let no_values = s.execute("insert.pivotChart", json!({})).unwrap_err().to_string();
+    assert!(no_values.contains("Values"), "{no_values}");
+    for p in [json!({"type": "column"}), json!({"type": "auto"})] {
+        assert_eq!(s.execute("insert.chart", p).unwrap_err().to_string(), no_values);
+    }
+    assert_eq!(s.execute("insert.chartRecommendations", json!({})).unwrap_err().to_string(), no_values);
+    // Not refreshed yet: the report has no extent, so its first cell finds it.
+    s.execute("pivot.addField", json!({"field": "Sales", "area": "values"})).unwrap();
+    {
+        let d = s.doc_mut().unwrap();
+        let si = d.wb.active_sheet();
+        std::sync::Arc::make_mut(&mut d.wb).sheet_mut(si).unwrap().pivots[0].last_range = None;
+    }
+    s.execute("selection.set", json!({"range": pt(&s).anchor.a1()})).unwrap();
+    let stale = s.execute("insert.pivotChart", json!({})).unwrap_err().to_string();
+    assert!(stale.contains("Refresh"), "{stale}");
+    assert_eq!(s.execute("insert.chart", json!({})).unwrap_err().to_string(), stale);
+    assert_eq!(charts(&s), 0);
+}
+
+#[test]
+fn chart_recommendations_in_a_pivot_table_suit_its_pivot_chart() {
+    // The report's cells read as two numeric columns (dates, sums), which suggest a scatter
+    // plot; its PivotChart is one series over the dates.
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Date"], "values": ["Sales"]})).unwrap();
+    s.execute("selection.set", json!({"range": "B5"})).unwrap();
+    let recs = s.execute("insert.chartRecommendations", json!({})).unwrap();
+    let types: Vec<&str> = recs.as_array().unwrap().iter().filter_map(|r| r["type"].as_str()).collect();
+    assert!(!types.is_empty() && !types.contains(&"scatter"), "{types:?}");
+    s.execute("insert.recommendedCharts", json!({})).unwrap();
+    let ch = pivot_chart(&s);
+    assert_eq!(ch.pivot.as_deref(), Some("Sheet2!PivotTable1"));
+    assert_eq!(ch.kind, crate::cmd::insert::chart_kind(types[0], recs[0]["subtype"].as_str().unwrap_or("")));
+}
+
 #[test]
 fn a_calculated_field_cannot_use_distinct_count() {
     // It is computed from the report's totals, so there are no per-record values to count.
