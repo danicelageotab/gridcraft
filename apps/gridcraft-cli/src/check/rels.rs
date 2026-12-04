@@ -333,6 +333,8 @@ pub(super) fn relationship_tree(bytes: &[u8], limits: Limits) -> Result<RelTree,
             if in_workbook
                 && resolved.is_some()
                 && let Some(indexes) = indexes
+                // An unreadable workbook part lists no sheets: that proves nothing about use.
+                && !sheets.is_empty()
                 && sheets.keys().all(|id| {
                     let Some(sheet) = rels.iter().find(|r| &r.id == id && !r.external && SHEET_KINDS.contains(&fold_kind(&r.kind).as_str())) else {
                         return false;
