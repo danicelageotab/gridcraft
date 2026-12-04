@@ -442,6 +442,36 @@ fn hd_photo_layer_survives_with_its_picture_and_disappears_without_it() {
     assert!(!gone.parts.values().any(|part| part.as_slice() == data));
 }
 
+/// A picture with both an editing layer and an SVG companion writes one extension list holding
+/// both, each pointing at its own part.
+#[test]
+fn hd_photo_layer_and_svg_companion_share_one_blip_extension_list() {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>"#;
+    let src = anchor(
+        1,
+        r#"<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="2" name="Photo"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId1"><a:extLst><a:ext uri="{BEBA8EAE-BF5A-486C-A8C5-ECC9F3942E4B}"><a14:imgProps xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"><a14:imgLayer r:embed="rId3"/></a14:imgProps></a:ext><a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}"><asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="rId2"/></a:ext></a:extLst></a:blip><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr/></xdr:pic>"#,
+    );
+    let layer = b"synthetic editing layer";
+    let source = package(
+        &src,
+        &[("rId1", "image", "../media/base.png"), ("rId2", "image", "../media/vector.svg"), ("rId3", "hdphoto", "../media/original.wdp")],
+        &[("xl/media/base.png", PNG), ("xl/media/vector.svg", SVG), ("xl/media/original.wdp", layer)],
+        &[("xl/media/original.wdp", "hdphoto"), ("xl/media/vector.svg", "svg")],
+    );
+    let (wb, _) = read_xlsx(&source).unwrap();
+    let saved = Unpacked::new(&write_xlsx(&wb).unwrap());
+    let drawing = written_drawing(&saved);
+    let markup = saved.text(&drawing);
+    assert_eq!(count(&markup, "<a:extLst>"), 1, "{markup}");
+    let rels = saved.rels(&drawing);
+    let target = |tag: &str| {
+        let rid = attr_of(&markup, tag, "r:embed");
+        rels.iter().find(|r| r.0 == rid).map(|r| saved.parts[&r.2].clone()).unwrap()
+    };
+    assert_eq!(target("a14:imgLayer"), layer);
+    assert_eq!(target("asvg:svgBlip"), SVG);
+}
+
 #[test]
 fn a_deleted_picture_takes_its_hyperlink_with_it() {
     let (mut wb, _) = read_xlsx(&linked_package()).unwrap();
