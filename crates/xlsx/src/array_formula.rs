@@ -933,12 +933,8 @@ impl Legacy<'_> {
             } else {
                 Kind::Array
             };
-            // An inner operation is an operand: `expr` would intersect it there, except a union
-            // (see `expr`; Excel's cached FORMULATEXT in a public test workbook shows the legacy
-            // `(F25, F25+F26)` without an `@`).
-            (acc, kind) = if i > 0 && node_ctx == Ctx::Value && op == BinOp::Union {
-                (node, Kind::Scalar)
-            } else if i > 0 && node_ctx == Ctx::Value && k == Kind::Ref {
+            // An inner operation is an operand: `expr` would intersect it there.
+            (acc, kind) = if i > 0 && node_ctx == Ctx::Value && k == Kind::Ref {
                 self.inserted += 1;
                 (at(node), Kind::Scalar)
             } else {

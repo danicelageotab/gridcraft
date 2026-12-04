@@ -595,6 +595,16 @@ fn iferror_and_ifna_replace_corresponding_array_members() {
     assert_eq!(t.get("E3"), Value::Error(CellError::Div0));
 }
 
+#[test]
+fn measured_excel_scalar_and_coordinate_results() {
+    let mut t = T::new();
+    t.set("A1", "=AVERAGE(4,2,)");
+    t.set("A2", "=IFERROR(ERROR.TYPE(HYPERLINK(NA(),\"Click\")),0)");
+    t.set("A3", "=IFERROR(ERROR.TYPE(IRR({-1,#REF!,2})),0)");
+    t.set("A4", "=IFERROR(ERROR.TYPE(COLUMN(IF({TRUE,TRUE},{#N/A,2}))),0)");
+    assert_eq!((t.num("A1"), t.num("A2"), t.num("A3"), t.num("A4"), t.num("B4")), (2.0, 7.0, 3.0, 7.0, 3.0));
+}
+
 /// Excel's cached result in a public test workbook: `AVERAGE(F2,…,F11,)` over eight cells is
 /// their sum divided by nine, on the folded path too.
 #[test]
