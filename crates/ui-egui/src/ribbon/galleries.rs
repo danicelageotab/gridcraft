@@ -145,13 +145,13 @@ pub(super) fn cell_style_gallery(app: &mut SheetApp, ui: &mut Ui) {
                 }
                 let col = st.font.color.resolve(&wb.theme).map(theme::color32).unwrap_or(t.cell_text);
                 let fam = theme::cell_family(&st.font.name, st.font.bold, st.font.italic);
-                ui.painter().text(
-                    r.left_center() + vec2(4.0, 0.0),
-                    Align2::LEFT_CENTER,
-                    label,
-                    egui::FontId::new((st.font.size).clamp(10.0, 15.0), fam),
-                    col,
-                );
+                let format = egui::TextFormat {
+                    italics: st.font.italic && theme::slants_italic(ui.ctx(), &st.font.name, st.font.bold),
+                    ..egui::TextFormat::simple(egui::FontId::new((st.font.size).clamp(10.0, 15.0), fam), col)
+                };
+                let galley = ui.painter().layout_job(egui::text::LayoutJob::single_section(label.to_string(), format));
+                let at = Align2::LEFT_CENTER.anchor_size(r.left_center() + vec2(4.0, 0.0), galley.size()).min;
+                ui.painter().galley(at, galley, col);
                 if resp.hovered() {
                     ui.painter().rect_stroke(r.expand(1.5), 2.0, Stroke::new(2.0, Tokens::get(ui.ctx()).cat(Cat::Orange)), StrokeKind::Outside);
                 }
