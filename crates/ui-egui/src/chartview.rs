@@ -236,7 +236,8 @@ fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Sh
     let color = f.text_color.and_then(|c| c.resolve(&wb.theme)).map(theme::color32).unwrap_or(default_color);
     // Default 14 px (as before); a set size is in points.
     let size = f.font_size.map_or(14.0, |pt| pt * 96.0 / 72.0).clamp(1.0, 2000.0) * z;
-    let family = theme::cell_family(f.font.as_deref().unwrap_or(""), f.bold, f.italic);
+    let name = f.font.as_deref().unwrap_or("");
+    let family = theme::cell_family(name, f.bold, f.italic);
     let inset = 4.0 * z;
     let l_indent = if f.left_indent.is_finite() && f.left_indent > 0.0 {
         (f.left_indent * 96.0 / 72.0 * z).min((r.width() - 2.0 * inset).max(0.0) * 0.6)
@@ -245,7 +246,12 @@ fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Sh
     };
     let l_inset = inset + l_indent;
     let width = (r.width() - l_inset - inset).max(1.0);
-    let mut job = egui::text::LayoutJob::simple(sp.text.clone(), FontId::new(size, family), color, width);
+    let format = egui::TextFormat {
+        italics: f.italic && theme::slants_italic(p.ctx(), name, f.bold),
+        ..egui::TextFormat::simple(FontId::new(size, family), color)
+    };
+    let mut job = egui::text::LayoutJob::simple_format(sp.text.clone(), format);
+    job.wrap.max_width = width;
     job.halign = match align {
         ShapeTextAlign::Left => egui::Align::LEFT,
         ShapeTextAlign::Center => egui::Align::Center,

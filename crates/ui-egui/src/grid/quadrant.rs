@@ -339,7 +339,7 @@ pub(super) struct CellText {
     fill: Option<(char, usize)>,
     reserves: Vec<(char, usize)>,
     general_fit_by_table: bool,
-    /// Italic in a font without an italic face: drawn oblique (see [`crate::fonts::is_slanted`]).
+    /// Italic in a font without an italic face: drawn oblique (see [`theme::slants_italic`]).
     slant: bool,
 }
 
@@ -399,7 +399,7 @@ impl CellTextInput<'_> {
             },
             h => painted_halign(h, sh.right_to_left),
         };
-        let slant = st.font.italic && crate::fonts::is_slanted(&st.font.name, st.font.bold);
+        let slant = st.font.italic && theme::slants_italic(p.ctx(), &st.font.name, st.font.bold);
         Some(CellText { text, font, color, direction, halign, numeric, fill, reserves, general_fit_by_table, slant })
     }
 }
@@ -584,7 +584,7 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
     if wraps_across_column(st.align) {
         let wrap_w = (rect.width() - 2.0 * pad - indent).max(4.0);
         let mut job = match rich {
-            Some(rich) => super::cell_paint::rich_job(rich, &st.font, wb, color, z, wrap_w),
+            Some(rich) => super::cell_paint::rich_job(p, rich, &st.font, wb, color, z, wrap_w),
             None => reserved_job(p, cell_job(text, font.clone(), color, wrap_w, slant), &reserves),
         };
         job.direction = direction;
@@ -614,7 +614,7 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
     let (galley, font) = match rich {
         Some(rich) => {
             let layout = |scale| {
-                let mut job = super::cell_paint::rich_job(rich, &st.font, wb, color, z * scale, wrap);
+                let mut job = super::cell_paint::rich_job(p, rich, &st.font, wb, color, z * scale, wrap);
                 job.direction = direction;
                 job.halign_min_is_start = false;
                 p.layout_job(job)
