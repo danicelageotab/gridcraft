@@ -1358,6 +1358,12 @@ fn slicers_compare_binding_and_selection_by_name() {
         *column = "Name".into();
     }
     assert_eq!(slicers(&rebound), ["Sheet1!A1 (slicer Amount source): Table1[Amount] → Table1[Name]"]);
+    // Reading back spells the table and column as the table does; case alone is no change.
+    let mut respelled = a.clone();
+    if let SlicerSource::Table { table, column, .. } = &mut respelled.sheet_mut(0).unwrap().slicers[0].source {
+        (*table, *column) = ("TABLE1".into(), "amount".into());
+    }
+    assert_eq!(slicers(&respelled), Vec::<String>::new());
 
     let mut renamed = a.clone();
     renamed.sheet_mut(0).unwrap().slicers[0].name = "Amount 1".into();
@@ -1418,6 +1424,16 @@ fn pivot_slicer_compares_each_targets_cache_field_selection() {
     assert_eq!(slicers(&b), [r#"Sheet1!A1 (slicer Region selection): Sheet1!Second months ["Jan"] → Sheet1!Second all"#]);
     b.sheet_mut(0).unwrap().pivots.pop();
     assert_eq!(slicers(&b), [r#"Sheet1!A1 (slicer Region selection): Sheet1!Second months ["Jan"] → Sheet1!Second (missing PivotTable)"#]);
+
+    // When the connected PivotTables agree, their order changes nothing the slicer shows.
+    let mut agree = a.clone();
+    let sh = agree.sheet_mut(0).unwrap();
+    sh.pivots[0].filters = sh.pivots[1].filters.clone();
+    let mut reordered = agree.clone();
+    if let SlicerSource::Pivot { pivots, .. } = &mut reordered.sheet_mut(0).unwrap().slicers[0].source {
+        pivots.reverse();
+    }
+    assert_eq!(category_examples(&agree, &reordered, &["slicers"]), [Vec::<String>::new()]);
 }
 
 #[test]

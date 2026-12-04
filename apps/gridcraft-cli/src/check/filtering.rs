@@ -231,7 +231,11 @@ pub(super) fn diff_filters(d: &mut Diffs, name: &str, a: &FilterSnap, sb: &Sheet
 impl SlicerBinding {
     fn same_source(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Table { table: a, column: x, .. }, Self::Table { table: b, column: y, .. }) => a == b && x == y,
+            // Tiles and the writer find the table and column ignoring case, and the read-back
+            // spells them as the table does; a case-only difference changes nothing shown.
+            (Self::Table { table: a, column: x, .. }, Self::Table { table: b, column: y, .. }) => {
+                a.eq_ignore_ascii_case(b) && x.eq_ignore_ascii_case(y)
+            }
             (Self::Pivot { field: x, targets: a }, Self::Pivot { field: y, targets: b }) => {
                 x.eq_ignore_ascii_case(y)
                     && a.len() == b.len()
