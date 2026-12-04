@@ -40,7 +40,7 @@ pub(super) struct SlicerSnap {
 }
 
 enum SlicerBinding {
-    Table { table: String, column: String, selected: Option<Vec<String>> },
+    Table { table: String, column: String, selected: Option<Vec<TableItem>> },
     Pivot { field: String, targets: Vec<PivotTarget> },
 }
 
@@ -75,12 +75,24 @@ fn pivot_items(items: &[String]) -> Vec<String> {
     items
 }
 
-/// Match table tiles: trim surrounding whitespace and fold Unicode case.
-fn table_items(items: &[String]) -> Vec<String> {
-    let mut items: Vec<_> = items.iter().map(|s| s.trim().to_lowercase()).collect();
+/// A selected table item: the key table tiles match it by (surrounding whitespace trimmed,
+/// Unicode case folded) and the label as stored, for diagnostics.
+type TableItem = (String, String);
+
+/// One item per tile key, so two selections that light the same tiles compare equal.
+fn table_items(items: &[String]) -> Vec<TableItem> {
+    let mut items: Vec<_> = items.iter().map(|s| (s.trim().to_lowercase(), s.clone())).collect();
     items.sort_unstable();
-    items.dedup();
+    items.dedup_by(|a, b| a.0 == b.0);
     items
+}
+
+fn same_table_selection(a: Option<&[TableItem]>, b: Option<&[TableItem]>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.0 == y.0),
+        _ => false,
+    }
 }
 
 /// Follow the same field and grouping as the XLSX cache writer and slicer tiles.
@@ -131,8 +143,8 @@ fn json<T: serde::Serialize + ?Sized>(value: &T) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
 
-fn selection_text(selected: Option<&[String]>) -> String {
-    selected.map_or_else(|| "all".into(), json)
+fn table_selection_text(selected: Option<&[TableItem]>) -> String {
+    selected.map_or_else(|| "all".into(), |items| json(&items.iter().map(|(_, label)| label).collect::<Vec<_>>()))
 }
 
 fn color_text(color: Color) -> String {
@@ -322,8 +334,10 @@ pub(super) fn diff_slicers(d: &mut Diffs, name: &str, a: &[SlicerSnap], b: &[Sli
             d.push(|| format!("{}: {} → {}", at(x, " source"), x.binding.description(), y.binding.description()));
         }
         match (&x.binding, &y.binding) {
-            (SlicerBinding::Table { selected: a, .. }, SlicerBinding::Table { selected: b, .. }) if a != b => {
-                d.push(|| format!("{}: {} → {}", at(x, " selection"), selection_text(a.as_deref()), selection_text(b.as_deref())));
+            (SlicerBinding::Table { selected: a, .. }, SlicerBinding::Table { selected: b, .. })
+                if !same_table_selection(a.as_deref(), b.as_deref()) =>
+            {
+                d.push(|| format!("{}: {} → {}", at(x, " selection"), table_selection_text(a.as_deref()), table_selection_text(b.as_deref())));
             }
             (SlicerBinding::Pivot { targets: a, .. }, SlicerBinding::Pivot { targets: b, .. }) => {
                 for pa in a {

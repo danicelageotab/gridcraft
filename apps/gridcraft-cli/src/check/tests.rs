@@ -1372,12 +1372,37 @@ fn slicers_compare_binding_and_selection_by_name() {
         }
     }
     assert_eq!(category_examples(&table_labels, &respelled_table_labels, &["slicers"]), [Vec::<String>::new()]);
+    // Items that collapse to one tile key are one item; a real change still shows, as stored.
+    let table_selection = |items: &[&str]| {
+        let mut wb = a.clone();
+        if let SlicerSource::Table { selected, .. } = &mut wb.sheet_mut(0).unwrap().slicers[0].source {
+            *selected = Some(items.iter().map(|s| s.to_string()).collect());
+        }
+        wb
+    };
+    let (both, one) = (table_selection(&["East", "EAST ", "West"]), table_selection(&["west", "east"]));
+    assert_eq!(category_examples(&both, &one, &["slicers"]), [Vec::<String>::new()]);
+    let east = table_selection(&["Éast"]);
+    assert_eq!(
+        category_examples(&east, &table_selection(&["Éast", "Wést"]), &["slicers"]),
+        [[r#"Sheet1!A1 (slicer Amount selection): ["Éast"] → ["Wést","Éast"]"#]]
+    );
 
     respelled.sheet_mut(0).unwrap().pivots[0].filters[0].selected = Some(vec!["EAST".into()]);
     assert!(slicers(&respelled).is_empty());
     // Unlike table tiles, PivotTable tiles do not trim selection labels.
     respelled.sheet_mut(0).unwrap().pivots[0].filters[0].selected = Some(vec![" East ".into()]);
     assert_eq!(slicers(&respelled), [r#"Sheet1!A1 (slicer Region selection): Sheet1!PT ["East"] → Sheet1!PT [" East "]"#]);
+    // Case variants that sort differently are still the same selection; a dropped item is not.
+    respelled.sheet_mut(0).unwrap().pivots[0].filters[0].selected = Some(vec!["b".into(), "A".into()]);
+    let mut pivot_respelled = respelled.clone();
+    pivot_respelled.sheet_mut(0).unwrap().pivots[0].filters[0].selected = Some(vec!["a".into(), "B".into(), "b".into()]);
+    assert_eq!(category_examples(&respelled, &pivot_respelled, &["slicers"]), [Vec::<String>::new()]);
+    pivot_respelled.sheet_mut(0).unwrap().pivots[0].filters[0].selected = Some(vec!["a".into()]);
+    assert_eq!(
+        category_examples(&respelled, &pivot_respelled, &["slicers"]),
+        [[r#"Sheet1!A1 (slicer Region selection): Sheet1!PT ["A","b"] → Sheet1!PT ["a"]"#]]
+    );
 
     let mut renamed = a.clone();
     renamed.sheet_mut(0).unwrap().slicers[0].name = "Amount 1".into();
