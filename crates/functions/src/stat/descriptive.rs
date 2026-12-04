@@ -364,12 +364,24 @@ pub(super) fn mode_mult(a: &[Arg], _: C) -> R<Value> {
     col_value(m)
 }
 
+/// The data of SMALL / LARGE: as [`arg_nums`], except that a one-cell reference counts only a
+/// number, like a range does. Excel's cached results in a public test workbook: `SMALL(I9,1)` is
+/// `#NUM!` with TRUE, "Hello" or the formula text "13" in I9, while `SMALL(TRUE,1)` is 1 and
+/// `SMALL("3.4",1)` is 3.4.
+fn kth_data(a: &[Arg]) -> R<Vec<f64>> {
+    let x = arg(a, 0)?;
+    match &x.value {
+        Value::Bool(_) | Value::Text(_) if x.from_ref => Ok(Vec::new()),
+        v => array_numbers(v),
+    }
+}
+
 pub(super) fn large(a: &[Arg], _: C) -> R<Value> {
-    num_val(kth(arg_nums(a, 0)?, num(a, 1)?, true)?)
+    num_val(kth(kth_data(a)?, num(a, 1)?, true)?)
 }
 
 pub(super) fn small(a: &[Arg], _: C) -> R<Value> {
-    num_val(kth(arg_nums(a, 0)?, num(a, 1)?, false)?)
+    num_val(kth(kth_data(a)?, num(a, 1)?, false)?)
 }
 
 pub(super) fn rank_impl(a: &[Arg], avg: bool) -> R<Value> {
@@ -576,12 +588,16 @@ pub fn aggregate_values_k(function_num: u32, values: &[Value], k: &Value) -> Val
 
 fn aggregate_impl(function_num: u32, values: &[Value], k: Option<&Value>) -> R<Value> {
     let code = if (101..=111).contains(&function_num) { function_num - 100 } else { function_num };
+    // COUNT and COUNTA count over error values as their worksheet functions do: COUNT skips
+    // them, COUNTA counts them (Excel's cached results in a public test workbook:
+    // `SUBTOTAL(2,B1:B4)` is 3 and `SUBTOTAL(3,B1:B4)` is 4 with `#DIV/0!` in B2).
+    let counting = matches!(code, 2 | 3);
     let mut xs = Vec::new();
     let mut nonempty = 0usize;
     let mut push = |v: &Value| -> R<()> {
         match v {
             Value::Number(n) => xs.push(*n),
-            Value::Error(e) => return Err(*e),
+            Value::Error(e) if !counting => return Err(*e),
             _ => {}
         }
         if !v.is_empty() {

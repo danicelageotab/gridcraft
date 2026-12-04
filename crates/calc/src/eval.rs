@@ -74,6 +74,9 @@ pub struct Area {
 #[derive(Clone, Debug)]
 pub struct Lambda {
     pub params: Vec<String>,
+    /// Number of positions through the last required parameter. Trailing optional parameters
+    /// (`_xlop.b` in a file) bind as omitted if their positions aren't supplied.
+    pub required: usize,
     pub body: Expr,
     pub env: Vec<(String, Ev)>,
     /// Relative reference shift captured from a shared formula (0, 0 for owned formulas/names).

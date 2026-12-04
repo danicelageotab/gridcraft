@@ -17,6 +17,12 @@ pub use input::{FormulaLocale, parse_cell_input, parse_input, print_input};
 pub use parser::{MAX_FORMULA_LEN, ParseError, normalize_function_name, parse, parse_closing_parens, parse_name};
 pub use printer::{print, print_r1c1, print_shifted, quote_sheet};
 
+/// The binding name of an optional LAMBDA parameter as declared in an XLSX formula.
+pub fn optional_lambda_parameter(name: &str) -> Option<&str> {
+    const PREFIX: &str = "_xlop.";
+    name.get(..PREFIX.len()).filter(|p| p.eq_ignore_ascii_case(PREFIX)).and_then(|_| name.get(PREFIX.len()..))
+}
+
 /// Whether two LET/LAMBDA names are the same: case-insensitive in any script, as in Excel
 /// (`dług` = `DŁUG`, `ß` = `ẞ`). Close to Unicode's default case folding: lower case, plus the
 /// folds lower-casing misses for letters a name may hold (`ß`/`ẞ` -> `ss`, `ſ` -> `s`, `ς` -> `σ`).

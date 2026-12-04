@@ -394,7 +394,9 @@ impl Parser<'_> {
             // its value, so when the value has been read.
             if more {
                 match (binder, &a) {
-                    (Some(Binder::Lambda), Expr::Name(n)) => self.bound.push(variable_name(n).to_string()),
+                    (Some(Binder::Lambda), Expr::Name(n)) => {
+                        self.bound.push(crate::optional_lambda_parameter(n).unwrap_or_else(|| variable_name(n)).to_string());
+                    }
                     (Some(Binder::Let), _) if args.len() % 2 == 1 => {
                         if let Some(Expr::Name(n)) = args.last() {
                             self.bound.push(variable_name(n).to_string());

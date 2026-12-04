@@ -203,6 +203,37 @@ fn min_max_order() {
     close(ev("RANK.AVG", vec![n(3.5), r2, n(1.0)]), 3.5);
 }
 
+/// Excel's cached results in a public test workbook.
+#[test]
+fn omitted_extremum_arguments_and_one_cell_kth_data() {
+    // An omitted argument counts as 0; a blank cell doesn't.
+    close(ev("MAX", vec![empty(), n(-1.0)]), 0.0);
+    close(ev("MIN", vec![n(5.0), empty()]), 0.0);
+    close(ev("MIN", vec![n(5.0), rf(Value::Empty)]), 5.0);
+    // A one-cell reference to a logical or text is no data, like a range holding it.
+    for cell in [Value::Bool(true), tv("Hello"), tv("13")] {
+        is_err(ev("SMALL", vec![rf(cell.clone()), n(1.0)]), CellError::Num);
+        is_err(ev("LARGE", vec![rf(cell), n(1.0)]), CellError::Num);
+    }
+    close(ev("SMALL", vec![b(true), n(1.0)]), 1.0);
+    close(ev("SMALL", vec![t("3.4"), n(1.0)]), 3.4);
+    close(ev("SMALL", vec![rf(nv(2.0)), n(1.0)]), 2.0);
+}
+
+/// SUBTOTAL / AGGREGATE codes 2 and 3 (COUNT, COUNTA) count over errors: Excel's cached results
+/// in a public test workbook give 3 and 4 over four cells of which one is #DIV/0! and the rest
+/// numbers. Other codes still return the error.
+#[test]
+fn subtotal_counts_over_errors() {
+    let vals = [nv(1.0), Value::Error(CellError::Div0), nv(3.0), nv(4.0)];
+    close(aggregate_values(2, &vals), 3.0);
+    close(aggregate_values(3, &vals), 4.0);
+    close(aggregate_values(102, &vals), 3.0);
+    close(aggregate_values(103, &vals), 4.0);
+    is_err(aggregate_values(9, &vals), CellError::Div0);
+    is_err(aggregate_values(1, &vals), CellError::Div0);
+}
+
 // Reference implementations: the previous full-sort versions, as the oracle for the selection ones.
 fn old_interp(s: &[f64], pos: f64) -> R<f64> {
     let i = pos.floor();

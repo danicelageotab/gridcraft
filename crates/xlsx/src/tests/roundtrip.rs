@@ -1970,6 +1970,20 @@ fn future_function_calls_keep_their_binding_through_xlsx() {
 }
 
 #[test]
+fn optional_lambda_declaration_and_uses_survive_xlsx() {
+    let model = "LAMBDA(a,_xlop.b,IF(ISOMITTED(b),a/2,a*b))(12)";
+    let file = "_xlfn.LAMBDA(_xlpm.a,_xlop.b,IF(_xlfn.ISOMITTED(_xlpm.b),_xlpm.a/2,_xlpm.a*_xlpm.b))(12)";
+    let mut wb = Workbook::new();
+    wb.sheet_mut(0).unwrap().cells.set(at("A1"), Cell::formula(Formula::new(model).with_dynamic(true)));
+    let bytes = write_xlsx(&wb).unwrap();
+    let (xml, _) = sheet1_xml(&bytes);
+    assert!(xml.contains(file), "{xml}");
+    let (reopened, _) = read_xlsx(&bytes).unwrap();
+    let formula = reopened.sheet(0).unwrap().cell(at("A1")).unwrap().formula.as_ref().unwrap();
+    assert_eq!(formula.text(), model);
+}
+
+#[test]
 fn name_call_binding_marks_only_unprefixed_calls() {
     let names = ["VSTACK".to_string()].into_iter().collect();
     let bind = |text: &str| crate::fmla::bind_name_calls(text, &names);

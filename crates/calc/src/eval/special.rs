@@ -542,6 +542,7 @@ pub(super) fn is_special(n: &str) -> bool {
             | "SHEETS"
             | "OFFSET"
             | "INDIRECT"
+            | "ANCHORARRAY"
             | "INDEX"
             | "CELL"
             | "TRIMRANGE"
