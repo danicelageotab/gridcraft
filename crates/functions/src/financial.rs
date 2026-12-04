@@ -30,6 +30,16 @@ fn type_arg(args: &[Arg], i: usize) -> R<f64> {
     Ok(if opt_num(args, i, 0.0)? != 0.0 { 1.0 } else { 0.0 })
 }
 
+/// Number coercion for the functions that refuse a logical value with #VALUE! where `num` reads
+/// TRUE as 1: Excel's cached results in public test workbooks for CUMIPMT, CUMPRINC, EFFECT,
+/// NOMINAL, DOLLARDE, DOLLARFR and the TBILL functions with TRUE or FALSE in an argument cell.
+fn num_no_logical(args: &[Arg], i: usize) -> R<f64> {
+    match args.get(i).ok_or(CellError::Value)?.value.scalar() {
+        Value::Bool(_) => Err(CellError::Value),
+        v => v.to_number(),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Euro conversion
 // ---------------------------------------------------------------------------------------------

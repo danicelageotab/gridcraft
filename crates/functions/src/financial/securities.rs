@@ -1,10 +1,31 @@
-use super::day_count::{basis_arg, coup_daybs, coup_days, coup_daysnc, coupons, date, day_count, freq_arg, shift_months, year_basis, year_frac, ymd};
-use super::{Arg, CellError, Ctx, DateSystem, R, Value, days_in_month, has, num, num_val, opt_bool};
+use super::day_count::{
+    basis_arg, coup_daybs, coup_days, coup_daysnc, coupons, date, date_no_logical, day_count, freq_arg, shift_months, year_frac, ymd,
+};
+use super::{Arg, CellError, Ctx, DateSystem, R, Value, days_in_month, has, num, num_no_logical, num_val, opt_bool};
 
 // ---------------------------------------------------------------------------------------------
 // Securities
 // ---------------------------------------------------------------------------------------------
 
+/// ACCRINT. Microsoft documents `par × rate / frequency × Σ Ai / NLi` over the quasi-coupon
+/// periods of the odd period. It describes calc_method only for settlement after first_interest:
+/// TRUE accrues from issue, FALSE from first_interest. Excel's cached results in a public test
+/// workbook (400 rows covering every basis, frequencies 1/2/4, month ends, on- and off-coupon
+/// issue, and settlement before, on and after first_interest) follow this instead, in coupon
+/// periods. Here `q1` is the coupon date one period before first_interest and `nl1` is the
+/// normal length of `[q1, first_interest]`:
+///
+/// - issue side: when issue is on or before `q1`, each whole quasi-coupon period between issue and
+///   `q1` counts 1 (whatever its day count), and the partial period holding issue counts its days
+///   from issue over its own normal length. When issue is after `q1` it counts minus the days from
+///   `q1` to issue over `nl1`.
+/// - settlement side: the signed days from `q1` to settlement over `nl1`, so a settlement more than
+///   one period before first_interest gives a negative term. With calc_method TRUE and settlement
+///   after first_interest the regular periods after `q1` count 1 each and only the period holding
+///   settlement (start < settlement <= end) counts its days over `nl1`.
+/// - calc_method FALSE drops the whole periods of the issue side.
+///
+/// See `docs/parity/INTEGRATION_NOTES.md` (empirical).
 pub(super) fn accrint(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     let sys = c.date_system();
     let (issue, first, settle, rate) = (date(a, 0)?, date(a, 1)?, date(a, 2)?, num(a, 3)?);
@@ -19,51 +40,51 @@ pub(super) fn accrint(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     let eom = anchor.2 == days_in_month(anchor.0, anchor.1);
     let step = (12.0 / freq) as i64;
     let cd = |j: i64| shift_months(sys, anchor, j * step, eom);
-    // Coupon index of the period containing a date: cd(j) <= date < cd(j+1).
-    let index_of = |d: f64| -> R<i64> {
-        let mut j = (((d - first) / 365.25 * freq).floor() as i64).clamp(-200_000, 200_000);
-        let mut guard = 0;
-        while cd(j)? > d {
-            j -= 1;
-            guard += 1;
-            if guard > 400_000 {
+    let q1 = cd(-1)?;
+    let nl1 = normal_length(q1, first, freq, basis);
+    // Issue side: (partial period holding issue, whole periods from there to q1).
+    let (stub, whole) = if issue <= q1 {
+        let (mut whole, mut end) = (0, q1);
+        let stub = loop {
+            if end <= issue {
+                break 0.0;
+            }
+            let start = cd(-2 - whole)?;
+            if start < issue {
+                break day_count(sys, issue, end, basis)? / normal_length(start, end, freq, basis);
+            }
+            whole += 1;
+            if whole >= MAX_QUASI {
                 return Err(CellError::Num);
             }
-        }
-        while cd(j + 1)? <= d {
-            j += 1;
-            guard += 1;
-            if guard > 400_000 {
-                return Err(CellError::Num);
-            }
-        }
-        Ok(j)
+            end = start;
+        };
+        (stub, whole as f64)
+    } else {
+        (-day_count(sys, q1, issue, basis)? / nl1, 0.0)
     };
-    let start = if calc_method || settle <= first { issue } else { cd(index_of(settle)?)? };
-    let mut j = index_of(start)?;
-    let mut sum = 0.0;
-    let mut guard = 0;
-    loop {
-        let (p0, p1) = (cd(j)?, cd(j + 1)?);
-        if p0 >= settle {
-            break;
+    let sum = if !calc_method {
+        stub + day_count(sys, q1, settle, basis)? / nl1
+    } else if settle <= first {
+        stub + whole + day_count(sys, q1, settle, basis)? / nl1
+    } else {
+        // One for [q1, first], one per regular period ending before settlement, then the rest.
+        let mut after = 1.0;
+        let mut j = 0;
+        loop {
+            let (p0, p1) = (cd(j)?, cd(j + 1)?);
+            if settle <= p1 {
+                after += day_count(sys, p0, settle, basis)? / nl1;
+                break;
+            }
+            after += 1.0;
+            j += 1;
+            if j >= MAX_QUASI {
+                return Err(CellError::Num);
+            }
         }
-        let from = p0.max(start);
-        let to = p1.min(settle);
-        if to > from {
-            let nl = match basis {
-                1 => p1 - p0,
-                3 => 365.0 / freq,
-                _ => 360.0 / freq,
-            };
-            sum += day_count(sys, from, to, basis)? / nl;
-        }
-        j += 1;
-        guard += 1;
-        if guard > 100_000 {
-            return Err(CellError::Num);
-        }
-    }
+        stub + whole + after
+    };
     num_val(par * rate / freq * sum)
 }
 
@@ -87,8 +108,12 @@ fn disc_args(a: &[Arg]) -> R<(f64, f64, f64, f64, u32)> {
     Ok((s, m, x, y, b))
 }
 
+/// DSM / B of the discount-security formulas. Under Actual/actual Excel takes B as YEARFRAC
+/// does, averaging the year lengths over a span of more than a year, not the length of the
+/// settlement year: its cached `DISC` of a 2,558-day bill from 2026-05-28 at basis 1 in a public
+/// test workbook divides by 365.25. The other bases give the same days / 360 or 365 either way.
 fn disc_frac(sys: DateSystem, s: f64, m: f64, b: u32) -> R<f64> {
-    Ok(day_count(sys, s, m, b)? / year_basis(sys, b, s)?)
+    year_frac(sys, s, m, b)
 }
 
 pub(super) fn disc(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
@@ -121,7 +146,7 @@ pub(super) fn received(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
 }
 
 fn tbill_args(a: &[Arg], sys: DateSystem) -> R<(f64, f64)> {
-    let (s, m, x) = (date(a, 0)?, date(a, 1)?, num(a, 2)?);
+    let (s, m, x) = (date_no_logical(a, 0)?, date_no_logical(a, 1)?, num_no_logical(a, 2)?);
     if s >= m || x <= 0.0 {
         return Err(CellError::Num);
     }
@@ -157,7 +182,9 @@ pub(super) fn tbilleq(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     if price <= 0.0 {
         return Err(CellError::Num);
     }
-    let t = dsm / 365.0;
+    // A full year of 366 days counts as one year, not 366/365: Excel's cached TBILLEQ for a bill
+    // from 1940-01-30 to 1941-01-30 in a public test workbook; 365 days and less divide by 365.
+    let t = dsm.min(365.0) / 365.0;
     let disc = t * t - (2.0 * t - 1.0) * (1.0 - 100.0 / price);
     if disc < 0.0 {
         return Err(CellError::Num);
@@ -203,10 +230,10 @@ fn bond(sys: DateSystem, settle: f64, mat: f64, freq: f64, basis: u32) -> R<Bond
     let c = coupons(sys, settle, mat, freq)?;
     let e = coup_days(&c, freq, basis);
     let a = coup_daybs(sys, &c, settle, basis)?;
-    let dsc = coup_daysnc(sys, &c, settle, freq, basis)?;
     if e <= 0.0 {
         return Err(CellError::Num);
     }
+    let dsc = if matches!(basis, 2 | 3) { coup_daysnc(sys, &c, settle, freq, basis)? } else { e - a };
     Ok(Bond { n: c.num, e, a, dsc, freq })
 }
 
@@ -214,11 +241,16 @@ fn bond_price(b: &Bond, rate: f64, yld: f64, red: f64) -> f64 {
     let f = b.freq;
     let coupon = 100.0 * rate / f;
     let accrued = coupon * b.a / b.e;
+    // Microsoft's single-coupon PRICE equation defines DSR = E - A explicitly, rather than
+    // the days to redemption used by the separately documented single-coupon YIELD equation.
+    let frac = (b.e - b.a) / b.e;
     if b.n == 1.0 {
-        return (red + coupon) / (1.0 + b.dsc / b.e * yld / f) - accrued;
+        return (red + coupon) / (1.0 + frac * yld / f) - accrued;
     }
+    // Excel's cached multi-coupon PRICE and YIELD results under Actual/360 and Actual/365 use
+    // DSC = E - A, not Microsoft's days to the next coupon (COUPDAYSNC counts actual days while E
+    // is a fixed basis length); under the other bases the two agree.
     let base = 1.0 + yld / f;
-    let frac = b.dsc / b.e;
     let mut sum = red / base.powf(b.n - 1.0 + frac);
     let mut k = 1.0;
     while k <= b.n {
@@ -280,7 +312,11 @@ fn duration_calc(a: &[Arg], sys: DateSystem) -> R<(f64, f64, f64)> {
     let b = bond(sys, s, m, f, basis)?;
     let c = coupon * 100.0 / f;
     let y = 1.0 + yld / f;
-    let frac = b.dsc / b.e;
+    // More than one coupon: the same DSC = E - A as multi-coupon PRICE and YIELD. Excel 2000's
+    // cached `MDURATION(DATE(1999,1,1),DATE(2007,1,1),0.18,0.09,2,2)` = 4.94749398222136 in a
+    // public workbook needs it (actual days give 4.950152...); basis 3 shares the rule by
+    // inference. One coupon keeps the days to redemption: no cache covers it.
+    let frac = if b.n == 1.0 { b.dsc / b.e } else { (b.e - b.a) / b.e };
     let (mut wsum, mut psum) = (0.0, 0.0);
     let mut k = 1.0;
     while k <= b.n {
@@ -369,7 +405,10 @@ fn odd_first(sys: DateSystem, settle: f64, mat: f64, issue: f64, first: f64, fre
             return Err(CellError::Num);
         }
         let from = start.max(issue);
-        dc += span(sys, from, end, basis)? / nl;
+        // Excel's cached ODDFPRICE results (basis 2, frequencies 1 and 2, first period over a
+        // year long) are consistent with counting a whole quasi-period as 1. The normalization
+        // can also differ from a days/NL ratio under other fixed-denominator bases.
+        dc += if from == start { 1.0 } else { span(sys, from, end, basis)? / nl };
         acc += span(sys, from, settle.min(end), basis)? / nl;
         if start <= settle && settle < end {
             nq = Some(k as f64);
@@ -462,7 +501,13 @@ fn odd_last(sys: DateSystem, settle: f64, mat: f64, last: f64, freq: f64, basis:
             return Err(CellError::Num);
         }
         let end = shift_months(sys, anchor, k * step, eom)?;
-        let nl = normal_length(start, end, freq, basis);
+        // Excel measures ODDL* quasi-coupon periods in actual days under the Actual/360 and
+        // Actual/365 bases too (its cached ODDLPRICE results in a public test workbook, bases 2 and
+        // 3, frequencies 1 and 2), not as the 360/freq or 365/freq of COUPDAYS.
+        let nl = match basis {
+            0 | 4 => 360.0 / freq,
+            _ => end - start,
+        };
         if nl <= 0.0 {
             return Err(CellError::Num);
         }

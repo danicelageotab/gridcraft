@@ -1,5 +1,6 @@
 use super::{
-    Arg, CellError, Ctx, DateSystem, R, Value, datetime_from_serial, days_in_month, is_leap, max_serial, num, num_val, opt_num, serial_from_ymd,
+    Arg, CellError, Ctx, DateSystem, R, Value, datetime_from_serial, days_in_month, is_leap, max_serial, num, num_no_logical, num_val, opt_num,
+    serial_from_ymd,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -7,7 +8,16 @@ use super::{
 // ---------------------------------------------------------------------------------------------
 
 pub(super) fn date(a: &[Arg], i: usize) -> R<f64> {
-    let d = num(a, i)?.trunc();
+    date_serial(num(a, i)?)
+}
+
+/// `date` for the functions that refuse a logical value (see `num_no_logical`).
+pub(super) fn date_no_logical(a: &[Arg], i: usize) -> R<f64> {
+    date_serial(num_no_logical(a, i)?)
+}
+
+fn date_serial(n: f64) -> R<f64> {
+    let d = n.trunc();
     if !(0.0..=2_958_465.0).contains(&d) {
         return Err(CellError::Num);
     }
@@ -109,21 +119,6 @@ pub(super) fn year_frac(sys: DateSystem, s1: f64, s2: f64, basis: u32) -> R<f64>
     }
 }
 
-/// Days in a year for discount securities.
-pub(super) fn year_basis(sys: DateSystem, basis: u32, s: f64) -> R<f64> {
-    Ok(match basis {
-        0 | 2 | 4 => 360.0,
-        3 => 365.0,
-        _ => {
-            if is_leap(ymd(sys, s)?.0) {
-                366.0
-            } else {
-                365.0
-            }
-        }
-    })
-}
-
 /// Date `months` months before/after an anchor date, keeping end-of-month alignment.
 pub(super) fn shift_months(sys: DateSystem, anchor: (i32, u32, u32), months: i64, eom: bool) -> R<f64> {
     let (y, m, d) = anchor;
@@ -198,9 +193,22 @@ pub(super) fn coupdaybs(a: &[Arg], cx: &mut dyn Ctx) -> R<Value> {
     num_val(coup_daybs(cx.date_system(), &c, s, b)?)
 }
 
+/// Microsoft documents COUPDAYS as the days in the coupon period holding settlement. Under
+/// Actual/actual Excel measures it from the previous coupon date to that date plus 12/frequency
+/// months by DATE arithmetic (no month-end rule, a day past the month's end rolls into the next
+/// month), not to the next coupon date: its cached `COUPDAYS(2024-04-01, 2026-08-31, 2, 1)` = 182
+/// (2024-02-29 to 2024-08-29) and `COUPDAYS(2024-01-15, 2026-08-30, 2, 1)` = 184 (2023-08-30 to
+/// "2024-02-30", 1 March) in a public test workbook. PRICE and the other coupon functions keep the
+/// actual period. See `docs/parity/INTEGRATION_NOTES.md` (empirical).
 pub(super) fn coupdays(a: &[Arg], cx: &mut dyn Ctx) -> R<Value> {
-    let (_, _, f, b, c) = coup_args(a, cx.date_system())?;
-    num_val(coup_days(&c, f, b))
+    let sys = cx.date_system();
+    let (_, _, f, b, c) = coup_args(a, sys)?;
+    if b != 1 {
+        return num_val(coup_days(&c, f, b));
+    }
+    let (y, m, d) = ymd(sys, c.pcd)?;
+    let end = serial(sys, y, m + (12.0 / f) as u32, d)?;
+    num_val(end - c.pcd)
 }
 
 pub(super) fn coupdaysnc(a: &[Arg], cx: &mut dyn Ctx) -> R<Value> {

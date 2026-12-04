@@ -1,4 +1,4 @@
-use super::{Arg, CellError, Ctx, DateSystem, R, Value, array_numbers, as_array, flatten, num, num_val, numbers, opt_num, type_arg};
+use super::{Arg, CellError, Ctx, DateSystem, R, Value, array_numbers, as_array, flatten, num, num_no_logical, num_val, numbers, opt_num, type_arg};
 
 // ---------------------------------------------------------------------------------------------
 // Time value of money
@@ -59,7 +59,13 @@ pub(super) fn pmt(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
 
 pub(super) fn fv(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     let (rate, nper, pmt) = (num(a, 0)?, num(a, 1)?, num(a, 2)?);
-    num_val(fv_calc(rate, nper, pmt, opt_num(a, 3, 0.0)?, type_arg(a, 4)?))
+    let (pv, typ) = (opt_num(a, 3, 0.0)?, type_arg(a, 4)?);
+    // Microsoft's FV formula raises 1 + rate to the nper power: a rate of -100% over a negative
+    // number of periods divides by zero (Excel's cached `FV(-1,-2,1)` in a public test workbook).
+    if rate == -1.0 && nper < 0.0 {
+        return Err(CellError::Div0);
+    }
+    num_val(fv_calc(rate, nper, pmt, pv, typ))
 }
 
 pub(super) fn pv(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
@@ -98,46 +104,57 @@ fn ipmt_calc(rate: f64, per: f64, nper: f64, pv: f64, fv: f64, typ: f64) -> f64 
     if typ == 1.0 { i / (1.0 + rate) } else { i }
 }
 
+/// Excel accepts a fractional period up to, not including, nper + 1 (its cached `IPMT` and `PPMT`
+/// of period 3.9 of a 3-period loan in a public test workbook; period 4 is #NUM!), although
+/// Microsoft's documentation asks for 1 to nper.
+fn period_arg(per: f64, np: f64) -> R<()> {
+    if per < 1.0 || per - np >= 1.0 || np == 0.0 {
+        return Err(CellError::Num);
+    }
+    Ok(())
+}
+
 pub(super) fn ipmt(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     let (rate, per, np, pv) = (num(a, 0)?, num(a, 1)?, num(a, 2)?, num(a, 3)?);
     let (fv, typ) = (opt_num(a, 4, 0.0)?, type_arg(a, 5)?);
-    if per < 1.0 || per > np || np == 0.0 {
-        return Err(CellError::Num);
-    }
+    period_arg(per, np)?;
     num_val(ipmt_calc(rate, per, np, pv, fv, typ))
 }
 
 pub(super) fn ppmt(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     let (rate, per, np, pv) = (num(a, 0)?, num(a, 1)?, num(a, 2)?, num(a, 3)?);
     let (fv, typ) = (opt_num(a, 4, 0.0)?, type_arg(a, 5)?);
-    if per < 1.0 || per > np || np == 0.0 {
-        return Err(CellError::Num);
-    }
+    period_arg(per, np)?;
     num_val(pmt_calc(rate, np, pv, fv, typ) - ipmt_calc(rate, per, np, pv, fv, typ))
 }
 
-/// The validated (rate, periods, pv, start, end, type) of CUMIPMT/CUMPRINC: every check that
-/// refuses a call before its period loop, shared with the lifted-call work preflight.
+/// The validated (rate, periods, pv, first period, last period, type) of CUMIPMT/CUMPRINC: every
+/// check that refuses a call before its period loop, shared with the lifted-call work preflight.
+///
+/// Microsoft documents nper, start_period and end_period as truncated, but Excel's cached results
+/// in a public test workbook sum the whole periods inside `[start_period, end_period]` (start 1.2
+/// sums from period 2, end 8.53 to period 8, start 5.1 with end 5 is #NUM!) and keep a fractional
+/// nper (29.9 and 30.34 differ from 29 and 30). A logical argument is #VALUE!.
 pub(crate) fn cumulative_args(a: &[Arg]) -> R<(f64, f64, f64, f64, f64, f64)> {
-    let (rate, np, pv) = (num(a, 0)?, num(a, 1)?, num(a, 2)?);
-    let (start, end, typ) = (num(a, 3)?.trunc(), num(a, 4)?.trunc(), num(a, 5)?);
-    let np_i = np.trunc();
-    if rate <= 0.0 || np_i <= 0.0 || pv <= 0.0 || start < 1.0 || end < start || end > np_i || (typ != 0.0 && typ != 1.0) {
+    let (rate, np, pv) = (num_no_logical(a, 0)?, num_no_logical(a, 1)?, num_no_logical(a, 2)?);
+    let (start, end, typ) = (num_no_logical(a, 3)?, num_no_logical(a, 4)?, num_no_logical(a, 5)?);
+    if rate <= 0.0 || np <= 0.0 || pv <= 0.0 || start < 1.0 || end < start || end > np || (typ != 0.0 && typ != 1.0) {
         return Err(CellError::Num);
     }
-    if end - start > 1e7 || np_i > 1e15 {
+    // Reject unordered bounds too: NaN nper could otherwise let a huge period fail to advance.
+    if !(np <= 1e15 && end - start <= 1e7) {
         return Err(CellError::Num);
     }
-    Ok((rate, np_i, pv, start, end, typ))
+    Ok((rate, np, pv, start.ceil(), end.floor(), typ))
 }
 
 fn cumulative(a: &[Arg], principal: bool) -> R<Value> {
-    let (rate, np_i, pv, start, end, typ) = cumulative_args(a)?;
-    let p = pmt_calc(rate, np_i, pv, 0.0, typ);
+    let (rate, np, pv, start, end, typ) = cumulative_args(a)?;
+    let p = pmt_calc(rate, np, pv, 0.0, typ);
     let mut sum = 0.0;
     let mut per = start;
     while per <= end {
-        let i = ipmt_calc(rate, per, np_i, pv, 0.0, typ);
+        let i = ipmt_calc(rate, per, np, pv, 0.0, typ);
         sum += if principal { p - i } else { i };
         per += 1.0;
     }
@@ -351,7 +368,9 @@ fn xnpv_calc(rate: f64, v: &[f64], d: &[f64]) -> f64 {
 
 pub(super) fn xnpv(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     let rate = num(a, 0)?;
-    if rate <= -1.0 {
+    // Excel refuses any negative rate, not just -100% or less: its cached XNPV at rates -0.4 and
+    // -0.3 in a public test workbook is #NUM! though those discount factors exist.
+    if rate < 0.0 {
         return Err(CellError::Num);
     }
     let (v, d) = xnpv_flows(&a.get(1).ok_or(CellError::Value)?.value, &a.get(2).ok_or(CellError::Value)?.value)?;
@@ -609,7 +628,7 @@ pub(super) fn fvschedule(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
 }
 
 pub(super) fn effect(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let (nom, n) = (num(a, 0)?, num(a, 1)?.trunc());
+    let (nom, n) = (num_no_logical(a, 0)?, num_no_logical(a, 1)?.trunc());
     if nom <= 0.0 || n < 1.0 {
         return Err(CellError::Num);
     }
@@ -617,7 +636,7 @@ pub(super) fn effect(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
 }
 
 pub(super) fn nominal(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let (eff, n) = (num(a, 0)?, num(a, 1)?.trunc());
+    let (eff, n) = (num_no_logical(a, 0)?, num_no_logical(a, 1)?.trunc());
     if eff <= 0.0 || n < 1.0 {
         return Err(CellError::Num);
     }
@@ -659,14 +678,14 @@ fn dollar_digits(fraction: f64) -> R<f64> {
 }
 
 pub(super) fn dollarde(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let (x, f) = (num(a, 0)?, num(a, 1)?.trunc());
+    let (x, f) = (num_no_logical(a, 0)?, num_no_logical(a, 1)?.trunc());
     let p = dollar_digits(f)?;
     let int = x.trunc();
     num_val(int + (x - int) * p / f)
 }
 
 pub(super) fn dollarfr(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let (x, f) = (num(a, 0)?, num(a, 1)?.trunc());
+    let (x, f) = (num_no_logical(a, 0)?, num_no_logical(a, 1)?.trunc());
     let p = dollar_digits(f)?;
     let int = x.trunc();
     num_val(int + (x - int) * f / p)
