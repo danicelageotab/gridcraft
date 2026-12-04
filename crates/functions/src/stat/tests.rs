@@ -877,6 +877,17 @@ fn t_inverse_keeps_subnormal_probabilities_on_both_paths() {
 }
 
 #[test]
+fn t_inverse_beyond_the_search_bound_is_an_error() {
+    // Quantiles from the tail's power law c·t^(-v)/v, exact to binary64 this far out.
+    close_tol(ev("T.INV", vec![n(1e-170), n(3.0)]), -4.795_275_720_469_224e56, 1e-13);
+    close_tol(ev("T.INV", vec![n(1e-290), n(5.0)]), -1.568_392_559_099_337_7e58, 1e-13);
+    // Beyond 1E+60 the same-sign residuals at the bracket ends no longer pass for a root.
+    for (name, p, v) in [("T.INV", 1e-200, 3.0), ("T.INV.2T", 1e-200, 3.0), ("T.INV", 1e-250, 4.0), ("T.INV", 1e-305, 5.0)] {
+        is_err(ev(name, vec![n(p), n(v)]), CellError::Num);
+    }
+}
+
+#[test]
 fn student_t_inverse_matches_cached_callers() {
     // Excel's cached results in public test workbooks for the direct and scaled inverse.
     close_tol(ev("T.INV.2T", vec![n(0.5), n(10.0)]), 0.699_812_061_312_431_7, 1e-12);

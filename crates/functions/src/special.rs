@@ -330,11 +330,14 @@ pub(crate) fn norm_inv(p: f64) -> f64 {
 /// Finds `x` in `[lo, hi]` with `f(x) = target` for a monotone `f` by bisection (expanding `hi`
 /// up to `hi_max` while the target is not bracketed). Returns NaN when no root is bracketed.
 pub(crate) fn invert(f: impl Fn(f64) -> f64, target: f64, lo: f64, hi: f64, hi_max: f64) -> f64 {
+    // Compare signs, not the product: two tiny same-sign values underflow to a zero
+    // product, which would otherwise pass for a bracketed root.
+    let same_sign = |a: f64, b: f64| (a > 0.0 && b > 0.0) || (a < 0.0 && b < 0.0);
     let (mut lo, mut hi) = (lo, hi);
     let flo = f(lo) - target;
     let mut fhi = f(hi) - target;
     let mut guard = 0;
-    while flo * fhi > 0.0 && hi < hi_max && guard < 200 {
+    while same_sign(flo, fhi) && hi < hi_max && guard < 200 {
         lo = hi;
         hi = (hi * 2.0).min(hi_max);
         fhi = f(hi) - target;
@@ -347,7 +350,7 @@ pub(crate) fn invert(f: impl Fn(f64) -> f64, target: f64, lo: f64, hi: f64, hi_m
     if fhi == 0.0 {
         return hi;
     }
-    if flo * fhi > 0.0 || flo.is_nan() || fhi.is_nan() {
+    if same_sign(flo, fhi) || flo.is_nan() || fhi.is_nan() {
         return f64::NAN;
     }
     let lo_neg = flo < 0.0;
@@ -407,5 +410,8 @@ mod tests {
         close(norm_inv(0.975), 1.959_963_984_540_054, 1e-12);
         close(norm_inv(1e-10), -6.361_340_902_404_056, 1e-10);
         close(invert(|x| x * x, 2.0, 0.0, 1.0, 10.0), 2f64.sqrt(), 1e-14);
+        // Residuals near 1e-200 and 1e-260 at the bracket ends: their product underflows to
+        // zero, but there is no sign change and so no root.
+        assert!(invert(|x| 1e-200 / (1.0 + x), 0.0, 0.0, 1.0, 1e60).is_nan());
     }
 }
