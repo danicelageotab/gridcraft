@@ -26,6 +26,7 @@ mod fields;
 mod layout;
 mod params;
 
+pub(crate) use charts::{build_pivot_chart, pivot_at_active_cell};
 use charts::{insert_pivot_chart, recommended};
 use create::{insert_pivot, options, show_details, summarize_table};
 #[cfg(test)]
