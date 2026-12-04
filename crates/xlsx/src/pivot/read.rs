@@ -269,7 +269,7 @@ pub enum NonSourceField<'a> {
     Other,
 }
 
-fn item_label_val_el(e: &El, sys: DateSystem) -> (String, Value) {
+pub(super) fn item_label_val_el(e: &El, sys: DateSystem) -> (String, Value) {
     let v = e.attr("v").unwrap_or("");
     match e.name.as_str() {
         "m" => ("(blank)".into(), Value::Empty),
@@ -408,7 +408,7 @@ fn read_cache(
         })
     });
     Some(CacheIn {
-        calculated_items: x.child("calculatedItems").is_some(),
+        calculated_items: x.child("calculatedItems").is_some_and(|c| c.kids("calculatedItem").next().is_some()),
         source, fields, slicer_id, keep_parts, attrs, repaired_sheet,
         refresh_on_load: x.flag("refreshOnLoad", false),
         lossy: cx.warn_count > warned,
@@ -1064,6 +1064,11 @@ fn read_filters(
         };
         if (between && value2.is_none()) || !value.is_finite() || value2.is_some_and(|v| !v.is_finite()) {
             skip(cx, format!("a \"{ty}\" filter has no value"));
+            continue;
+        }
+        // Top 10 keeps a count, percent or sum of items, never a negative one (MS-OI29500 §18.3.2.10(a)).
+        if top10 && value < 0.0 {
+            skip(cx, format!("a \"{ty}\" filter has a negative value"));
             continue;
         }
         pt.value_filters.push(PivotValueFilter { source_col, value_field, op, value, value2, bottom, id, eval_order, name, description });

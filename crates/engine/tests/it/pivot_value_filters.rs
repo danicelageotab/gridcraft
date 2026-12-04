@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 
 use gridcraft_core::{CellRef, Value};
 use gridcraft_engine::{Session, io};
-use gridcraft_model::{PivotLabelFilter, PivotLabelOp, PivotValueFilter, PivotValueOp, Workbook};
+use gridcraft_model::{PivotLabelFilter, PivotLabelOp, PivotValueFilter, PivotValueOp, SlicerSource, Workbook};
 use serde_json::{Value as Json, json};
 
 /// The audit-log records of the QA repro files (Event, User).
@@ -268,17 +268,86 @@ fn a_pivot_with_calculated_items_is_never_refreshed_and_is_saved_as_excel_wrote_
         assert!(s.execute("pivot.addField", json!({"field": "User", "area": "rows"})).is_err());
         assert_eq!(lines(wb(&s)), before, "the report changed");
         let saved = io::save_bytes(wb(&s), "r.xlsx").unwrap();
-        // The kept-parts path names the cache part anew (`kept<n>.xml`), so look in every cache part.
-        let mut z = zip::ZipArchive::new(std::io::Cursor::new(&saved)).unwrap();
-        let kept = (0..z.len()).any(|i| {
-            let mut f = z.by_index(i).unwrap();
-            let mut s = String::new();
-            f.name().is_ok_and(|n| n.starts_with("xl/pivotCache/") && !n.contains("/_rels/"))
-                && f.read_to_string(&mut s).is_ok()
-                && s.contains("<calculatedItem formula=\"DeviceInsert+DeviceRemove\">")
-        });
-        assert!(kept, "{refresh_on_load}: the calculated items were dropped");
+        assert!(cache_has(&saved, KEPT_ITEM), "{refresh_on_load}: the calculated items were dropped");
     }
+}
+
+/// How a kept cache shows [`CALCULATED_ITEM`].
+const KEPT_ITEM: &str = "<calculatedItem formula=\"DeviceInsert+DeviceRemove\">";
+
+/// Whether a pivot cache definition of the package holds `needle`. The kept-parts path names the
+/// cache part anew (`kept<n>.xml`), so every cache part is looked in.
+fn cache_has(saved: &[u8], needle: &str) -> bool {
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(saved)).unwrap();
+    (0..z.len()).any(|i| {
+        let mut f = z.by_index(i).unwrap();
+        let mut s = String::new();
+        f.name().is_ok_and(|n| n.starts_with("xl/pivotCache/") && !n.contains("/_rels/") && !n.contains("Records"))
+            && f.read_to_string(&mut s).is_ok()
+            && s.contains(needle)
+    })
+}
+
+const EVENTS: [&str; 4] = ["DeviceInsert", "DeviceRemove", "RuleChange", "UserLogin"];
+
+/// The Excel 2010 cache extension giving the cache the id slicer caches name it by.
+const SLICER_CACHE_ID: &str = r#"<extLst><ext uri="{725AE2AE-9491-48be-B2B4-4EB974FC3084}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:pivotCacheDefinition pivotCacheId="7"/></ext></extLst>"#;
+
+#[test]
+fn refresh_all_refreshing_nothing_leaves_the_document_unchanged() {
+    let (mut s, _) = open(&repro("", &EVENTS, false, CALCULATED_ITEM));
+    let before = s.doc().map(|d| (d.revision, d.undo.len(), d.is_dirty())).unwrap();
+    let all = s.execute("data.refreshAll", json!({})).unwrap();
+    assert_eq!(all["refreshed"], json!(0), "{all}");
+    assert!(all["errors"][0]["error"].as_str().is_some_and(|e| e.contains("calculated items")), "{all}");
+    assert_eq!(s.doc().map(|d| (d.revision, d.undo.len(), d.is_dirty())).unwrap(), before);
+}
+
+#[test]
+fn an_option_change_on_a_pivot_with_calculated_items_is_refused() {
+    let (mut s, _) = open(&repro("", &EVENTS, false, CALCULATED_ITEM));
+    let refused = s.execute("pivot.options", json!({"pivot": "Audit Log Summary", "enableShowDetails": false})).unwrap_err().to_string();
+    assert!(refused.contains("\"Audit Log Summary\"") && refused.contains("calculated items"), "{refused}");
+    assert!(wb(&s).sheet(0).unwrap().pivots[0].enable_show_details);
+    assert!(cache_has(&io::save_bytes(wb(&s), "r.xlsx").unwrap(), KEPT_ITEM), "the calculated items were dropped");
+}
+
+#[test]
+fn renaming_the_source_sheet_of_a_pivot_with_calculated_items_keeps_its_parts() {
+    let (mut s, _) = open(&repro("", &EVENTS, false, CALCULATED_ITEM));
+    s.execute("sheet.rename", json!({"sheet": "Data", "name": "Renamed"})).unwrap();
+    let saved = io::save_bytes(wb(&s), "r.xlsx").unwrap();
+    assert!(cache_has(&saved, KEPT_ITEM), "the calculated items were dropped");
+    // The kept cache reads its records from the renamed sheet.
+    assert!(cache_has(&saved, r#"sheet="Renamed""#), "the kept cache names the old sheet");
+    let (again, _) = open(&saved);
+    assert!(wb(&again).sheet(0).unwrap().pivots[0].source.starts_with("Renamed!"));
+}
+
+#[test]
+fn a_slicer_on_a_pivot_with_calculated_items_filters_its_kept_cache() {
+    let (mut s, _) = open(&repro("", &EVENTS, false, &format!("{CALCULATED_ITEM}{SLICER_CACHE_ID}")));
+    s.execute("insert.slicer", json!({"pivot": "Audit Log Summary", "field": "Event"})).unwrap();
+    let (saved, warnings) = io::save_bytes_reported(wb(&s), "r.xlsx", io::FileKind::Xlsx).unwrap();
+    assert!(!warnings.iter().any(|w| w.contains("Audit Log Summary")), "{warnings:?}");
+    assert!(cache_has(&saved, KEPT_ITEM), "the calculated items were dropped");
+    // The slicer cache names the PivotTable and the kept cache by the id written into it.
+    let slicer_cache = part(&saved, "xl/slicerCaches/slicerCache");
+    assert!(slicer_cache.contains(r#"name="Audit Log Summary""#), "{slicer_cache}");
+    let id = slicer_cache.split("pivotCacheId=\"").nth(1).and_then(|r| r.split('"').next()).unwrap();
+    assert!(cache_has(&saved, &format!("<x14:pivotCacheDefinition pivotCacheId=\"{id}\"/>")), "{slicer_cache}");
+    let (again, _) = open(&saved);
+    let connected =
+        wb(&again).sheets.iter().flat_map(|sh| &sh.slicers).any(|sl| matches!(&sl.source, SlicerSource::Pivot { pivots, .. } if !pivots.is_empty()));
+    assert!(connected, "the slicer lost its PivotTable");
+
+    // A cache without that id can't be named by a slicer cache: the parts are kept all the same,
+    // and the save says the slicer was left out.
+    let (mut s, _) = open(&repro("", &EVENTS, false, CALCULATED_ITEM));
+    s.execute("insert.slicer", json!({"pivot": "Audit Log Summary", "field": "Event"})).unwrap();
+    let (saved, warnings) = io::save_bytes_reported(wb(&s), "r.xlsx", io::FileKind::Xlsx).unwrap();
+    assert!(cache_has(&saved, KEPT_ITEM), "the calculated items were dropped");
+    assert!(warnings.iter().any(|w| w.contains("Audit Log Summary") && w.contains("without its slicers")), "{warnings:?}");
 }
 
 /// (Name, Score, Amount): each Amount a distinct power of two, so a total names its records.
@@ -376,4 +445,12 @@ fn a_value_filter_on_an_inner_field_tests_its_items_within_each_outer_item() {
     // one score. Over all names it would keep a single record.
     let got = filtered(&["Name", "Score"], vec![], vec![value_filter("Score", PivotValueOp::Count, 1.0, None, false)]);
     assert_eq!(got.1, 620.0);
+}
+
+#[test]
+fn a_top_n_larger_than_a_group_keeps_the_whole_group() {
+    // Top 10 Names of five keeps all five; Top 2 Scores keeps both of alpha's and the one of
+    // each other name.
+    assert_eq!(filtered(&["Name"], vec![], vec![value_filter("Name", PivotValueOp::Count, 10.0, None, false)]).1, 630.0);
+    assert_eq!(filtered(&["Name", "Score"], vec![], vec![value_filter("Score", PivotValueOp::Count, 2.0, None, false)]).1, 630.0);
 }

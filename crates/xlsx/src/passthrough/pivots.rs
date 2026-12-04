@@ -115,17 +115,22 @@ fn style_refs(table: &[u8], cache: &[u8], cx: &Ctx<'_>) -> Result<StyleRefs, Str
 /// The kept parts of the PivotTable `pt` of `sheet`, while it is as it was read and stands for
 /// what it stood for as read. Its name and place may have changed since (renamed, or moved by
 /// inserted or deleted cells), as Excel keeps a PivotTable through those; the writer then writes
-/// them into the kept part. Its source text may have changed too (a sheet or the name it names
-/// was renamed) while it is still bound to the same definition; the writer then writes the kept
-/// cache's source anew. Any other change leaves it unkept.
+/// them into the kept part. Its source text may have changed too, while it is still bound to the
+/// same definition (a sheet or the name it names was renamed), or is the same range on a renamed
+/// sheet; the writer then writes the kept cache's source anew. Any other change leaves it unkept.
 pub fn kept_pivot<'a>(sheet: &'a Sheet, pt: &PivotTable) -> Option<&'a PreservedPivot> {
     let def = |pt: &PivotTable| pt.binding.0.as_ref().filter(|b| b.text == pt.source).map(|b| b.def.get());
+    // `Data!$A$1:$C$9` read, `Renamed!$A$1:$C$9` now.
+    let same_range = |was: &str| {
+        let ((from, range), (to, now)) = (gridcraft_core::split_sheet(was), gridcraft_core::split_sheet(&pt.source));
+        from.is_some() && to.is_some() && range == now && gridcraft_core::RangeRef::parse(&range.replace('$', "")).is_some()
+    };
     sheet.preserved.as_deref()?.pivots.iter().find(|k| {
         if def(&k.table) != def(pt) {
             return false;
         }
         let moved = PivotTable { name: pt.name.clone(), anchor: pt.anchor, last_range: pt.last_range, ..k.table.clone() };
-        moved == *pt || (def(pt).is_some() && PivotTable { source: pt.source.clone(), ..moved } == *pt)
+        moved == *pt || ((def(pt).is_some() || same_range(&k.table.source)) && PivotTable { source: pt.source.clone(), ..moved } == *pt)
     })
 }
 

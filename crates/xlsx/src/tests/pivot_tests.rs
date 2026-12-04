@@ -4077,7 +4077,7 @@ fn label_filters_are_read_and_written_back() {
     // schema's place, after the style info, and read back the same.
     let bytes = write_xlsx(&wb).unwrap();
     let table = String::from_utf8(unzip(&bytes)["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
-    let (style, filters_at) = (table.find("<pivotTableStyleInfo").unwrap(), table.find("<filters>").unwrap());
+    let (style, filters_at) = (table.find("<pivotTableStyleInfo").unwrap(), table.find("<filters count=").unwrap());
     assert!(style < filters_at, "{table}");
     assert!(!table.contains("useAutoFormatting"), "{table}");
     let (back, report) = read_xlsx(&bytes).unwrap();
@@ -4146,8 +4146,8 @@ fn value_and_top_10_filters_are_read_and_written_back() {
     let bytes = write_xlsx(&wb).unwrap();
     let parts = unzip(&bytes);
     let table = String::from_utf8(parts["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
-    // Five filters on one field: the table must allow several.
-    assert!(table.contains(r#"multipleFieldFilters="1""#), "{table}");
+    // Five filters on one field: the table must allow several, and counts them.
+    assert!(table.contains(r#"multipleFieldFilters="1""#) && table.contains(r#"<filters count="5">"#), "{table}");
     let cache = String::from_utf8(parts["xl/pivotCache/pivotCacheDefinition1.xml"].clone()).unwrap();
     assert!(cache.contains(r#"refreshOnLoad="1""#), "{cache}");
     let (back, report) = read_xlsx(&bytes).unwrap();
@@ -4176,6 +4176,10 @@ fn unsupported_filter_marks_the_pivot_read_with_losses() {
     }
     let (wb, _) = read_xlsx(&filtered_pivot("", true)).unwrap();
     assert!(!wb.sheet(0).unwrap().pivots[0].import.losses);
+    // A Top 10 never keeps a negative number of items: that filter isn't applied either.
+    let negative = value_filter_xml(1, "count", r#"<top10 val="-5"/>"#);
+    let (wb, report) = read_xlsx(&filtered_pivot(&negative, false)).unwrap();
+    assert_eq!(wb.sheet(0).unwrap().pivots[0].import.unrefreshable, Some(PivotUnrefreshable::Filter), "{:?}", report.warnings);
 }
 
 /// GEOAPP-1875: calculated items (in the cache definition) aren't computed, so the PivotTable is
@@ -4191,4 +4195,12 @@ fn calculated_items_are_kept_on_save() {
     // The PivotTable goes on the kept-parts path, which names its cache part anew.
     let caches: Vec<_> = saved.iter().filter(|(k, _)| k.starts_with("xl/pivotCache/") && !k.contains("/_rels/")).collect();
     assert!(caches.iter().any(|(_, v)| String::from_utf8_lossy(v).contains(r#"<calculatedItem formula="alpha+beta">"#)), "{:?}", saved.keys());
+}
+
+/// GEOAPP-1875: an empty `<calculatedItems>` list has no calculated item to keep the PivotTable
+/// from refreshing.
+#[test]
+fn an_empty_calculated_items_list_leaves_the_pivot_refreshable() {
+    let (wb, report) = read_xlsx(&pivot_with("", false, r#"<calculatedItems count="0"/>"#)).unwrap();
+    assert_eq!(wb.sheet(0).unwrap().pivots[0].import.unrefreshable, None, "{:?}", report.warnings);
 }
