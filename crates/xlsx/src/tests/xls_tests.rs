@@ -1031,7 +1031,8 @@ fn xls_rejects_a_real_3d_span_that_aliases_a_stored_sheet_name() {
     };
     let span = [0x3A, 0, 0, 0, 0, 0, 0]; // XTI 0 spans a:b, not the sheet at index 2.
     let (wb, _) = read_xls(&make("Other", &span)).unwrap();
-    assert_eq!(ftext(&wb, "A1").as_deref(), Some("a:b!$A$1"));
+    let text = ftext(&wb, "A1").unwrap();
+    assert_eq!(text.trim_start_matches('@'), "a:b!$A$1");
     let err = read_xls(&make("a:b", &span)).unwrap_err().to_string();
     assert!(err.contains("ambiguous sheet qualifier") && err.contains("a:b"), "{err}");
     let local = [0x3A, 2, 0, 0, 0, 0, 0]; // XTI 2 really points to the local [1]Data.
@@ -1044,6 +1045,10 @@ fn xls_rejects_a_real_3d_span_that_aliases_a_stored_sheet_name() {
         assert_eq!(wb.sheets[2].name, "ab");
         assert!(report.warnings.iter().any(|w| w == crate::import_rules::RENAMED));
     }
+    let (wb, _) = read_xls(&make("[1]Data", &external)).unwrap();
+    assert_eq!(wb.sheets[2].name, "1Data");
+    assert_eq!(ftext(&wb, "A1"), None);
+    assert_eq!(v(&wb, 0, "A1"), Value::Number(7.0));
 }
 
 /// A one-sheet (`Sheet1`) workbook with workbook-scope names `names` (Lbl 1, 2, … in order) and
