@@ -152,48 +152,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
             }
         }
     }
-    let mut spills = BTreeMap::new();
-    let mut extra = BTreeMap::new();
-    // Decide how each stored spill is saved before materializing any of its cached values.
-    for (&a, &r) in sheet.spill_ranges.iter().filter(|(_, r)| !r.is_single()) {
-        if let Some(cell) = sheet.cells.get(a) {
-            if let Some(f) = cell.formula.as_deref().filter(|f| f.array.is_none()) {
-                // An unchanged legacy linked formula is saved as read, whatever it calculated.
-                if crate::external::saved_as_read(f) {
-                    continue;
-                }
-                // Import may have replaced implicit intersection with explicit `@`, clearing
-                // the legacy marker. A formula that exports back to legacy syntax still doesn't
-                // spill; its old cached range must not override that decision.
-                if !f.dynamic {
-                    let legacy = match crate::array_formula::export(wb, si, a, f, out.functions, &mut out.names) {
-                        crate::array_formula::Export::Legacy(e) => Some(crate::fmla::to_file_shifted(&e, 0, 0)),
-                        crate::array_formula::Export::LegacyShared(base) => {
-                            let (_, dr, dc) = f.expr_shifted().unwrap_or((&base, 0, 0));
-                            Some(crate::fmla::to_file_shifted(&base, dr, dc))
-                        }
-                        _ => None,
-                    };
-                    if let Some(text) = legacy {
-                        spills.insert(a, SpillExport::Legacy(text));
-                        continue;
-                    }
-                }
-                spills.insert(a, SpillExport::Dynamic(r));
-            } else if cell.py.is_some() {
-                spills.insert(a, SpillExport::Dynamic(r));
-            }
-        }
-        // Values inside dynamic spills and legacy array ranges.
-        for c in r.iter().take(1_000_000) {
-            if c != a
-                && let Some(v) = sheet.spill.get(&c)
-                && sheet.cells.get(c).is_none_or(|x| x.formula.is_none() && x.value.is_empty())
-            {
-                extra.insert(c, v.clone());
-            }
-        }
-    }
+    let (spills, extra) = spill_exports(wb, si, sheet, out);
 
     let mut part = CraftSheetPart { root: craft_xml::El::new("worksheet"), ..Default::default() };
     if let Some(pr) = sheet_properties(sheet) {
@@ -335,6 +294,52 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
         xml.push_str(suffix);
     }
     (xml, rels)
+}
+
+fn spill_exports(wb: &Workbook, si: usize, sheet: &Sheet, out: &mut Out) -> (BTreeMap<CellRef, SpillExport>, BTreeMap<CellRef, Value>) {
+    let mut spills = BTreeMap::new();
+    let mut extra = BTreeMap::new();
+    // Decide how each stored spill is saved before materializing any of its cached values.
+    for (&a, &r) in sheet.spill_ranges.iter().filter(|(_, r)| !r.is_single()) {
+        if let Some(cell) = sheet.cells.get(a) {
+            if let Some(f) = cell.formula.as_deref().filter(|f| f.array.is_none()) {
+                // An unchanged legacy linked formula is saved as read, whatever it calculated.
+                if crate::external::saved_as_read(f) {
+                    continue;
+                }
+                // Import may have replaced implicit intersection with explicit `@`, clearing
+                // the legacy marker. A formula that exports back to legacy syntax still doesn't
+                // spill; its old cached range must not override that decision.
+                if !f.dynamic {
+                    let legacy = match crate::array_formula::export(wb, si, a, f, out.functions, &mut out.names) {
+                        crate::array_formula::Export::Legacy(e) => Some(crate::fmla::to_file_shifted(&e, 0, 0)),
+                        crate::array_formula::Export::LegacyShared(base) => {
+                            let (_, dr, dc) = f.expr_shifted().unwrap_or((&base, 0, 0));
+                            Some(crate::fmla::to_file_shifted(&base, dr, dc))
+                        }
+                        _ => None,
+                    };
+                    if let Some(text) = legacy {
+                        spills.insert(a, SpillExport::Legacy(text));
+                        continue;
+                    }
+                }
+                spills.insert(a, SpillExport::Dynamic(r));
+            } else if cell.py.is_some() {
+                spills.insert(a, SpillExport::Dynamic(r));
+            }
+        }
+        // Values inside dynamic spills and legacy array ranges.
+        for c in r.iter().take(1_000_000) {
+            if c != a
+                && let Some(v) = sheet.spill.get(&c)
+                && sheet.cells.get(c).is_none_or(|x| x.formula.is_none() && x.value.is_empty())
+            {
+                extra.insert(c, v.clone());
+            }
+        }
+    }
+    (spills, extra)
 }
 
 fn stored_width(geometry: gridcraft_model::Geometry, px: f32) -> f64 {
