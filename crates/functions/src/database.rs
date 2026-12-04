@@ -61,23 +61,26 @@ fn field_index(db: &Array, a: &[Arg]) -> R<Option<usize>> {
     }
 }
 
-/// One criteria cell as a matcher. Ordinary plain text (TRUE and FALSE included: in a criteria
-/// cell they're text, see [`Criterion::parse_database`]) becomes a "begins with" pattern.
+/// One criteria cell as a matcher. Ordinary plain text becomes a "begins with" pattern.
 fn cell_criterion(v: &Value, transition: bool) -> Option<Criterion> {
     match v {
         Value::Empty => None,
         Value::Text(t) => {
             let s: &str = t;
             let has_op = s.starts_with(['=', '<', '>']);
-            let plain_text = !has_op && gridcraft_core::parse::parse_number_text(s).is_none() && CellError::parse(s).is_none();
+            let plain_text = !has_op
+                && gridcraft_core::parse::parse_number_text(s).is_none()
+                && !s.eq_ignore_ascii_case("TRUE")
+                && !s.eq_ignore_ascii_case("FALSE")
+                && CellError::parse(s).is_none();
             let exact_text = transition && !s.is_empty() && !s.contains(['*', '?', '~']);
             if plain_text && !exact_text && !s.ends_with('*') {
-                Some(Criterion::parse_database(&Value::from(format!("{s}*"))))
+                Some(Criterion::parse(&Value::from(format!("{s}*"))))
             } else {
-                Some(Criterion::parse_database(v))
+                Some(Criterion::parse(v))
             }
         }
-        other => Some(Criterion::parse_database(other)),
+        other => Some(Criterion::parse(other)),
     }
 }
 
@@ -528,27 +531,6 @@ mod tests {
         close(ev("DSTDEVP", vec![rf(db()), t("Yield"), rf(c("=Cherry"))]), 0.0);
         is_err(ev("DSUM", vec![e(CellError::Ref), t("Yield"), rf(c("=Cherry"))]), CellError::Ref);
         close(ev("DCOUNTA", vec![rf(db()), empty(), rf(c("=Pear"))]), 2.0);
-    }
-
-    /// Excel's cached results in a public test workbook: in a criteria cell TRUE and FALSE typed
-    /// as text are text, and `~` escapes only `?` and `*`.
-    #[test]
-    fn criteria_text_logicals_and_tildes() {
-        let db = arr(vec![
-            vec![tv("name"), tv("age"), tv("headgear"), tv("glasses")],
-            vec![tv("Huey"), nv(6.0), tv("cap~"), Value::Bool(false)],
-            vec![tv("Dewey"), nv(7.0), tv("cap?"), Value::Bool(false)],
-            vec![tv("Louie"), nv(8.0), tv("cap*"), Value::Bool(false)],
-            vec![tv("Scrooge"), nv(62.0), tv("top hat"), Value::Bool(true)],
-        ]);
-        let get = |label: &str, v: Value| ev("DGET", vec![rf(db.clone()), t("name"), rf(arr(vec![vec![tv(label)], vec![v]]))]);
-        is_text(get("glasses", Value::Bool(true)), "Scrooge");
-        is_err(get("glasses", tv("=TRUE")), CellError::Value);
-        is_err(get("headgear", tv("=cap~~")), CellError::Value);
-        is_text(get("headgear", tv("=cap~?")), "Dewey");
-        is_text(get("headgear", tv("=cap~*")), "Louie");
-        let two = arr(vec![vec![tv("age"), tv("glasses")], vec![tv("<=8"), tv("FALSE")]]);
-        is_err(ev("DGET", vec![rf(db.clone()), t("name"), rf(two)]), CellError::Value);
     }
 
     /// Expected results are Excel's, from Apache POI's `DGet.xls` (rows 74-86).

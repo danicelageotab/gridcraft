@@ -518,20 +518,10 @@ pub(super) fn avedev(v: &[f64]) -> R<f64> {
     Ok(v.iter().map(|x| (x - m).abs()).sum::<f64>() / v.len() as f64)
 }
 
-/// FREQUENCY. Two behaviors come from Excel's cached results in public test workbooks, not from
-/// Microsoft's documentation (which says only that blank cells and text are ignored):
-/// - a logical given as the data itself (`FREQUENCY(IFERROR(IF(A2=B2,MATCH(…)),""),bins)` when
-///   the IF is FALSE) is `#VALUE!`, as text is, rather than the number 0;
-/// - a blank cell among the bins is a bin of 0: `FREQUENCY(data,V19:V21)` over a text cell and two
-///   blank ones gives the count of values at or below 0 first, not the count of all values.
-///
+/// Blank cells among the bins count as zero (Excel's cached FREQUENCY in two public workbooks).
 /// Blank cells and text among the data are ignored, and so is text among the bins.
 pub(super) fn frequency(a: &[Arg], _: C) -> R<Value> {
-    let data_arg = &arg(a, 0)?.value;
-    if matches!(data_arg, Value::Bool(_)) {
-        return Err(CellError::Value);
-    }
-    let data = array_numbers(data_arg)?;
+    let data = arg_nums(a, 0)?;
     let bins = match &arg(a, 1)?.value {
         Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.data.len());

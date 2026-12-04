@@ -438,9 +438,6 @@ struct Legacy<'a> {
     discarded: bool,
     /// Analysing a union that is a function's single-value argument (see [`Legacy::expr`]).
     union_arg: bool,
-    /// Analysing a single-value argument ([`Param::Single`]: IF's condition, IFERROR's and
-    /// IFNA's arguments), where an array gives its top-left value (see [`Legacy::expr`]).
-    single_arg: bool,
     /// The kind of the whole formula, before any whole-formula `@`.
     top: Kind,
 }
@@ -468,7 +465,6 @@ impl<'a> Legacy<'a> {
             foreign: false,
             discarded: false,
             union_arg: false,
-            single_arg: false,
             top: Kind::Scalar,
         }
     }
@@ -557,20 +553,14 @@ impl<'a> Legacy<'a> {
         self.deepest = self.deepest.max(depth);
         if depth >= MAX_DEPTH || self.remaining == 0 {
             self.complete = false;
-            self.single_arg = false;
             return (e, Kind::Array);
         }
         self.remaining -= 1;
-        // The flags reach the union, or the single-value argument, through parentheses and `@`
-        // (only `@` for the single-value argument, so its `@` goes outside the file's
-        // parentheses), and not its operands.
+        // The flag reaches the union through parentheses and `@`, and not its operands.
         let union_arg = std::mem::take(&mut self.union_arg);
         self.union_arg = union_arg && matches!(e, Expr::Paren(_) | Expr::Unary(UnOp::At, _));
-        let single_arg = std::mem::take(&mut self.single_arg);
-        self.single_arg = single_arg && matches!(e, Expr::Unary(UnOp::At, _));
         let (e, kind) = self.node(e, sheet, ctx, depth);
         self.union_arg = false;
-        self.single_arg = false;
         if ctx == Ctx::Value && kind == Kind::Ref {
             if matches!(e, Expr::Binary(BinOp::Union, ..)) && !union_arg {
                 // A union, which only stands in parentheses, as an operand: Excel has no legacy
@@ -578,17 +568,6 @@ impl<'a> Legacy<'a> {
                 // way. A function's argument is intersected, as the function would spill it.
                 return (e, Kind::Scalar);
             }
-            self.inserted += 1;
-            (at(e), Kind::Scalar)
-        } else if ctx == Ctx::Value && kind == Kind::Array && single_arg {
-            // Several values where IF, IFERROR or IFNA take one, in a call that itself stands
-            // where one value is expected: the top-left value, as implicit intersection gives for
-            // an array (Microsoft support, "Implicit intersection operator: @"). Excel's cached
-            // results in a public test workbook: the legacy
-            // `AVERAGE(ABS(IF((FREQUENCY(E34:E40,E34:E40)-1)>0,1)))` is 1 where FREQUENCY's first
-            // count is above 1, and `AVERAGE(ABS(IF((FREQUENCY(…)-1)>0,1)+FREQUENCY(…)))` adds
-            // that one value to each of FREQUENCY's eight counts, while the IF directly in
-            // AVERAGE or SUM (`AVERAGE(IF(FREQUENCY(…)>0,1,0))`) evaluates the whole array.
             self.inserted += 1;
             (at(e), Kind::Scalar)
         } else {
@@ -819,7 +798,6 @@ impl<'a> Legacy<'a> {
                 operand = x;
             }
             self.union_arg = arg_ctx == Ctx::Value && matches!(operand, Expr::Binary(BinOp::Union, ..));
-            self.single_arg = ctx == Ctx::Value && arg_ctx == Ctx::Value && param == Param::Single;
             let (arg, kind) = self.expr(arg, sheet, arg_ctx, depth);
             // A value parameter given several values evaluates the function once per value.
             lifted |= match param {

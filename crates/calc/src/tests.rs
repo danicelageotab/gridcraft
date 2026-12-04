@@ -527,17 +527,58 @@ fn bounded_whole_rows_and_row_column_of_values() {
     t.set("D1", "=ROWS(ROW($1:$175))");
     t.set("D2", "=ROWS($2:$176)");
     t.set("D3", "=SUM(--(($B$2:$B$176=\"x\")*ROW($1:$175)>0))");
-    t.set("D4", "=ROWS(ROW(A:A))");
     t.set("A10", "=NA()");
     t.set("B10", "5");
     t.set("C10", "=NA()");
     t.set("D10", "=MATCH(3,ERROR.TYPE(COLUMN(IF(A10:C10<>\"~N/A\",A10:C10))),0)");
     t.set("D11", "=ERROR.TYPE(ROW({1,2}))");
     assert_eq!((t.num("D1"), t.num("D2"), t.num("D3")), (175.0, 175.0, 1.0));
-    // A whole column still stops at the used range, not at the sheet's last row.
-    assert!(t.num("D4") <= 11.0, "{}", t.num("D4"));
     assert_eq!(t.num("D10"), 2.0);
     assert_eq!(t.num("D11"), 3.0);
+}
+
+#[test]
+fn whole_column_value_read_is_bounded_by_the_used_range() {
+    let mut t = T::new();
+    t.set("A11", "1");
+    t.set("D1", "=ROWS(A:C+0)");
+    t.set("D2", "=COLUMNS(A:C+0)");
+    assert_eq!((t.num("D1"), t.num("D2")), (11.0, 3.0));
+}
+
+#[test]
+fn bang_reference_in_a_local_name_uses_the_formula_sheet() {
+    use gridcraft_model::{DefinedName, Sheet};
+    let mut t = T::new();
+    t.wb.sheets.push(std::sync::Arc::new(Sheet::new("Other")));
+    t.wb.names.push(DefinedName {
+        name: "LocalValue".into(),
+        scope: Some(1),
+        formula: "!$A$1+Other!$A$2".into(),
+        comment: String::new(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
+    t.wb.sheet_mut(1).unwrap().cells.set(c("A1"), Cell::value(Value::Number(99.0)));
+    t.wb.sheet_mut(1).unwrap().cells.set(c("A2"), Cell::value(Value::Number(1.0)));
+    t.set("A1", "10");
+    t.set("B1", "=Other!LocalValue");
+    assert_eq!(t.num("B1"), 11.0);
+    t.set("A1", "20");
+    assert_eq!(t.num("B1"), 21.0);
+}
+
+#[test]
+fn iferror_and_ifna_replace_corresponding_array_members() {
+    let mut t = T::new();
+    t.set("A1", "=NA()");
+    t.set("A2", "=1/0");
+    t.set("C1", "=IFERROR(A1:A2,{10;20})");
+    t.set("D1", "=IFERROR({#N/A;#DIV/0!},{30;40})");
+    t.set("E1", "=IFNA({#N/A;#N/A;#DIV/0!},{50;60;70})");
+    assert_eq!((t.num("C1"), t.num("C2"), t.num("D1"), t.num("D2"), t.num("E1"), t.num("E2")), (10.0, 20.0, 30.0, 40.0, 50.0, 60.0));
+    assert_eq!(t.get("E3"), Value::Error(CellError::Div0));
 }
 
 /// Excel's cached result in a public test workbook: `AVERAGE(F2,…,F11,)` over eight cells is
