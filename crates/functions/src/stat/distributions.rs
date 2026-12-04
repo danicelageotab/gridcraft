@@ -58,7 +58,26 @@ fn t_inv_upper(q: f64, v: f64) -> f64 {
         // smallest binary64 tail) the next term is below 1e-17 absolute from 10⁶ degrees on,
         // where the beta continued fraction, with a = v/2 and its argument near 1, has
         // already lost about 1e-12 relative in the tails.
-        let z = if q > 0.25 { invert(|x| 0.5 * erf(x / std::f64::consts::SQRT_2), delta, 0.0, 1.0, 1.0) } else { -norm_inv(q) };
+        let z = if q > 0.25 {
+            invert(|x| 0.5 * erf(x / std::f64::consts::SQRT_2), delta, 0.0, 1.0, 1.0)
+        } else if q > 0.0 && q < 1e-300 {
+            // Invert Q(1/2, x)/(2q), not the rounded subnormal normal tail. At x=600
+            // this ratio is greater than one, and at x=800 it is less than one.
+            let ln_q = q.ln();
+            let x = invert(
+                |x| {
+                    let front = (-x - ln_q + 0.5 * (x.ln() - std::f64::consts::PI.ln())).exp();
+                    0.5 * reg_gamma_q_front(0.5, x, front)
+                },
+                1.0,
+                600.0,
+                800.0,
+                800.0,
+            );
+            (2.0 * x).sqrt()
+        } else {
+            -norm_inv(q)
+        };
         let z2 = z * z;
         let g1 = (z2 + 1.0) / 4.0;
         let g2 = ((5.0 * z2 + 16.0) * z2 + 3.0) / 96.0;
