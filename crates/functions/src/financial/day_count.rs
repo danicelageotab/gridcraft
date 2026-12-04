@@ -228,7 +228,8 @@ pub(super) fn coupdays(a: &[Arg], cx: &mut dyn Ctx) -> R<Value> {
     if b != 1 {
         return num_val(coup_days(&c, f, b));
     }
-    let (y, m, d) = ymd(sys, c.pcd)?;
+    // Serial zero (a blank settlement) is 1900 January day 0; `ymd` would report January 1.
+    let (y, m, d) = if sys == DateSystem::D1900 && c.pcd == 0.0 { (1900, 1, 0) } else { ymd(sys, c.pcd)? };
     let end = serial(sys, y, m + (12.0 / f) as u32, d)?;
     num_val(end - c.pcd)
 }

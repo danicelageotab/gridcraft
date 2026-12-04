@@ -3300,16 +3300,19 @@ fn flat_chains_as_long_as_excel_allows() {
 }
 
 #[test]
-fn subtotal_sum_preserves_opposite_summands() {
+fn subtotal_sum_accumulates_like_sum() {
     let mut t = T::new();
-    t.set("A1", "1E16");
-    t.set("A2", "1");
-    t.set("A3", "-1E16");
-    t.set("A4", "-1");
-    t.set("B1", "=SUBTOTAL(9,A1:A4)");
+    // Excel's cached `SUBTOTAL(9,…)` over 1824.48, 6081.59 and 1520.4 in a public workbook is
+    // 9426.47, the left-to-right binary64 sum; a compensated sum gives 9426.470000000001.
+    t.set("A1", "1824.48");
+    t.set("A2", "6081.59");
+    t.set("A3", "1520.4");
+    t.set("B1", "=SUBTOTAL(9,A1:A3)");
     t.set("B2", "=SUBTOTAL(109,A1:A3)");
-    assert_eq!(t.num("B1"), 0.0);
-    assert_eq!(t.num("B2"), 1.0);
+    t.set("B3", "=SUM(A1:A3)");
+    assert_eq!(t.num("B1"), 9426.47);
+    assert_eq!(t.num("B2"), 9426.47);
+    assert_eq!(t.num("B3"), 9426.47);
 }
 
 #[test]

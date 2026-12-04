@@ -495,6 +495,9 @@ fn coupon_day_counts_accept_zero_settlement() {
     close(coupon("COUPDAYSNC", maturity, 2.0), 57.0);
     close(coupon("COUPDAYSNC", d(2010, 10, 28), 4.0), 28.0);
     close(coupon("COUPDAYSNC", d(2011, 4, 21), 1.0), 111.0);
+    // No cache covers Actual/actual here: the period from 1900 January day 0 must not exceed a year.
+    close(ev("COUPDAYS", vec![n(0.0), d(2011, 8, 27), n(1.0), n(1.0)]), 366.0);
+    close(ev("COUPDAYS", vec![n(0.0), d(2011, 8, 27), n(2.0), n(1.0)]), 182.0);
 }
 
 #[test]
