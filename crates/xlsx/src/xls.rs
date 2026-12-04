@@ -559,7 +559,7 @@ mod tests {
             s.cells.insert(x::CellRef::new(row, 1), x::Cell { format: Some(format), ..Default::default() });
         }
         let styles = [StyleId::DEFAULT, StyleId(1), StyleId(2)];
-        let sheet = sheet_of(&s, &styles, &[], &mut false);
+        let sheet = sheet_of(&s, &s.name, &styles, &[], &mut false);
         let stored = |row| sheet.cells.get(CellRef::new(row, 1)).map(|c| c.style);
         assert_eq!(stored(0), None, "the column format already applies");
         assert_eq!(stored(1), Some(StyleId(2)));
