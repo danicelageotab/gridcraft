@@ -126,6 +126,19 @@ fn overflowing_sums_remain_number_errors() {
 }
 
 #[test]
+fn recalc_normalizes_raw_results_before_caching_and_spilling() {
+    let mut t = T::new();
+    t.set("A1", "5");
+    t.set("B1", "6");
+    t.wb.sheet_mut(0).unwrap().cells.get_mut(c("B1")).unwrap().value = Value::Number(f64::INFINITY);
+    t.set("C1", "=IF(TRUE,B1,0)");
+    t.set("D1", "=TRANSPOSE(A1:B1)");
+    assert_eq!(t.get("C1"), Value::Error(CellError::Num));
+    assert_eq!(t.get("D1"), Value::Number(5.0));
+    assert_eq!(t.get("D2"), Value::Error(CellError::Num));
+}
+
+#[test]
 fn subtotal_109_zeroes_the_last_visible_addition() {
     let mut t = T::new();
     t.set("A1", "7.799999999999999");

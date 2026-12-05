@@ -528,19 +528,28 @@ impl PassHost<'_> {
                     }
                     _ => a,
                 };
-                // A dynamic-array formula anchors a spill range even while its result is one
-                // value -- a FILTER matching one row, a SORT or UNIQUE over one item -- so `C1#`
-                // is the 1 x 1 range and `ROWS(C1#)` is 1, as in Excel (#1491). A formula that
-                // returns a scalar never reaches this arm, so it does not become an anchor.
-                self.spill_index.insert(k, a.rows, a.cols);
-                self.spills.insert(k, a.clone());
-                a.data.first().cloned().unwrap_or_default()
+                Value::Array(a)
             }
             Value::Empty => Value::Number(0.0),
             v @ Value::Number(_) => match self.precision.as_mut() {
                 Some(p) => p.round_value(self.wb, k.0, k.1, v),
                 None => v,
             },
+            v => v,
+        };
+        self.publish_result(k, v)
+    }
+
+    fn publish_result(&mut self, k: Key, v: Value) -> Value {
+        // Both the cache and the spill must see the normalized result, as must formulas that
+        // read either one before this pass writes back to the workbook.
+        let v = match v.into_finite() {
+            Value::Array(a) => {
+                // A dynamic-array result keeps a spill range even when it is just one cell.
+                self.spill_index.insert(k, a.rows, a.cols);
+                self.spills.insert(k, a.clone());
+                a.data.first().cloned().unwrap_or_default()
+            }
             v => v,
         };
         // An array that can't spill is #SPILL! for the formulas evaluated after it in this pass too.
@@ -585,35 +594,14 @@ impl PassHost<'_> {
     /// crafted file holds one), which shows `#SPILL!`.
     fn python_result(&mut self, k: Key, result: Value) -> Value {
         self.pending.remove(&k);
-        let v = match result {
-            Value::Array(a) => {
-                let sane = a.rows >= 1
-                    && a.cols >= 1
-                    && a.rows.checked_mul(a.cols).is_some_and(|n| n == a.data.len() && n <= gridcraft_model::python::MAX_RESULT_CELLS);
-                if sane {
-                    self.spill_index.insert(k, a.rows, a.cols);
-                    self.spills.insert(k, a.clone());
-                    a.data.first().cloned().unwrap_or_default()
-                } else {
-                    Value::Error(CellError::Spill)
-                }
-            }
-            v => v,
-        };
-        let v = match self.spills.get(&k).cloned() {
-            Some(a) if spill_blocked(self, k, &a) => {
-                self.spills.remove(&k);
-                self.spill_index.remove(k);
-                Value::Error(CellError::Spill)
-            }
-            Some(a) => {
-                self.record_kept_spill(k, &a);
-                v
-            }
-            None => v,
-        };
-        self.results.insert(k, v.clone());
-        v
+        if let Value::Array(a) = &result
+            && (a.rows == 0
+                || a.cols == 0
+                || !a.rows.checked_mul(a.cols).is_some_and(|n| n == a.data.len() && n <= gridcraft_model::python::MAX_RESULT_CELLS))
+        {
+            return self.publish_result(k, Value::Error(CellError::Spill));
+        }
+        self.publish_result(k, result)
     }
 
     /// A formula's previous value for iterative calculation: from the last iteration, else the

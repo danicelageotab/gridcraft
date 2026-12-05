@@ -154,6 +154,7 @@ pub fn grid_text(wb: &Workbook, sh: &Sheet, c: CellRef, v: &Value, fmt: &gridcra
     }
     if code == "General"
         && let Value::Number(n) = v
+        && n.is_finite()
     {
         return plain(general(*n), true);
     }

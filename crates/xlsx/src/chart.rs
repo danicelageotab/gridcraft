@@ -540,7 +540,11 @@ fn literal<S: AsRef<str>>(points: &[Option<S>], numeric: bool) -> String {
     let items: Vec<String> = points
         .iter()
         .map(|v| match (v.as_ref().map(AsRef::as_ref), numeric) {
-            (Some(t), true) => t.trim().parse::<f64>().ok().filter(|n| n.is_finite()).map_or_else(|| "#N/A".to_string(), num),
+            (Some(t), true) => match t.trim().parse::<f64>() {
+                Ok(n) if n.is_finite() => num(n),
+                Ok(_) => "#NUM!".to_string(),
+                Err(_) => "#N/A".to_string(),
+            },
             (None, true) => "#N/A".to_string(),
             (Some(t), false) => format!("\"{}\"", t.replace('"', "\"\"")),
             (None, false) => "\"\"".to_string(),
@@ -614,11 +618,16 @@ fn ref_areas<'e>(e: &'e Expr, out: &mut Vec<&'e Reference>) -> bool {
 /// Whether a cell shows the cached point: numbers within rounding, text as is. A number cache
 /// leaves out cells that hold no number.
 fn point_matches(v: &Value, p: Option<&str>, numeric: bool) -> bool {
+    let close = |n: f64, c: f64| n.is_finite() && c.is_finite() && (n == c || (n - c).abs() <= 1e-9 * n.abs().max(c.abs()));
     match (v, p) {
-        (Value::Number(n), Some(t)) => t.trim().parse::<f64>().is_ok_and(|c| c == *n || (c - n).abs() <= 1e-9 * c.abs().max(n.abs())),
+        (v, Some(t)) if numeric => match t.trim().parse::<f64>() {
+            Ok(n) if !n.is_finite() => matches!(v, Value::Error(gridcraft_core::CellError::Num)),
+            Ok(n) => matches!(v, Value::Number(c) if close(n, *c)),
+            Err(_) => false,
+        },
+        (Value::Number(n), Some(t)) => t.trim().parse::<f64>().is_ok_and(|c| close(*n, c)),
         (Value::Number(_), None) => false,
         (_, None) => numeric || v.is_empty(),
-        (_, Some(_)) if numeric => false,
         (Value::Text(s), Some(t)) => **s == *t,
         (Value::Bool(b), Some(t)) => t.eq_ignore_ascii_case(if *b { "TRUE" } else { "FALSE" }),
         (Value::Error(e), Some(t)) => e.as_str() == t,
@@ -1441,6 +1450,25 @@ fn num_data(tag: &str, f: Option<&str>, fmt: Option<&str>, wb: &Workbook, si: us
     }
     let _ = write!(s, "</c:numRef></c:{tag}>");
     s
+}
+
+#[cfg(test)]
+mod non_finite_tests {
+    use super::*;
+
+    #[test]
+    fn chart_numeric_points_distinguish_conversion_errors_from_gaps() {
+        let points = [Some("1"), Some("NaN"), Some("-INF"), Some("1E+400"), None, Some("abc"), Some("2")];
+        let formula = literal(&points, true);
+        assert_eq!(formula, "{1,#NUM!,#NUM!,#NUM!,#N/A,#N/A,2}");
+        assert!(!point_matches(&Value::Number(1.0), Some("INF"), true));
+        assert!(point_matches(&Value::Error(gridcraft_core::CellError::Num), Some("INF"), true));
+        let xml = num_data("val", Some(&formula), None, &Workbook::new(), 0);
+        assert_eq!(
+            xml,
+            r#"<c:val><c:numLit><c:formatCode>General</c:formatCode><c:ptCount val="7"/><c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="6"><c:v>2</c:v></c:pt></c:numLit></c:val>"#
+        );
+    }
 }
 
 /// Splits the inside of an array constant on `,` and `;` outside double quotes; inside quotes `""` is a literal quote.

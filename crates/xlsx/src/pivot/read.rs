@@ -526,6 +526,7 @@ fn read_cached_fields(cx: &mut Ctx<'_>, x: &El) -> Option<(Vec<FieldIn>, Vec<Piv
         let mut items = Vec::new();
         let mut item_dates = BTreeMap::new();
         let shared = element.child("sharedItems");
+        let mut converted_numeric_item = false;
         if let Some(si) = shared {
             if !valid_count(si, "count", si.children.len()) {
                 cx.warn("a PivotTable's shared item count is invalid; kept as plain cells");
@@ -536,6 +537,7 @@ fn read_cached_fields(cx: &mut Ctx<'_>, x: &El) -> Option<(Vec<FieldIn>, Vec<Piv
                     cx.warn("a PivotTable's cache has an invalid shared item; kept as plain cells");
                     return None;
                 };
+                converted_numeric_item |= item.name == "n" && matches!(value, Value::Error(CellError::Num));
                 if let Some(date) = date {
                     item_dates.insert(i, date);
                 }
@@ -543,6 +545,26 @@ fn read_cached_fields(cx: &mut Ctx<'_>, x: &El) -> Option<(Vec<FieldIn>, Vec<Piv
             }
         }
         let name = decode_xstring(element.attr("name").unwrap_or(""));
+        let shared = shared.map(|el| {
+            let mut options = read_shared_options(el);
+            if converted_numeric_item {
+                // Excel counts error items as strings. The numeric flags and bounds must
+                // describe only the remaining numbers, not dates or these error items.
+                let mut numbers = items.iter().enumerate().filter_map(|(i, v)| (!item_dates.contains_key(&i)).then(|| v.as_f64()).flatten());
+                let range = numbers.next().map(|first| {
+                    numbers.fold((first, first, first.fract() == 0.0), |(min, max, int), n| (min.min(n), max.max(n), int && n.fract() == 0.0))
+                });
+                options.semi_mixed = Some(true);
+                options.non_date = Some(true);
+                options.string = Some(true);
+                options.mixed = Some(range.is_some() || !item_dates.is_empty() || options.date == Some(true));
+                options.number = Some(range.is_some());
+                options.integer = range.map(|(_, _, int)| int);
+                options.min_value = range.map(|(min, _, _)| min);
+                options.max_value = range.map(|(_, max, _)| max);
+            }
+            options
+        });
         fields.push(FieldIn {
             name: name.clone(),
             database: true,
@@ -556,7 +578,7 @@ fn read_cached_fields(cx: &mut Ctx<'_>, x: &El) -> Option<(Vec<FieldIn>, Vec<Piv
             items,
             format: if element.attr_u32("numFmtId") == Some(0) { Some(NumFmt::default()) } else { pivot_number_format(element, cx) },
             item_dates,
-            shared: shared.map(read_shared_options),
+            shared,
         });
     }
     Some((fields, saved_fields))

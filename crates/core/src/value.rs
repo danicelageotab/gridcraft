@@ -659,14 +659,18 @@ impl Value {
     }
     /// The value with every NaN or infinite number in it, an array's elements included, made
     /// `#NUM!` ([`Value::number_exact`]); everything else is kept as it is.
-    pub fn into_finite(self) -> Value {
+    pub fn into_finite(mut self) -> Value {
+        self.make_finite();
+        self
+    }
+
+    /// In-place form of [`Value::into_finite`], for an owned cell on its way into storage.
+    #[inline]
+    pub fn make_finite(&mut self) {
         match self {
-            Value::Number(n) => Value::number_exact(n),
-            Value::Array(a) if a.data.iter().any(Value::holds_non_finite) => {
-                let data = a.data.iter().cloned().map(Value::into_finite).collect();
-                Value::Array(Arc::new(Array::with_data(a.rows, a.cols, data)))
-            }
-            v => v,
+            Value::Number(n) if !n.is_finite() => *self = Value::Error(CellError::Num),
+            Value::Array(a) => Self::normalize_array(a),
+            _ => {}
         }
     }
     fn holds_non_finite(&self) -> bool {
@@ -676,6 +680,18 @@ impl Value {
             _ => false,
         }
     }
+
+    fn normalize_array(a: &mut Arc<Array>) {
+        if let Some(first) = a.data.iter().position(Value::holds_non_finite) {
+            let arr = Arc::make_mut(a);
+            // A uniquely owned array may already have lookup indexes for its old values.
+            *arr = Array::with_data(arr.rows, arr.cols, std::mem::take(&mut arr.data));
+            for v in &mut arr.data[first..] {
+                v.make_finite();
+            }
+        }
+    }
+
     pub fn text(s: impl Into<Arc<str>>) -> Value {
         Value::Text(s.into())
     }

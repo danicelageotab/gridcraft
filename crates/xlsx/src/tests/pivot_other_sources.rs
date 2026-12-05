@@ -369,6 +369,30 @@ fn cached_date_and_number_with_identical_serials_keep_distinct_types() {
 }
 
 #[test]
+fn pivot_shared_items_describe_normalized_error_and_finite_number() {
+    let bytes = replace_part(SCEN_DEF, |s| s.replace(r#"<n v="30.25"/>"#, r#"<n v="INF"/>"#));
+    let (wb, _) = read_xlsx(&bytes).unwrap();
+    let saved = write_xlsx(&wb).unwrap();
+    let parts = unzip(&saved);
+    let scenario = parts.values().find(|xml| xml.contains("type=\"scenario\"")).unwrap();
+    let field = scenario.split("res $B$5").nth(1).unwrap();
+    for token in [
+        r#"containsString="1""#,
+        r#"containsSemiMixedTypes="1""#,
+        r#"containsMixedTypes="1""#,
+        r#"containsNumber="1""#,
+        r#"minValue="151.25""#,
+        r#"maxValue="151.25""#,
+        r##"<e v="#NUM!"/><n v="151.25"/>"##,
+    ] {
+        assert!(field.contains(token), "missing {token}: {scenario}");
+    }
+    let (back, _) = read_xlsx(&saved).unwrap();
+    let cached = back.sheet(1).unwrap().pivots[1].cached.as_ref().unwrap();
+    assert_eq!(cached.records.as_ref().unwrap()[0][2], Value::Error(gridcraft_core::CellError::Num));
+}
+
+#[test]
 fn malformed_or_unsupported_caches_leave_a_warning_and_keep_report_cells() {
     for (part, replace, by, warning) in [
         (CONS_REC, "count=\"3\"", "count=\"4294967295\"", "declared count"),

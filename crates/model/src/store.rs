@@ -598,10 +598,10 @@ impl CellStore {
         }
         Arc::make_mut(band).get_mut(c)
     }
-    /// Stores an exact record. The sheet decides whether blank formatting is redundant. A NaN or
-    /// infinite number in the value is stored as `#NUM!`: a cell never holds one, whoever sets it.
+    /// Stores a record, normalizing non-finite numbers to `#NUM!`. The sheet decides whether
+    /// blank formatting is redundant.
     pub fn set(&mut self, c: CellRef, mut cell: Cell) {
-        cell.value = std::mem::take(&mut cell.value).into_finite();
+        cell.value.make_finite();
         let band_key = c.row / BAND;
         let band = Arc::make_mut(self.bands.entry(band_key).or_default());
         if band.insert(band_key, c, cell) {

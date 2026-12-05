@@ -988,6 +988,18 @@ mod tests {
     }
 
     #[test]
+    fn display_formats_raw_non_finite_cells_as_num_errors() {
+        let mut wb = Workbook::new();
+        let at = address("A1");
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.set_value(at, Value::Number(1.0));
+        sh.cells.get_mut(at).unwrap().value = Value::Number(f64::INFINITY);
+        let sh = wb.sheet(0).unwrap();
+        assert_eq!(gridcraft_engine::display::format(&sh.value(at), "General", &wb).text, "#NUM!");
+        assert_eq!(render(&wb, None)["sheets"][0]["cells"][0]["text"], "#NUM!");
+    }
+
+    #[test]
     fn display_lists_the_runs_of_a_rich_text_value() {
         use gridcraft_engine::model::{RichText, RunColor, RunColorSource, RunFont, TextRun};
         let mut wb = Workbook::new();

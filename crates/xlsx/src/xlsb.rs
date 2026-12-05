@@ -525,6 +525,9 @@ fn external_link_part_xml(book: &craft_xlsx::ExternalBook) -> (String, Vec<Prese
                         craft_xlsx::Value::Empty => {
                             let _ = write!(xml, "<cell r=\"{r_attr}\"/>");
                         }
+                        craft_xlsx::Value::Number(n) if !n.is_finite() => {
+                            let _ = write!(xml, "<cell r=\"{r_attr}\" t=\"e\"><v>#NUM!</v></cell>");
+                        }
                         craft_xlsx::Value::Number(n) => {
                             let _ = write!(xml, "<cell r=\"{r_attr}\"><v>{n}</v></cell>");
                         }
@@ -547,4 +550,31 @@ fn external_link_part_xml(book: &craft_xlsx::ExternalBook) -> (String, Vec<Prese
     }
     xml.push_str("</externalBook></externalLink>");
     (xml, rels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_external_cache_writes_non_finite_cells_as_errors() {
+        let book = craft_xlsx::ExternalBook {
+            target: Some("Source.xlsx".into()),
+            sheet_names: vec!["Data".into()],
+            sheet_data: vec![craft_xlsx::ExternalSheetData {
+                cells: [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -0.0]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(col, n)| (craft_xlsx::CellRef { row: 0, col: col as u32 }, craft_xlsx::Value::Number(n)))
+                    .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (xml, _) = external_link_part_xml(&book);
+        for at in ["A1", "B1", "C1"] {
+            assert!(xml.contains(&format!(r##"<cell r="{at}" t="e"><v>#NUM!</v></cell>"##)), "{xml}");
+        }
+        assert!(xml.contains(r#"<cell r="D1"><v>-0</v></cell>"#), "{xml}");
+    }
 }
