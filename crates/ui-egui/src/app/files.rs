@@ -50,9 +50,10 @@ impl SheetApp {
                 "This workbook contains VBA macros. GridCraft keeps them when you save as .xlsm, but does not run them."
             };
             let mut text = text.to_string();
-            if let Some(default_password) = msgs.iter().find(|&&m| m == gridcraft_engine::io::DEFAULT_PASSWORD_NOTICE) {
+            use gridcraft_engine::io::{DECRYPTED_NOTICE, DEFAULT_PASSWORD_NOTICE};
+            if let Some(decrypted) = msgs.iter().find(|&&m| matches!(m, DECRYPTED_NOTICE | DEFAULT_PASSWORD_NOTICE)) {
                 text.push(' ');
-                text.push_str(default_password);
+                text.push_str(decrypted);
             }
             self.notice = Some(Notice { text, kind: NoticeKind::Warning, action: Some(("What this means".into(), "macros".into())) });
         } else {

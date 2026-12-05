@@ -109,7 +109,13 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
     let sheet_names = crate::import_rules::stored_sheet_names(&wb, &stored, &mut report).map_err(invalid)?;
     let ambiguous = crate::import_rules::AmbiguousQualifiers::new(stored.iter().map(|&(_, name)| name));
     if !ambiguous.is_empty() {
-        check_sheet_qualifiers(&book, &ambiguous).map_err(invalid)?;
+        // The pinned reader caps its warning list at 1,000; once full, a skipped sheet may be unreported.
+        let skipped_sheets = read.warnings.len() >= 1000
+            || read
+                .warnings
+                .iter()
+                .any(|w| matches!(w, x::Warning::ChartSheet | x::Warning::MacroSheet | x::Warning::OtherSheet | x::Warning::DialogSheet));
+        check_sheet_qualifiers(&book, &ambiguous, skipped_sheets).map_err(invalid)?;
     }
     let mut unparsed = false;
     for (s, name) in book.sheets.iter().zip(&sheet_names) {
@@ -168,7 +174,7 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
     Ok((wb, report))
 }
 
-fn check_sheet_qualifiers(book: &x::Workbook, ambiguous: &crate::import_rules::AmbiguousQualifiers<'_>) -> Result<(), String> {
+fn check_sheet_qualifiers(book: &x::Workbook, ambiguous: &crate::import_rules::AmbiguousQualifiers<'_>, skipped_sheets: bool) -> Result<(), String> {
     for n in &book.names {
         ambiguous.check(&n.formula)?;
     }
@@ -192,7 +198,7 @@ fn check_sheet_qualifiers(book: &x::Workbook, ambiguous: &crate::import_rules::A
         for f in s.print_area.iter().chain(&s.print_titles) {
             // The print setting holds coordinates on the Lbl's owner, not formula text.
             // Only exempt a direct reference (or union) whose qualifier confirms that owner.
-            if !print_refs_owner(f, &s.name) {
+            if !print_refs_owner(f, &s.name, &book.sheets, skipped_sheets) {
                 ambiguous.check(f)?;
             }
         }
@@ -200,17 +206,43 @@ fn check_sheet_qualifiers(book: &x::Workbook, ambiguous: &crate::import_rules::A
     Ok(())
 }
 
-fn print_refs_owner(text: &str, owner: &str) -> bool {
+fn print_refs_owner(text: &str, owner: &str, sheets: &[x::Sheet], skipped_sheets: bool) -> bool {
+    use gridcraft_core::{quote_sheet, sheet_needs_quotes};
+    use gridcraft_formula::lexer::{Tok, tokenize};
     use gridcraft_formula::{BinOp, Expr, SheetSel, parse_name};
 
-    // craft-xls spells the owner quoted as `'a:b'!`, which the parser would read as a span from
-    // `a` to `b`: take that exact spelling as the owner first. An unquoted `a:b!` stays a span.
-    let text = text.replace(&format!("'{}'!", owner.replace('\'', "''")), "");
-    let Ok(expr) = parse_name(&text) else { return false };
+    let mut local = String::new();
+    let text = if text.contains('!') {
+        // craft-xls renders named references using the stored spelling and canonical quoting.
+        // A span is quoted when either endpoint needs quotes, and then can render identically
+        // to a single name containing a colon. Don't infer the target if both readings exist.
+        let has_sheet = |name: &str| skipped_sheets || sheets.iter().any(|s| s.name.eq_ignore_ascii_case(name));
+        let could_be_span = owner.match_indices(':').any(|(i, _)| {
+            let (first, last) = (&owner[..i], &owner[i + 1..]);
+            (sheet_needs_quotes(first) || sheet_needs_quotes(last)) && has_sheet(first) && has_sheet(last)
+        });
+        if could_be_span {
+            return false;
+        }
+        let qualifier = quote_sheet(owner) + "!";
+        let Ok(tokens) = tokenize(text) else { return false };
+        let mut start = 0;
+        for t in tokens.into_iter().filter(|t| matches!(t.tok, Tok::Sheet(..))) {
+            if &text[t.start..t.end] != qualifier {
+                return false;
+            }
+            local.push_str(&text[start..t.start]);
+            start = t.end;
+        }
+        local.push_str(&text[start..]);
+        &local
+    } else {
+        text
+    };
+    let Ok(expr) = parse_name(text) else { return false };
     let mut pending = vec![&expr];
     while let Some(e) = pending.pop() {
         match e {
-            Expr::Ref(r) if matches!(&r.sheet, SheetSel::Named(name) if name.eq_ignore_ascii_case(owner)) => {}
             Expr::Ref(r) if r.sheet == SheetSel::Current => {}
             Expr::Binary(BinOp::Union, left, right) => pending.extend([left.as_ref(), right.as_ref()]),
             Expr::Paren(inner) => pending.push(inner),
@@ -571,6 +603,27 @@ fn style_of(f: &x::CellFormat) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_print_owner_cannot_shadow_a_real_span() {
+        let mut book = x::Workbook {
+            sheets: ["a a:b", "a a", "b"].into_iter().map(|name| x::Sheet { name: name.into(), ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        book.sheets[0].print_area = Some("'a a:b'!$A$1:$B$2".into());
+        let guard = crate::import_rules::AmbiguousQualifiers::new(std::iter::once("a a:b"));
+        assert!(check_sheet_qualifiers(&book, &guard, false).is_err());
+    }
+
+    #[test]
+    fn print_owner_requires_canonical_qualifiers_on_each_range() {
+        let owner = "a:b";
+        assert!(print_refs_owner("'a:b'!$A$1,'a:b'!$B$1", owner, &[], false));
+        for text in ["a:b!$A$1", "'A:B'!$A$1", "'a:b'!$A$1,Elsewhere!$B$1", "'[1]a:b'!$A$1", "\"'a:b'!\""] {
+            assert!(!print_refs_owner(text, owner, &[], false), "{text}");
+        }
+        assert!(!print_refs_owner("'a a:b'!$A$1", "a a:b", &[], true));
+    }
 
     /// A formatted blank is stored only where its format differs from the one its row (first)
     /// or column would give it.
