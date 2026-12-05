@@ -1452,25 +1452,6 @@ fn num_data(tag: &str, f: Option<&str>, fmt: Option<&str>, wb: &Workbook, si: us
     s
 }
 
-#[cfg(test)]
-mod non_finite_tests {
-    use super::*;
-
-    #[test]
-    fn chart_numeric_points_distinguish_conversion_errors_from_gaps() {
-        let points = [Some("1"), Some("NaN"), Some("-INF"), Some("1E+400"), None, Some("abc"), Some("2")];
-        let formula = literal(&points, true);
-        assert_eq!(formula, "{1,#NUM!,#NUM!,#NUM!,#N/A,#N/A,2}");
-        assert!(!point_matches(&Value::Number(1.0), Some("INF"), true));
-        assert!(point_matches(&Value::Error(gridcraft_core::CellError::Num), Some("INF"), true));
-        let xml = num_data("val", Some(&formula), None, &Workbook::new(), 0);
-        assert_eq!(
-            xml,
-            r#"<c:val><c:numLit><c:formatCode>General</c:formatCode><c:ptCount val="7"/><c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="6"><c:v>2</c:v></c:pt></c:numLit></c:val>"#
-        );
-    }
-}
-
 /// Splits the inside of an array constant on `,` and `;` outside double quotes; inside quotes `""` is a literal quote.
 /// Unquoted items are trimmed; quoted ones keep the text between the quotes and drop the spaces around them.
 fn split_array_items(inner: &str) -> Vec<String> {
@@ -2206,4 +2187,22 @@ pub(crate) fn write_chart_with_user_shapes(wb: &Workbook, si: usize, ch: &Chart,
     }
     s.push_str("</c:chartSpace>");
     s
+}
+#[cfg(test)]
+mod non_finite_tests {
+    use super::*;
+
+    #[test]
+    fn chart_numeric_points_distinguish_conversion_errors_from_gaps() {
+        let points = [Some("1"), Some("NaN"), Some("-INF"), Some("1E+400"), None, Some("abc"), Some("2")];
+        let formula = literal(&points, true);
+        assert_eq!(formula, "{1,#NUM!,#NUM!,#NUM!,#N/A,#N/A,2}");
+        assert!(!point_matches(&Value::Number(1.0), Some("INF"), true));
+        assert!(point_matches(&Value::Error(gridcraft_core::CellError::Num), Some("INF"), true));
+        let xml = num_data("val", Some(&formula), None, &Workbook::new(), 0);
+        assert_eq!(
+            xml,
+            r#"<c:val><c:numLit><c:formatCode>General</c:formatCode><c:ptCount val="7"/><c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="6"><c:v>2</c:v></c:pt></c:numLit></c:val>"#
+        );
+    }
 }
