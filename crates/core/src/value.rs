@@ -1089,6 +1089,31 @@ mod tests {
         assert_eq!(Value::Number(-0.0).to_number().map(f64::to_bits), Ok((-0.0f64).to_bits()));
     }
 
+    /// Repairing an array nobody else holds reuses it, and drops the lookup indexes it built
+    /// over the old values: a lookup never finds the infinity, and finds the numbers it kept.
+    #[test]
+    fn repairing_an_owned_array_drops_its_lookup_indexes() {
+        let mut data = vec![Value::Number(1.0); 64];
+        data[63] = Value::Number(f64::INFINITY);
+        let mut v = Value::from(Array::new(64, 1, data).unwrap_or_default());
+        let array = |v: &Value| if let Value::Array(a) = v { Some(Arc::clone(a)) } else { None };
+        let before = array(&v).map(|a| {
+            let _ = a.number_positions(f64::INFINITY);
+            assert_eq!(a.number_positions(f64::INFINITY), Some(&[63][..]));
+            assert!(a.has_lookup_index());
+            Arc::as_ptr(&a)
+        });
+        v.make_finite();
+        let after = array(&v);
+        assert_eq!(after.as_ref().map(Arc::as_ptr), before, "an owned array is repaired in place");
+        let after = after.unwrap_or_default();
+        assert!(!after.has_lookup_index());
+        assert_eq!(after.data[63], Value::Error(CellError::Num));
+        let _ = after.number_positions(1.0);
+        assert_eq!(after.number_positions(f64::INFINITY), Some(&[][..]));
+        assert_eq!(after.number_positions(1.0).map(<[u32]>::len), Some(63));
+    }
+
     /// `number_exact` and `into_finite` turn only NaN and infinities into `#NUM!`; a finite
     /// number, `-0.0` included, keeps its bits, and an array is rebuilt only when it must be.
     #[test]

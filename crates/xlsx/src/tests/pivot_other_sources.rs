@@ -392,6 +392,42 @@ fn pivot_shared_items_describe_normalized_error_and_finite_number() {
     assert_eq!(cached.records.as_ref().unwrap()[0][2], Value::Error(gridcraft_core::CellError::Num));
 }
 
+/// The usual layout of a numeric field: no shared items, the numbers inline in the records. A
+/// record number that becomes `#NUM!` is saved as an error, so the field flags and bounds must
+/// say so too, describing only the numbers left.
+#[test]
+fn pivot_record_numbers_made_errors_update_the_field_description() {
+    let bytes = replace_parts(&mut [
+        (CONS_DEF, &mut |s: &str| {
+            s.replace(
+                r#"<sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" minValue="1.21" maxValue="25" count="3"><n v="25"/><n v="17"/><n v="1.21"/></sharedItems>"#,
+                r#"<sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" minValue="1.21" maxValue="25"/>"#,
+            )
+        }),
+        (CONS_REC, &mut |s: &str| {
+            s.replacen(r#"<x v="0"/><x v="0"/><x v="0"/><x v="0"/></r>"#, r#"<x v="0"/><n v="INF"/><x v="0"/><x v="0"/></r>"#, 1)
+                .replacen(r#"<x v="1"/><x v="0"/><x v="0"/></r>"#, r#"<n v="17"/><x v="0"/><x v="0"/></r>"#, 1)
+                .replacen(r#"<x v="2"/><x v="1"/><x v="1"/></r>"#, r#"<n v="1.21"/><x v="1"/><x v="1"/></r>"#, 1)
+        }),
+    ]);
+    let (wb, report) = read_xlsx(&bytes).unwrap();
+    let cached = wb.sheet(1).unwrap().pivots[0].cached.as_ref();
+    assert!(cached.is_some(), "{:?}", report.warnings);
+    let saved = write_xlsx(&wb).unwrap();
+    let parts = unzip(&saved);
+    let def = parts.values().find(|xml| xml.contains("type=\"consolidation\"")).unwrap();
+    let field = def.split("<cacheField name=\"Value\"").nth(1).unwrap().split("</cacheField>").next().unwrap();
+    for token in [r#"containsString="1""#, r#"containsSemiMixedTypes="1""#, r#"containsNumber="1""#, r#"minValue="1.21""#, r#"maxValue="17""#] {
+        assert!(field.contains(token), "missing {token}: {field}");
+    }
+    assert!(parts.values().any(|xml| xml.contains("<pivotCacheRecords") && xml.contains(r##"<e v="#NUM!"/>"##)));
+    let (back, _) = read_xlsx(&saved).unwrap();
+    assert_eq!(
+        back.sheet(1).unwrap().pivots[0].cached.as_ref().unwrap().records.as_ref().unwrap()[0][2],
+        Value::Error(gridcraft_core::CellError::Num)
+    );
+}
+
 #[test]
 fn malformed_or_unsupported_caches_leave_a_warning_and_keep_report_cells() {
     for (part, replace, by, warning) in [

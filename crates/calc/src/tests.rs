@@ -138,6 +138,40 @@ fn recalc_normalizes_raw_results_before_caching_and_spilling() {
     assert_eq!(t.get("D2"), Value::Error(CellError::Num));
 }
 
+/// Formulas that read a result later in the same pass, a cell or a spill element, one by one or
+/// as a range, see the `#NUM!` that was published, and so does everything reading a kept Python
+/// result, a scalar or an array.
+#[test]
+fn readers_in_the_same_pass_see_normalized_results() {
+    let mut t = T::new();
+    t.set("A1", "5");
+    t.set("B1", "6");
+    for (at, f) in [
+        ("E1", "=ISERROR(C1)"),
+        ("E2", "=ISERROR(D2)"),
+        ("E3", "=SUMPRODUCT(--ISERROR(D1#))"),
+        ("E4", "=ISNUMBER(D2)"),
+        ("E5", "=ISERROR(G2)"),
+        ("E6", "=ISERROR(G5)"),
+        ("E7", "=SUMPRODUCT(--ISERROR(G1#))"),
+        ("C1", "=IF(TRUE,B1,0)"),
+        ("D1", "=TRANSPOSE(A1:B1)"),
+    ] {
+        t.set(at, f);
+    }
+    t.wb.sheet_mut(0).unwrap().cells.get_mut(c("B1")).unwrap().value = Value::Number(f64::INFINITY);
+    plant_python(&mut t, "G1", Value::Number(0.0), column(&[1.0, f64::NAN]));
+    plant_python(&mut t, "G5", Value::Number(0.0), Value::Number(f64::NEG_INFINITY));
+    t.calc.recalc_all(&mut t.wb);
+    let num = Value::Error(CellError::Num);
+    assert_eq!([t.get("C1"), t.get("D2"), t.get("G2"), t.get("G5")], [num.clone(), num.clone(), num.clone(), num]);
+    assert_eq!(t.get("G1"), Value::Number(1.0));
+    for at in ["E1", "E2", "E5", "E6"] {
+        assert_eq!(t.get(at), Value::Bool(true), "{at}");
+    }
+    assert_eq!((t.num("E3"), t.get("E4"), t.num("E7")), (1.0, Value::Bool(false), 1.0));
+}
+
 #[test]
 fn subtotal_109_zeroes_the_last_visible_addition() {
     let mut t = T::new();

@@ -492,8 +492,11 @@ fn read_cached_source(
         Some("scenario") => PivotCacheKind::Scenario,
         _ => PivotCacheKind::Consolidation(read_consolidation(cx, src?.child("consolidation"), sheet_name, resolve_sheet)?),
     };
-    let (fields, saved_fields) = read_cached_fields(cx, x)?;
-    let (records, record_dates) = read_cached_records(cx, part, x, &saved_fields)?;
+    let (fields, mut saved_fields, mut converted) = read_cached_fields(cx, x)?;
+    let (records, record_dates) = read_cached_records(cx, part, x, &saved_fields, &mut converted)?;
+    for (col, field) in saved_fields.iter_mut().enumerate().filter(|(col, _)| converted[*col]) {
+        describe_num_errors(field, col, records.as_deref().map_or(&[], Vec::as_slice), &record_dates);
+    }
     let options = PivotCacheOptions {
         refresh_on_load: x.attr_bool("refreshOnLoad"),
         enable_refresh: x.attr_bool("enableRefresh"),
@@ -507,7 +510,9 @@ fn read_cached_source(
     Some(CacheIn { fields, cached: Some(cached), ..Default::default() })
 }
 
-fn read_cached_fields(cx: &mut Ctx<'_>, x: &El) -> Option<(Vec<FieldIn>, Vec<PivotCacheField>)> {
+/// The cache fields, as read and as kept, and per field whether a shared item was a number no
+/// cell can hold, read as `#NUM!` ([`describe_num_errors`]).
+fn read_cached_fields(cx: &mut Ctx<'_>, x: &El) -> Option<(Vec<FieldIn>, Vec<PivotCacheField>, Vec<bool>)> {
     let elements = x.child("cacheFields");
     let count = elements.map_or(0, |e| e.kids("cacheField").count());
     if count == 0 || count > MAX_FIELDS || elements.is_some_and(|e| !valid_count(e, "count", count)) {
@@ -516,6 +521,7 @@ fn read_cached_fields(cx: &mut Ctx<'_>, x: &El) -> Option<(Vec<FieldIn>, Vec<Piv
     }
     let mut fields = Vec::with_capacity(count);
     let mut saved_fields = Vec::with_capacity(count);
+    let mut converted = Vec::with_capacity(count);
     for element in elements.into_iter().flat_map(|e| e.kids("cacheField")) {
         if element.child("fieldGroup").is_some() || element.attr("formula").is_some() || !element.flag("databaseField", true) {
             cx.warn(
@@ -545,26 +551,8 @@ fn read_cached_fields(cx: &mut Ctx<'_>, x: &El) -> Option<(Vec<FieldIn>, Vec<Piv
             }
         }
         let name = decode_xstring(element.attr("name").unwrap_or(""));
-        let shared = shared.map(|el| {
-            let mut options = read_shared_options(el);
-            if converted_numeric_item {
-                // Excel counts error items as strings. The numeric flags and bounds must
-                // describe only the remaining numbers, not dates or these error items.
-                let mut numbers = items.iter().enumerate().filter_map(|(i, v)| (!item_dates.contains_key(&i)).then(|| v.as_f64()).flatten());
-                let range = numbers.next().map(|first| {
-                    numbers.fold((first, first, first.fract() == 0.0), |(min, max, int), n| (min.min(n), max.max(n), int && n.fract() == 0.0))
-                });
-                options.semi_mixed = Some(true);
-                options.non_date = Some(true);
-                options.string = Some(true);
-                options.mixed = Some(range.is_some() || !item_dates.is_empty() || options.date == Some(true));
-                options.number = Some(range.is_some());
-                options.integer = range.map(|(_, _, int)| int);
-                options.min_value = range.map(|(min, _, _)| min);
-                options.max_value = range.map(|(_, max, _)| max);
-            }
-            options
-        });
+        converted.push(converted_numeric_item);
+        let shared = shared.map(read_shared_options);
         fields.push(FieldIn {
             name: name.clone(),
             database: true,
@@ -581,13 +569,38 @@ fn read_cached_fields(cx: &mut Ctx<'_>, x: &El) -> Option<(Vec<FieldIn>, Vec<Piv
             shared,
         });
     }
-    Some((fields, saved_fields))
+    Some((fields, saved_fields, converted))
+}
+
+/// Excel counts error items as strings. Once a cached number became `#NUM!`, the field's flags
+/// say it holds strings, and its numeric flags and bounds describe only the numbers left, from
+/// its shared items and its records alike, not dates or errors.
+fn describe_num_errors(field: &mut PivotCacheField, col: usize, records: &[Vec<Value>], record_dates: &DateItems) {
+    let PivotCacheField { shared: Some(options), items, item_dates, .. } = field else { return };
+    let is_record_date = |r: &usize| record_dates.get(r).is_some_and(|d| d.contains_key(&col));
+    let shared_numbers = items.iter().enumerate().filter(|(i, _)| !item_dates.contains_key(i)).map(|(_, v)| v);
+    let record_numbers = records.iter().enumerate().filter(|(r, _)| !is_record_date(r)).filter_map(|(_, rec)| rec.get(col));
+    let mut numbers = shared_numbers.chain(record_numbers).filter_map(Value::as_f64);
+    let range = numbers
+        .next()
+        .map(|first| numbers.fold((first, first, first.fract() == 0.0), |(min, max, int), n| (min.min(n), max.max(n), int && n.fract() == 0.0)));
+    let dates = !item_dates.is_empty() || record_dates.keys().any(is_record_date) || options.date == Some(true);
+    options.semi_mixed = Some(true);
+    options.non_date = Some(true);
+    options.string = Some(true);
+    options.mixed = Some(range.is_some() || dates);
+    options.number = Some(range.is_some());
+    options.integer = range.map(|(_, _, int)| int);
+    options.min_value = range.map(|(min, _, _)| min);
+    options.max_value = range.map(|(_, max, _)| max);
 }
 
 type DateItems = BTreeMap<usize, BTreeMap<usize, Arc<str>>>;
 type SavedRecords = (Option<Arc<Vec<Vec<Value>>>>, DateItems);
 
-fn read_cached_records(cx: &mut Ctx<'_>, part: &str, x: &El, fields: &[PivotCacheField]) -> Option<SavedRecords> {
+/// The records of a cached source, marking in `converted` each field where a record's number
+/// was one no cell can hold, read as `#NUM!`.
+fn read_cached_records(cx: &mut Ctx<'_>, part: &str, x: &El, fields: &[PivotCacheField], converted: &mut [bool]) -> Option<SavedRecords> {
     let save_data = x.attr_bool("saveData");
     let rid = x.attr("r:id").or_else(|| x.attr("id"));
     if save_data != Some(false)
@@ -602,7 +615,7 @@ fn read_cached_records(cx: &mut Ctx<'_>, part: &str, x: &El, fields: &[PivotCach
             cx.warn("a PivotTable's cache records relationship is missing or invalid; kept as plain cells");
             return None;
         };
-        let (records, dates) = read_records(cx, &target, fields, x.attr("recordCount"))?;
+        let (records, dates) = read_records(cx, &target, fields, x.attr("recordCount"), converted)?;
         Some((Some(Arc::new(records)), dates))
     } else {
         if x.attr("recordCount").is_some()
@@ -744,7 +757,7 @@ const RECORD_STREAM: crate::xml::Streaming<'static> = crate::xml::Streaming {
 
 /// The records of a pivot cache (§18.10.1.68): each `<r>`'s values, an `<x v>` naming the field's
 /// shared item. `None`, with a warning, for records that don't fit the fields.
-fn read_records(cx: &mut Ctx<'_>, part: &str, fields: &[PivotCacheField], declared: Option<&str>) -> Option<CachedRecords> {
+fn read_records(cx: &mut Ctx<'_>, part: &str, fields: &[PivotCacheField], declared: Option<&str>, converted: &mut [bool]) -> Option<CachedRecords> {
     let sys = cx.date_system;
     let result: Result<CachedRecords, String> = (|| {
         let bytes = cx.pkg.read(part).ok().flatten().ok_or("are missing or could not be read")?;
@@ -769,7 +782,9 @@ fn read_records(cx: &mut Ctx<'_>, part: &str, fields: &[PivotCacheField], declar
                     let i = e.attr_u32("v").ok_or_else(|| malformed("have an invalid shared item index"))? as usize;
                     (f.items.get(i).ok_or_else(|| malformed("name a shared item that isn't there"))?.clone(), f.item_dates.get(&i).cloned())
                 } else {
-                    cached_item(e, sys).ok_or_else(|| malformed("have an invalid cache item"))?
+                    let item = cached_item(e, sys).ok_or_else(|| malformed("have an invalid cache item"))?;
+                    converted[col] |= e.name == "n" && matches!(item.0, Value::Error(CellError::Num));
+                    item
                 };
                 if let Some(date) = date {
                     dates.entry(records.len()).or_insert_with(BTreeMap::new).insert(col, date);
@@ -2156,5 +2171,36 @@ mod tests {
         assert_eq!(zero.map(f64::to_bits), Some((-0.0f64).to_bits()));
         assert_eq!(cached_item(&el(r#"<n v="abc"/>"#), DateSystem::D1900), None);
         assert_eq!(item_label_val_el(&el(r#"<n v="abc"/>"#), DateSystem::D1900), ("abc".to_string(), Value::text("abc")));
+    }
+
+    /// A field whose numbers all became `#NUM!` beside dates keeps no numeric flag or bound: the
+    /// dates, shared or in records, make it mixed but are not numbers, and the errors are strings.
+    #[test]
+    fn num_errors_beside_dates_leave_no_numbers() {
+        let num = Value::Error(CellError::Num);
+        let date: Arc<str> = Arc::from("2024-01-01T00:00:00");
+        let declared = PivotSharedItems {
+            semi_mixed: Some(false),
+            string: Some(false),
+            number: Some(true),
+            min_value: Some(1.0),
+            max_value: Some(9.0),
+            ..Default::default()
+        };
+        let shared_date = PivotCacheField {
+            items: vec![Value::Number(45292.0), num.clone()],
+            item_dates: BTreeMap::from([(0, date.clone())]),
+            shared: Some(declared.clone()),
+            ..Default::default()
+        };
+        let record_date = PivotCacheField { shared: Some(declared), ..Default::default() };
+        let records = vec![vec![Value::Number(45292.0)], vec![num]];
+        let record_dates: DateItems = BTreeMap::from([(0, BTreeMap::from([(0, date)]))]);
+        for (mut field, records) in [(shared_date, &[][..]), (record_date, &records[..])] {
+            describe_num_errors(&mut field, 0, records, &record_dates);
+            let st = field.shared.unwrap_or_default();
+            assert_eq!((st.string, st.semi_mixed, st.non_date, st.mixed, st.number), (Some(true), Some(true), Some(true), Some(true), Some(false)));
+            assert_eq!((st.integer, st.min_value, st.max_value), (None, None, None));
+        }
     }
 }
