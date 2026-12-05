@@ -228,7 +228,7 @@ fn print_refs_owner(text: &str, owner: &str, sheets: &[x::Sheet], skipped_sheets
         let Ok(tokens) = tokenize(text) else { return false };
         let mut start = 0;
         for t in tokens.into_iter().filter(|t| matches!(t.tok, Tok::Sheet(..))) {
-            if &text[t.start..t.end] != qualifier {
+            if text[t.start..t.end] != qualifier {
                 return false;
             }
             local.push_str(&text[start..t.start]);
