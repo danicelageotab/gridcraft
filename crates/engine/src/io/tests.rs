@@ -354,8 +354,8 @@ fn undo_control_delete_restores_its_file_placement() {
     let mut wb = Workbook::new();
     let sh = wb.sheet_mut(0).unwrap();
     let placement = DrawingPlacement::TwoCell {
-        from: DrawingMarker { cell: CellRef::new(1, 1), dx: 28_575, dy: 38_100 },
-        to: DrawingMarker { cell: CellRef::new(3, 2), dx: 2_000_000, dy: 38_100 },
+        from: DrawingMarker { row: 1, col: 1, col_off: 28_575, row_off: 38_100 },
+        to: DrawingMarker { row: 3, col: 2, col_off: 2_000_000, row_off: 38_100 },
         edit_as: Some("oneCell".into()),
     };
     let anchor = Sheet::control_anchor(&placement, sh);
