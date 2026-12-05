@@ -479,21 +479,21 @@ fn xsearch(x: Option<&Value>, arr: &Array, hay: &[Value], match_mode: i64, searc
     let omitted = x.is_none();
     let x = x.unwrap_or(&Value::Empty);
     if matches!(x, Value::Empty) {
+        // A written omission can select numeric zero; an actual blank can only select a blank.
+        if omitted {
+            let zero = Value::Number(0.0);
+            let hit = if binary { bsearch_x(&zero, hay, desc, Ordering::Equal) } else { find_exact_in_array(&zero, arr, false, reverse) };
+            if hit.is_some() {
+                return Ok(hit);
+            }
+        }
         let blank = |v: &Value| matches!(v, Value::Empty);
-        let hit = if binary {
+        return Ok(if binary {
             bsearch_x(x, hay, desc, Ordering::Equal)
         } else if reverse {
             hay.iter().rposition(blank)
         } else {
             hay.iter().position(blank)
-        };
-        // Actual blanks only match blanks, including in approximate modes. A written omission
-        // prefers a blank key (as in the cached XLOOKUP), but retains a zero match if none exists.
-        return Ok(if hit.is_none() && omitted {
-            let zero = Value::Number(0.0);
-            if binary { bsearch_x(&zero, hay, desc, Ordering::Equal) } else { find_exact_in_array(&zero, arr, false, reverse) }
-        } else {
-            hit
         });
     }
     if binary {
@@ -1197,6 +1197,7 @@ mod tests {
         for mode in [2.0, -2.0] {
             is_err(ev("XMATCH", vec![blank(), zero(), n(0.0), n(mode)]), CellError::NA);
             close(ev("XMATCH", vec![blank(), zero_then_blank(), n(0.0), n(mode)]), 2.0);
+            close(ev("XMATCH", vec![empty(), zero_then_blank(), n(0.0), n(mode)]), 1.0);
             close(ev("XMATCH", vec![blank(), just_blank(), n(0.0), n(mode)]), 1.0);
             close(ev("XLOOKUP", vec![blank(), zero(), av(col(&[10.0])), n(999.0), n(0.0), n(mode)]), 999.0);
             close(ev("XLOOKUP", vec![blank(), just_blank(), av(col(&[10.0])), n(999.0), n(0.0), n(mode)]), 10.0);

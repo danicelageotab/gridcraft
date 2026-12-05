@@ -1500,7 +1500,7 @@ fn pivot_slicer_compares_each_targets_cache_field_selection() {
 }
 
 #[test]
-fn pivot_slicer_reports_numeric_selection_changed_by_cache_rebuild() {
+fn pivot_slicer_numeric_selection_survives_cache_rebuild() {
     use gridcraft_engine::core::RangeRef;
     use gridcraft_engine::model::{Anchor, NumFmt, PivotField, PivotFilter, PivotTable, Slicer, SlicerPivot, SlicerSource, StyleId};
     let mut wb = book(&[("A1", "Amount", Value::text("Amount")), ("A2", "1E+20", n(1e20)), ("A3", "2E+20", n(2e20))]);
@@ -1544,13 +1544,14 @@ fn pivot_slicer_reports_numeric_selection_changed_by_cache_rebuild() {
             .map(|t| (t.key, t.selected))
             .collect::<Vec<_>>()
     };
-    assert!(tiles(&wb).contains(&("1E+20".into(), false)));
+    let before = tiles(&wb);
+    assert!(before.contains(&("1E+20".into(), true)));
     let written = gridcraft_engine::io::save_bytes(&wb, "t.xlsx").unwrap();
     let saved = gridcraft_engine::io::open_bytes("t.xlsx", &written).unwrap().0;
-    assert!(tiles(&saved).contains(&("1E+20".into(), true)));
+    assert_eq!(tiles(&saved), before);
     let rt = fidelity::round_trip_owned(wb, &source, "t.xlsx", &Options::default());
     let slicers = rt.non_gating.iter().find(|c| c.name == "slicers").unwrap();
-    assert_eq!(slicers.examples, [r#"Sheet1!H1 (slicer Amount selection): Sheet1!PT ["1e+20"] → Sheet1!PT ["1E+20"]"#]);
+    assert!(slicers.examples.is_empty(), "{:?}", slicers.examples);
 }
 
 /// Over a field mixing numbers (shown with and without their exponent) and text that spells
@@ -1625,11 +1626,12 @@ fn pivot_slicer_selection_differs_exactly_when_the_tiles_do() {
             }
         }
     }
-    // Not vacuous: a case-only respelling is a change where only the exact number key selects
-    // the tile (fixed format), and none where the shown label already does (General).
-    let (upper, lower): (&[&str], &[&str]) = (&["1E+20"], &["1e+20"]);
-    assert!(reported_pairs.contains(&(true, upper, lower)));
-    assert!(!reported_pairs.contains(&(false, upper, lower)));
+    // Case alone never changes either numeric or text selection. Different stored keys do.
+    let (upper, lower, other): (&[&str], &[&str], &[&str]) = (&["1E+20"], &["1e+20"], &["2E+20"]);
+    for fixed in [false, true] {
+        assert!(!reported_pairs.contains(&(fixed, upper, lower)));
+        assert!(reported_pairs.contains(&(fixed, upper, other)));
+    }
 }
 
 #[test]

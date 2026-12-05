@@ -4,10 +4,9 @@
 //! state).
 
 use super::{Diffs, Sheet, Workbook};
-use gridcraft_engine::core::{CellRef, RangeRef, col_to_letters, number_to_text};
+use gridcraft_engine::core::{CellRef, RangeRef, col_to_letters};
 use gridcraft_engine::formula::quote_sheet;
-use gridcraft_engine::model::{AutoFilter, Color, FilterCriterion, LineInfo, PivotDateGroup, PivotSort, SlicerCrossFilter, SlicerSource};
-use gridcraft_engine::pivot::slicer_tiles;
+use gridcraft_engine::model::{AutoFilter, Color, FilterCriterion, LineInfo, PivotDateGroup, SlicerSource};
 
 /// What the `filters` category keeps of a sheet: its AutoFilter and each table's criteria.
 pub(super) struct FilterSnap {
@@ -40,7 +39,7 @@ pub(super) struct SlicerSnap {
 }
 
 enum SlicerBinding {
-    Table { table: String, column: String, selected: Option<Vec<TableItem>> },
+    Table { table: String, column: String, selected: Option<Vec<SelectedItem>> },
     Pivot { field: String, targets: Vec<PivotTarget> },
 }
 
@@ -53,50 +52,38 @@ struct PivotTarget {
 enum PivotSelection {
     Missing,
     All,
-    Items { group: PivotDateGroup, labels: Vec<String>, numeric_keys: Vec<String> },
+    Items { group: PivotDateGroup, items: Vec<SelectedItem> },
 }
 
 impl PivotSelection {
     fn same_selection(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Missing, Self::Missing) | (Self::All, Self::All) => true,
-            (Self::Items { group: g, labels: a, numeric_keys: ka }, Self::Items { group: h, labels: b, numeric_keys: kb }) => {
-                g == h
-                    && a.len() == b.len()
-                    && a.iter()
-                        .zip(b)
-                        .all(|(x, y)| x == y || (x.eq_ignore_ascii_case(y) && ka.binary_search(x).is_err() && kb.binary_search(y).is_err()))
-            }
+            (Self::Items { group: g, items: a }, Self::Items { group: h, items: b }) => g == h && same_items(a, b),
             _ => false,
         }
     }
 }
 
-/// Sort by the tile's folded label, with stored spelling as the tiebreaker. For a numeric
-/// fallback key the canonical uppercase `E` sorts before a stale lowercase `e` variant.
-fn pivot_items(items: &[String]) -> Vec<String> {
-    let mut items = items.to_vec();
-    items.sort_unstable_by(|a, b| a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase())).then_with(|| a.cmp(b)));
-    items.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    items
-}
+/// A selected tile's comparison key and stored label, for diagnostics. Table keys trim spaces;
+/// PivotTable keys don't. Both use the same Unicode case folding as their tiles.
+type SelectedItem = (String, String);
 
-/// A selected table item: the key table tiles match it by (surrounding whitespace trimmed,
-/// Unicode case folded) and the label as stored, for diagnostics.
-type TableItem = (String, String);
-
-/// One item per tile key, so two selections that light the same tiles compare equal.
-fn table_items(items: &[String]) -> Vec<TableItem> {
-    let mut items: Vec<_> = items.iter().map(|s| (s.trim().to_lowercase(), s.clone())).collect();
+fn selected_items(items: &[String], key: impl Fn(&str) -> String) -> Vec<SelectedItem> {
+    let mut items: Vec<_> = items.iter().map(|s| (key(s), s.clone())).collect();
     items.sort_unstable();
     items.dedup_by(|a, b| a.0 == b.0);
     items
 }
 
-fn same_table_selection(a: Option<&[TableItem]>, b: Option<&[TableItem]>) -> bool {
+fn same_items(a: &[SelectedItem], b: &[SelectedItem]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.0 == y.0)
+}
+
+fn same_table_selection(a: Option<&[SelectedItem]>, b: Option<&[SelectedItem]>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.0 == y.0),
+        (Some(a), Some(b)) => same_items(a, b),
         _ => false,
     }
 }
@@ -104,9 +91,7 @@ fn same_table_selection(a: Option<&[TableItem]>, b: Option<&[TableItem]>) -> boo
 /// Follow the same field and grouping as the XLSX cache writer and slicer tiles.
 pub(super) fn slicer_snaps(wb: &Workbook) -> Vec<Vec<SlicerSnap>> {
     let pivot_selection = |sheet: &str, pivot: &str, field: &str| {
-        let Some((si, pt)) =
-            wb.sheet_index(sheet).and_then(|si| wb.sheet(si)?.pivots.iter().find(|p| p.name.eq_ignore_ascii_case(pivot)).map(|p| (si, p)))
-        else {
+        let Some(pt) = wb.sheet_index(sheet).and_then(|si| wb.sheet(si)?.pivots.iter().find(|p| p.name.eq_ignore_ascii_case(pivot))) else {
             return PivotSelection::Missing;
         };
         let group = pt.field_group(field);
@@ -114,39 +99,7 @@ pub(super) fn slicer_snaps(wb: &Workbook) -> Vec<Vec<SlicerSnap>> {
             .iter()
             .find(|f| f.source_col.eq_ignore_ascii_case(field) && pt.filter_group(f) == group)
             .and_then(|f| f.selected.as_deref())
-            .map_or(PivotSelection::All, |items| {
-                let labels = pivot_items(items);
-                // The plain number fallback uses exact text. Only a canonical scientific key
-                // can have an ASCII case variant; skip reading the pivot source in other cases.
-                let candidates: Vec<_> = if group == PivotDateGroup::None {
-                    labels
-                        .iter()
-                        .filter_map(|s| {
-                            if !s.contains(['e', 'E']) {
-                                return None;
-                            }
-                            let n = s.parse::<f64>().ok().filter(|n| n.is_finite())?;
-                            let key = number_to_text(n);
-                            key.eq_ignore_ascii_case(s).then_some(key)
-                        })
-                        .collect()
-                } else {
-                    vec![]
-                };
-                let mut numeric_keys = Vec::new();
-                if !candidates.is_empty() {
-                    for tile in slicer_tiles(wb, pt, si, field, PivotSort::None, SlicerCrossFilter::None) {
-                        // For text tiles the key and label are identical. A numeric fallback
-                        // matters only if no stored label already selects the tile by display.
-                        if tile.key != tile.label && candidates.contains(&tile.key) && !labels.iter().any(|s| s.eq_ignore_ascii_case(&tile.label)) {
-                            numeric_keys.push(tile.key);
-                        }
-                    }
-                    numeric_keys.sort_unstable();
-                    numeric_keys.dedup();
-                }
-                PivotSelection::Items { group, labels, numeric_keys }
-            })
+            .map_or(PivotSelection::All, |items| PivotSelection::Items { group, items: selected_items(items, str::to_lowercase) })
     };
     wb.sheets
         .iter()
@@ -155,9 +108,11 @@ pub(super) fn slicer_snaps(wb: &Workbook) -> Vec<Vec<SlicerSnap>> {
                 .iter()
                 .map(|sl| {
                     let binding = match &sl.source {
-                        SlicerSource::Table { table, column, selected } => {
-                            SlicerBinding::Table { table: table.clone(), column: column.clone(), selected: selected.as_deref().map(table_items) }
-                        }
+                        SlicerSource::Table { table, column, selected } => SlicerBinding::Table {
+                            table: table.clone(),
+                            column: column.clone(),
+                            selected: selected.as_deref().map(|items| selected_items(items, |s| s.trim().to_lowercase())),
+                        },
                         SlicerSource::Pivot { pivots, field, .. } => SlicerBinding::Pivot {
                             field: field.clone(),
                             targets: pivots
@@ -181,8 +136,12 @@ fn json<T: serde::Serialize + ?Sized>(value: &T) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
 
-fn table_selection_text(selected: Option<&[TableItem]>) -> String {
-    selected.map_or_else(|| "all".into(), |items| json(&items.iter().map(|(_, label)| label).collect::<Vec<_>>()))
+fn selected_labels_text(items: &[SelectedItem]) -> String {
+    json(&items.iter().map(|(_, label)| label).collect::<Vec<_>>())
+}
+
+fn table_selection_text(selected: Option<&[SelectedItem]>) -> String {
+    selected.map_or_else(|| "all".into(), selected_labels_text)
 }
 
 fn color_text(color: Color) -> String {
@@ -343,7 +302,7 @@ impl PivotTarget {
         let selected = match &self.selection {
             PivotSelection::Missing => "(missing PivotTable)".into(),
             PivotSelection::All => "all".into(),
-            PivotSelection::Items { group, labels, .. } => {
+            PivotSelection::Items { group, items } => {
                 let level = match group {
                     PivotDateGroup::None => "",
                     PivotDateGroup::Years => "years ",
@@ -351,7 +310,7 @@ impl PivotTarget {
                     PivotDateGroup::Months => "months ",
                     PivotDateGroup::Days => "days ",
                 };
-                format!("{level}{}", json(labels))
+                format!("{level}{}", selected_labels_text(items))
             }
         };
         format!("{} {selected}", self.reference())

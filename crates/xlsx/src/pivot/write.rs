@@ -2440,8 +2440,12 @@ fn write_data_fields(
     }
     let _ = write!(s, "<dataFields count=\"{}\">", vals.len());
     let mut names = Names::default();
-    for f in &c.fields {
-        names.block(&f.name);
+    // A Scenario Manager report can use the source field's own caption for its value.
+    // Don't rename that caption when writing its saved cache back out.
+    if pt.cached.is_none() {
+        for f in &c.fields {
+            names.block(&f.name);
+        }
     }
     for caption in row_idx.iter().chain(col_idx).filter_map(|&i| axis_field(pt, axis_map, i)?.caption.as_deref()) {
         names.block(caption);
