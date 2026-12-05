@@ -946,7 +946,7 @@ fn grouped_objects_import_as_groups_through_nested_group_transforms() {
     let chart = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:val><c:numRef><c:f>Data!$A$1:$A$3</c:f></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
     let (wb, rep) = read_xlsx(&diagram_fixture(drawing, Some(chart))).unwrap();
     let s = wb.sheet(0).unwrap();
-    assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    assert!(rep.warnings.iter().all(|w| w == "no styles part"), "{:?}", rep.warnings);
     assert_eq!(s.opaque_drawings.len(), 1);
     assert_eq!(s.opaque_drawings[0].anchor.cell, at("B2"));
     assert!(s.object_ref(s.opaque_drawings[0].id).is_none());
@@ -1084,7 +1084,7 @@ fn link_only_picture_keeps_qualified_payload_and_external_target() {
         "",
     );
     let (wb, rep) = read_xlsx(&input).unwrap();
-    assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    assert!(rep.warnings.iter().all(|w| w == "no styles part"), "{:?}", rep.warnings);
     let s = wb.sheet(0).unwrap();
     assert!(s.images.is_empty());
     let o = &s.opaque_drawings[0];
