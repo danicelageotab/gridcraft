@@ -164,19 +164,19 @@ fn complete_sheet_ids(xml: &[u8]) -> Option<HashSet<String>> {
                 let name = e.local_name();
                 let name = name.as_ref();
                 match (depth, name) {
-                    (0, b"workbook") if !root => root = true,
+                    (0, "workbook") if !root => root = true,
                     (0, _) => return None,
-                    (1, b"sheets") if !listed => {
+                    (1, "sheets") if !listed => {
                         listed = true;
                         in_sheets = opens;
                     }
-                    (1, b"sheets") => return None,
-                    (2, b"sheet") if in_sheets => {
+                    (1, "sheets") => return None,
+                    (2, "sheet") if in_sheets => {
                         if !ids.insert(sheet_relationship_id(&reader, &e)?) {
                             return None;
                         }
                     }
-                    (_, b"sheet") => return None,
+                    (_, "sheet") => return None,
                     _ if in_sheets => return None,
                     _ => {}
                 }
@@ -188,7 +188,7 @@ fn complete_sheet_ids(xml: &[u8]) -> Option<HashSet<String>> {
                     in_sheets = false;
                 }
             }
-            Event::Text(text) if (depth == 0 || in_sheets) && !text.iter().all(u8::is_ascii_whitespace) => return None,
+            Event::Text(text) if (depth == 0 || in_sheets) && !text.bytes().all(|b| b.is_ascii_whitespace()) => return None,
             Event::DocType(_) => return None,
             Event::Eof => return (depth == 0 && !ids.is_empty()).then_some(ids),
             _ => {}
@@ -203,9 +203,9 @@ fn sheet_relationship_id(reader: &quick_xml::NsReader<&[u8]>, sheet: &quick_xml:
     for a in sheet.attributes() {
         let a = a.ok()?;
         let (ns, key) = reader.resolver().resolve_attribute(a.key);
-        if key.as_ref() == b"id"
+        if key.as_ref() == "id"
             && matches!(ns, ResolveResult::Bound(ns) if matches!(ns.as_ref(),
-                b"http://schemas.openxmlformats.org/officeDocument/2006/relationships" | b"http://purl.oclc.org/ooxml/officeDocument/relationships"))
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships" | "http://purl.oclc.org/ooxml/officeDocument/relationships"))
         {
             if id.is_some() {
                 return None;
@@ -316,16 +316,16 @@ fn named_diagram_data(xml: &[u8]) -> Result<HashSet<String>, quick_xml::Error> {
         let (ns, event) = reader.read_resolved_event()?;
         match event {
             Event::Start(e) | Event::Empty(e)
-                if e.local_name().as_ref() == b"relIds"
+                if e.local_name().as_ref() == "relIds"
                     && matches!(ns, ResolveResult::Bound(ns) if matches!(ns.as_ref(),
-                    b"http://schemas.openxmlformats.org/drawingml/2006/diagram" | b"http://purl.oclc.org/ooxml/drawingml/diagram")) =>
+                    "http://schemas.openxmlformats.org/drawingml/2006/diagram" | "http://purl.oclc.org/ooxml/drawingml/diagram")) =>
             {
                 for a in e.attributes() {
                     let a = a?;
                     let (ns, local) = reader.resolver().resolve_attribute(a.key);
-                    if local.as_ref() == b"dm"
+                    if local.as_ref() == "dm"
                         && matches!(ns, ResolveResult::Bound(ns) if matches!(ns.as_ref(),
-                        b"http://schemas.openxmlformats.org/officeDocument/2006/relationships" | b"http://purl.oclc.org/ooxml/officeDocument/relationships"))
+                        "http://schemas.openxmlformats.org/officeDocument/2006/relationships" | "http://purl.oclc.org/ooxml/officeDocument/relationships"))
                     {
                         ids.insert(a.normalized_value(quick_xml::XmlVersion::Explicit1_0)?.into_owned());
                     }
@@ -347,12 +347,12 @@ fn diagram_backlinks(xml: &[u8]) -> Result<HashSet<String>, quick_xml::Error> {
         let (ns, event) = reader.read_resolved_event()?;
         match event {
             Event::Start(e) | Event::Empty(e)
-                if e.local_name().as_ref() == b"dataModelExt"
-                    && matches!(ns, ResolveResult::Bound(ns) if ns.as_ref() == b"http://schemas.microsoft.com/office/drawing/2008/diagram") =>
+                if e.local_name().as_ref() == "dataModelExt"
+                    && matches!(ns, ResolveResult::Bound(ns) if ns.as_ref() == "http://schemas.microsoft.com/office/drawing/2008/diagram") =>
             {
                 for a in e.attributes() {
                     let a = a?;
-                    if a.key.as_ref() == b"relId" {
+                    if a.key.as_ref() == "relId" {
                         ids.insert(a.normalized_value(quick_xml::XmlVersion::Explicit1_0)?.into_owned());
                     }
                 }

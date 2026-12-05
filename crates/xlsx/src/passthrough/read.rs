@@ -55,8 +55,8 @@ fn patch_chart_refs(bytes: &[u8], resolve: &impl Fn(&str, Option<&str>) -> Resul
         match event {
             Event::Eof => break,
             Event::Start(e)
-                if e.local_name().as_ref() == b"f"
-                    && matches!(ns, ResolveResult::Bound(uri) if uri.as_ref() == b"http://schemas.openxmlformats.org/drawingml/2006/chart") =>
+                if e.local_name().as_ref() == "f"
+                    && matches!(ns, ResolveResult::Bound(uri) if uri.as_ref() == "http://schemas.openxmlformats.org/drawingml/2006/chart") =>
             {
                 let span = reader.read_to_end(e.name()).map_err(|_| ())?;
                 let start = usize::try_from(span.start).map_err(|_| ())?;

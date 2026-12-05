@@ -266,18 +266,18 @@ fn patch_source_sheet(xml: &[u8], sheet: &str) -> Option<Vec<u8>> {
         let start = usize::try_from(reader.buffer_position()).ok()?;
         let (ns, event) = reader.read_resolved_event().ok()?;
         let main =
-            matches!(ns, quick_xml::name::ResolveResult::Bound(uri) if uri.as_ref() == b"http://schemas.openxmlformats.org/spreadsheetml/2006/main");
+            matches!(ns, quick_xml::name::ResolveResult::Bound(uri) if uri.as_ref() == "http://schemas.openxmlformats.org/spreadsheetml/2006/main");
         let end = usize::try_from(reader.buffer_position()).ok()?;
         match event {
             Event::Eof => return None,
-            Event::Start(e) | Event::Empty(e) if depth == 2 && cache_source && main && e.local_name().as_ref() == b"worksheetSource" => {
+            Event::Start(e) | Event::Empty(e) if depth == 2 && cache_source && main && e.local_name().as_ref() == "worksheetSource" => {
                 let (_, value, _) = attribute_spans(text.get(start..end)?).into_iter().find(|(key, _, _)| *key == "sheet")?;
                 let escaped = quick_xml::escape::escape(sheet);
                 return Some(format!("{}{escaped}{}", text.get(..start + value.start)?, text.get(start + value.end..)?).into_bytes());
             }
             Event::Start(e) => {
                 if depth == 1 {
-                    cache_source = main && e.local_name().as_ref() == b"cacheSource";
+                    cache_source = main && e.local_name().as_ref() == "cacheSource";
                 }
                 depth += 1;
             }

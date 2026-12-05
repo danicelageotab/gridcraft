@@ -71,14 +71,10 @@ pub(super) struct Node {
     text: String,
 }
 
-fn text(b: &[u8]) -> Result<&str, Status> {
-    std::str::from_utf8(b).map_err(|_| Status::Unreadable)
-}
-
 fn namespace(r: ResolveResult<'_>) -> Result<&str, Status> {
     let s = match r {
         ResolveResult::Unbound => return Ok(""),
-        ResolveResult::Bound(ns) => text(ns.into_inner())?,
+        ResolveResult::Bound(ns) => ns.into_inner(),
         ResolveResult::Unknown(_) => return Err(Status::Unreadable),
     };
     // ECMA-376 Part 4 Annex B: corresponding Strict/Transitional namespace names.
@@ -96,14 +92,14 @@ fn namespace(r: ResolveResult<'_>) -> Result<&str, Status> {
 impl Node {
     fn read(r: &NsReader<&[u8]>, e: &BytesStart<'_>) -> Result<Self, Status> {
         let (ns, name) = r.resolver().resolve_element(e.name());
-        let mut node = Self { ns: namespace(ns)?.into(), name: text(name.as_ref())?.into(), ..Self::default() };
+        let mut node = Self { ns: namespace(ns)?.into(), name: name.as_ref().into(), ..Self::default() };
         for a in e.attributes() {
             let a = a.map_err(|_| Status::Unreadable)?;
-            if a.key.as_ref() == b"xmlns" || a.key.as_ref().starts_with(b"xmlns:") {
+            if a.key.as_ref() == "xmlns" || a.key.as_ref().starts_with("xmlns:") {
                 continue;
             }
             let (ns, name) = r.resolver().resolve_attribute(a.key);
-            let (ns, name) = (namespace(ns)?, text(name.as_ref())?);
+            let (ns, name) = (namespace(ns)?, name.as_ref());
             if ns == REL
                 || (ns.is_empty() && node.is(DML, &["stCxn", "endCxn"]) && name == "id")
                 || (ns.is_empty() && node.name == "cNvPr" && name == "id")
@@ -309,7 +305,7 @@ fn parse(xml: &[u8], nodes: &mut usize) -> Result<Node, Status> {
                 let c = if let Some(c) = t.resolve_char_ref().map_err(|_| Status::Unreadable)? {
                     c.encode_utf8(&mut buf)
                 } else {
-                    quick_xml::escape::resolve_xml_entity(text(t.as_ref())?).ok_or(Status::Unreadable)?
+                    quick_xml::escape::resolve_xml_entity(t.as_ref()).ok_or(Status::Unreadable)?
                 };
                 if let Some(n) = stack.last_mut() {
                     n.text.push_str(c);
@@ -824,15 +820,15 @@ fn references(xml: &[u8], tag: &str) -> Result<Vec<(String, String)>, Status> {
                 if depth >= MAX_DEPTH {
                     return Err(Status::Limit);
                 }
-                if n.local_name().as_ref() == tag.as_bytes() && namespace(r.resolver().resolve_element(n.name()).0)? == MAIN {
+                if n.local_name().as_ref() == tag && namespace(r.resolver().resolve_element(n.name()).0)? == MAIN {
                     let mut id = None;
                     let mut name = String::new();
                     for a in n.attributes() {
                         let a = a.map_err(|_| Status::Unreadable)?;
                         let (ns, k) = r.resolver().resolve_attribute(a.key);
-                        if k.as_ref() == b"id" && namespace(ns)? == REL {
+                        if k.as_ref() == "id" && namespace(ns)? == REL {
                             id = Some(a.normalized_value(XmlVersion::Explicit1_0).map_err(|_| Status::Unreadable)?.into_owned());
-                        } else if a.key.as_ref() == b"name" {
+                        } else if a.key.as_ref() == "name" {
                             name = a.normalized_value(XmlVersion::Explicit1_0).map_err(|_| Status::Unreadable)?.into_owned();
                         }
                     }
