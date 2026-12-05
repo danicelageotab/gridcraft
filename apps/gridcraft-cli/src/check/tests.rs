@@ -2100,6 +2100,23 @@ fn check_reads_calc_settings_and_producer_inside_default_password_workbooks() {
     }
 }
 
+#[test]
+fn check_ignores_a_biff_stream_outside_the_decrypted_package() {
+    let wb = book(&[("A1", "45306", n(45306.0)), ("B1", "=TEXT(A1,\"mmmm\")", Value::text("enero")), ("C1", "=2+2", n(5.0))]);
+    let plain = gridcraft_engine::io::save_bytes(&wb, "t.xlsx").unwrap();
+    let encrypted = gridcraft_xlsx::testing::encrypt_workbook_standard(&plain, gridcraft_xlsx::DEFAULT_PASSWORD);
+    let info = gridcraft_xlsx::compound_root_stream(&encrypted, "EncryptionInfo").unwrap();
+    let package = gridcraft_xlsx::compound_root_stream(&encrypted, "EncryptedPackage").unwrap();
+    // A BIFF8 BOF followed by Uncalced and EOF. The encryption reader ignores this stream.
+    let unrelated_biff = b"\x09\x08\x04\x00\x00\x06\x05\x00\x5e\x00\x00\x00\x0a\x00\x00\x00";
+    let wrapped = gridcraft_xlsx::testing::compound_file(&[("EncryptionInfo", &info), ("EncryptedPackage", &package), ("Workbook", unrelated_biff)]);
+    let report = check_bytes("t.xlsx", &wrapped, &Options::default());
+    assert_eq!(report.error, None);
+    assert_eq!(report.calc.cache_trust, CacheTrust::Trusted);
+    assert_eq!((report.calc.checked, report.calc.mismatched, report.calc.locale_dependent, report.calc.locale), (2, 1, 1, Some("es-ES")));
+    assert_eq!(report.calc.mismatches[0].cell, "Sheet1!C1");
+}
+
 // In the three tests below the made-up kind stays lost, so the comparison is known to run.
 
 #[test]

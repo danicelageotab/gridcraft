@@ -1525,3 +1525,4 @@ Behaviour reference: [MS-XLS] 2.4.28 BoundSheet8, [MS-XLSB] 2.4.316 BrtBundleSh,
 ### Integration audit
 
 `gridcraft-cli check` reads the decrypted package when a workbook opens with the default password: the relationship comparison, the producer, the `<calcPr>` cache-trust settings, the kept-text lookup and the locale reread all use it. The encryption wrapper is not a ZIP package, so these previously saw nothing: the relationship comparison was skipped, and the cache trust came from an unknown producer with default calculation settings. A decrypted XLSB is still a format conversion, not a SpreadsheetML relationship comparison.
+Extra BIFF streams in the outer container do not contribute producer or calculation settings to the decrypted workbook.

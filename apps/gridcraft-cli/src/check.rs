@@ -604,13 +604,12 @@ pub fn check_bytes(path: &str, bytes: &[u8], opts: &Options) -> FileReport {
 fn check_inner(path: &str, bytes: &[u8], opts: &Options) -> FileReport {
     // GETPIVOTDATA needs the engine's pivot indexer; without it every such cell reads #REF!.
     let _ = gridcraft_engine::model::PIVOT_INDEXER.set(gridcraft_engine::pivot::index_cells);
-    let xls = xls_meta::read(bytes);
-    let producer = xls.as_ref().map_or_else(|| producer::detect(bytes), |x| x.producer.clone());
-    let mut report = FileReport { path: path.to_string(), producer, ..Default::default() };
+    let mut report = FileReport { path: path.to_string(), ..Default::default() };
     let gridcraft_engine::io::OpenedWorkbook { workbook: mut wb, warnings, decrypted } =
         match gridcraft_engine::io::open_bytes_with_source(path, bytes, None) {
             Ok(x) => x,
             Err(e) => {
+                report.producer = xls_meta::read(bytes).map_or_else(|| producer::detect(bytes), |x| x.producer);
                 report.error = Some(e.to_string());
                 return report;
             }
@@ -618,9 +617,8 @@ fn check_inner(path: &str, bytes: &[u8], opts: &Options) -> FileReport {
     // An encrypted workbook's package is the one inside the encryption: every look at the source
     // (producer, `<calcPr>`, kept text, the locale reread, the round trip) reads that.
     let source = decrypted.as_deref().unwrap_or(bytes);
-    if decrypted.is_some() {
-        report.producer = producer::detect(source);
-    }
+    let xls = xls_meta::read(source);
+    report.producer = xls.as_ref().map_or_else(|| producer::detect(source), |x| x.producer.clone());
     wb.region = opts.region;
     report.warnings = warnings;
     let saved = snapshot_formula_values(&wb);
