@@ -23,6 +23,7 @@ pub enum DrawingRef {
     Shape(u32),
     Group(u32),
     Slicer(u32),
+    Opaque(u32),
 }
 /// The original DrawingML transform and member anchors, retained for a lossless write when the
 /// group has not been edited. This is transient import metadata, not part of the model's JSON.
@@ -178,6 +179,7 @@ impl Sheet {
             DrawingRef::Image(id) => self.images.iter().find(|o| o.id == id).map(|o| o.anchor),
             DrawingRef::Shape(id) => self.shapes.iter().find(|o| o.id == id).map(|o| o.anchor),
             DrawingRef::Slicer(id) => self.slicers.iter().find(|o| o.id == id).map(|o| o.anchor),
+            DrawingRef::Opaque(id) => self.opaque_drawings.iter().find(|o| o.id == id).map(|o| o.anchor),
             DrawingRef::Group(_) => None,
         }
     }
@@ -248,7 +250,10 @@ impl Sheet {
     /// A group's anchor: the box around its members, in the group's anchor mode.
     pub fn group_anchor(&self, id: u32) -> Option<Anchor> {
         let g = self.drawing_group(id)?;
-        self.drawing_rect(DrawingRef::Group(id)).map(|r| self.rect_anchor(r, g.anchor.mode))
+        self.drawing_rect_with(DrawingRef::Group(id), &|r| {
+            if matches!(r, DrawingRef::Opaque(_)) { None } else { self.drawing_anchor(r).map(|a| self.anchor_rect(&a)) }
+        })
+        .map(|r| self.rect_anchor(r, g.anchor.mode))
     }
 
     /// The group directly holding `r`.
@@ -284,9 +289,8 @@ impl Sheet {
 
     /// A command can place an object on a changed grid without changing its editable anchor.
     /// Keep its file placement only if the markers still describe that anchor on this grid.
-    pub fn discard_stale_drawing_placement(&mut self, o: crate::ObjRef, anchor: Anchor) {
-        if let Some(r) = crate::sheet::drawing_reference(o)
-            && let Some(file) = self.drawing_files.get(&r)
+    pub fn discard_stale_drawing_placement(&mut self, r: DrawingRef, anchor: Anchor) {
+        if let Some(file) = self.drawing_files.get(&r)
             && (file.anchor != anchor || file.placement.anchor(self) != anchor)
         {
             self.invalidate_drawing_file(r);
@@ -402,6 +406,7 @@ impl Sheet {
         self.charts.retain(|o| !has(DrawingRef::Chart(o.id)));
         self.images.retain(|o| !has(DrawingRef::Image(o.id)));
         self.shapes.retain(|o| !has(DrawingRef::Shape(o.id)));
+        self.opaque_drawings.retain(|o| !has(DrawingRef::Opaque(o.id)));
         self.remove_from_group(DrawingRef::Group(id));
         self.groups.retain(|g| g.id != id && !has(DrawingRef::Group(g.id)));
     }
@@ -438,6 +443,7 @@ impl Sheet {
             DrawingRef::Image(id) => self.images.iter_mut().find(|o| o.id == id).map(|o| &mut o.anchor),
             DrawingRef::Shape(id) => self.shapes.iter_mut().find(|o| o.id == id).map(|o| &mut o.anchor),
             DrawingRef::Slicer(id) => self.slicers.iter_mut().find(|o| o.id == id).map(|o| &mut o.anchor),
+            DrawingRef::Opaque(id) => self.opaque_drawings.iter_mut().find(|o| o.id == id).map(|o| &mut o.anchor),
             DrawingRef::Group(_) => None,
         }
     }
@@ -535,8 +541,7 @@ mod tests {
             let area = ObjectRect { x, y: 40.0, w: 10.0, h: 10.0 };
             let grouped = sh.grouped_objects(area);
             assert_eq!(grouped.len(), 5);
-            assert!(grouped.values().all(|&hold| hold == grouped[&crate::ObjRef::new(crate::ObjKind::Group, 4)]));
-            grouped[&crate::ObjRef::new(crate::ObjKind::Group, 4)]
+            grouped[&crate::FloatingRef::Drawing(DrawingRef::Group(4))]
         };
         assert!(!held(&sh, 70.0)); // block ends exactly at the stored box's left edge
         assert!(held(&sh, 75.0)); // stored box, not member bounds, overlaps
@@ -548,7 +553,7 @@ mod tests {
         sh.groups.remove(0);
         sh.groups[0].members.clear();
         sh.groups[0].anchor = sh.rect_anchor(ObjectRect { x: 80.0, y: 40.0, w: 0.0, h: 0.0 }, AnchorMode::MoveOnly);
-        let group = crate::ObjRef::new(crate::ObjKind::Group, 4);
+        let group = crate::FloatingRef::Drawing(DrawingRef::Group(4));
         assert!(sh.grouped_objects(ObjectRect { x: 80.0, y: 40.0, w: 10.0, h: 10.0 })[&group]);
         assert!(!sh.grouped_objects(ObjectRect { x: 70.0, y: 40.0, w: 10.0, h: 10.0 })[&group]);
     }

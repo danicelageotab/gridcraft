@@ -147,7 +147,11 @@ pub fn finish_style_ids(out: &mut Out, fmt_id: &dyn Fn(&str) -> Option<u32>) {
 pub(super) type NameMap = HashMap<String, String>;
 
 fn rel_target(r: &PreservedRel, names: &NameMap) -> Option<String> {
-    if r.external { Some(r.target.clone()) } else { names.get(&normalize(&r.target)).map(|n| format!("/{n}")) }
+    if r.external || (r.target.starts_with('#') && kind(&r.rel_type) == "hyperlink") {
+        Some(r.target.clone())
+    } else {
+        names.get(&normalize(&r.target)).map(|n| format!("/{n}"))
+    }
 }
 
 /// A kept part's relationships, ids unchanged, targets renamed.
@@ -198,6 +202,24 @@ fn write_parts_named<'a>(out: &mut Out, parts: impl IntoIterator<Item = &'a Pres
         }
     }
     names
+}
+
+/// The parts are written once per sheet, even when several objects share them. Explicit root
+/// relationship IDs are reserved before the model's drawing objects allocate theirs.
+pub(crate) fn write_opaque_drawing_parts(sheet: &Sheet, rels: &mut Rels, out: &mut Out) {
+    if sheet.opaque_drawings.is_empty() {
+        return;
+    }
+    let packages = || sheet.opaque_drawings.iter().map(|o| &o.package);
+    let names = write_parts(out, packages().flat_map(|p| &p.parts));
+    let mut roots = HashSet::new();
+    for r in packages().flat_map(|p| &p.roots) {
+        if roots.insert(r.id.as_str())
+            && let Some(target) = rel_target(r, &names)
+        {
+            rels.add_kept(&r.id, &r.rel_type, target, r.external);
+        }
+    }
 }
 
 /// Adds the owner's relationships; returns old id → new id.

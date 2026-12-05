@@ -180,6 +180,9 @@ pub struct Sheet {
     /// Groups of floating objects (members back to front; nested groups too).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<crate::DrawingGroup>,
+    /// Kept drawings that are not shown or selectable but still follow the sheet geometry.
+    #[serde(skip)]
+    pub opaque_drawings: Vec<crate::OpaqueDrawing>,
     /// Source DrawingML placements, keyed by the imported object's model identity.
     #[serde(skip)]
     pub drawing_files: std::collections::HashMap<crate::DrawingRef, crate::DrawingFile>,
@@ -283,6 +286,7 @@ impl Sheet {
             sparklines: vec![],
             slicers: vec![],
             groups: vec![],
+            opaque_drawings: vec![],
             drawing_files: std::collections::HashMap::new(),
             drawing_names: std::collections::HashMap::new(),
             drawing_order: std::collections::HashMap::new(),
@@ -355,7 +359,7 @@ impl Sheet {
             if s.kind == ShapeKind::Equation { ObjKind::Equation } else { ObjKind::Shape }
         } else if self.slicers.iter().any(|o| o.id == id) {
             ObjKind::Slicer
-        } else if self.drawing_group(id).is_some() {
+        } else if self.group_anchor(id).is_some() {
             ObjKind::Group
         } else if self.controls.iter().any(|o| o.id == id) {
             ObjKind::Control
@@ -379,7 +383,7 @@ impl Sheet {
             ObjKind::Shape => self.shapes.iter().find(|c| c.id == o.id).map(|c| c.anchor),
             ObjKind::Slicer => self.slicers.iter().find(|c| c.id == o.id).map(|c| c.anchor),
             ObjKind::Equation => self.shapes.iter().find(|c| c.id == o.id && c.kind == ShapeKind::Equation).map(|c| c.anchor),
-            ObjKind::Group => self.group_anchor(o.id).or_else(|| self.drawing_group(o.id).map(|g| g.anchor)),
+            ObjKind::Group => self.group_anchor(o.id),
             ObjKind::Control => self.controls.iter().find(|c| c.id == o.id).map(|c| c.anchor),
         }
     }
@@ -428,7 +432,7 @@ impl Sheet {
         }
     }
 
-    /// Every floating object's anchor in a fixed order (charts, images, shapes, slicers, controls)
+    /// Every floating object's anchor in a fixed order
     /// that [`Sheet::object_anchors_mut`] repeats, so a pass can compute new anchors from the old
     /// ones and write them back in step.
     pub fn object_anchors(&self) -> impl Iterator<Item = &Anchor> {
@@ -440,18 +444,20 @@ impl Sheet {
             .chain(self.slicers.iter().map(|o| &o.anchor))
             .chain(self.groups.iter().map(|g| &g.anchor))
             .chain(self.controls.iter().map(|o| &o.anchor))
+            .chain(self.opaque_drawings.iter().map(|o| &o.anchor))
     }
 
-    /// The objects [`Sheet::object_anchors`] visits, in its order. Every shape, an equation
-    /// included, is an [`ObjKind::Shape`], as line following names it.
-    pub fn object_refs(&self) -> impl Iterator<Item = ObjRef> + '_ {
-        let refs = |kind: ObjKind| move |id: u32| ObjRef::new(kind, id);
-        (self.charts.iter().map(|o| o.id).map(refs(ObjKind::Chart)))
-            .chain(self.images.iter().map(|o| o.id).map(refs(ObjKind::Image)))
-            .chain(self.shapes.iter().map(|o| o.id).map(refs(ObjKind::Shape)))
-            .chain(self.slicers.iter().map(|o| o.id).map(refs(ObjKind::Slicer)))
-            .chain(self.groups.iter().map(|g| g.id).map(refs(ObjKind::Group)))
-            .chain(self.controls.iter().map(|o| o.id).map(refs(ObjKind::Control)))
+    /// The geometry owners [`Sheet::object_anchors`] visits, in its order.
+    pub fn object_refs(&self) -> impl Iterator<Item = crate::FloatingRef> + '_ {
+        use crate::{DrawingRef, FloatingRef};
+        (self.charts.iter().map(|o| DrawingRef::Chart(o.id)))
+            .chain(self.images.iter().map(|o| DrawingRef::Image(o.id)))
+            .chain(self.shapes.iter().map(|o| DrawingRef::Shape(o.id)))
+            .chain(self.slicers.iter().map(|o| DrawingRef::Slicer(o.id)))
+            .chain(self.groups.iter().map(|g| DrawingRef::Group(g.id)))
+            .map(FloatingRef::Drawing)
+            .chain(self.controls.iter().map(|o| FloatingRef::Control(o.id)))
+            .chain(self.opaque_drawings.iter().map(|o| FloatingRef::Drawing(DrawingRef::Opaque(o.id))))
     }
 
     pub fn object_anchors_mut(&mut self) -> impl Iterator<Item = &mut Anchor> {
@@ -463,6 +469,7 @@ impl Sheet {
             .chain(self.slicers.iter_mut().map(|o| &mut o.anchor))
             .chain(self.groups.iter_mut().map(|g| &mut g.anchor))
             .chain(self.controls.iter_mut().map(|o| &mut o.anchor))
+            .chain(self.opaque_drawings.iter_mut().map(|o| &mut o.anchor))
     }
     /// Displayed value of a cell: its own value, or a spilled value.
     pub fn value(&self, c: CellRef) -> Value {

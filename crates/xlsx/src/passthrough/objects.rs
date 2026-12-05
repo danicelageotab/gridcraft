@@ -163,8 +163,12 @@ impl DrawingKept<'_> {
                     ids.insert(old, drawing_rels.add_raw(&r.rel_type, &target, r.external));
                 }
             }
-            let (DrawingRef::Image(id) | DrawingRef::Shape(id) | DrawingRef::Chart(id) | DrawingRef::Slicer(id) | DrawingRef::Group(id)) =
-                link.object;
+            let (DrawingRef::Image(id)
+            | DrawingRef::Shape(id)
+            | DrawingRef::Chart(id)
+            | DrawingRef::Slicer(id)
+            | DrawingRef::Group(id)
+            | DrawingRef::Opaque(id)) = link.object;
             if let Some(xml) = remap(&link.xml, &ids) {
                 let slot = if link.xml.starts_with("<a:ext ") { &mut blips } else { &mut found };
                 slot.entry(id).or_default().push_str(&xml);

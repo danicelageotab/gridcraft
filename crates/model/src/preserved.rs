@@ -18,12 +18,13 @@ use crate::style::Style;
 /// to a kept part or to an external target.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreservedRel {
-    /// The id in the source file (`rId7`). Ids of an owner GridCraft writes are reassigned on save.
+    /// The id in the source file (`rId7`). Rebuilt owners may assign a new id except when an
+    /// opaque object names this id in kept bytes.
     pub id: String,
     /// The full relationship type URI.
     pub rel_type: String,
     /// The original part name of the target (no leading `/`), or the raw target of an external
-    /// relationship. External targets are never opened.
+    /// relationship or fragment-only hyperlink. External targets are never opened.
     pub target: String,
     pub external: bool,
 }
@@ -44,6 +45,24 @@ pub struct PreservedPart {
     /// Custom number formats its XML refers to by `numFmtId` (code by id in the source file),
     /// renumbered on save like [`Self::dxfs`] (kept PivotTables and pivot caches).
     pub num_fmts: Vec<(u32, String)>,
+}
+
+/// An unmodeled DrawingML object. Its payload is opaque to the model; it still moves like a
+/// picture and participates in drawing order and groups.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpaqueDrawing {
+    pub id: u32,
+    pub anchor: crate::Anchor,
+    /// The original object element with inherited namespace bindings added to its opening tag.
+    pub xml: Arc<str>,
+    /// Root relationships on the containing drawing and the exact parts they reach.
+    pub package: Arc<OpaqueDrawingParts>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpaqueDrawingParts {
+    pub roots: Vec<PreservedRel>,
+    pub parts: Vec<PreservedPart>,
 }
 
 /// A raw XML element of an owning part that refers to kept parts, re-emitted on save with its

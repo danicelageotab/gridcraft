@@ -26,7 +26,7 @@ const STRICT_NAMES: [(&str, &str); 10] = [
 ];
 
 /// `package` as a Strict one: the same parts, every XML part under the Strict names.
-pub(super) fn strict_copy(package: &[u8]) -> Vec<u8> {
+pub(in crate::tests) fn strict_copy(package: &[u8]) -> Vec<u8> {
     let u = Unpacked::new(package);
     let renamed: Vec<(String, Vec<u8>)> = u
         .parts

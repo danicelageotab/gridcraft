@@ -743,6 +743,26 @@ mod tests {
     }
 
     #[test]
+    fn opaque_members_do_not_affect_display() {
+        use gridcraft_engine::model::{OpaqueDrawing, OpaqueDrawingParts};
+
+        let mut wb = drawing_workbook();
+        let expected = render(&wb, None);
+        let id = wb.next_object_id();
+        let sh = wb.sheet_mut(0).unwrap();
+        let anchor = Anchor { cell: address("X20"), ..sh.shapes[0].anchor };
+        let fragment = r#"<xdr:pic xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"/>"#;
+        sh.opaque_drawings.push(OpaqueDrawing {
+            id,
+            anchor,
+            xml: Arc::from(fragment),
+            package: Arc::new(OpaqueDrawingParts { roots: vec![], parts: vec![] }),
+        });
+        sh.groups[0].members.push(DrawingRef::Opaque(id));
+        assert_eq!(render(&wb, None), expected);
+    }
+
+    #[test]
     fn display_names_immediate_drawing_parents_for_chart_shapes() {
         let wb = drawing_workbook();
         let sh = wb.sheet(0).unwrap();
