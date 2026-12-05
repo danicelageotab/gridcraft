@@ -404,17 +404,30 @@ pub fn resolve(
             (tab.items.iter().any(|(_, s)| !s) && !sel.is_empty()).then_some(sel)
         });
         for &(psi, pi) in &targets {
-            let Some(pt) = wb.sheet_mut(psi).and_then(|sh| sh.pivots.get_mut(pi)) else { continue };
+            let Some(sh) = wb.sheet_mut(psi) else { continue };
+            let Some(pt) = sh.pivots.get_mut(pi) else { continue };
             if pt.filters.iter().any(|f| f.source_col.eq_ignore_ascii_case(&def.source)) {
                 continue;
             }
+            if selected.is_none() && (group == PivotDateGroup::None || pt.field_group(&def.source) == group) {
+                continue;
+            }
+            // The kept parts of the PivotTable ([`crate::passthrough::kept_pivot`]) hold the
+            // slicer's selection already, as the file had it: they still describe the PivotTable
+            // with the filter it gets here.
+            let kept_at = sh.preserved.as_ref().and_then(|p| p.pivots.iter().position(|pp| pp.table == *pt));
             match &selected {
                 Some(sel) => pt.set_filter(&def.source, Some(sel.clone()), group),
-                None if group != PivotDateGroup::None && pt.field_group(&def.source) != group => {
+                None => {
                     pt.filters.push(PivotFilter { source_col: def.source.clone(), selected: None, hidden: true, date_group: group });
                     pt.normalize_filter_groups();
                 }
-                None => {}
+            }
+            if let Some(i) = kept_at
+                && let Some(kept) = sh.preserved.as_mut()
+                && let Some(pp) = std::sync::Arc::make_mut(kept).pivots.get_mut(i)
+            {
+                pp.table.filters.clone_from(&pt.filters);
             }
         }
         let pivots = targets

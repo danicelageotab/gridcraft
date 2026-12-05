@@ -454,3 +454,306 @@ fn a_top_n_larger_than_a_group_keeps_the_whole_group() {
     assert_eq!(filtered(&["Name"], vec![], vec![value_filter("Name", PivotValueOp::Count, 10.0, None, false)]).1, 630.0);
     assert_eq!(filtered(&["Name", "Score"], vec![], vec![value_filter("Score", PivotValueOp::Count, 2.0, None, false)]).1, 630.0);
 }
+
+// ------------------------------------------------- slicers Excel wrote on a kept PivotTable
+
+const NS_X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
+
+/// `x` with its one `from` replaced by `to`.
+fn swap(x: String, from: &str, to: &str) -> String {
+    assert!(x.contains(from), "no {from} in {x}");
+    x.replacen(from, to, 1)
+}
+
+/// `bytes` with each part as `edit(name, xml)` gives it, and the parts `added`.
+fn repack(bytes: &[u8], edit: impl Fn(&str, String) -> String, added: &[(String, String)]) -> Vec<u8> {
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).unwrap();
+        let name = f.name().unwrap().to_string();
+        let mut xml = String::new();
+        f.read_to_string(&mut xml).unwrap();
+        out.start_file(name.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(edit(&name, xml).as_bytes()).unwrap();
+    }
+    for (name, xml) in added {
+        out.start_file(name.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(xml.as_bytes()).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
+
+/// Whether the package has a part whose name starts with `prefix`.
+fn has_part(bytes: &[u8], prefix: &str) -> bool {
+    let z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    z.file_names().any(|n| n.is_ok_and(|n| n.starts_with(prefix)))
+}
+
+/// `bytes` (a [`repro`] file whose cache has [`SLICER_CACHE_ID`]) with the slicers Excel writes
+/// on "Summary" for "Audit Log Summary": for each (field, selected), a slicer over `field` whose
+/// slicer cache lists the field's items in cache order, selected as `selected` says.
+fn with_slicers(bytes: &[u8], slicers: &[(&str, &[bool])]) -> Vec<u8> {
+    let (mut names, mut caches, mut wb_rels, mut types, mut list, mut frames) =
+        (String::new(), String::new(), String::new(), String::new(), String::new(), String::new());
+    let mut added = Vec::new();
+    for (k, (field, selected)) in slicers.iter().enumerate() {
+        let n = k + 1;
+        let items: String = selected.iter().enumerate().map(|(i, s)| format!(r#"<i x="{i}"{}/>"#, if *s { r#" s="1""# } else { "" })).collect();
+        added.push((
+            format!("xl/slicerCaches/slicerCache{n}.xml"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><slicerCacheDefinition xmlns="{NS_X14}" name="Slicer_{field}" sourceName="{field}"><pivotTables><pivotTable tabId="1" name="Audit Log Summary"/></pivotTables><data><tabular pivotCacheId="7"><items count="{}">{items}</items></tabular></data></slicerCacheDefinition>"#,
+                selected.len()
+            ),
+        ));
+        names += &format!(r#"<definedName name="Slicer_{field}">#N/A</definedName>"#);
+        caches += &format!(r#"<x14:slicerCache r:id="rIdS{n}"/>"#);
+        wb_rels += &format!(
+            r#"<Relationship Id="rIdS{n}" Type="http://schemas.microsoft.com/office/2007/relationships/slicerCache" Target="slicerCaches/slicerCache{n}.xml"/>"#
+        );
+        types += &format!(r#"<Override PartName="/xl/slicerCaches/slicerCache{n}.xml" ContentType="application/vnd.ms-excel.slicerCache+xml"/>"#);
+        list += &format!(r#"<slicer name="{field}" cache="Slicer_{field}" caption="{field}" rowHeight="241300"/>"#);
+        let (top, id) = (10 * k, n + 1);
+        frames += &format!(
+            r#"<xdr:twoCellAnchor editAs="oneCell"><xdr:from><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{top}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>7</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" Requires="a14"><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{id}" name="{field}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2010/slicer"><sle:slicer xmlns:sle="http://schemas.microsoft.com/office/drawing/2010/slicer" name="{field}"/></a:graphicData></a:graphic></xdr:graphicFrame></mc:Choice><mc:Fallback/></mc:AlternateContent><xdr:clientData/></xdr:twoCellAnchor>"#,
+            top + 8
+        );
+    }
+    added.push((
+        "xl/slicers/slicer1.xml".into(),
+        format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><slicers xmlns="{NS_X14}">{list}</slicers>"#),
+    ));
+    added.push((
+        "xl/drawings/drawing1.xml".into(),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">{frames}</xdr:wsDr>"#
+        ),
+    ));
+    types += r#"<Override PartName="/xl/slicers/slicer1.xml" ContentType="application/vnd.ms-excel.slicer+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>"#;
+    let sheet_rels = r#"<Relationship Id="rIdD" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/><Relationship Id="rIdL" Type="http://schemas.microsoft.com/office/2007/relationships/slicer" Target="../slicers/slicer1.xml"/></Relationships>"#;
+    repack(
+        bytes,
+        |name, x| match name {
+            "[Content_Types].xml" => swap(x, "</Types>", &format!("{types}</Types>")),
+            "xl/workbook.xml" => {
+                let x = if x.contains("<definedNames>") {
+                    swap(x, "<definedNames>", &format!("<definedNames>{names}"))
+                } else {
+                    swap(x, "</sheets>", &format!("</sheets><definedNames>{names}</definedNames>"))
+                };
+                swap(
+                    x,
+                    "</workbook>",
+                    &format!(
+                        r#"<extLst><ext uri="{{BBE1A952-AA13-448e-AADC-164F8A28A991}}" xmlns:x14="{NS_X14}"><x14:slicerCaches>{caches}</x14:slicerCaches></ext></extLst></workbook>"#
+                    ),
+                )
+            }
+            "xl/_rels/workbook.xml.rels" => swap(x, "</Relationships>", &format!("{wb_rels}</Relationships>")),
+            "xl/worksheets/sheet1.xml" => swap(
+                x,
+                "</sheetData></worksheet>",
+                &format!(
+                    r#"</sheetData><drawing r:id="rIdD"/><extLst><ext uri="{{A8765BA9-456A-4dab-B4F3-ACF838C121DE}}" xmlns:x14="{NS_X14}"><x14:slicerList><x14:slicer r:id="rIdL"/></x14:slicerList></ext></extLst></worksheet>"#
+                ),
+            ),
+            "xl/worksheets/_rels/sheet1.xml.rels" => swap(x, "</Relationships>", sheet_rels),
+            _ => x,
+        },
+        &added,
+    )
+}
+
+/// The dates given [`LOG`]'s records in turn.
+const DATES: [(&str, u32); 4] = [("2024-01-15", 45306), ("2024-02-15", 45337), ("2024-03-15", 45366), ("2024-04-15", 45397)];
+/// The groups of a date field grouped by months: before the first date, the twelve months, after
+/// the last.
+const MONTH_GROUPS: usize = 14;
+
+/// `bytes` (a [`repro`] file) with a "Date" column in "Data" ([`DATES`]) that the cache groups by
+/// months, as Excel writes a date field grouped by months; the PivotTable doesn't show it.
+fn with_dates(bytes: &[u8]) -> Vec<u8> {
+    // Each `</row>` (of the header and the records) gets a cell before it.
+    let each = |x: &str, end: &str, add: &dyn Fn(usize) -> String| -> String {
+        let parts: Vec<&str> = x.split(end).collect();
+        let last = parts.len() - 1;
+        parts.iter().enumerate().map(|(i, p)| if i == last { p.to_string() } else { format!("{p}{}{end}", add(i)) }).collect()
+    };
+    let shared: String = DATES.iter().map(|(d, _)| format!(r#"<d v="{d}T00:00:00"/>"#)).collect();
+    let months: String =
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].iter().map(|m| format!(r#"<s v="{m}"/>"#)).collect();
+    let field = format!(
+        r#"<cacheField name="Date" numFmtId="14"><sharedItems containsSemiMixedTypes="0" containsNonDate="0" containsDate="1" containsString="0" minDate="2024-01-15T00:00:00" maxDate="2024-04-16T00:00:00" count="4">{shared}</sharedItems><fieldGroup base="2"><rangePr groupBy="months" startDate="2024-01-15T00:00:00" endDate="2024-04-16T00:00:00"/><groupItems count="{MONTH_GROUPS}"><s v="&lt;1/15/2024"/>{months}<s v="&gt;4/16/2024"/></groupItems></fieldGroup></cacheField>"#
+    );
+    repack(
+        bytes,
+        |name, x| match name {
+            "xl/worksheets/sheet2.xml" => each(&x, "</row>", &|i| match i {
+                0 => r#"<c r="C1" t="inlineStr"><is><t>Date</t></is></c>"#.to_string(),
+                i => format!(r#"<c r="C{}"><v>{}</v></c>"#, i + 1, DATES[(i - 1) % DATES.len()].1),
+            }),
+            "xl/pivotCache/pivotCacheDefinition1.xml" => {
+                let x = swap(x, r#"ref="A1:B11""#, r#"ref="A1:C11""#);
+                swap(swap(x, r#"<cacheFields count="2">"#, r#"<cacheFields count="3">"#), "</cacheFields>", &format!("{field}</cacheFields>"))
+            }
+            "xl/pivotCache/pivotCacheRecords1.xml" => each(&x, "</r>", &|i| format!(r#"<x v="{}"/>"#, i % DATES.len())),
+            "xl/pivotTables/pivotTable1.xml" => swap(
+                swap(x, r#"<pivotFields count="2">"#, r#"<pivotFields count="3">"#),
+                "</pivotFields>",
+                r#"<pivotField numFmtId="14" showAll="0"/></pivotFields>"#,
+            ),
+            _ => x,
+        },
+        &[],
+    )
+}
+
+/// Opens `bytes`, whose PivotTable has [`CALCULATED_ITEM`] and one slicer on `field`, and saves it
+/// twice over (saved, reopened, saved): each time its parts are kept as Excel wrote them and the
+/// slicer is saved on its kept cache with the selection `selected`. Returns the workbook as
+/// first opened.
+fn saves_with_its_slicer(bytes: &[u8], field: &str, selected: &[bool]) -> Session {
+    let (first, _) = open(bytes);
+    let mut bytes = bytes.to_vec();
+    for round in 1..=2 {
+        let (s, _) = open(&bytes);
+        assert_eq!(wb(&s).sheet(0).unwrap().slicers.len(), 1, "round {round}: the slicer wasn't read");
+        let (saved, warnings) = io::save_bytes_reported(wb(&s), "r.xlsx", io::FileKind::Xlsx).unwrap();
+        assert!(!warnings.iter().any(|w| w.contains("Audit Log Summary")), "round {round}: {warnings:?}");
+        assert!(cache_has(&saved, KEPT_ITEM), "round {round}: the calculated items were dropped");
+        let slicer_cache = part(&saved, "xl/slicerCaches/slicerCache");
+        assert!(slicer_cache.contains(&format!(r#"sourceName="{field}""#)) && slicer_cache.contains(r#"name="Audit Log Summary""#), "{slicer_cache}");
+        let id = slicer_cache.split("pivotCacheId=\"").nth(1).and_then(|r| r.split('"').next()).unwrap();
+        assert!(cache_has(&saved, &format!("<x14:pivotCacheDefinition pivotCacheId=\"{id}\"/>")), "{slicer_cache}");
+        let items: String = selected.iter().enumerate().map(|(i, s)| format!(r#"<i x="{i}"{}/>"#, if *s { r#" s="1""# } else { "" })).collect();
+        assert!(slicer_cache.contains(&format!(r#"<items count="{}">{items}</items>"#, selected.len())), "round {round}: {slicer_cache}");
+        bytes = saved;
+    }
+    first
+}
+
+#[test]
+fn excel_slicers_that_filter_nothing_new_keep_a_pivot_with_calculated_items() {
+    // All items selected; and some unselected, as the PivotTable's own hidden items too.
+    let all = [true; 4];
+    saves_with_its_slicer(
+        &with_slicers(&repro("", &EVENTS, false, &format!("{CALCULATED_ITEM}{SLICER_CACHE_ID}")), &[("Event", &all)]),
+        "Event",
+        &all,
+    );
+    let some = [true, false, false, true];
+    let hidden = repack(
+        &repro("", &["DeviceInsert", "UserLogin"], false, &format!("{CALCULATED_ITEM}{SLICER_CACHE_ID}")),
+        |name, x| match name {
+            "xl/pivotTables/pivotTable1.xml" => {
+                swap(swap(x, r#"<item x="1"/>"#, r#"<item x="1" h="1"/>"#), r#"<item x="2"/>"#, r#"<item x="2" h="1"/>"#)
+            }
+            _ => x,
+        },
+        &[],
+    );
+    saves_with_its_slicer(&with_slicers(&hidden, &[("Event", &some)]), "Event", &some);
+}
+
+#[test]
+fn an_excel_slicer_selection_keeps_a_pivot_with_calculated_items_and_the_slicer() {
+    // The PivotTable's fields don't hide the items the slicer leaves out: the selection is the
+    // slicer cache's alone.
+    let some = [true, false, false, true];
+    let bytes = with_slicers(&repro("", &["DeviceInsert", "UserLogin"], false, &format!("{CALCULATED_ITEM}{SLICER_CACHE_ID}")), &[("Event", &some)]);
+    let s = saves_with_its_slicer(&bytes, "Event", &some);
+    let pt = &wb(&s).sheet(0).unwrap().pivots[0];
+    let filter = pt.filters.iter().find(|f| f.source_col == "Event").expect("the slicer's selection");
+    assert_eq!(filter.selected, Some(vec!["DeviceInsert".to_string(), "UserLogin".to_string()]));
+}
+
+#[test]
+fn an_excel_slicer_on_a_date_grouped_field_keeps_a_pivot_with_calculated_items_and_the_slicer() {
+    let all = [true; MONTH_GROUPS];
+    let bytes = with_slicers(&with_dates(&repro("", &EVENTS, false, &format!("{CALCULATED_ITEM}{SLICER_CACHE_ID}"))), &[("Date", &all)]);
+    saves_with_its_slicer(&bytes, "Date", &all);
+}
+
+#[test]
+fn a_slicer_on_a_pivot_whose_source_name_is_deleted_is_not_saved_without_its_cache() {
+    let named = repack(
+        &repro("", &EVENTS, false, &format!("{CALCULATED_ITEM}{SLICER_CACHE_ID}")),
+        |name, x| match name {
+            "xl/pivotCache/pivotCacheDefinition1.xml" => {
+                swap(x, r#"<worksheetSource ref="A1:B11" sheet="Data"/>"#, r#"<worksheetSource name="rData"/>"#)
+            }
+            "xl/workbook.xml" => {
+                swap(x, "</sheets>", r#"</sheets><definedNames><definedName name="rData">Data!$A$1:$B$11</definedName></definedNames>"#)
+            }
+            _ => x,
+        },
+        &[],
+    );
+    let (s, _) = open(&with_slicers(&named, &[("Event", &[true; 4])]));
+    let (saved, _) = io::save_bytes_reported(wb(&s), "r.xlsx", io::FileKind::Xlsx).unwrap();
+    assert!(cache_has(&saved, KEPT_ITEM) && has_part(&saved, "xl/slicerCaches/"), "as read, the slicer is saved on the kept cache");
+
+    let mut gone = Workbook::clone(wb(&s));
+    gone.names.retain(|n| !n.name.eq_ignore_ascii_case("rData"));
+    let (saved, warnings) = io::save_bytes_reported(&gone, "r.xlsx", io::FileKind::Xlsx).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("\"Audit Log Summary\"") && w.contains("was not saved")), "{warnings:?}");
+    assert!(!has_part(&saved, "xl/pivotTables/"), "the PivotTable was saved");
+    assert!(!has_part(&saved, "xl/slicers/") && !has_part(&saved, "xl/slicerCaches/"), "a slicer was saved without its PivotTable");
+    let (_, warnings) = open(&saved);
+    assert!(!warnings.iter().any(|w| w.contains("slicer")), "{warnings:?}");
+}
+
+#[test]
+fn a_slicer_the_kept_cache_cant_serve_is_left_out_with_a_warning() {
+    // "User" has no shared items (its records hold their values), so a slicer cache can't name
+    // them; the slicer on "Event" can.
+    let inline = repack(
+        &repro("", &EVENTS, false, &format!("{CALCULATED_ITEM}{SLICER_CACHE_ID}")),
+        |name, x| match name {
+            "xl/pivotCache/pivotCacheDefinition1.xml" => {
+                let start = x.find(r#"<cacheField name="User""#).unwrap();
+                let end = start + x[start..].find("</cacheField>").unwrap();
+                format!(r#"{}<cacheField name="User" numFmtId="0"><sharedItems/>{}"#, &x[..start], &x[end..])
+            }
+            "xl/pivotCache/pivotCacheRecords1.xml" => {
+                let records: String =
+                    LOG.iter().map(|(e, u)| format!(r#"<r><x v="{}"/><s v="{u}"/></r>"#, EVENTS.iter().position(|x| x == e).unwrap())).collect();
+                let (start, end) = (x.find("<r>").unwrap(), x.rfind("</r>").unwrap() + "</r>".len());
+                format!("{}{records}{}", &x[..start], &x[end..])
+            }
+            _ => x,
+        },
+        &[],
+    );
+    let (s, _) = open(&with_slicers(&inline, &[("Event", &[true; 4]), ("User", &[])]));
+    assert_eq!(wb(&s).sheet(0).unwrap().slicers.len(), 2);
+    let (saved, warnings) = io::save_bytes_reported(wb(&s), "r.xlsx", io::FileKind::Xlsx).unwrap();
+    assert!(cache_has(&saved, KEPT_ITEM), "the calculated items were dropped");
+    assert!(part(&saved, "xl/slicerCaches/slicerCache").contains(r#"sourceName="Event""#));
+    let about: Vec<&String> = warnings.iter().filter(|w| w.contains("\"Audit Log Summary\"")).collect();
+    assert!(about.len() == 1 && about[0].contains("without its slicers on \"User\""), "{warnings:?}");
+}
+
+#[test]
+fn a_kept_pivot_given_the_same_range_on_another_sheet_is_rebuilt_from_it() {
+    // Read with losses (a show-values-as GridCraft doesn't compute) and set to refresh on open:
+    // kept as Excel wrote it while unchanged.
+    let lossy = repack(
+        &repro("", &EVENTS, true, ""),
+        |name, x| match name {
+            "xl/pivotTables/pivotTable1.xml" => swap(x, r#"subtotal="count""#, r#"subtotal="count" showDataAs="index""#),
+            _ => x,
+        },
+        &[],
+    );
+    let (mut s, warnings) = open(&lossy);
+    assert!(warnings.iter().any(|w| w.contains("show-values-as index")), "{warnings:?}");
+    s.execute("home.insertSheet", json!({"name": "Other"})).unwrap();
+    let mut values = vec![json!(["Event", "User"])];
+    values.extend(LOG.iter().map(|(_, u)| json!(["OtherEvent", u])));
+    s.execute("range.setValues", json!({"range": "A1", "values": values})).unwrap();
+    s.execute("pivot.changeSource", json!({"sheet": "Summary", "pivot": "Audit Log Summary", "source": "Other!$A$1:$B$11"})).unwrap();
+    let saved = io::save_bytes(wb(&s), "r.xlsx").unwrap();
+    assert!(cache_has(&saved, "OtherEvent") && !cache_has(&saved, "DeviceInsert"), "the cache of the old source was saved");
+}

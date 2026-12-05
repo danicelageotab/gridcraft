@@ -116,8 +116,10 @@ fn style_refs(table: &[u8], cache: &[u8], cx: &Ctx<'_>) -> Result<StyleRefs, Str
 /// what it stood for as read. Its name and place may have changed since (renamed, or moved by
 /// inserted or deleted cells), as Excel keeps a PivotTable through those; the writer then writes
 /// them into the kept part. Its source text may have changed too, while it is still bound to the
-/// same definition (a sheet or the name it names was renamed), or is the same range on a renamed
-/// sheet; the writer then writes the kept cache's source anew. Any other change leaves it unkept.
+/// same definition (a sheet or the name it names was renamed), or, for one GridCraft can't refresh
+/// (whose source can't be changed, so only a rename changes its text), is the same range on a
+/// renamed sheet; the writer then writes the kept cache's source anew. Any other change leaves it
+/// unkept.
 pub fn kept_pivot<'a>(sheet: &'a Sheet, pt: &PivotTable) -> Option<&'a PreservedPivot> {
     let def = |pt: &PivotTable| pt.binding.0.as_ref().filter(|b| b.text == pt.source).map(|b| b.def.get());
     // `Data!$A$1:$C$9` read, `Renamed!$A$1:$C$9` now.
@@ -130,7 +132,8 @@ pub fn kept_pivot<'a>(sheet: &'a Sheet, pt: &PivotTable) -> Option<&'a Preserved
             return false;
         }
         let moved = PivotTable { name: pt.name.clone(), anchor: pt.anchor, last_range: pt.last_range, ..k.table.clone() };
-        moved == *pt || ((def(pt).is_some() || same_range(&k.table.source)) && PivotTable { source: pt.source.clone(), ..moved } == *pt)
+        let renamed = pt.import.unrefreshable.is_some() && same_range(&k.table.source);
+        moved == *pt || ((def(pt).is_some() || renamed) && PivotTable { source: pt.source.clone(), ..moved } == *pt)
     })
 }
 
