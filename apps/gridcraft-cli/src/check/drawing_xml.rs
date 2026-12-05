@@ -289,15 +289,13 @@ fn parse(xml: &[u8], nodes: &mut usize) -> Result<Node, Status> {
                 stack.last_mut().ok_or(Status::Unreadable)?.kids.push(n);
             }
             Event::Text(t) => {
-                let t = t.xml10_content().map_err(|_| Status::Unreadable)?;
                 if let Some(n) = stack.last_mut() {
-                    n.text.push_str(&t);
+                    n.text.push_str(&t.xml10_content());
                 }
             }
             Event::CData(t) => {
-                let t = t.xml10_content().map_err(|_| Status::Unreadable)?;
                 if let Some(n) = stack.last_mut() {
-                    n.text.push_str(&t);
+                    n.text.push_str(&t.xml10_content());
                 }
             }
             Event::GeneralRef(t) => {

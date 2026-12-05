@@ -1351,7 +1351,7 @@ fn slicers_compare_binding_and_selection_by_name() {
     sh.slicers.push(slicer(
         "Region",
         SlicerSource::Pivot {
-            pivots: vec![SlicerPivot { sheet: "Sheet1".into(), name: "PT".into() }],
+            pivots: vec![SlicerPivot { sheet: "Sheet1".into(), name: "PT".into(), id: None }],
             field: "Region".into(),
             sort: Default::default(),
             cross_filter: Default::default(),
@@ -1455,7 +1455,7 @@ fn pivot_slicer_compares_each_targets_cache_field_selection() {
     sh.slicers.push(Slicer {
         id: 1,
         source: SlicerSource::Pivot {
-            pivots: ["First", "Second"].map(|name| SlicerPivot { sheet: "Sheet1".into(), name: name.into() }).into(),
+            pivots: ["First", "Second"].map(|name| SlicerPivot { sheet: "Sheet1".into(), name: name.into(), id: None }).into(),
             field: "Region".into(),
             sort: Default::default(),
             cross_filter: Default::default(),
@@ -1520,7 +1520,7 @@ fn pivot_slicer_reports_numeric_selection_changed_by_cache_rebuild() {
     sh.slicers.push(Slicer {
         id: 1,
         source: SlicerSource::Pivot {
-            pivots: vec![SlicerPivot { sheet: "Sheet1".into(), name: "PT".into() }],
+            pivots: vec![SlicerPivot { sheet: "Sheet1".into(), name: "PT".into(), id: None }],
             field: "Amount".into(),
             sort: Default::default(),
             cross_filter: Default::default(),
@@ -1584,7 +1584,7 @@ fn pivot_slicer_selection_differs_exactly_when_the_tiles_do() {
         sh.slicers.push(Slicer {
             id: 1,
             source: SlicerSource::Pivot {
-                pivots: vec![SlicerPivot { sheet: "Sheet1".into(), name: "PT".into() }],
+                pivots: vec![SlicerPivot { sheet: "Sheet1".into(), name: "PT".into(), id: None }],
                 field: "Amount".into(),
                 sort: Default::default(),
                 cross_filter: Default::default(),
