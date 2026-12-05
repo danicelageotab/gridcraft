@@ -248,9 +248,6 @@ impl Out {
     pub fn default_type(&mut self, ext: &str, ct: &str) {
         self.defaults.entry(ext.to_string()).or_insert_with(|| ct.to_string());
     }
-    pub fn part_mut(&mut self, name: &str) -> Option<&mut Vec<u8>> {
-        self.parts.iter_mut().find(|(n, _)| n == name).map(|(_, data)| data)
-    }
 }
 
 /// Id of the i-th person of `xl/persons/person.xml`: a GUID-shaped, deterministic id (the
@@ -871,7 +868,7 @@ fn write_defined_names(
     // Defined names, then print areas and titles.
     let mut names = String::new();
     for n in defined_names {
-        let _ = write!(names, "<definedName name=\"{}\"", esc_attr(&n.name));
+        let _ = write!(names, "<definedName name=\"{}\"", esc_attr(&crate::xml::encode_xstring(&n.name)));
         if let Some(sc) = n.scope {
             let _ = write!(names, " localSheetId=\"{}\"", kept.file_index(sc));
         }

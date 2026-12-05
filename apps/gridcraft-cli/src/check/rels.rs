@@ -149,6 +149,76 @@ fn sheet_names(zip: &mut Zip<'_>, (index, name): &(usize, String)) -> HashMap<St
         .collect()
 }
 
+/// Unlike the display-name map, a proof of non-use cannot accept a partial or ambiguous list.
+fn complete_sheet_ids(xml: &[u8]) -> Option<HashSet<String>> {
+    use quick_xml::{NsReader, events::Event};
+
+    let mut reader = NsReader::from_reader(xml);
+    let (mut depth, mut root, mut listed, mut in_sheets) = (0usize, false, false, false);
+    let mut ids = HashSet::new();
+    loop {
+        match reader.read_event().ok()? {
+            event @ (Event::Start(_) | Event::Empty(_)) => {
+                let (e, opens) = match event {
+                    Event::Start(e) => (e, true),
+                    Event::Empty(e) => (e, false),
+                    _ => return None,
+                };
+                let name = e.local_name();
+                let name = name.as_ref();
+                match (depth, name) {
+                    (0, b"workbook") if !root => root = true,
+                    (0, _) => return None,
+                    (1, b"sheets") if !listed => {
+                        listed = true;
+                        in_sheets = opens;
+                    }
+                    (1, b"sheets") => return None,
+                    (2, b"sheet") if in_sheets => {
+                        if !ids.insert(sheet_relationship_id(&reader, &e)?) {
+                            return None;
+                        }
+                    }
+                    (_, b"sheet") => return None,
+                    _ if in_sheets => return None,
+                    _ => {}
+                }
+                depth += usize::from(opens);
+            }
+            Event::End(_) => {
+                depth = depth.checked_sub(1)?;
+                if depth == 1 {
+                    in_sheets = false;
+                }
+            }
+            Event::Text(text) if (depth == 0 || in_sheets) && !text.iter().all(u8::is_ascii_whitespace) => return None,
+            Event::DocType(_) => return None,
+            Event::Eof => return (depth == 0 && !ids.is_empty()).then_some(ids),
+            _ => {}
+        }
+    }
+}
+
+fn sheet_relationship_id(reader: &quick_xml::NsReader<&[u8]>, sheet: &quick_xml::events::BytesStart<'_>) -> Option<String> {
+    use quick_xml::name::ResolveResult;
+
+    let mut id = None;
+    for a in sheet.attributes() {
+        let a = a.ok()?;
+        let (ns, key) = reader.resolver().resolve_attribute(a.key);
+        if key.as_ref() == b"id"
+            && matches!(ns, ResolveResult::Bound(ns) if matches!(ns.as_ref(),
+                b"http://schemas.openxmlformats.org/officeDocument/2006/relationships" | b"http://purl.oclc.org/ooxml/officeDocument/relationships"))
+        {
+            if id.is_some() {
+                return None;
+            }
+            id = Some(a.normalized_value(quick_xml::XmlVersion::Explicit1_0).ok()?.into_owned());
+        }
+    }
+    id.filter(|id| !id.is_empty())
+}
+
 /// `(sheet name, part name)` of every sheet the workbook part `workbook` lists whose relationship
 /// leads to a part of the package.
 pub(super) fn sheet_parts<'n>(zip: &mut Zip<'_>, names: &'n [(usize, String)], workbook: &(usize, String)) -> Vec<(String, &'n (usize, String))> {
@@ -255,6 +325,8 @@ pub(super) fn relationship_tree(bytes: &[u8], limits: Limits) -> Result<RelTree,
     // budgeted as a whole, the relationship parts included: many large rels parts would
     // otherwise each spend a full per-part allowance.
     let mut budget = limits.bytes;
+    // Opportunistic proof of non-use; a large or unreadable sheet is not proof.
+    let mut index_budget = limits.bytes.min(64 * 1024 * 1024);
     let mut verdicts: HashMap<(usize, &'static str), bool> = HashMap::new();
     let mut work = limits.relationships;
     let mut parsed: HashMap<String, Vec<Rel>> = HashMap::new();
@@ -302,6 +374,7 @@ pub(super) fn relationship_tree(bytes: &[u8], limits: Limits) -> Result<RelTree,
                 sheets.extend(sheet_names(&mut zip, workbook));
             }
         }
+        let mut sheet_ids = None;
         let src_dir = part_dir(&source).to_string();
         let explicit_only = path.last().is_some_and(|seg| EXPLICIT_OWNERS.contains(&seg.as_str()));
         let referenced = explicit_only.then(|| referenced_ids(&mut zip, entries(&source))).flatten();
@@ -320,6 +393,44 @@ pub(super) fn relationship_tree(bytes: &[u8], limits: Limits) -> Result<RelTree,
             }
             let resolved = (!rel.external).then(|| resolve_target(&src_dir, &rel.target).to_ascii_lowercase());
             let key = fold_kind(&rel.kind);
+            // Part 1 §12.3.15 specifies the shared string table holds the strings used on
+            // worksheets; §12.3.10 and §18.3.1.4 bind metadata through cm/vm. If no listed sheet
+            // uses any index, rebuilding an empty SST or omitting metadata loses no cell data.
+            let indexes = match key.as_str() {
+                "sharedstrings" => Some("uses-shared-strings"),
+                "sheetmetadata" => Some("uses-cell-metadata"),
+                _ => None,
+            };
+            if in_workbook
+                && resolved.is_some()
+                && let Some(indexes) = indexes
+                && sheet_ids
+                    .get_or_insert_with(|| {
+                        let mut workbook = entries(chain.last()?);
+                        let (i, _) = workbook.next()?;
+                        if workbook.next().is_some() || entries(&rels_key).count() != 1 {
+                            return None;
+                        }
+                        let xml = read_zip_part_within(&mut zip, *i, &mut index_budget).ok()?;
+                        complete_sheet_ids(&xml)
+                    })
+                    .as_ref()
+                    .is_some_and(|ids| {
+                        ids.iter().all(|id| {
+                            let mut candidates = rels.iter().filter(|r| &r.id == id);
+                            let Some(sheet) = candidates.next() else { return false };
+                            if candidates.next().is_some() || sheet.external || !SHEET_KINDS.contains(&fold_kind(&sheet.kind).as_str()) {
+                                return false;
+                            }
+                            let target = resolve_target(&src_dir, &sheet.target).to_ascii_lowercase();
+                            let mut parts = entries(&target).peekable();
+                            parts.peek().is_some()
+                                && parts.all(|(i, _)| holds_something(&mut zip, *i, indexes, &mut verdicts, &mut index_budget) == Some(false))
+                        })
+                    })
+            {
+                continue;
+            }
             let cache = key == "pivotcachedefinition";
             let refreshing = if let Some(target) = &resolved {
                 let (nonempty, refreshing) = target_content(&mut zip, entries(target), &rel.kind, cache, &mut verdicts, &mut budget)?;

@@ -31,6 +31,7 @@ mod ink;
 #[derive(Default)]
 pub struct DrawingKeptIn {
     pub links: Vec<ObjectLinkIn>,
+    pub hd_photos: Vec<ObjectLinkIn>,
 }
 
 /// A hyperlink element (`a:hlinkClick` or `a:hlinkHover`) of a picture or shape read from a
@@ -53,7 +54,9 @@ const LINK_ATTRS: [&str; 7] = ["invalidUrl", "action", "tgtFrame", "tooltip", "h
 /// own: one that names no relationship (an empty `r:id`) is left out, not the others.
 fn object_links(object: &El) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
-    let Some(nv) = object.children.iter().find(|e| matches!(e.name.as_str(), "nvPicPr" | "nvSpPr" | "nvCxnSpPr")) else { return out };
+    let Some(nv) = object.children.iter().find(|e| matches!(e.name.as_str(), "nvPicPr" | "nvSpPr" | "nvCxnSpPr" | "nvGraphicFramePr")) else {
+        return out;
+    };
     let Some(c_nv_pr) = nv.child("cNvPr") else { return out };
     for link in c_nv_pr.children.iter().filter(|e| matches!(e.name.as_str(), "hlinkClick" | "hlinkHover")) {
         let Some(id) = link.attr("id").filter(|id| !id.trim().is_empty()) else { continue };
@@ -288,6 +291,9 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, controls: &mut crate::controls
                 if let Some(reference) = read_object(cx, (part, n), &rels, sheet, obj, place, 0)? {
                     sheet.drawing_files.insert(reference, DrawingFile { anchor, placement: placement.clone() });
                     sheet.drawing_order.insert(reference, n);
+                    if matches!(reference, DrawingRef::Image(_)) && craft_a.object.name == "xdr:pic" {
+                        note_hd_photo(cx, part, &craft_a.object, reference);
+                    }
                 }
             }
         }
@@ -307,6 +313,40 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, controls: &mut crate::controls
         controls.drawing = Some(KeptProxies { part: part.into(), anchors: fragments });
     }
     Ok(())
+}
+
+/// The Office picture-editing layer is distinct from the visible raster fallback. Preserve the
+/// extension and its internal relationship together; never use it as the displayed image.
+fn note_hd_photo(cx: &mut Ctx<'_>, part: &str, pic: &craft_xml::El, object: DrawingRef) {
+    let Some(list) = pic.child("xdr:blipFill").and_then(|fill| fill.child("a:blip")).and_then(|blip| blip.child("a:extLst")) else {
+        return;
+    };
+    for ext in list.elements().filter(|e| e.name == "a:ext" && e.child("a14:imgProps").is_some()) {
+        let mut pending = vec![ext];
+        let mut rel_ids = Vec::new();
+        let mut supported = true;
+        while let Some(node) = pending.pop() {
+            supported &= matches!(node.name.split_once(':').map(|(prefix, _)| prefix), Some("a" | "a14"));
+            for (name, value) in &node.attrs {
+                if name.starts_with("r:") {
+                    if !rel_ids.contains(value) {
+                        rel_ids.push(value.clone());
+                    }
+                } else if name.contains(':') {
+                    supported = false;
+                }
+            }
+            pending.extend(node.elements());
+        }
+        if !supported || rel_ids.is_empty() {
+            continue;
+        }
+        let mut ext = ext.clone();
+        ext.set_attr("xmlns:a", NS_A);
+        ext.set_attr("xmlns:a14", "http://schemas.microsoft.com/office/drawing/2010/main");
+        ext.set_attr("xmlns:r", NS_R);
+        cx.drawing_kept.hd_photos.push(ObjectLinkIn { object, drawing_part: part.into(), xml: ext.to_xml(), rel_ids });
+    }
 }
 
 fn read_object(
@@ -441,6 +481,7 @@ fn read_object_inner(
                                 cx.chart_parts.push((id, target.clone()));
                             }
                             sheet.charts.push(ch);
+                            note_link(cx, part, obj, DrawingRef::Chart(id));
                             read_user_shapes(cx, (!chartex).then_some(id), &target, &cx_xml, anchor, sheet)?;
                             return Ok(Some(DrawingRef::Chart(id)));
                         }
@@ -1236,6 +1277,7 @@ struct DrawingOut<'a> {
     objs: &'a [Obj<'a>],
     /// The kept hyperlink elements of pictures and shapes, by object id.
     links: &'a HashMap<u32, String>,
+    blips: &'a HashMap<u32, String>,
     /// Where each object is in `objs` (the first, should ids repeat).
     index: HashMap<DrawingRef, usize>,
     /// The direct parent of each member, built once for the drawing write.
@@ -1418,7 +1460,7 @@ impl DrawingOut<'_> {
                     let oid = self.take_id(*leaf);
                     let name = sheet.drawing_names.get(leaf).map(|(_, name)| name.as_str());
                     let start = self.s.len();
-                    write_obj(&mut self.s, self.theme, o, oid, name, member);
+                    write_obj(&mut self.s, self.theme, o, oid, name, member, self.blips);
                     link_into(&mut self.s, start, o, self.links);
                 }
             }
@@ -1435,7 +1477,7 @@ pub fn write_drawing(
     sheet: &Sheet,
     theme: &Theme,
     objs: &[Obj<'_>],
-    links: &HashMap<u32, String>,
+    (links, blips): (&HashMap<u32, String>, &HashMap<u32, String>),
     stand_ins: &[(&FormControl, u64)],
     proxies: &[String],
 ) -> String {
@@ -1458,6 +1500,7 @@ pub fn write_drawing(
         theme,
         objs,
         links,
+        blips,
         index,
         member_parent,
         done: vec![false; objs.len()],
@@ -1532,7 +1575,7 @@ pub fn write_drawing(
         let start = out.s.len();
         let transform =
             ChildTransform { off: (0, 0), ext: (emu(a.width.max(0.0) as f64), emu(a.height.max(0.0) as f64)), rotation: rot, flip: (false, false) };
-        write_obj(&mut out.s, theme, o, id, name, transform);
+        write_obj(&mut out.s, theme, o, id, name, transform, blips);
         link_into(&mut out.s, start, o, links);
         out.s.push_str("<xdr:clientData/>");
         out.s.push_str(close);
@@ -1554,6 +1597,7 @@ fn link_into(s: &mut String, start: usize, o: &Obj<'_>, links: &HashMap<u32, Str
     let id = match o {
         Obj::Image(i, _) => i.id,
         Obj::Shape(sh) => sh.id,
+        Obj::Chart(ch, _) => ch.id,
         _ => return,
     };
     let Some(xml) = links.get(&id) else { return };
@@ -1579,7 +1623,7 @@ fn write_stand_in(s: &mut String, sheet: &Sheet, c: &FormControl, id: u64, n: u6
 }
 
 /// One object's element, with a `cNvPr` id and a transform in DrawingML units.
-fn write_obj(s: &mut String, theme: &Theme, o: &Obj<'_>, id: usize, name: Option<&str>, transform: ChildTransform) {
+fn write_obj(s: &mut String, theme: &Theme, o: &Obj<'_>, id: usize, name: Option<&str>, transform: ChildTransform, blips: &HashMap<u32, String>) {
     let object_name = |prefix| match name {
         Some(name) => esc_attr(name),
         None => format!("{prefix} {}", id - 1),
@@ -1588,9 +1632,18 @@ fn write_obj(s: &mut String, theme: &Theme, o: &Obj<'_>, id: usize, name: Option
         Obj::Image(img, rid) => {
             let _ = write!(
                 s,
-                "<xdr:pic><xdr:nvPicPr><xdr:cNvPr id=\"{id}\" name=\"{}\" descr=\"{}\"/><xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip r:embed=\"{rid}\"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>",
+                "<xdr:pic><xdr:nvPicPr><xdr:cNvPr id=\"{id}\" name=\"{}\" descr=\"{}\"/><xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip r:embed=\"{rid}\"",
                 object_name("Picture"),
                 esc_attr(&img.alt),
+            );
+            if let Some(xml) = blips.get(&img.id) {
+                let _ = write!(s, "><a:extLst>{xml}</a:extLst></a:blip>");
+            } else {
+                s.push_str("/>");
+            }
+            let _ = write!(
+                s,
+                "<a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>",
                 xfrm("a:xfrm", transform)
             );
         }

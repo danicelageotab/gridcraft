@@ -263,7 +263,7 @@ pub struct KeptReader {
     strict: bool,
     defaults: HashMap<String, String>,
     overrides: HashMap<String, String>,
-    budget: usize,
+    pub(super) budget: usize,
     parts_left: usize,
     /// Whether a VML drawing draws more than notes, by part name: many sheets can point at one.
     vml_objects: HashMap<String, Result<bool, String>>,

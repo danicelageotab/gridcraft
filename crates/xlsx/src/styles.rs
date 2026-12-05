@@ -12,7 +12,7 @@ use gridcraft_model::{
 };
 
 use crate::tables::{INDEXED, builtin_format, builtin_id};
-use crate::xml::{El, esc_attr, num};
+use crate::xml::{El, decode_xstring, encode_xstring, esc_attr, num};
 
 // ---------------------------------------------------------------- reading
 
@@ -116,17 +116,18 @@ pub fn read_font(e: &El, palette: &[u32]) -> Font {
         };
     }
     f.charset = e.child("charset").and_then(|c| c.attr_u32("val")).and_then(|v| u8::try_from(v).ok());
-    f.family = e
-        .child("family")
-        .and_then(|c| c.attr_u32("val"))
-        .and_then(|v| u8::try_from(v).ok())
-        .filter(|v| *v <= MAX_FONT_FAMILY && *v != DEFAULT_FONT_FAMILY);
+    f.family = stated_family(e).filter(|v| *v != DEFAULT_FONT_FAMILY);
     f.minor = e.child_val("scheme") == Some("minor");
     f.major = e.child_val("scheme") == Some("major");
     let color = e.child("color");
     f.color = cell_font_color(opt_color(color, palette));
     f.auto_color = color.is_some_and(|c| c.flag("auto", false));
     f
+}
+
+/// The font family a `font` element states, when it is a valid ST_FontFamily value.
+fn stated_family(e: &El) -> Option<u8> {
+    e.child("family").and_then(|c| c.attr_u32("val")).and_then(|v| u8::try_from(v).ok()).filter(|v| *v <= MAX_FONT_FAMILY)
 }
 
 /// A cell font's colour as the model keeps it: Text 1 (dk1) is what "automatic" font colour
@@ -416,7 +417,7 @@ pub fn read_styles(root: &El, checkboxes: &[bool], faces: &SchemeFaces) -> Style
     if let Some(n) = root.child("numFmts") {
         for f in n.kids("numFmt") {
             if let (Some(id), Some(code)) = (f.attr_u32("numFmtId"), f.attr("formatCode")) {
-                fmts.insert(id, code.to_string());
+                fmts.insert(id, decode_xstring(code));
             }
         }
     }
@@ -496,7 +497,10 @@ fn read_dxf<'a>(x: &'a El, palette: &[u32], fmts: &HashMap<u32, NumFmt>, inline_
         st.scheme = e.child_val("scheme").map(str::to_string);
         // A stated colour, Text 1 included, overrides the cell's own (Excel for Mac 16.115.2,
         // object-model measurement: `<color theme="1"/>` over a white cell font shows black).
-        let mut font = Font { name, size, color: opt_color(e.child("color"), palette), auto_color: false, ..f };
+        // A differential font writes only what it states, so a stated family 2 (the value cell
+        // fonts leave implicit) is kept too.
+        let family = stated_family(e);
+        let mut font = Font { name, size, color: opt_color(e.child("color"), palette), auto_color: false, family, ..f };
         if has_name {
             follow_scheme(&mut font, faces);
         }
@@ -514,7 +518,7 @@ fn read_dxf<'a>(x: &'a El, palette: &[u32], fmts: &HashMap<u32, NumFmt>, inline_
         if let Some(builtin) = builtin {
             s.num_fmt = builtin;
         } else if let Some(code) = code {
-            s.num_fmt = inline_fmts.entry(code).or_insert_with(|| NumFmt::new(code)).clone();
+            s.num_fmt = inline_fmts.entry(code).or_insert_with(|| NumFmt::new(&decode_xstring(code))).clone();
         } else if let Some(id) = id {
             s.num_fmt = num_fmt_code(id, fmts);
         }
@@ -617,6 +621,12 @@ fn font_xml(f: &Font, dxf: Option<&DxfStated>, scheme: Option<&str>) -> String {
         if stated.name || f.name != def.name || f.stored_name.is_some() {
             let name = if scheme.is_some() { stored_name } else { &f.name };
             let _ = write!(s, "<name val=\"{}\"/>", esc_attr(name));
+        }
+        if let Some(family) = f.family {
+            let _ = write!(s, "<family val=\"{family}\"/>");
+        }
+        if let Some(charset) = f.charset {
+            let _ = write!(s, "<charset val=\"{charset}\"/>");
         }
         if let Some(sc) = scheme {
             let _ = write!(s, "<scheme val=\"{}\"/>", esc_attr(sc));
@@ -891,7 +901,7 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
             s.push_str("<numFmt numFmtId=\"0\" formatCode=\"\"/>");
         }
         for (id, code) in &nf.custom {
-            let _ = write!(s, "<numFmt numFmtId=\"{id}\" formatCode=\"{}\"/>", esc_attr(code));
+            let _ = write!(s, "<numFmt numFmtId=\"{id}\" formatCode=\"{}\"/>", esc_attr(&encode_xstring(code)));
         }
         s.push_str("</numFmts>");
     }
@@ -945,6 +955,8 @@ pub fn dxf_xml(tag: &str, d: &Style, nf: &mut NumFmts, theme: &gridcraft_model::
         || d.font.vert != VertAlign::Baseline
         || d.font.size != def.font.size
         || d.font.name != def.font.name
+        || d.font.family.is_some()
+        || d.font.charset.is_some()
         || d.dxf_stated.bold
         || d.dxf_stated.italic
         || d.dxf_stated.strike
@@ -961,7 +973,7 @@ pub fn dxf_xml(tag: &str, d: &Style, nf: &mut NumFmts, theme: &gridcraft_model::
     }
     if d.num_fmt != def.num_fmt || d.dxf_stated.num_fmt {
         let id = nf.style_id(&d.num_fmt);
-        let _ = write!(dx, "<numFmt numFmtId=\"{id}\" formatCode=\"{}\"/>", esc_attr(d.num_fmt.as_str()));
+        let _ = write!(dx, "<numFmt numFmtId=\"{id}\" formatCode=\"{}\"/>", esc_attr(&encode_xstring(d.num_fmt.as_str())));
     }
     if d.fill != def.fill {
         dx.push_str(&fill_xml(&d.fill, true));
