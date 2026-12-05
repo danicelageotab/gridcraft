@@ -1080,17 +1080,22 @@ fn xls_owner_local_print_names_do_not_trigger_the_qualifier_guard() {
         };
         compound("Workbook", &cat(&[&globals(globals(0).len() as u32), &sheet, if other.is_some() { &sheet } else { &[] }]))
     };
-    let (wb, report) = read_xls(&make("[1]Data", None, false)).unwrap();
-    assert_eq!(wb.sheets[0].name, "1Data");
-    assert!(report.warnings.iter().any(|w| w == crate::import_rules::RENAMED));
-    let (rt, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
-    for w in [&wb, &rt] {
-        assert_eq!(w.sheets[0].print.print_area, RangeRef::parse("A1:B2"));
-        assert_eq!(w.sheets[0].print.title_rows, Some((1, 2)));
+    // `'a:b'!` names the owner, though the formula parser alone would read a span from a to b.
+    for (stored, repaired) in [("[1]Data", "1Data"), ("a:b", "ab")] {
+        let (wb, report) = read_xls(&make(stored, None, false)).unwrap();
+        assert_eq!(wb.sheets[0].name, repaired);
+        assert!(report.warnings.iter().any(|w| w == crate::import_rules::RENAMED));
+        let (rt, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+        for w in [&wb, &rt] {
+            assert_eq!(w.sheets[0].print.print_area, RangeRef::parse("A1:B2"), "{stored}");
+            assert_eq!(w.sheets[0].print.title_rows, Some((1, 2)), "{stored}");
+        }
     }
-    for bytes in [make("[1]Data", None, true), make("Host", Some("[1]Data"), false)] {
-        let err = read_xls(&bytes).unwrap_err().to_string();
-        assert!(err.contains("ambiguous sheet qualifier") && err.contains("[1]Data"), "{err}");
+    for stored in ["[1]Data", "a:b"] {
+        for bytes in [make(stored, None, true), make("Host", Some(stored), false)] {
+            let err = read_xls(&bytes).unwrap_err().to_string();
+            assert!(err.contains("ambiguous sheet qualifier") && err.contains(stored), "{err}");
+        }
     }
 }
 

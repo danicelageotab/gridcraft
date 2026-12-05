@@ -203,7 +203,10 @@ fn check_sheet_qualifiers(book: &x::Workbook, ambiguous: &crate::import_rules::A
 fn print_refs_owner(text: &str, owner: &str) -> bool {
     use gridcraft_formula::{BinOp, Expr, SheetSel, parse_name};
 
-    let Ok(expr) = parse_name(text) else { return false };
+    // craft-xls spells the owner quoted as `'a:b'!`, which the parser would read as a span from
+    // `a` to `b`: take that exact spelling as the owner first. An unquoted `a:b!` stays a span.
+    let text = text.replace(&format!("'{}'!", owner.replace('\'', "''")), "");
+    let Ok(expr) = parse_name(&text) else { return false };
     let mut pending = vec![&expr];
     while let Some(e) = pending.pop() {
         match e {
