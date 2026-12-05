@@ -12,8 +12,10 @@ pub(crate) fn raw_drawing_rels(cx: &mut Ctx<'_>, part: &str) -> Result<Vec<Prese
     raw_rels_marked(cx, part, true).map(|(rels, _)| rels)
 }
 
-/// [`raw_rels`], and whether any of the types was a Strict one.
-fn raw_rels_marked(cx: &mut Ctx<'_>, part: &str, exact: bool) -> Result<(Vec<PreservedRel>, bool), String> {
+/// [`raw_rels`], and whether any of the types was a Strict one. With `local_links`, a hyperlink
+/// to a place in the workbook (`#Sheet1!A1`) keeps its fragment target instead of resolving it
+/// as a part name.
+fn raw_rels_marked(cx: &mut Ctx<'_>, part: &str, local_links: bool) -> Result<(Vec<PreservedRel>, bool), String> {
     let name = rels_part_name(part);
     let bytes = match cx.pkg.read_limited(&name, MAX_META) {
         Ok(Some(b)) => b,
@@ -33,10 +35,10 @@ fn raw_rels_marked(cx: &mut Ctx<'_>, part: &str, exact: bool) -> Result<(Vec<Pre
         let original_type = r.attr("Type").unwrap_or("");
         let rel_type = strict::rel_type(original_type);
         strict |= matches!(rel_type, Cow::Owned(_));
-        let local_link = exact && target.starts_with('#') && kind(original_type) == "hyperlink";
+        let local_link = local_links && target.starts_with('#') && kind(original_type) == "hyperlink";
         out.push(PreservedRel {
             id: id.to_string(),
-            rel_type: if exact { original_type.to_string() } else { rel_type.into_owned() },
+            rel_type: rel_type.into_owned(),
             target: if external || local_link { target.to_string() } else { package::resolve(dir, target) },
             external,
         });
@@ -340,7 +342,7 @@ impl KeptReader {
     }
 
     /// XML cut out of a part, as it is kept.
-    pub(super) fn kept_xml(&self, x: String) -> String {
+    pub(crate) fn kept_xml(&self, x: String) -> String {
         if self.strict { strict::xml(&x).into_owned() } else { x }
     }
 
@@ -394,7 +396,8 @@ impl KeptReader {
                 Err(IoError::Zip(why)) => return Err(format!("it can't be read ({why})")),
                 Err(e) => return Err(e.to_string()),
             };
-            let data = if drawing.is_some() { data } else { self.kept_bytes(&name, &content_type, data)? };
+            // A Strict package's kept parts are renamed to Transitional, opaque drawings' too.
+            let data = self.kept_bytes(&name, &content_type, data)?;
             bytes = bytes.saturating_add(data.len());
             if bytes > self.budget {
                 return Err("it is too large".into());
@@ -441,6 +444,16 @@ impl KeptReader {
     pub(crate) fn charge_opaque_drawing(&mut self, bytes: usize) -> Result<(), String> {
         self.budget = self.budget.checked_sub(bytes).ok_or("it is too large")?;
         Ok(())
+    }
+
+    /// The byte budget and part count left, so a dropped drawing object can give back its charge.
+    pub(crate) fn opaque_drawing_allowance(&self) -> (usize, usize) {
+        (self.budget, self.parts_left)
+    }
+
+    pub(crate) fn refund_opaque_drawing(&mut self, (budget, parts_left): (usize, usize)) {
+        self.budget = budget;
+        self.parts_left = parts_left;
     }
 
     /// Keeps a set of relationships (all or nothing) and the parts behind them.

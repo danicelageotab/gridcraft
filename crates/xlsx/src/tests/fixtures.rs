@@ -1531,6 +1531,165 @@ fn a_rotated_group_keeps_the_diagram_and_its_transform() {
 }
 
 #[test]
+fn a_relaid_group_rewrites_only_the_diagram_child_transform() {
+    // The diagram fills the left half of an unturned group, the rectangle the right half. A line
+    // edit moves the diagram one cell right and down inside its group, so the file's group
+    // transforms no longer hold: the diagram lands in its new place only through its rewritten
+    // `xdr:xfrm`, and nothing else in its payload changes.
+    let drawing = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>11</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+        <xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="2" name="Plain"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>
+          <xdr:grpSpPr><a:xfrm><a:off x="609600" y="190500"/><a:ext cx="2438400" cy="1905000"/><a:chOff x="0" y="0"/><a:chExt cx="2438400" cy="1905000"/></a:xfrm></xdr:grpSpPr>
+          <xdr:graphicFrame><xdr:nvGraphicFramePr><xdr:cNvPr id="3" name="D"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="1219200" cy="1905000"/></xdr:xfrm>
+            <a:graphic>DIAGRAM_PAYLOAD</a:graphic></xdr:graphicFrame>
+          <xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="4" name="R"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="1219200" y="0"/><a:ext cx="1219200" cy="952500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr><xdr:txBody><a:bodyPr/><a:p><a:r><a:t>A</a:t></a:r></a:p></xdr:txBody></xdr:sp>
+        </xdr:grpSp><xdr:clientData/></xdr:twoCellAnchor>
+    </xdr:wsDr>"#;
+    let (mut wb, _) = read_xlsx(&diagram_fixture(drawing, None)).unwrap();
+    let s = wb.sheet_mut(0).unwrap();
+    s.opaque_drawings[0].anchor.cell = at("C3");
+    let diagram = s.anchor_rect(&s.opaque_drawings[0].anchor);
+    let saved = crate::write_xlsx(&wb).unwrap();
+    let mut pkg = crate::package::Package::open(&saved).unwrap();
+    let part = drawing_part(&mut pkg);
+    let xml = String::from_utf8(pkg.read(&part).unwrap().unwrap()).unwrap();
+    let frame = &xml[xml.find("<xdr:graphicFrame").unwrap()..xml.find("</xdr:graphicFrame>").unwrap()];
+    assert!(!frame.contains(r#"<a:off x="0" y="0"/>"#), "the diagram's child offset follows it: {frame}");
+    assert!(frame.contains(DIAGRAM_PAYLOAD), "{frame}");
+    let (back, rep) = read_xlsx(&saved).unwrap();
+    assert!(rep.warnings.iter().all(|w| w == "no styles part"), "{:?}", rep.warnings);
+    let b = back.sheet(0).unwrap();
+    let r = b.anchor_rect(&b.opaque_drawings[0].anchor);
+    let near = |a: f64, b: f64| (a - b).abs() < 0.5;
+    assert!(near(r.x, diagram.x) && near(r.y, diagram.y) && near(r.w, diagram.w) && near(r.h, diagram.h), "{r:?} {diagram:?}");
+}
+
+#[test]
+fn a_strict_diagram_is_kept_as_transitional() {
+    // GridCraft writes Transitional packages, so a Strict package's kept drawing object is
+    // renamed like its other kept content: fragment, parts and relationship types.
+    let s = "http://purl.oclc.org/ooxml";
+    let rel =
+        |id: &str, kind: &str, target: &str| format!(r#"<Relationship Id="{id}" Type="{s}/officeDocument/relationships/{kind}" Target="{target}"/>"#);
+    let rels = |items: &[String]| {
+        format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{}</Relationships>"#, items.concat())
+    };
+    let root = rels(&[rel("rId1", "officeDocument", "xl/workbook.xml")]);
+    let wbx = format!(
+        r#"<x:workbook xmlns:x="{s}/spreadsheetml/main" xmlns:r="{s}/officeDocument/relationships"><x:sheets><x:sheet name="S" sheetId="1" r:id="rId1"/></x:sheets></x:workbook>"#
+    );
+    let wb_rels = rels(&[rel("rId1", "worksheet", "worksheets/sheet1.xml")]);
+    let ws = format!(
+        r#"<x:worksheet xmlns:x="{s}/spreadsheetml/main" xmlns:r="{s}/officeDocument/relationships"><x:sheetData/><x:drawing r:id="rId1"/></x:worksheet>"#
+    );
+    let ws_rels = rels(&[rel("rId1", "drawing", "../drawings/drawing1.xml")]);
+    let drawing = format!(
+        r#"<xdr:wsDr xmlns:xdr="{s}/drawingml/spreadsheetDrawing" xmlns:a="{s}/drawingml/main" xmlns:r="{s}/officeDocument/relationships"><xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>11</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="D"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="1" cy="1"/></xdr:xfrm><a:graphic><a:graphicData uri="{s}/drawingml/diagram"><dgm:relIds xmlns:dgm="{s}/drawingml/diagram" r:dm="rId1" r:lo="rId2" r:qs="rId3" r:cs="rId4"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#
+    );
+    let drawing_rels = rels(&[
+        rel("rId1", "diagramData", "../diagrams/data1.xml"),
+        rel("rId2", "diagramLayout", "../diagrams/layout1.xml"),
+        rel("rId3", "diagramQuickStyle", "../diagrams/quickStyle1.xml"),
+        rel("rId4", "diagramColors", "../diagrams/colors1.xml"),
+    ]);
+    let data = format!(r#"<dgm:dataModel xmlns:dgm="{s}/drawingml/diagram" xmlns:a="{s}/drawingml/main"/>"#);
+    let def = |name: &str| format!(r#"<dgm:{name} xmlns:dgm="{s}/drawingml/diagram"/>"#);
+    let (layout, style, colors) = (def("layoutDef"), def("styleDef"), def("colorsDef"));
+    let bytes = super::make_zip(&[
+        ("[Content_Types].xml", super::CT.as_bytes()),
+        ("_rels/.rels", root.as_bytes()),
+        ("xl/workbook.xml", wbx.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+        ("xl/worksheets/sheet1.xml", ws.as_bytes()),
+        ("xl/worksheets/_rels/sheet1.xml.rels", ws_rels.as_bytes()),
+        ("xl/drawings/drawing1.xml", drawing.as_bytes()),
+        ("xl/drawings/_rels/drawing1.xml.rels", drawing_rels.as_bytes()),
+        ("xl/diagrams/data1.xml", data.as_bytes()),
+        ("xl/diagrams/layout1.xml", layout.as_bytes()),
+        ("xl/diagrams/quickStyle1.xml", style.as_bytes()),
+        ("xl/diagrams/colors1.xml", colors.as_bytes()),
+    ]);
+    let (wb, rep) = read_xlsx(&bytes).unwrap();
+    assert!(rep.warnings.iter().all(|w| w == "no styles part"), "{:?}", rep.warnings);
+    assert_eq!(wb.sheet(0).unwrap().opaque_drawings.len(), 1);
+    let saved = crate::write_xlsx(&wb).unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&saved)).unwrap();
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut f, &mut text).unwrap();
+        assert!(!text.contains(s), "{:?} keeps a Strict name: {text}", f.name());
+    }
+    let mut pkg = crate::package::Package::open(&saved).unwrap();
+    let part = drawing_part(&mut pkg);
+    let kinds: Vec<String> = pkg.rels(&part).unwrap().into_iter().map(|r| r.kind).collect();
+    assert_eq!(kinds, ["diagramData", "diagramLayout", "diagramQuickStyle", "diagramColors"]);
+    let xml = String::from_utf8(pkg.read(&part).unwrap().unwrap()).unwrap();
+    assert!(xml.contains(r#"<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram">"#), "{xml}");
+    let (back, rep) = read_xlsx(&saved).unwrap();
+    assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    assert_eq!(back.sheet(0).unwrap().opaque_drawings.len(), 1);
+}
+
+#[test]
+fn a_dropped_diagram_gives_back_the_part_allowance_it_used() {
+    use std::fmt::Write as _;
+    // The first diagram reaches every part the package may keep through its layout, then fails
+    // on a missing quick style part. It keeps nothing, so the second diagram still fits.
+    let frame = |col: u32, first: u32| {
+        format!(
+            r#"<xdr:twoCellAnchor><xdr:from><xdr:col>{col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>{col}</xdr:col><xdr:colOff>9525</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{col}" name="D{col}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="1" cy="1"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" r:dm="rId{}" r:lo="rId{}" r:qs="rId{}" r:cs="rId{}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>"#,
+            first,
+            first + 1,
+            first + 2,
+            first + 3
+        )
+    };
+    let drawing = format!(
+        r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">{}{}</xdr:wsDr>"#,
+        frame(2, 1),
+        frame(3, 5)
+    );
+    let ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut drels = String::from(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#);
+    for (n, kind) in ["diagramData", "diagramLayout", "diagramQuickStyle", "diagramColors"].iter().enumerate() {
+        for (first, prefix) in [(1, "a"), (5, "b")] {
+            let _ = write!(drels, r#"<Relationship Id="rId{}" Type="{ns}/{kind}" Target="../diagrams/{prefix}{kind}.xml"/>"#, first + n);
+        }
+    }
+    drels.push_str("</Relationships>");
+    // The first data part, its layout and the layout's parts leave too few parts for another
+    // diagram's four.
+    let fill = crate::passthrough::MAX_KEPT_PARTS - 4;
+    let mut layout_rels = String::from(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#);
+    for i in 0..fill {
+        let _ = write!(layout_rels, r#"<Relationship Id="p{i}" Type="{ns}/image" Target="p{i}.xml"/>"#);
+    }
+    layout_rels.push_str("</Relationships>");
+    let names: Vec<String> = (0..fill).map(|i| format!("xl/diagrams/p{i}.xml")).collect();
+    let srels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#;
+    let mut parts: Vec<(&str, &str)> = vec![
+        ("xl/worksheets/_rels/sheet1.xml.rels", srels),
+        ("xl/drawings/drawing1.xml", &drawing),
+        ("xl/drawings/_rels/drawing1.xml.rels", &drels),
+        ("xl/diagrams/adiagramData.xml", "<a/>"),
+        ("xl/diagrams/adiagramLayout.xml", "<a/>"),
+        ("xl/diagrams/_rels/adiagramLayout.xml.rels", &layout_rels),
+        ("xl/diagrams/adiagramColors.xml", "<a/>"),
+        ("xl/diagrams/bdiagramData.xml", "<b/>"),
+        ("xl/diagrams/bdiagramLayout.xml", "<b/>"),
+        ("xl/diagrams/bdiagramQuickStyle.xml", "<b/>"),
+        ("xl/diagrams/bdiagramColors.xml", "<b/>"),
+    ];
+    parts.extend(names.iter().map(|n| (n.as_str(), "<p/>")));
+    let (wb, rep) = read_xlsx(&minimal(r#"<sheetData/><drawing r:id="rId1"/>"#, &parts, "", "")).unwrap();
+    let s = wb.sheet(0).unwrap();
+    assert!(rep.warnings.iter().any(|w| w.contains("object 1") && w.contains("adiagramQuickStyle.xml is missing")), "{:?}", rep.warnings);
+    assert_eq!(s.opaque_drawings.len(), 1, "{:?}", rep.warnings);
+    assert_eq!(s.opaque_drawings[0].anchor.cell, at("D2"));
+}
+
+#[test]
 fn equivalent_quarter_turn_angles_read_the_root_anchor_as_the_turned_box() {
     // B2:F12 is the on-screen box (x 64, y 20, 256 × 200 px); its unturned frame is
     // (92, -8, 200 × 256). Rectangle A fills the child box's top right quarter, which turns

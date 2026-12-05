@@ -71,20 +71,27 @@ impl<'a> Reader<'a> {
 
     pub(super) fn object(&mut self, cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, anchor: Anchor) -> Option<Result<u32, String>> {
         let kind = kind(e, &self.external_images)?;
-        Some(self.keep(cx, e, kind).and_then(|(xml, package)| {
+        let allowance = self.kept.opaque_drawing_allowance();
+        let kept = self.keep(cx, e, kind).and_then(|(xml, package)| {
             // These are sheet-local temporary IDs, in a variant distinct from visible objects.
             // Finalize them after importing every visible object in the workbook.
             let index = u32::try_from(sheet.opaque_drawings.len()).map_err(|_| "too many kept drawing objects")?;
             sheet.opaque_drawings.push(OpaqueDrawing { id: index, anchor, xml: Arc::from(xml), package: Arc::new(package) });
             Ok(index)
-        }))
+        });
+        // A dropped object keeps nothing, so what it charged stays available to the rest.
+        if kept.is_err() {
+            self.kept.refund_opaque_drawing(allowance);
+        }
+        Some(kept)
     }
 
     fn keep(&mut self, cx: &mut Ctx<'_>, e: &El, object: Kind<'_>) -> Result<(String, OpaqueDrawingParts), String> {
         if !self.kept.keeps() {
             return Err("the package has no readable content types".into());
         }
-        let xml = self.fragments.remove(&std::ptr::from_ref(e)).ok_or("its XML is damaged or too large")?;
+        // A Strict package's fragment is renamed to Transitional, like its kept parts.
+        let xml = self.kept.kept_xml(self.fragments.remove(&std::ptr::from_ref(e)).ok_or("its XML is damaged or too large")?);
         let nonvisual = if matches!(object, Kind::Diagram(_)) { "xdr:nvGraphicFramePr" } else { "xdr:nvPicPr" };
         if e.path(&[nonvisual, "xdr:cNvPr"]).and_then(|p| p.attr("id")).is_none() {
             return Err("its nonvisual properties have no object ID".into());
