@@ -12,26 +12,30 @@ use gridcraft_core::date::datetime_from_serial;
 pub use gridcraft_core::quote_sheet;
 use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, number_to_text, split_sheet};
 use gridcraft_model::{
-    BorderLine, BorderStyle, Cell, Chart, Color, Fill, HAlign, NumFmt, PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc,
-    PivotItemRef, PivotLayout, PivotLookup, PivotShowAs, PivotSort, PivotTable, PivotValue, Series, Style, StyleId, Workbook,
+    Cell, Chart, Color, HAlign, NumFmt, PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotIndexError, PivotItemRef,
+    PivotLayout, PivotLookup, PivotRowRole, PivotShowAs, PivotSort, PivotSource, PivotStyleGrid, PivotStyleLayout, PivotTable, PivotValue, Series,
+    SlicerCrossFilter, Style, StyleId, Workbook,
 };
 
 use crate::pivot_calc::CalcSet;
 
+#[cfg(test)]
+mod binding_tests;
 mod charts;
 mod compute;
 mod items;
 mod output;
+mod style;
 
-use charts::rebind_charts;
 pub use charts::{chart_link, chart_series, clear_output, links_to, parse_chart_link};
 use compute::compute_from;
 pub use compute::{NOT_A_VALUE_CELL, detail_cells, detail_records};
-pub use items::{distinct_labels, func_caption, item_label};
+pub use items::{SlicerTile, distinct_labels, func_caption, item_label, slicer_tiles};
+use output::cell_style;
 #[cfg(test)]
 use output::data_cols_exceed_sheet;
 pub use output::{CellKind, OutCell, Output, RowKind};
-use output::{cell_style, look};
+pub use style::{BuiltinPivotLook, builtin_look, parse_pivot_style_name, pivot_cell_style};
 /// Largest source block read (cells).
 pub const MAX_SOURCE_CELLS: u64 = 10_000_000;
 /// Largest report written (cells).
@@ -54,7 +58,7 @@ pub struct Source {
     pub sheet: usize,
     pub range: RangeRef,
     pub headers: Vec<String>,
-    pub formats: Vec<String>,
+    pub formats: Vec<NumFmt>,
     /// Every non-blank value in the column is a number.
     pub numeric: Vec<bool>,
     /// Numeric with a date number format.
@@ -66,7 +70,11 @@ pub struct Source {
 
 impl Source {
     pub fn col(&self, name: &str) -> Option<usize> {
-        self.headers.iter().position(|h| h.eq_ignore_ascii_case(name))
+        let sought = name.trim();
+        self.headers
+            .iter()
+            .position(|h| h.eq_ignore_ascii_case(sought))
+            .or_else(|| self.headers.iter().position(|h| h.trim().eq_ignore_ascii_case(sought)))
     }
     /// Per record: the column's cell is a number whose own format is a date (Excel caches such
     /// a number as `<d>` and sorts it after errors), and no cell of the column holds that number
@@ -119,8 +127,34 @@ pub fn resolve_source(wb: &Workbook, text: &str, default_sheet: usize) -> Result
     resolve_inner(wb, text, default_sheet, 0)
 }
 
+/// Resolves the source of `pt`, a PivotTable on the `host`th sheet, to (sheet, range including
+/// header): what it stands for ([`Workbook::pivot_source`]: the definition an imported source is
+/// bound to, or the one of the same kind that took its place), else its text. The XLSX writer
+/// saves the PivotTable from the same definition.
+pub fn resolve_pivot(wb: &Workbook, pt: &PivotTable, host: usize) -> Result<(usize, RangeRef), String> {
+    match wb.pivot_source(pt, host)?.source {
+        PivotSource::Text(text) if pt.binding.unresolved(text) => Err(INVALID.into()),
+        PivotSource::Text(text) => resolve_source(wb, text, host),
+        PivotSource::Table { sheet, table, .. } => {
+            let tb = wb.sheet(sheet).and_then(|s| s.tables.get(table)).ok_or_else(|| INVALID.to_string())?;
+            Ok((sheet, table_range(tb)?))
+        }
+        PivotSource::Name { name, from, .. } => resolve_inner(wb, &name.formula, from, 1),
+    }
+}
+
+const INVALID: &str = "The reference isn't valid.";
+
+/// A table's source range: its header row and data, not its totals row.
+fn table_range(tb: &gridcraft_model::Table) -> Result<RangeRef, String> {
+    if !tb.header_row {
+        return Err("The table needs a header row to be used as a PivotTable source.".into());
+    }
+    let end_row = tb.range.end.row.saturating_sub(tb.totals_row as u32).max(tb.range.start.row);
+    Ok(RangeRef::new(tb.range.start, CellRef::new(end_row, tb.range.end.col)))
+}
+
 fn resolve_inner(wb: &Workbook, text: &str, default_sheet: usize, depth: u32) -> Result<(usize, RangeRef), String> {
-    const INVALID: &str = "The reference isn't valid.";
     let t = text.trim().trim_start_matches('=').trim();
     if t.is_empty() || depth > 4 {
         return Err(INVALID.into());
@@ -128,11 +162,7 @@ fn resolve_inner(wb: &Workbook, text: &str, default_sheet: usize, depth: u32) ->
     if let Some((si, ti)) = wb.table(t)
         && let Some(tb) = wb.sheet(si).and_then(|s| s.tables.get(ti))
     {
-        if !tb.header_row {
-            return Err("The table needs a header row to be used as a PivotTable source.".into());
-        }
-        let end_row = tb.range.end.row.saturating_sub(tb.totals_row as u32).max(tb.range.start.row);
-        return Ok((si, RangeRef::new(tb.range.start, CellRef::new(end_row, tb.range.end.col))));
+        return Ok((si, table_range(tb)?));
     }
     let (sheet, body) = split_sheet(t);
     if let Some(r) = RangeRef::parse(body) {
@@ -149,11 +179,21 @@ fn resolve_inner(wb: &Workbook, text: &str, default_sheet: usize, depth: u32) ->
         };
         return Ok((si, r));
     }
-    if sheet.is_none()
-        && let Some(n) = wb.name(t, default_sheet)
-    {
-        let f = n.formula.clone();
-        return resolve_inner(wb, &f, default_sheet, depth + 1);
+    match sheet {
+        // `Data!rData`: the name of sheet `Data` only, never a same-named one of another scope.
+        Some(s) => {
+            let si = wb.sheet_index(&s).ok_or_else(|| INVALID.to_string())?;
+            if let Some(n) = wb.name_in_scope(body, Some(si)) {
+                let f = n.formula.clone();
+                return resolve_inner(wb, &f, si, depth + 1);
+            }
+        }
+        None => {
+            if let Some(n) = wb.name(t, default_sheet) {
+                let f = n.formula.clone();
+                return resolve_inner(wb, &f, default_sheet, depth + 1);
+            }
+        }
     }
     Err(INVALID.into())
 }
@@ -163,7 +203,16 @@ const FIELD_NAME_ERR: &str =
 
 /// Reads the source list.
 pub fn read_source(wb: &Workbook, text: &str, default_sheet: usize) -> Result<Source, String> {
-    let (si, r) = resolve_source(wb, text, default_sheet)?;
+    read_range(wb, resolve_source(wb, text, default_sheet)?)
+}
+
+/// Reads the source list of `pt`, a PivotTable on the `host`th sheet ([`resolve_pivot`]).
+pub fn read_pivot_source(wb: &Workbook, pt: &PivotTable, host: usize) -> Result<Source, String> {
+    read_range(wb, resolve_pivot(wb, pt, host)?)
+}
+
+/// Reads the source list in range `r` of the `si`th sheet.
+fn read_range(wb: &Workbook, (si, r): (usize, RangeRef)) -> Result<Source, String> {
     let sh = wb.sheet(si).ok_or("The reference isn't valid.")?;
     if r.count() > MAX_SOURCE_CELLS {
         return Err("The source range is too large for a PivotTable.".into());
@@ -174,8 +223,9 @@ pub fn read_source(wb: &Workbook, text: &str, default_sheet: usize) -> Result<So
     let mut taken: HashSet<String> = HashSet::new();
     let mut next_suffix: HashMap<String, usize> = HashMap::new();
     let mut formats = Vec::new();
+    let mut cf = crate::cf::CfCache::new();
     for c in r.start.col..=r.end.col {
-        let h = crate::display::cell_text(wb, sh, CellRef::new(r.start.row, c)).trim().to_string();
+        let h = crate::display::cell_text_with_cf(wb, si, sh, CellRef::new(r.start.row, c), &mut cf).trim().to_string();
         if h.is_empty() {
             return Err(FIELD_NAME_ERR.into());
         }
@@ -189,11 +239,8 @@ pub fn read_source(wb: &Workbook, text: &str, default_sheet: usize) -> Result<So
         next_suffix.insert(key, k);
         taken.insert(n.to_ascii_lowercase());
         headers.push(n);
-        let fmt = if r.end.row > r.start.row {
-            wb.styles.get(sh.style_id(CellRef::new(r.start.row + 1, c))).num_fmt.as_str().to_string()
-        } else {
-            "General".into()
-        };
+        let fmt =
+            if r.end.row > r.start.row { wb.styles.get(sh.style_id(CellRef::new(r.start.row + 1, c))).num_fmt.clone() } else { NumFmt::default() };
         formats.push(fmt);
     }
     let w = headers.len();
@@ -226,13 +273,13 @@ pub fn read_source(wb: &Workbook, text: &str, default_sheet: usize) -> Result<So
     for (n, a) in numeric.iter_mut().zip(any.iter()) {
         *n = *n && *a;
     }
-    let dates = numeric.iter().zip(formats.iter()).map(|(n, f)| *n && crate::display::parsed(f).is_date()).collect();
+    let dates = numeric.iter().zip(formats.iter()).map(|(n, f)| *n && crate::display::parsed(f.as_str()).is_date()).collect();
     Ok(Source { sheet: si, range: r, headers, formats, numeric, dates, rows, record_rows })
 }
 
 /// Computes a PivotTable report from the workbook.
 pub fn compute(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Result<Output, String> {
-    let src = read_source(wb, &pt.source, pivot_sheet)?;
+    let src = read_pivot_source(wb, pt, pivot_sheet)?;
     compute_from(wb, pt, &src, None)
 }
 
@@ -261,7 +308,7 @@ pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Re
     if sh.is_protected() {
         return Err("The cell or chart you're trying to change is on a protected sheet.".into());
     }
-    if let Ok((ssi, sr)) = resolve_source(wb, &pt.source, sheet)
+    if let Ok((ssi, sr)) = resolve_pivot(wb, &pt, sheet)
         && ssi == sheet
         && sr.intersects(&area)
     {
@@ -289,8 +336,6 @@ pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Re
         }
     }
     // Styles first (the style table is workbook-wide).
-    let lk = look(&pt.style);
-    let header_last = out.row_kinds.iter().rposition(|k| *k == RowKind::Header);
     let mut cache: HashMap<Style, StyleId> = HashMap::new();
     let mut cells: Vec<(CellRef, Cell)> = Vec::new();
     for (ri, row) in out.grid.iter().enumerate() {
@@ -305,12 +350,7 @@ pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Re
             if rk == RowKind::Placeholder && oc.value.is_empty() {
                 continue;
             }
-            let flag = match rk {
-                RowKind::Header => Some(ri) == header_last,
-                RowKind::Filter => ci == 0,
-                _ => false,
-            };
-            let st = cell_style(&lk, rk, oc, flag);
+            let st = cell_style(rk, oc);
             let id = match cache.get(&st) {
                 Some(id) => *id,
                 None => {
@@ -324,7 +364,7 @@ pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Re
             }
             cells.push((
                 CellRef::new(origin.row + ri as u32, origin.col + ci as u32),
-                Cell { value: oc.value.clone(), formula: None, style: id, py: None },
+                Cell { value: oc.value.clone(), formula: None, style: id, rich: Default::default(), py: None },
             ));
         }
     }
@@ -335,11 +375,16 @@ pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Re
             continue;
         }
         let st = wb.styles.get(cell.style);
-        let text = crate::display::format(&cell.value, st.num_fmt.as_str(), wb).text;
+        let text = crate::display::format(&cell.value, st.num_fmt.display_code(wb.region), wb).text;
         let wpt = crate::cmd::format::approx_text_width(&text, st.font.size, st.font.bold) + st.align.indent as f32 * 9.0 + 14.0;
         let e = widths.entry(c.col).or_insert(0.0);
         *e = e.max(wpt.min(320.0));
     }
+    // The charts' label formats by series items, read while their names still point at the old
+    // report.
+    let sheet_name = wb.sheet(sheet).ok_or("There's no such sheet.")?.name.clone();
+    let report = pt.last_range.map(|area| charts::OldReport { area, top: pt.anchor.row });
+    let label_formats = charts::chart_label_formats(wb, &pt, &sheet_name, sheet, report, out.chart_value_item);
     let shm = wb.sheet_mut(sheet).ok_or("There's no such sheet.")?;
     if let Some(old) = pt.last_range {
         shm.take_cells(old);
@@ -353,11 +398,12 @@ pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Re
             shm.cols.entry(col).or_default().size = Some(wpt);
         }
     }
+    let style_layout = style_layout_from_output(origin, area, k, &out);
     if let Some(p) = shm.pivots.get_mut(idx) {
         p.last_range = Some(area);
+        p.style_grid = PivotStyleGrid(Some(std::sync::Arc::new(style_layout)));
     }
-    let sheet_name = shm.name.clone();
-    rebind_charts(wb, &sheet_name, &pt.name, origin, &out);
+    charts::rebind_charts(wb, &pt, &sheet_name, sheet, origin, &out, label_formats);
     // The index of the new report; its lookup hash is built on the first GETPIVOTDATA.
     if let Some(p) = wb.sheet_mut(sheet).and_then(|s| s.pivots.get_mut(idx)) {
         let index = PivotLookup::default();
@@ -367,27 +413,72 @@ pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Re
     Ok(area)
 }
 
+fn style_layout_from_output(origin: CellRef, area: RangeRef, body_offset: u32, out: &Output) -> PivotStyleLayout {
+    let body_start_row = origin.row.saturating_add(body_offset).min(area.end.row);
+    let body_range = RangeRef::new(CellRef::new(body_start_row, area.start.col), area.end);
+    let body_kinds = out.row_kinds.get(body_offset as usize..).unwrap_or(&[]);
+    let first_data_row = body_kinds.iter().take_while(|k| **k == RowKind::Header).count() as u32;
+    let mut row_roles = Vec::new();
+    let mut row_subheading = Vec::new();
+    for rk in body_kinds.get(first_data_row as usize..).unwrap_or(&[]) {
+        match *rk {
+            RowKind::Subtotal => {
+                row_roles.push(PivotRowRole::Subtotal(0));
+                row_subheading.push(None);
+            }
+            RowKind::Grand => {
+                row_roles.push(PivotRowRole::GrandTotal);
+                row_subheading.push(None);
+            }
+            RowKind::Blank => {
+                row_roles.push(PivotRowRole::Blank);
+                row_subheading.push(None);
+            }
+            RowKind::Item(parent) => {
+                row_roles.push(PivotRowRole::Data);
+                row_subheading.push(parent.then_some(0));
+            }
+            _ => {
+                row_roles.push(PivotRowRole::Data);
+                row_subheading.push(None);
+            }
+        }
+    }
+    let page_rows = body_offset.saturating_sub(1);
+    PivotStyleLayout {
+        body_range: Some(body_range),
+        first_header_row: 0,
+        first_data_row,
+        first_data_col: out.row_label_cols,
+        page_rows,
+        page_cols: 1,
+        row_roles,
+        row_subheading,
+        col_roles: vec![],
+        col_subheading: vec![],
+    }
+}
+
 /// The value cells of a PivotTable's report, for GETPIVOTDATA when a refresh did not set the
 /// index (a workbook just opened from XLSX). The positions must describe the report as it is
 /// stored on the sheet, not as the current source would render it: the source is recomputed only
 /// to learn the layout, and the result is accepted when every label and header cell of that
 /// layout equals the stored cell at the same place. A source changed since the last refresh gives
 /// a different layout, so there is no trustworthy index and the lookup fails until a refresh.
-pub fn index_cells(wb: &Workbook, sheet: usize, pt: &PivotTable) -> Result<Vec<PivotDataCell>, String> {
-    const STALE: &str = "The stored report no longer matches the source. Refresh the PivotTable.";
-    let report = pt.last_range.ok_or("The PivotTable has no report.")?;
-    let out = compute(wb, pt, sheet)?;
-    let sh = wb.sheet(sheet).ok_or("There's no such sheet.")?;
+pub fn index_cells(wb: &Workbook, sheet: usize, pt: &PivotTable) -> Result<Vec<PivotDataCell>, PivotIndexError> {
+    let report = pt.last_range.ok_or_else(|| PivotIndexError::Other("The PivotTable has no report.".into()))?;
+    let out = compute(wb, pt, sheet).map_err(PivotIndexError::Other)?;
+    let sh = wb.sheet(sheet).ok_or_else(|| PivotIndexError::Other("There's no such sheet.".into()))?;
     let rows = u64::from(report.end.row) - u64::from(report.start.row) + 1;
     let cols = u64::from(report.end.col) - u64::from(report.start.col) + 1;
     if rows != u64::from(out.height().max(1)) || cols != u64::from(out.width.max(1)) {
-        return Err(STALE.into());
+        return Err(PivotIndexError::Stale);
     }
     let labels = [CellKind::Header, CellKind::RowLabel, CellKind::ColLabel, CellKind::Filter];
     for (r, row) in out.grid.iter().enumerate() {
         for (c, oc) in row.iter().enumerate() {
             if labels.contains(&oc.kind) && sh.value(CellRef::new(report.start.row + r as u32, report.start.col + c as u32)) != oc.value {
-                return Err(STALE.into());
+                return Err(PivotIndexError::Stale);
             }
         }
     }
@@ -396,6 +487,7 @@ pub fn index_cells(wb: &Workbook, sheet: usize, pt: &PivotTable) -> Result<Vec<P
 
 #[cfg(test)]
 mod fit_tests {
+    use super::charts::{joined_match_count, joined_name_match, rebuilt_item_set, same_items, value_item_match};
     use super::data_cols_exceed_sheet;
 
     #[test]
@@ -405,5 +497,175 @@ mod fit_tests {
         assert!(!data_cols_exceed_sheet(64, false, 256));
         assert!(!data_cols_exceed_sheet(16_384, false, 0));
         assert!(data_cols_exceed_sheet(16_385, false, 0));
+    }
+    #[test]
+    fn joined_item_names_with_separator_are_rejected_when_ambiguous() {
+        let saved = ["A - B - C"].map(String::from);
+        let rebuilt = [["A", "B - C"].map(String::from), ["A - B", "C"].map(String::from)];
+        let candidates: Vec<&[String]> = rebuilt.iter().map(|items| &items[..]).collect();
+        assert_eq!(joined_match_count(&saved, &candidates), 2);
+        assert!(same_items(&saved, &saved, false));
+    }
+    #[test]
+    fn joined_match_count_precomputes_key_matches() {
+        let unique = [String::from("A - B - C")];
+        let ambiguous = [String::from("A - B"), String::from("C")];
+        let candidates = [unique.as_slice(), ambiguous.as_slice()];
+        assert_eq!(joined_match_count(&[String::from("A - B - C")], &candidates), 1);
+    }
+    #[test]
+    fn unique_joined_item_name_matches_single_rebuilt_sequence() {
+        let saved = [String::from("A - B - C")];
+        let first = [String::from("A - B"), String::from("C")];
+        let second = [String::from("X"), String::from("Y")];
+        let candidates = [first.as_slice(), second.as_slice()];
+        assert!(same_items(&saved, &first, false));
+        assert_eq!(joined_match_count(&saved, &candidates), 1);
+    }
+    #[test]
+    fn value_item_match_is_not_gated_by_joined_match() {
+        let saved = [String::from("Sales"), String::from("A")];
+        let value_items = [String::from("A"), String::from("Sales")];
+        let joined_items = [String::from("Sales - A")];
+        let candidates = [value_items.as_slice(), joined_items.as_slice()];
+        assert!(value_item_match(&saved, &value_items, true));
+        assert!(joined_name_match(&saved, &joined_items));
+        assert_eq!(joined_match_count(&saved, &candidates), 1);
+        assert!(same_items(&saved, &value_items, true));
+    }
+    #[test]
+    fn rebuilt_item_set_matches_content() {
+        let first = [String::from("A")];
+        let second = [String::from("B")];
+        let items = [first.as_slice(), second.as_slice()];
+        let set = rebuilt_item_set(items);
+        assert!(set.contains(first.as_slice()));
+        assert!(!set.contains([String::from("C")].as_slice()));
+    }
+    #[test]
+    fn style_layout_carries_tabular_and_outline_row_label_cols_with_zero_data_fields() {
+        use super::*;
+
+        for layout_mode in [PivotLayout::Tabular, PivotLayout::Outline] {
+            let mut wb = Workbook::new();
+            let sh = wb.sheet_mut(0).unwrap();
+            for (r, row) in [
+                [Value::text("Region"), Value::text("Item")],
+                [Value::text("North"), Value::text("Widget")],
+                [Value::text("South"), Value::text("Gadget")],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for (c, v) in row.into_iter().enumerate() {
+                    sh.set_value(CellRef::new(r as u32, c as u32), v);
+                }
+            }
+            let pt = PivotTable {
+                id: 1,
+                name: "Pivot1".into(),
+                source: "Sheet1!$A$1:$B$3".into(),
+                anchor: CellRef::new(0, 3),
+                layout: layout_mode,
+                rows: vec![
+                    PivotField { source_col: "Region".into(), ..Default::default() },
+                    PivotField { source_col: "Item".into(), ..Default::default() },
+                ],
+                ..Default::default()
+            };
+            sh.pivots.push(pt);
+
+            let area = refresh(&mut wb, 0, 0, true).unwrap();
+            let sh = wb.sheet(0).unwrap();
+            let pt = &sh.pivots[0];
+            let sl = pt.style_grid.0.as_ref().expect("refresh populates style_grid");
+            let body = sl.body_range.unwrap();
+            let body_cols = body.end.col - body.start.col + 1;
+            assert_eq!(body_cols, 2, "{layout_mode:?}: 2 row fields and 0 data fields => 2 body cols (area={area})");
+            assert_eq!(sl.first_data_col, 2, "{layout_mode:?}: first_data_col must equal row-label column count (2)");
+            assert!(!(sl.first_data_col < body_cols), "{layout_mode:?}: has_data_cols must be false");
+        }
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use std::sync::Arc;
+
+    use gridcraft_core::{RangeRef, quote_sheet};
+    use gridcraft_model::{DefinedName, PivotTable, Sheet, Workbook};
+    use serde_json::json;
+
+    use super::resolve_source;
+
+    fn name(name: &str, scope: Option<usize>, formula: &str) -> DefinedName {
+        DefinedName {
+            name: name.into(),
+            scope,
+            formula: formula.into(),
+            comment: String::new(),
+            hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
+        }
+    }
+
+    /// Sheets `Report` and `data`; `rData` of sheet `data` is its A1:B3, the workbook's `rData`
+    /// is Report!D1:E3.
+    fn book(data: &str) -> Workbook {
+        let mut wb = Workbook::new();
+        Arc::make_mut(&mut wb.sheets[0]).name = "Report".into();
+        wb.sheets.push(Arc::new(Sheet::new(data.to_string())));
+        wb.names.push(name("rData", Some(1), &format!("{}!$A$1:$B$3", quote_sheet(data))));
+        wb.names.push(name("rData", None, "Report!$D$1:$E$3"));
+        wb
+    }
+
+    fn range(a: &str) -> RangeRef {
+        RangeRef::parse(a).unwrap()
+    }
+
+    #[test]
+    fn a_qualified_source_is_that_sheets_name_only() {
+        let mut wb = book("Data");
+        assert_eq!(resolve_source(&wb, "Data!rData", 0), Ok((1, range("A1:B3"))), "the local name, not the workbook's");
+        // A bare name is looked up from the PivotTable's sheet, as before.
+        assert_eq!(resolve_source(&wb, "rData", 0), Ok((0, range("D1:E3"))));
+        assert_eq!(resolve_source(&wb, "rData", 1), Ok((1, range("A1:B3"))));
+        // The local name deleted: the workbook's same-named one is not taken for it.
+        wb.names.retain(|n| n.scope.is_none());
+        assert!(resolve_source(&wb, "Data!rData", 0).is_err());
+        assert!(resolve_source(&wb, "Nowhere!rData", 0).is_err());
+    }
+
+    #[test]
+    fn a_qualified_source_on_a_sheet_that_needs_quotes() {
+        let sheet = "My 'Data'";
+        let wb = book(sheet);
+        let source = format!("{}!rData", quote_sheet(sheet));
+        assert_eq!(source, "'My ''Data'''!rData");
+        assert_eq!(resolve_source(&wb, &source, 0), Ok((1, range("A1:B3"))));
+    }
+
+    #[test]
+    fn renaming_the_source_sheet_renames_the_source_and_undo_reverts_it() {
+        let mut s = crate::Session::new();
+        s.new_workbook();
+        {
+            let d = s.doc_mut().unwrap();
+            let wb = Arc::make_mut(&mut d.wb);
+            *wb = book("Data");
+            Arc::make_mut(&mut wb.sheets[0]).pivots.push(PivotTable { name: "P".into(), source: "Data!rData".into(), ..PivotTable::default() });
+        }
+        let source = |s: &crate::Session| s.doc().unwrap().wb.sheet(0).unwrap().pivots[0].source.clone();
+        s.execute("sheet.rename", json!({"sheet": 1, "name": "O'Brien Data"})).unwrap();
+        assert_eq!(source(&s), "'O''Brien Data'!rData");
+        let wb = &s.doc().unwrap().wb;
+        assert_eq!(resolve_source(wb, &source(&s), 0), Ok((1, range("A1:B3"))));
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(source(&s), "Data!rData");
+        // Deleted, the sheet takes its name with it: the source no longer resolves.
+        s.execute("home.deleteSheet", json!({"sheet": 1})).unwrap();
+        assert!(resolve_source(&s.doc().unwrap().wb, &source(&s), 0).is_err());
     }
 }

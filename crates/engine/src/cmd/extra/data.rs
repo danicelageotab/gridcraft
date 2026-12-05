@@ -36,16 +36,17 @@ pub(super) fn table_resize(s: &mut Session, p: &Json) -> Result<Json> {
         }
         // Header text per new column (`None`: empty). Without a header row, a column that stays
         // keeps its name.
+        let mut cf = crate::cf::CfCache::new();
         let texts: Vec<Option<String>> = (r.start.col..=r.end.col)
             .map(|c| {
                 if !t.header_row {
                     return c.checked_sub(t.range.start.col).and_then(|i| t.columns.get(i as usize)).map(|x| x.name.clone());
                 }
                 let at = CellRef::new(r.start.row, c);
-                let v = sheet.value(at);
+                let v = sheet.value_ref(at).unwrap_or(&Value::Empty);
                 let text = match v.as_text() {
                     Some(x) => x.to_string(),
-                    None => crate::display::value_text(wb, sheet, at),
+                    None => crate::display::value_text_with_cf(wb, si, sheet, at, &mut cf, wb.region),
                 };
                 (!text.trim().is_empty()).then_some(text)
             })
@@ -158,9 +159,8 @@ fn resized_column_names(texts: &[Option<String>]) -> Vec<String> {
     names
 }
 
-/// Most cells (rows × columns, blanks included) Get Data imports. The rows are built densely
-/// before they are written, so a few sparse records or one far-away CSV cell must not expand
-/// into a rectangle of billions of slots.
+/// Most cells (rows × columns, blanks included) Get Data imports. A few sparse records or
+/// one far-away CSV cell must not expand into a rectangle of billions of slots.
 const MAX_IMPORT_CELLS: u64 = 10_000_000;
 
 fn too_many_cells() -> EngineError {
@@ -169,20 +169,19 @@ fn too_many_cells() -> EngineError {
 
 pub(super) fn from_csv(s: &mut Session, p: &Json) -> Result<Json> {
     let bytes = if let Some(t) = str_param(p, "text") {
-        t.as_bytes().to_vec()
+        std::borrow::Cow::Borrowed(t.as_bytes())
     } else if let Some(path) = str_param(p, "path") {
-        crate::io::read_file(path)?
+        std::borrow::Cow::Owned(crate::io::read_file(path)?)
     } else {
         s.ui_requests.push(crate::UiRequest::Dialog("open".into(), json!({})));
         return ok();
     };
     let at = paste_target(s, p)?;
     let delimiter = delimiter_param(p)?;
-    let text = String::from_utf8_lossy(&bytes);
     // A JSON array of objects is read as records, unless a separator says the text is delimited.
     // Any other text, such as a copied range whose first field is `[Draft]`, is delimited.
     if delimiter.is_none()
-        && let Some(records) = json_records(&text)
+        && let Some(records) = json_records(&String::from_utf8_lossy(&bytes))
     {
         let rows = json_rows(&records)?;
         return write_json_rows(s, p, at, rows);
@@ -322,6 +321,8 @@ fn write_json_rows(s: &mut Session, p: &Json, at: Option<(usize, CellRef)>, rows
 fn write_parsed(s: &mut Session, sheet: usize, at: CellRef, read: &Workbook, src: RangeRef) -> Result<RangeRef> {
     let end = at.offset(i64::from(src.height()) - 1, i64::from(src.width()) - 1).ok_or_else(doesnt_fit)?;
     let from = read.sheet(0).ok_or(EngineError::NoDocument)?;
+    let dest_range = RangeRef::new(at, end);
+    crate::cmd::edit::check_pivot_writes(s.doc()?.wb.sheet(sheet), [dest_range])?;
     edit(s, |cx| {
         for c in src.iter() {
             let dest = CellRef::new(at.row + (c.row - src.start.row), at.col + (c.col - src.start.col));
@@ -332,7 +333,7 @@ fn write_parsed(s: &mut Session, sheet: usize, at: CellRef, read: &Workbook, src
                     if format.as_str() != "General" {
                         style = cx.wb.styles.derive(style, |st| st.num_fmt = format.clone());
                     }
-                    cx.sheet_mut(sheet)?.set_cell(dest, Cell { value: cell.value.clone(), formula: None, style, py: None });
+                    cx.sheet_mut(sheet)?.set_cell(dest, Cell::styled(cell.value.clone(), style));
                 }
                 None => {
                     cx.sheet_mut(sheet)?.remove_cell(dest);
@@ -342,7 +343,7 @@ fn write_parsed(s: &mut Session, sheet: usize, at: CellRef, read: &Workbook, src
         }
         Ok(())
     })?;
-    Ok(RangeRef::new(at, end))
+    Ok(dest_range)
 }
 
 /// After a paste at a cell: its sheet active and the pasted range selected, as Paste leaves them.

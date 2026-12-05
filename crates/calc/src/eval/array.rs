@@ -69,12 +69,17 @@ impl Acc {
 
 // ---------------------------------------------------------------- operators
 
-pub(super) fn map_unary(v: &Value, f: &dyn Fn(f64) -> Value, plus: bool, sys: gridcraft_core::DateSystem) -> Value {
+pub(super) fn operator_number(v: &Value, sys: gridcraft_core::DateSystem, transition: bool) -> Result<f64, CellError> {
+    // Lotus transition formulas treat text operands as zero, not as numeric strings.
+    if transition && matches!(v, Value::Text(_)) { Ok(0.0) } else { v.to_number_in(sys) }
+}
+
+pub(super) fn map_unary(v: &Value, f: &dyn Fn(f64) -> Value, sys: gridcraft_core::DateSystem, transition: bool) -> Value {
     match v {
-        Value::Array(a) => Value::from(Array { rows: a.rows, cols: a.cols, data: a.data.iter().map(|x| map_unary(x, f, plus, sys)).collect() }),
+        Value::Array(a) => Array::new(a.rows, a.cols, a.data.iter().map(|x| map_unary(x, f, sys, transition)).collect())
+            .map_or(Value::Error(CellError::Value), Value::from),
         Value::Error(e) => Value::Error(*e),
-        Value::Text(_) if plus => v.clone(),
-        other => match other.to_number_in(sys) {
+        other => match operator_number(other, sys, transition) {
             Ok(n) => f(n),
             Err(e) => Value::Error(e),
         },
@@ -94,10 +99,14 @@ pub fn zip2(a: &Value, b: &Value, f: impl Fn(&Value, &Value) -> Value) -> Value 
                     data.push(f(&x.get_broadcast(r, c), &y.get_broadcast(r, c)));
                 }
             }
-            Value::from(Array { rows, cols, data })
+            Array::new(rows, cols, data).map_or(Value::Error(CellError::Value), Value::from)
         }
-        (Value::Array(x), s) => Value::from(Array { rows: x.rows, cols: x.cols, data: x.data.iter().map(|v| f(v, s)).collect() }),
-        (s, Value::Array(y)) => Value::from(Array { rows: y.rows, cols: y.cols, data: y.data.iter().map(|v| f(s, v)).collect() }),
+        (Value::Array(x), s) => {
+            Array::new(x.rows, x.cols, x.data.iter().map(|v| f(v, s)).collect()).map_or(Value::Error(CellError::Value), Value::from)
+        }
+        (s, Value::Array(y)) => {
+            Array::new(y.rows, y.cols, y.data.iter().map(|v| f(s, v)).collect()).map_or(Value::Error(CellError::Value), Value::from)
+        }
         (x, y) => f(x, y),
     }
 }
@@ -118,10 +127,10 @@ fn try_zip2(a: &Value, b: &Value, mut f: impl FnMut(&Value, &Value) -> Option<Va
                     data.push(f(&x.get_broadcast(r, c), &y.get_broadcast(r, c))?);
                 }
             }
-            Value::from(Array { rows, cols, data })
+            Value::from(Array::new(rows, cols, data)?)
         }
-        (Value::Array(x), s) => Value::from(Array { rows: x.rows, cols: x.cols, data: x.data.iter().map(|v| f(v, s)).collect::<Option<_>>()? }),
-        (s, Value::Array(y)) => Value::from(Array { rows: y.rows, cols: y.cols, data: y.data.iter().map(|v| f(s, v)).collect::<Option<_>>()? }),
+        (Value::Array(x), s) => Value::from(Array::new(x.rows, x.cols, x.data.iter().map(|v| f(v, s)).collect::<Option<_>>()?)?),
+        (s, Value::Array(y)) => Value::from(Array::new(y.rows, y.cols, y.data.iter().map(|v| f(s, v)).collect::<Option<_>>()?)?),
         (x, y) => f(x, y)?,
     })
 }
@@ -163,7 +172,7 @@ pub(super) fn zip3(c: &Array, t: &Value, f: &Value, g: impl Fn(&Value, &Value, &
             data.push(g(&c.get_broadcast(r, col), &get(t, r, col), &get(f, r, col)));
         }
     }
-    Value::from(Array { rows, cols, data })
+    Array::new(rows, cols, data).map_or(Value::Error(CellError::Value), Value::from)
 }
 
 /// One cell of a LAMBDA helper's result, or `None` for an array of more than one value: arrays
@@ -182,17 +191,21 @@ pub(super) fn single(v: Value) -> Option<Value> {
 pub(super) const MAX_CONCAT_ARRAY_BYTES: usize = 512 * 1024 * 1024;
 
 pub fn binary_values(op: BinOp, x: &Value, y: &Value, sys: gridcraft_core::DateSystem) -> Value {
+    binary_values_in(op, x, y, sys, false)
+}
+
+pub(super) fn binary_values_in(op: BinOp, x: &Value, y: &Value, sys: gridcraft_core::DateSystem, transition: bool) -> Value {
     if op == BinOp::Concat && (matches!(x, Value::Array(_)) || matches!(y, Value::Array(_))) {
-        return concat_arrays(x, y, sys, MAX_CONCAT_ARRAY_BYTES);
+        return concat_arrays(x, y, sys, transition, MAX_CONCAT_ARRAY_BYTES);
     }
-    zip2(x, y, |a, b| binary_scalar(op, a, b, sys))
+    zip2(x, y, |a, b| binary_scalar(op, a, b, sys, transition))
 }
 
 /// `a + b` or `a - b` with Excel's snap to zero (see [`super::Evaluator::value_root`]).
-pub(super) fn binary_scalar_snapped(op: BinOp, a: &Value, b: &Value, sys: gridcraft_core::DateSystem) -> Value {
+pub(super) fn binary_scalar_snapped(op: BinOp, a: &Value, b: &Value, sys: gridcraft_core::DateSystem, transition: bool) -> Value {
     match (a, b) {
-        (Value::Error(_), _) | (_, Value::Error(_)) => binary_scalar(op, a, b, sys),
-        _ => match (a.to_number_in(sys), b.to_number_in(sys)) {
+        (Value::Error(_), _) | (_, Value::Error(_)) => binary_scalar(op, a, b, sys, transition),
+        _ => match (operator_number(a, sys, transition), operator_number(b, sys, transition)) {
             (Ok(x), Ok(y)) => Value::number(gridcraft_core::arith::snap_add(x, if op == BinOp::Sub { -y } else { y })),
             (Err(e), _) | (_, Err(e)) => Value::Error(e),
         },
@@ -201,10 +214,10 @@ pub(super) fn binary_scalar_snapped(op: BinOp, a: &Value, b: &Value, sys: gridcr
 
 /// `x & y` with at least one array operand, giving `#NUM!` once the texts built so far pass `budget`
 /// bytes.
-fn concat_arrays(x: &Value, y: &Value, sys: gridcraft_core::DateSystem, budget: usize) -> Value {
+fn concat_arrays(x: &Value, y: &Value, sys: gridcraft_core::DateSystem, transition: bool, budget: usize) -> Value {
     let mut used = 0usize;
     try_zip2(x, y, |a, b| {
-        let v = binary_scalar(BinOp::Concat, a, b, sys);
+        let v = binary_scalar(BinOp::Concat, a, b, sys, transition);
         if let Value::Text(t) = &v {
             used = used.saturating_add(t.len());
             if used > budget {
@@ -216,16 +229,29 @@ fn concat_arrays(x: &Value, y: &Value, sys: gridcraft_core::DateSystem, budget: 
     .unwrap_or(Value::Error(CellError::Num))
 }
 
-fn binary_scalar(op: BinOp, a: &Value, b: &Value, sys: gridcraft_core::DateSystem) -> Value {
-    if let Value::Error(e) = a {
-        return Value::Error(*e);
+pub(super) fn operator_compare(a: &Value, b: &Value, transition: bool) -> std::cmp::Ordering {
+    // Text pairs still collate as text. Only mixed comparisons take the numeric path.
+    if transition && !matches!((a, b), (Value::Text(_), Value::Text(_))) {
+        let numeric = |v: &Value| match v {
+            Value::Number(n) => Some(*n),
+            Value::Bool(b) => Some(f64::from(*b)),
+            Value::Text(_) | Value::Empty => Some(0.0),
+            _ => None,
+        };
+        if let (Some(x), Some(y)) = (numeric(a), numeric(b)) {
+            return gridcraft_core::compare_numbers(x, y);
+        }
     }
-    if let Value::Error(e) = b {
-        return Value::Error(*e);
-    }
-    let num = |f: fn(f64, f64) -> Value| match (a.to_number_in(sys), b.to_number_in(sys)) {
-        (Ok(x), Ok(y)) => f(x, y),
-        (Err(e), _) | (_, Err(e)) => Value::Error(e),
+    compare(a, b)
+}
+
+pub(super) fn binary_scalar(op: BinOp, a: &Value, b: &Value, sys: gridcraft_core::DateSystem, transition: bool) -> Value {
+    let num = |f: fn(f64, f64) -> Value| match operator_number(a, sys, transition) {
+        Err(e) => Value::Error(e),
+        Ok(x) => match operator_number(b, sys, transition) {
+            Err(e) => Value::Error(e),
+            Ok(y) => f(x, y),
+        },
     };
     use std::cmp::Ordering::*;
     match op {
@@ -242,16 +268,35 @@ fn binary_scalar(op: BinOp, a: &Value, b: &Value, sys: gridcraft_core::DateSyste
                 Value::number(x.powf(y))
             }
         }),
-        BinOp::Concat => match (a.to_text(), b.to_text()) {
-            (Ok(x), Ok(y)) => Value::text(gridcraft_core::cap_text(x + &y)),
-            (Err(e), _) | (_, Err(e)) => Value::Error(e),
+        BinOp::Concat => match a.to_text() {
+            Err(e) => Value::Error(e),
+            Ok(x) => match b.to_text() {
+                Err(e) => Value::Error(e),
+                Ok(_) if transition && (matches!(a, Value::Empty) || matches!(b, Value::Empty)) => Value::Error(CellError::Value),
+                Ok(y) => Value::text(gridcraft_core::cap_text(x + &y)),
+            },
         },
-        BinOp::Eq => Value::Bool(compare(a, b) == Equal),
-        BinOp::Ne => Value::Bool(compare(a, b) != Equal),
-        BinOp::Lt => Value::Bool(compare(a, b) == Less),
-        BinOp::Gt => Value::Bool(compare(a, b) == Greater),
-        BinOp::Le => Value::Bool(compare(a, b) != Greater),
-        BinOp::Ge => Value::Bool(compare(a, b) != Less),
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
+            if let Value::Error(e) = a {
+                return Value::Error(*e);
+            }
+            if let Value::Error(e) = b {
+                return Value::Error(*e);
+            }
+            let ord = operator_compare(a, b, transition);
+            let matched = match op {
+                BinOp::Eq => ord == Equal,
+                BinOp::Ne => ord != Equal,
+                BinOp::Lt => ord == Less,
+                BinOp::Gt => ord == Greater,
+                BinOp::Le => ord != Greater,
+                BinOp::Ge => ord != Less,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Pow | BinOp::Concat | BinOp::Range | BinOp::Union | BinOp::Intersect => {
+                    false
+                }
+            };
+            Value::Bool(matched)
+        }
         BinOp::Range | BinOp::Union | BinOp::Intersect => Value::Error(CellError::Value),
     }
 }
@@ -264,7 +309,7 @@ mod tests {
     #[test]
     fn a_refused_cell_stops_the_broadcast() {
         let col = Value::from(Array::column((0..4_000).map(|i| Value::number(i as f64)).collect()));
-        let row = Value::from(Array { rows: 1, cols: 4_000, data: (0..4_000).map(|i| Value::number(i as f64)).collect() });
+        let row = Value::from(Array::new(1, 4_000, (0..4_000).map(|i| Value::number(i as f64)).collect()).unwrap());
         let mut calls = 0;
         let r = try_zip2(&col, &row, |a, _| {
             calls += 1;
@@ -279,10 +324,10 @@ mod tests {
         let col = Value::from(Array::column((0..100).map(|i| Value::number(i as f64)).collect()));
         let long = Value::text("x".repeat(100));
         // 100 cells of 101 or 102 bytes each: about 10 KB in all.
-        let r = concat_arrays(&col, &long, sys, 20_000);
+        let r = concat_arrays(&col, &long, sys, false, 20_000);
         assert!(matches!(&r, Value::Array(a) if a.data.len() == 100), "{r:?}");
-        assert_eq!(concat_arrays(&col, &long, sys, 5_000), Value::Error(CellError::Num));
-        assert_eq!(concat_arrays(&long, &col, sys, 5_000), Value::Error(CellError::Num));
+        assert_eq!(concat_arrays(&col, &long, sys, false, 5_000), Value::Error(CellError::Num));
+        assert_eq!(concat_arrays(&long, &col, sys, false, 5_000), Value::Error(CellError::Num));
         // Through the operator, a small result is unaffected.
         let r = super::binary_values(BinOp::Concat, &col, &Value::text("a"), sys);
         assert!(matches!(&r, Value::Array(a) if a.data.first() == Some(&Value::text("0a"))), "{r:?}");

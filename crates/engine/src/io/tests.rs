@@ -1,5 +1,942 @@
 use super::*;
 
+#[test]
+fn mac_imported_custom_default_fits_every_automatic_row_element() {
+    // H5 (measured) on a triggered sheet with floor(21.75) = 21 pt: every automatic row element
+    // reads its autofit (a populated row, a cell-less `<row ht>` and a valueless bold cell all
+    // fit), custom rows floor their `ht`, and row numbers without a `<row>` keep the floor.
+    use gridcraft_core::Value;
+    use gridcraft_model::{Geometry, LineInfo, SavedSheetGeometry, StyleId};
+
+    let mut wb = Workbook::new();
+    let large = wb.styles.derive(StyleId::DEFAULT, |s| s.font.size = 36.0);
+    let bold = wb.styles.derive(StyleId::DEFAULT, |s| s.font.bold = true);
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.geometry = Geometry::Mac { digit_pt: 6 };
+    sh.default_row_height = 28.0;
+    sh.saved_geometry =
+        Some(SavedSheetGeometry { custom_height: Some(true), default_row_height: Some(21.75), fit_automatic_rows: true, ..Default::default() });
+    sh.set_value(CellRef::new(0, 0), Value::number(1.));
+    sh.rows.insert(1, LineInfo { saved_size: Some(30.75), ..Default::default() });
+    sh.set_style(CellRef::new(2, 0), bold);
+    sh.set_value(CellRef::new(3, 0), Value::number(2.));
+    sh.set_style(CellRef::new(3, 0), large);
+    sh.set_value(CellRef::new(4, 0), Value::number(3.));
+    sh.rows.insert(4, LineInfo { custom: true, size: Some(16.), saved_size: Some(12.75), ..Default::default() });
+    sh.rows.insert(6, LineInfo { custom: true, size: Some(40.), saved_size: Some(30.75), ..Default::default() });
+    fit_imported_rows(&mut wb);
+    let sh = wb.sheet(0).unwrap();
+    assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(|r| sh.row_height(r)), [20., 20., 20., 47. * (4.0 / 3.0), 16., 28., 40., 28.]);
+    assert_eq!(sh.rows[&1].saved_size, Some(30.75));
+    assert_eq!(sh.rows[&4].saved_size, Some(12.75));
+
+    // Without its only cell the row has no `<row>` left to save, so it keeps the floor.
+    wb.sheet_mut(0).unwrap().set_value(CellRef::new(0, 0), Value::Empty);
+    crate::cmd::auto_row_height(&mut wb, 0, 0);
+    assert_eq!(wb.sheet(0).unwrap().row_height(0), 28.);
+
+    // Clearing a valued cell with a nondefault style leaves a styled blank that still fits.
+    let styled = CellRef::new(3, 0);
+    wb.sheet_mut(0).unwrap().set_value(styled, Value::Empty);
+    crate::cmd::auto_row_height(&mut wb, 0, styled.row);
+    let sh = wb.sheet(0).unwrap();
+    assert_eq!(sh.cells.get(styled).unwrap().style, large);
+    assert_eq!(sh.row_height(styled.row), 47. * (4.0 / 3.0));
+}
+
+#[test]
+fn mac_empty_rows_fit_their_row_format_and_valueless_cells() {
+    // Measured: a cell-less row with a 36 pt row format, and a row whose only cell is a
+    // valueless 36 pt cell, read the Calibri 36 autofit (47 pt) without a custom sheet default
+    // and on a triggered one (where a row-format row saving `ht` triggers and fits too), and
+    // the floor (21 pt) on an untriggered custom default.
+    use gridcraft_model::{Geometry, LineInfo, SavedSheetGeometry, StyleId};
+
+    let tall = 47. * (4.0 / 3.0);
+    for (saved, triggered_by_row, expected) in [(None, false, tall), (Some(false), false, 28.), (Some(true), false, tall), (Some(true), true, tall)] {
+        let mut wb = Workbook::new();
+        let large = wb.styles.derive(StyleId::DEFAULT, |s| s.font.size = 36.0);
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.geometry = Geometry::Mac { digit_pt: 6 };
+        if let Some(fit) = saved {
+            sh.default_row_height = 28.0;
+            sh.saved_geometry = Some(SavedSheetGeometry {
+                custom_height: Some(true),
+                default_row_height: Some(21.75),
+                fit_automatic_rows: fit,
+                ..Default::default()
+            });
+        }
+        let ht = triggered_by_row.then_some(30.75);
+        sh.rows.insert(1, LineInfo { style: Some(large), saved_size: ht, ..Default::default() });
+        sh.set_style(CellRef::new(3, 2), large);
+        fit_imported_rows(&mut wb);
+        let sh = wb.sheet(0).unwrap();
+        assert_eq!([sh.row_height(1), sh.row_height(3)], [expected; 2], "{saved:?} {triggered_by_row}");
+    }
+}
+
+#[test]
+fn mac_row_fits_the_larger_of_row_format_and_cell_fonts() {
+    // Measured (boundary set), identical on an ordinary and a triggered sheet, with one
+    // explicitly styled cell in column A: the larger of the row format's font
+    // (`customFormat="1"`; the reader keeps no row style without it) and that cell's font wins.
+    use gridcraft_core::Value;
+    use gridcraft_model::{Geometry, LineInfo, SavedSheetGeometry, StyleId};
+
+    let (tall, normal) = (47. * (4.0 / 3.0), 20.);
+    for triggered in [false, true] {
+        let mut wb = Workbook::new();
+        let large = wb.styles.derive(StyleId::DEFAULT, |s| s.font.size = 36.0);
+        let small = wb.styles.derive(StyleId::DEFAULT, |s| s.font.bold = true);
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.geometry = Geometry::Mac { digit_pt: 6 };
+        if triggered {
+            sh.default_row_height = 28.0;
+            sh.saved_geometry = Some(SavedSheetGeometry {
+                custom_height: Some(true),
+                default_row_height: Some(21.75),
+                fit_automatic_rows: true,
+                ..Default::default()
+            });
+        }
+        // (row format, cell style, valued): rows 0..=5 mirror the measured table; rows 3..=5 had
+        // a row `s` without `customFormat`, which the reader does not keep.
+        for (r, row_style, cell_style, valued) in [
+            (0, Some(large), small, false),
+            (1, Some(small), large, false),
+            (2, Some(large), small, true),
+            (3, None, small, false),
+            (4, None, large, false),
+            (5, None, small, true),
+        ] {
+            if row_style.is_some() {
+                sh.rows.insert(r, LineInfo { style: row_style, ..Default::default() });
+            }
+            let at = CellRef::new(r, 0);
+            sh.set_style(at, cell_style);
+            if valued {
+                sh.set_value(at, Value::number(1.));
+            }
+        }
+        fit_imported_rows(&mut wb);
+        let sh = wb.sheet(0).unwrap();
+        assert_eq!((0..6).map(|r| sh.row_height(r)).collect::<Vec<_>>(), [tall, tall, tall, normal, tall, normal], "triggered {triggered}");
+    }
+}
+
+#[test]
+fn mac_bare_rows_fit_on_a_switched_custom_default_sheet() {
+    // Measured (boundary set): bare `<row>` elements read H_N (15 pt) on a triggered sheet while
+    // row numbers without a `<row>` keep the 21 pt floor; untriggered, both keep the floor.
+    use gridcraft_core::Value;
+    use gridcraft_model::{Geometry, LineInfo, SavedSheetGeometry};
+
+    for (triggered, bare) in [(true, 20.), (false, 28.)] {
+        let mut wb = Workbook::new();
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.geometry = Geometry::Mac { digit_pt: 6 };
+        sh.default_row_height = 28.0;
+        sh.saved_geometry = Some(SavedSheetGeometry {
+            custom_height: Some(true),
+            default_row_height: Some(21.75),
+            fit_automatic_rows: triggered,
+            ..Default::default()
+        });
+        sh.set_value(CellRef::new(0, 0), Value::number(1.));
+        for r in [2, 4] {
+            sh.rows.insert(r, LineInfo { saved_element: true, ..Default::default() });
+        }
+        fit_imported_rows(&mut wb);
+        let sh = wb.sheet(0).unwrap();
+        assert_eq!([1, 2, 3, 4, 5].map(|r| sh.row_height(r)), [28., bare, 28., bare, 28.], "triggered {triggered}");
+        assert!(sh.rows[&2].saved_element && sh.rows[&4].saved_element);
+    }
+}
+
+#[test]
+fn legacy_saved_automatic_height_is_kept_only_while_shown() {
+    use gridcraft_core::Value;
+    use gridcraft_model::LineInfo;
+
+    let mut wb = Workbook::new();
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.set_value(CellRef::new(0, 0), Value::number(1.));
+    sh.rows.insert(0, LineInfo { size: Some(40.), saved_size: Some(30.), ..Default::default() });
+    // Opening is grow-only: the taller saved row is shown, and saved, unchanged.
+    fit_imported_rows(&mut wb);
+    assert_eq!(wb.sheet(0).unwrap().rows[&0], LineInfo { size: Some(40.), saved_size: Some(30.), ..Default::default() });
+    // A later fit shrinks it; saving the old `ht` would reopen a row the user no longer sees.
+    crate::cmd::auto_row_height(&mut wb, 0, 0);
+    assert_eq!(wb.sheet(0).unwrap().rows.get(&0), None);
+}
+
+#[test]
+fn legacy_open_save_keeps_original_automatic_heights_after_growing_rows() {
+    use gridcraft_core::Value;
+    use gridcraft_model::{Geometry, LineInfo, StyleId};
+
+    let mut wb = Workbook::new();
+    let large = wb.styles.derive(StyleId::DEFAULT, |s| s.font.size = 36.0);
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.geometry = Geometry::Legacy;
+    for (r, size, saved) in [(0, None, 15.125), (1, Some(28.0), 21.125)] {
+        let cell = CellRef::new(r, 0);
+        sh.set_value(cell, Value::number(1.0));
+        sh.set_style(cell, large);
+        sh.rows.insert(r, LineInfo { size, saved_size: Some(saved), ..Default::default() });
+    }
+    fit_imported_rows(&mut wb);
+    let sh = wb.sheet(0).unwrap();
+    assert!(sh.row_height(0) > 28.0 && sh.row_height(1) > 28.0);
+
+    let bytes = save_bytes(&wb, "saved.xlsx").unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut xml = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("xl/worksheets/sheet1.xml").unwrap(), &mut xml).unwrap();
+    for ht in ["15.125", "21.125"] {
+        assert!(xml.contains(&format!(r#"ht="{ht}""#)), "{xml}");
+    }
+}
+
+#[test]
+fn mac_invalid_custom_default_does_not_suppress_automatic_row_fit() {
+    use gridcraft_model::{Geometry, SavedSheetGeometry, StyleId};
+
+    let mut wb = Workbook::new();
+    let large = wb.styles.derive(StyleId::DEFAULT, |s| s.font.size = 36.0);
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.geometry = Geometry::Mac { digit_pt: 6 };
+    sh.saved_geometry = Some(SavedSheetGeometry { custom_height: Some(true), default_row_height: Some(0.0), ..Default::default() });
+    sh.set_style(CellRef::new(0, 0), large);
+    fit_imported_rows(&mut wb);
+    assert_eq!(wb.sheet(0).unwrap().row_height(0), 47. * (4.0 / 3.0));
+}
+
+/// The box a DrawingML placement describes over `sh`'s lines, worked out from the markers:
+/// offsets in whole pixels, so both profiles lay them out alike.
+fn placement_box(sh: &gridcraft_model::Sheet, p: &gridcraft_model::DrawingPlacement) -> gridcraft_model::ObjectRect {
+    use gridcraft_model::{DrawingMarker, DrawingPlacement, ObjectRect};
+    let px = |emu: i64| emu as f64 / 9525.0;
+    let at = |m: &DrawingMarker| (sh.col_left(m.col) + px(m.col_off), sh.row_top(m.row) + px(m.row_off));
+    match p {
+        DrawingPlacement::TwoCell { from, to, .. } => {
+            let ((x1, y1), (x2, y2)) = (at(from), at(to));
+            ObjectRect { x: x1, y: y1, w: x2 - x1, h: y2 - y1 }
+        }
+        DrawingPlacement::OneCell { from, ext } => {
+            let (x, y) = at(from);
+            ObjectRect { x, y, w: px(ext.0), h: px(ext.1) }
+        }
+        DrawingPlacement::Absolute { pos, ext } => ObjectRect { x: px(pos.0), y: px(pos.1), w: px(ext.0), h: px(ext.1) },
+    }
+}
+
+/// A sheet on `geometry` whose rows 1 (above the drawings) and 4 (inside them) hold 36 pt text
+/// that their heights as read don't fit.
+fn book_with_unfitted_rows(geometry: gridcraft_model::Geometry) -> Workbook {
+    use gridcraft_model::StyleId;
+    let mut wb = Workbook::new();
+    let large = wb.styles.derive(StyleId::DEFAULT, |s| s.font.size = 36.0);
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.geometry = geometry;
+    for row in [0, 3] {
+        sh.set_value(CellRef::new(row, 0), gridcraft_core::Value::text("tall"));
+        sh.set_style(CellRef::new(row, 0), large);
+    }
+    wb
+}
+
+fn assert_box(got: gridcraft_model::ObjectRect, want: gridcraft_model::ObjectRect, what: &str) {
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-3;
+    assert!(close(got.x, want.x) && close(got.y, want.y) && close(got.w, want.w) && close(got.h, want.h), "{what}: {got:?}, expected {want:?}");
+}
+
+/// On open, a drawing sits where its anchor puts it over the rows the open fitted, on both
+/// profiles (ECMA-376 Part 1, 20.5.2.33 `twoCellAnchor`: from and to markers, whatever its
+/// `editAs`; 20.5.2.24 `oneCellAnchor`: from marker and extent; 20.5.2.1 `absoluteAnchor`: a
+/// sheet position). The reader placed it over the heights the file saved, before the fit.
+/// Its stored placement stays current, so an unedited save writes the markers it read.
+#[test]
+fn open_places_drawings_over_the_rows_it_fits_on_both_profiles() {
+    use gridcraft_model::{AnchorMode, DrawingFile, DrawingMarker, DrawingPlacement, DrawingRef, Geometry, Image};
+    let emu = |px: i64| px * 9525;
+    let from = DrawingMarker { col: 1, row: 1, col_off: emu(3), row_off: emu(4) };
+    let to = DrawingMarker { col: 4, row: 6, col_off: emu(5), row_off: emu(6) };
+    let ext = (emu(200), emu(90));
+    let two = |edit_as: Option<&str>| DrawingPlacement::TwoCell { from, to, edit_as: edit_as.map(str::to_owned) };
+    for geometry in [Geometry::Legacy, Geometry::Mac { digit_pt: 7 }] {
+        for (placement, mode) in [
+            (two(None), AnchorMode::MoveAndSize),
+            (two(Some("oneCell")), AnchorMode::MoveOnly),
+            (two(Some("absolute")), AnchorMode::Absolute),
+            (DrawingPlacement::OneCell { from, ext }, AnchorMode::MoveOnly),
+            (DrawingPlacement::Absolute { pos: (emu(70), emu(30)), ext }, AnchorMode::Absolute),
+        ] {
+            let what = format!("{geometry:?} {placement:?}");
+            let mut wb = book_with_unfitted_rows(geometry);
+            let sh = wb.sheet_mut(0).unwrap();
+            let read = sh.rect_anchor(placement_box(sh, &placement), mode);
+            let heights = [sh.row_height(0), sh.row_height(3)];
+            sh.images.push(Image { id: 1, anchor: read, data: vec![1].into(), mime: "image/png".into(), alt: String::new() });
+            sh.drawing_files.insert(DrawingRef::Image(1), DrawingFile { anchor: read, placement: placement.clone() });
+            fit_imported_rows(&mut wb);
+            let sh = wb.sheet(0).unwrap();
+            assert!(sh.row_height(0) > heights[0] + 1.0 && sh.row_height(3) > heights[1] + 1.0, "{what}: the open fits both rows");
+            let anchor = sh.images[0].anchor;
+            assert_eq!(anchor.mode, mode, "{what}");
+            assert_box(sh.anchor_rect(&anchor), placement_box(sh, &placement), &what);
+            assert_eq!(sh.drawing_files[&DrawingRef::Image(1)].anchor, anchor, "{what}: the stored placement still describes it");
+        }
+    }
+}
+
+/// A group read with its placement moves and sizes with it on open, members included, and its
+/// file transform still describes it.
+#[test]
+fn open_places_a_group_over_the_rows_it_fits() {
+    use gridcraft_model::{
+        AnchorMode, DrawingFile, DrawingGroup, DrawingMarker, DrawingPlacement, DrawingRef, Geometry, GroupFile, GroupFileMember, Image,
+    };
+    let emu = |px: i64| px * 9525;
+    let from = DrawingMarker { col: 1, row: 1, col_off: 0, row_off: 0 };
+    let to = DrawingMarker { col: 4, row: 6, col_off: 0, row_off: 0 };
+    let placement = DrawingPlacement::TwoCell { from, to, edit_as: None };
+    for geometry in [Geometry::Legacy, Geometry::Mac { digit_pt: 7 }] {
+        let mut wb = book_with_unfitted_rows(geometry);
+        let sh = wb.sheet_mut(0).unwrap();
+        let read = sh.rect_anchor(placement_box(sh, &placement), AnchorMode::MoveAndSize);
+        let extent = (emu(100), emu(100));
+        sh.images.push(Image { id: 1, anchor: read, data: vec![1].into(), mime: "image/png".into(), alt: String::new() });
+        let member = GroupFileMember {
+            reference: DrawingRef::Image(1),
+            anchor: read,
+            transform: Some(gridcraft_model::ChildTransform { ext: extent, ..Default::default() }),
+        };
+        let file = GroupFile {
+            anchor: read,
+            off: (0, 0),
+            ext: extent,
+            child_offset: (0, 0),
+            child_extent: extent,
+            model_child_offset: (0, 0),
+            model_child_extent: extent,
+            fields: [true; 4],
+            has_transform: true,
+            edited: false,
+            held_collapse: [None; 2],
+            sort_lost_collapsed_rows: false,
+            complete: true,
+            flip: (false, false),
+            rotation: 0,
+            member_rotations: vec![],
+            members: vec![member],
+        };
+        sh.groups.push(DrawingGroup {
+            id: 2,
+            name: "Group".into(),
+            anchor: read,
+            child_offset: (0, 0),
+            child_extent: extent,
+            flip: (false, false),
+            rotation: 0,
+            member_rotations: vec![],
+            members: vec![DrawingRef::Image(1)],
+            file: Some(file),
+        });
+        sh.drawing_files.insert(DrawingRef::Group(2), DrawingFile { anchor: read, placement: placement.clone() });
+        fit_imported_rows(&mut wb);
+        let sh = wb.sheet(0).unwrap();
+        let want = placement_box(sh, &placement);
+        let group = sh.drawing_group(2).unwrap();
+        assert_box(sh.anchor_rect(&group.anchor), want, &format!("{geometry:?} group"));
+        assert_box(sh.anchor_rect(&sh.images[0].anchor), want, &format!("{geometry:?} member"));
+        assert!(sh.source_group(group).is_some(), "{geometry:?}: the file transform still describes the group");
+        assert_eq!(sh.drawing_files[&DrawingRef::Group(2)].anchor, group.anchor);
+    }
+}
+
+// Synthetic DrawingML, packaged with a generated workbook rather than a captured file.
+fn group_projection_book(height: f32, attrs: &str, member_attrs: &str, nested: bool, custom: bool) -> Vec<u8> {
+    use gridcraft_model::{Anchor, Color, DrawingGroup, DrawingRef, LineInfo, Shape, ShapeKind, StyleId};
+
+    let mut wb = Workbook::new();
+    let large = wb.styles.derive(StyleId::DEFAULT, |style| style.font.size = 36.0);
+    let sh = wb.sheet_mut(0).unwrap();
+    if height == 0.0 && !custom {
+        // The Mac profile floors a positive custom default below one point to zero and
+        // initially uses it for automatic rows. The saved row heights trigger fitting on open.
+        sh.default_row_height = 2.0 / 3.0;
+    }
+    // Keep turned members away from the sheet's top edge, where anchor offsets clamp.
+    sh.rows.insert(0, LineInfo { size: Some(120.0), custom: true, ..Default::default() });
+    for row in 1..3 {
+        sh.rows.insert(row, LineInfo { size: Some(height), custom, ..Default::default() });
+        sh.set_value(CellRef::new(row, 0), gridcraft_core::Value::text("fit"));
+        sh.set_style(CellRef::new(row, 0), large);
+    }
+    let anchor = Anchor { width: 40.0, height: 40.0, ..Anchor::default() };
+    sh.shapes.push(Shape {
+        id: 2,
+        kind: ShapeKind::Rectangle,
+        anchor,
+        fill: Color::Auto,
+        line: Color::Auto,
+        text: String::new(),
+        format: Default::default(),
+        rotation: 0.0,
+        math: Default::default(),
+    });
+    sh.groups.push(DrawingGroup {
+        id: 1,
+        name: "Frame".into(),
+        anchor,
+        child_offset: (0, 0),
+        child_extent: (381000, 381000),
+        flip: (false, false),
+        rotation: 0,
+        member_rotations: vec![],
+        members: vec![DrawingRef::Shape(2)],
+        file: None,
+    });
+    let generated = gridcraft_xlsx::write_xlsx(&wb).unwrap();
+    let leaf = |id: u32, name: &str, a: &str, (x, y, w, h): (i64, i64, i64, i64)| {
+        format!(
+            r#"<xdr:sp><xdr:nvSpPr><xdr:cNvPr id="{id}" name="{name}"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm {a}><a:off x="{x}" y="{y}"/><a:ext cx="{w}" cy="{h}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:sp>"#
+        )
+    };
+    let first = if nested {
+        format!(
+            r#"<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="4" name="Inner"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>
+<xdr:grpSpPr><a:xfrm flipH="1" rot="5400000"><a:off x="110" y="220"/><a:ext cx="20" cy="30"/><a:chOff x="30" y="40"/><a:chExt cx="100" cy="100"/></a:xfrm></xdr:grpSpPr>{}</xdr:grpSp>"#,
+            leaf(2, "First", "", (40, 60, 20, 30))
+        )
+    } else {
+        leaf(2, "First", member_attrs, (110, 220, 20, 30))
+    };
+    let second = leaf(3, "Second", "", (160, 270, 15, 10));
+    let drawing = format!(
+        r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+<xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+<xdr:to><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>3</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="1" name="Frame"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>
+<xdr:grpSpPr><a:xfrm {attrs}><a:off x="610000" y="190500"/><a:ext cx="1200000" cy="760000"/><a:chOff x="100" y="200"/><a:chExt cx="100" cy="100"/></a:xfrm></xdr:grpSpPr>{first}{second}</xdr:grpSp>
+<xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#
+    );
+    with_drawing_xml(generated, &drawing)
+}
+
+/// `xlsx` with its first drawing part replaced by `drawing`.
+fn with_drawing_xml(xlsx: Vec<u8>, drawing: &str) -> Vec<u8> {
+    with_xlsx_parts(xlsx, &[("xl/drawings/drawing1.xml", drawing)])
+}
+
+fn with_xlsx_parts(xlsx: Vec<u8>, replacements: &[(&str, &str)]) -> Vec<u8> {
+    use std::io::{Cursor, Read, Write};
+    use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+    let mut src = ZipArchive::new(Cursor::new(xlsx)).unwrap();
+    let mut dst = ZipWriter::new(Cursor::new(Vec::new()));
+    for entry in 0..src.len() {
+        let mut part = src.by_index(entry).unwrap();
+        let part_name = part.name().unwrap().to_string();
+        dst.start_file(part_name.as_str(), SimpleFileOptions::default()).unwrap();
+        if let Some((_, xml)) = replacements.iter().find(|(name, _)| *name == part_name) {
+            dst.write_all(xml.as_bytes()).unwrap();
+        } else {
+            let mut bytes = Vec::new();
+            part.read_to_end(&mut bytes).unwrap();
+            dst.write_all(&bytes).unwrap();
+        }
+    }
+    dst.finish().unwrap().into_inner()
+}
+
+fn assert_group_projection(wb: &Workbook, expected: [[f64; 4]; 2]) {
+    use gridcraft_model::ObjectRect;
+    let sh = wb.sheet(0).unwrap();
+    let frame = sh.groups.iter().find(|g| g.name == "Frame").unwrap();
+    let b = sh.anchor_rect(&frame.anchor);
+    assert!(b.w > 0.0 && b.h > 0.0, "fitted group: {b:?}");
+    assert_eq!(sh.shapes.len(), 2);
+    for (s, [x, y, w, h]) in sh.shapes.iter().zip(expected) {
+        assert_box(sh.anchor_rect(&s.anchor), ObjectRect { x: b.x + x * b.w, y: b.y + y * b.h, w: w * b.w, h: h * b.h }, "projected member");
+    }
+}
+
+#[test]
+fn collapsed_group_recovers_member_boxes_on_open() {
+    let bytes = group_projection_book(0.0, "", "", false, false);
+    let (read, _) = gridcraft_xlsx::read_xlsx(&bytes).unwrap();
+    assert_eq!(read.sheet(0).unwrap().groups[0].anchor.height, 0.0);
+    let (wb, _) = open_bytes("group.xlsx", &bytes).unwrap();
+    assert_group_projection(&wb, [[0.10, 0.20, 0.20, 0.30], [0.60, 0.70, 0.15, 0.10]]);
+}
+
+#[test]
+fn collapsed_group_with_a_skipped_member_recovers_the_rest_on_open() {
+    let bytes = group_projection_book(0.0, "", "", false, false);
+    let ole = r#"<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="5" name="Object"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="120" y="240"/><a:ext cx="10" cy="10"/></xdr:xfrm><a:graphic><a:graphicData uri="urn:example:embedded"/></a:graphic></xdr:graphicFrame>"#;
+    let drawing = drawing_xml(&bytes).replacen("</xdr:grpSp>", &format!("{ole}</xdr:grpSp>"), 1);
+    let (wb, warnings) = open_bytes("group.xlsx", &with_drawing_xml(bytes, &drawing)).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("embedded object")), "{warnings:?}");
+    assert_group_projection(&wb, [[0.10, 0.20, 0.20, 0.30], [0.60, 0.70, 0.15, 0.10]]);
+}
+
+#[test]
+fn collapsed_group_projects_flips_and_quarter_turns_on_open() {
+    for (group, member, first, second) in [
+        (r#"flipH="1""#, r#"flipV="1""#, [0.70, 0.20, 0.20, 0.30], [0.25, 0.70, 0.15, 0.10]),
+        (r#"flipV="1""#, r#"flipH="1""#, [0.10, 0.50, 0.20, 0.30], [0.60, 0.20, 0.15, 0.10]),
+        (r#"rot="5400000""#, r#"rot="16200000""#, [0.55, 0.05, 0.20, 0.30], [0.20, 0.60, 0.10, 0.15]),
+        (r#"rot="10800000""#, r#"rot="10800000""#, [0.70, 0.50, 0.20, 0.30], [0.25, 0.20, 0.15, 0.10]),
+        (r#"rot="16200000""#, r#"rot="5400000""#, [0.25, 0.65, 0.20, 0.30], [0.70, 0.25, 0.10, 0.15]),
+    ] {
+        let (wb, _) = open_bytes("group.xlsx", &group_projection_book(0.0, group, member, false, false)).unwrap();
+        assert_group_projection(&wb, [first, second]);
+    }
+}
+
+#[test]
+fn collapsed_group_composes_nested_member_transforms_on_open() {
+    let bytes = group_projection_book(0.0, r#"flipV="1" rot="16200000""#, "", true, false);
+    let (wb, _) = open_bytes("group.xlsx", &bytes).unwrap();
+    // Inner flip and clockwise turn in its own frame, then the outer flip and turn.
+    assert_group_projection(&wb, [[0.57, 0.71, 0.04, 0.09], [0.20, 0.25, 0.10, 0.15]]);
+}
+
+#[test]
+fn noncollapsed_group_keeps_base_geometry_on_open() {
+    let (wb, warnings) = open_bytes("group.xlsx", &group_projection_book(20.0, "", "", false, false)).unwrap();
+    assert_group_projection(&wb, [[0.10, 0.20, 0.20, 0.30], [0.60, 0.70, 0.15, 0.10]]);
+    assert!(!warnings.iter().any(|w| w.contains("group")), "{warnings:?}");
+
+    let (wb, warnings) = open_bytes("group.xlsx", &group_projection_book(20.0, r#"rot="5400000""#, "", false, false)).unwrap();
+    assert_group_projection(&wb, [[0.50, 0.10, 0.30, 0.20], [0.20, 0.60, 0.10, 0.15]]);
+    // The boxes turn, but the content inside them is still drawn unturned.
+    assert!(warnings.iter().any(|w| w.contains("aren't drawn rotated")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("without its rotation")), "{warnings:?}");
+}
+
+fn drawing_xml(bytes: &[u8]) -> String {
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut xml = String::new();
+    zip.by_name("xl/drawings/drawing1.xml").unwrap().read_to_string(&mut xml).unwrap();
+    xml
+}
+
+#[cfg(target_os = "macos")]
+fn assert_excel_turned_group(rotation: i64, to: (u32, u32), frames: [[f64; 4]; 2]) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::{DocState, Session, Trust};
+    use gridcraft_model::{AnchorMode, DrawingRef, ObjectRect, group_unturned_box};
+    use serde_json::json;
+
+    let (col, row) = to;
+    // Explicit 53 pt columns and 15 pt leading rows reproduce the measured cell readbacks,
+    // independently of font-dependent default widths and automatic row fitting.
+    let rows: String = (1..=10).map(|r| format!(r#"<row r="{r}" ht="{}" customHeight="1"/>"#, if r <= 2 { 15 } else { 25 })).collect();
+    let sheet = format!(
+        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetFormatPr defaultRowHeight="15"/><cols><col min="1" max="5" width="8.833333333333334" customWidth="1"/></cols><sheetData>{rows}</sheetData><drawing r:id="rId1"/></worksheet>"#
+    );
+    let marker = |tag, col, row| {
+        format!("<xdr:{tag}><xdr:col>{col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:{tag}>")
+    };
+    let from = marker("from", 1, 2);
+    let to = marker("to", col, row);
+    let shapes: String = [(2, 0), (3, 1270000)].map(|(id, x)| format!(r#"<xdr:sp><xdr:nvSpPr><xdr:cNvPr id="{id}" name="Member {id}"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="{x}" y="0"/><a:ext cx="1270000" cy="1270000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:sp>"#)).concat();
+    let drawing = format!(
+        r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><xdr:twoCellAnchor>{from}{to}<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="1" name="Turned group"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr><a:xfrm rot="{rotation}"><a:off x="673100" y="381000"/><a:ext cx="2540000" cy="1270000"/><a:chOff x="0" y="0"/><a:chExt cx="2540000" cy="1270000"/></a:xfrm></xdr:grpSpPr>{shapes}</xdr:grpSp><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#
+    );
+    let bytes = with_xlsx_parts(
+        group_projection_book(25.0, "", "", false, true),
+        &[("xl/worksheets/sheet1.xml", &sheet), ("xl/drawings/drawing1.xml", &drawing)],
+    );
+    let (wb, _) = open_bytes("turned.xlsx", &bytes)?;
+    let check = |wb: &Workbook, [x, y, w, h]: [f64; 4], height_pt| -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let sh = wb.sheet(0).ok_or("missing sheet")?;
+        let group = sh.groups.first().ok_or("missing group")?;
+        assert_eq!((group.rotation, group.anchor.mode), (rotation, AnchorMode::MoveAndSize));
+        let rect = sh.drawing_rect(DrawingRef::Group(group.id)).ok_or("missing member bounds")?;
+        let frame = group_unturned_box(rect, rotation);
+        let near = |px: f64, pt: f64| assert!((px * 0.75 - pt).abs() < 0.01, "{rotation}, row 4 = {height_pt} pt: {} pt != {pt} pt", px * 0.75);
+        for (px, pt) in [(frame.x, x), (frame.y, y), (frame.w, w), (frame.h, h), (f64::from(sh.row_height(3)), height_pt)] {
+            near(px, pt);
+        }
+        let expected = group_unturned_box(ObjectRect { x, y, w, h }, rotation);
+        for (px, pt) in [
+            (sh.col_left(1), expected.x),
+            (sh.row_top(2), expected.y),
+            (sh.col_left(col), expected.x + expected.w),
+            (sh.row_top(row), expected.y + expected.h),
+        ] {
+            near(px, pt);
+        }
+        Ok(())
+    };
+    check(&wb, frames[0], 25.0)?;
+    // Untouched, the source markers and the group's source transform go back as read.
+    let untouched = drawing_xml(&save_bytes(&wb, "turned.xlsx")?);
+    let source_xfrm = drawing.split_once("<a:xfrm").and_then(|(_, rest)| rest.split_once("</a:xfrm>")).ok_or("source xfrm")?.0;
+    assert!(untouched.contains(&from) && untouched.contains(&to) && untouched.contains(source_xfrm), "untouched group changed: {untouched}");
+    let mut session = Session::new();
+    session.add_document(DocState::from_saved(wb, None, "Turned".to_owned(), Trust::FromFile));
+    session.execute("home.rowHeight", json!({"sheet": 0, "rows": "4:4", "points": 50}))?;
+    let resized = &session.doc()?.wb;
+    check(resized, frames[1], 50.0)?;
+    let saved = save_bytes(resized, "turned.xlsx")?;
+    let xml = drawing_xml(&saved);
+    assert!(xml.contains(&from) && xml.contains(&to), "changed worksheet markers: {xml}");
+    let [x, y, _, _] = frames[1];
+    let emu = |pt: f64| (pt * 12700.0).round() as i64;
+    // The frame origin follows the resized anchor. The `ext`/`chExt` scale is inherited
+    // GridCraft export behavior, not an Excel readback: the probe did not save the workbook.
+    let frame = format!(
+        r#"<a:xfrm rot="{rotation}"><a:off x="{}" y="{}"/><a:ext cx="2540000" cy="1270000"/><a:chOff x="0" y="0"/><a:chExt cx="2540000" cy="1270000"/></a:xfrm>"#,
+        emu(x),
+        emu(y)
+    );
+    assert!(xml.contains(&frame), "incorrect saved frame: {xml}");
+    let (reopened, _) = open_bytes("turned.xlsx", &saved)?;
+    check(&reopened, frames[1], 50.0)?;
+    assert_eq!(drawing_xml(&save_bytes(&reopened, "turned.xlsx")?), xml);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn excel_turned_group_90_frame_markers() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    assert_excel_turned_group(5400000, (5, 6), [[109.0, -26.0, 100.0, 212.0], [96.5, -13.5, 125.0, 212.0]])
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn excel_turned_group_270_frame_markers() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    assert_excel_turned_group(16200000, (5, 6), [[109.0, -26.0, 100.0, 212.0], [96.5, -13.5, 125.0, 212.0]])
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn excel_turned_group_90_turned_markers() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    assert_excel_turned_group(5400000, (3, 10), [[6.0, 77.0, 200.0, 106.0], [-6.5, 89.5, 225.0, 106.0]])
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn excel_turned_group_270_turned_markers() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    assert_excel_turned_group(16200000, (3, 10), [[6.0, 77.0, 200.0, 106.0], [-6.5, 89.5, 225.0, 106.0]])
+}
+
+#[test]
+fn recovered_group_preserves_source_markers_and_transforms_on_save() {
+    let original = group_projection_book(0.0, r#"flipH="1" rot="5400000""#, r#"flipV="1" rot="16200000""#, false, false);
+    let (wb, _) = open_bytes("group.xlsx", &original).unwrap();
+    let saved = save_bytes(&wb, "group.xlsx").unwrap();
+    let xml = drawing_xml(&saved);
+    let source = drawing_xml(&original);
+    for tag in ["from", "to"] {
+        let open = format!("<xdr:{tag}>");
+        let close = format!("</xdr:{tag}>");
+        let contents = |xml: &str| xml.split_once(&open).unwrap().1.split_once(&close).unwrap().0.to_owned();
+        assert_eq!(contents(&xml), contents(&source));
+    }
+    assert!(xml.contains(r#"<a:xfrm rot="5400000" flipH="1"><a:off x="610000" y="190500"/><a:ext cx="1200000" cy="760000"/><a:chOff x="100" y="200"/><a:chExt cx="100" cy="100"/></a:xfrm>"#));
+    assert!(xml.contains(r#"<a:xfrm rot="16200000" flipV="1"><a:off x="110" y="220"/><a:ext cx="20" cy="30"/></a:xfrm>"#));
+    let (again, _) = open_bytes("group.xlsx", &saved).unwrap();
+    let expected = [[0.55, 0.65, 0.20, 0.30], [0.20, 0.25, 0.10, 0.15]];
+    assert_group_projection(&wb, expected);
+    assert_group_projection(&again, expected);
+    assert_eq!(drawing_xml(&save_bytes(&again, "group.xlsx").unwrap()), xml);
+}
+
+#[test]
+fn collapsed_group_recovers_on_row_resize_with_undo_and_redo() {
+    use crate::{DocState, Session, Trust};
+    use gridcraft_model::ObjectRect;
+    use serde_json::json;
+
+    let bytes = group_projection_book(0.0, r#"flipV="1" rot="16200000""#, "", true, true);
+    let (wb, _) = open_bytes("group.xlsx", &bytes).unwrap();
+    let mut session = Session::new();
+    session.add_document(DocState::from_saved(wb, None, "Group".to_owned(), Trust::FromFile));
+    let member_boxes = |wb: &Workbook| -> Vec<ObjectRect> {
+        let sheet = wb.sheet(0).unwrap();
+        sheet.shapes.iter().map(|s| sheet.anchor_rect(&s.anchor)).collect()
+    };
+    let collapsed = member_boxes(&session.doc().unwrap().wb);
+    assert!(collapsed.iter().all(|r| r.h == 0.0));
+    session.execute("home.rowHeight", json!({"sheet": 0, "rows": "2:3", "height": 48})).unwrap();
+    let wb = &session.doc().unwrap().wb;
+    assert_group_projection(wb, [[0.57, 0.71, 0.04, 0.09], [0.20, 0.25, 0.10, 0.15]]);
+    let grown = member_boxes(wb);
+    let (reopened, _) = open_bytes("group.xlsx", &save_bytes(wb, "group.xlsx").unwrap()).unwrap();
+    let reopened_boxes = member_boxes(&reopened);
+    assert_eq!(reopened_boxes.len(), grown.len());
+    for (actual, expected) in reopened_boxes.into_iter().zip(&grown) {
+        assert_box(actual, *expected, "resized group after save");
+    }
+    session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(member_boxes(&session.doc().unwrap().wb), collapsed);
+    session.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(member_boxes(&session.doc().unwrap().wb), grown);
+}
+
+/// A sort leaves the zero-height rows a collapsed group spans where they are (Batch 5
+/// `x38-collapsed-sort-moves`). When the shown rows it moves change height under the group's
+/// markers, it holds the group by its coincident row pair, and a later fit of the collapsed rows
+/// recovers the group as it would have without the sort. A second sort among the shown rows
+/// keeps the hold.
+#[test]
+fn collapsed_group_recovers_during_sort_row_fit() {
+    use crate::{DocState, Session, Trust};
+    use gridcraft_model::{DrawingRef, LineInfo};
+    use serde_json::json;
+
+    let bytes = group_projection_book(0.0, r#"flipV="1" rot="16200000""#, "", true, true);
+    let (mut wb, _) = open_bytes("group.xlsx", &bytes).unwrap();
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.rows.insert(3, LineInfo { size: Some(60.0), custom: true, ..Default::default() });
+    sh.rows.insert(5, LineInfo { size: Some(0.0), custom: true, ..Default::default() });
+    for (row, key) in [1.0, 3.0, 2.0, 5.0, 4.0, 6.0].into_iter().enumerate() {
+        // Keep the large font in the original zero-height rows.
+        sh.set_value(CellRef::new(row as u32, 0), gridcraft_core::Value::Number(key));
+    }
+    let root = DrawingRef::Group(1);
+    let refs: Vec<_> = std::iter::once(root).chain(sh.group_contents(1)).collect();
+    let boxes = |wb: &Workbook| {
+        let sh = wb.sheet(0).unwrap();
+        refs.iter().map(|&r| sh.anchor_rect(&sh.raw_drawing_anchor(r).unwrap())).collect::<Vec<_>>()
+    };
+    let run = |wb, cmd, params| {
+        let mut session = Session::new();
+        session.add_document(DocState::from_saved(wb, None, "Group".to_owned(), Trust::FromFile));
+        session.execute(cmd, params).unwrap();
+        session.doc().unwrap().wb.clone()
+    };
+    let sort = |wb| run(wb, "data.sort", json!({"range": "A1:D6", "header": false, "keys": [{"column": "A"}]}));
+    let held = sort(wb.clone());
+    let held_sheet = held.sheet(0).unwrap();
+    // Only rows 1, 4 and 5 show: their keys 1, 5 and 4 sort among them. Rows 2, 3 and 6 keep theirs.
+    for (row, key) in [1.0, 3.0, 2.0, 4.0, 5.0, 6.0].into_iter().enumerate() {
+        assert_eq!(held_sheet.value(CellRef::new(row as u32, 0)), gridcraft_core::Value::Number(key));
+    }
+    let original = wb.sheet(0).unwrap();
+    for row in [0, 1, 2, 5] {
+        assert_eq!(held_sheet.rows.get(&row), original.rows.get(&row), "row {} stays", row + 1);
+    }
+    assert_eq!((held_sheet.row_height(3), held_sheet.row_height(4)), (original.row_height(4), original.row_height(3)));
+    for (actual, expected) in boxes(&held).into_iter().zip(boxes(&wb)) {
+        assert_box(actual, expected, "held group box before fitting");
+    }
+
+    assert!(!held_sheet.drawing_files.contains_key(&root), "row heights changed under the named marks");
+    assert!(held_sheet.source_group(held_sheet.drawing_group(1).unwrap()).is_none(), "the held source is layout-only");
+
+    let control = run(wb.clone(), "home.autofitRowHeight", json!({"rows": "2:2"}));
+    let fit = |wb| run(wb, "home.autofitRowHeight", json!({"rows": "2:2"}));
+    let fitted_later = fit((*held).clone());
+
+    // A second sort among the shown rows keeps the hold.
+    let mut reordered = (*held).clone();
+    let sh = reordered.sheet_mut(0).unwrap();
+    sh.set_value(CellRef::new(3, 0), gridcraft_core::Value::Number(5.0));
+    sh.set_value(CellRef::new(4, 0), gridcraft_core::Value::Number(4.0));
+    let resorted = sort(reordered);
+    assert_eq!(resorted.sheet(0).unwrap().row_height(3), original.row_height(3), "the second sort moved the shown rows back");
+    let fitted_after_second_sort = fit((*resorted).clone());
+
+    let expected = boxes(&control);
+    assert!(expected[0].h > 0.0 && expected[1..].iter().all(|r| r.h > 0.0), "control: {expected:?}");
+    for actual in [&fitted_later, &fitted_after_second_sort] {
+        for (actual, expected) in boxes(actual).into_iter().zip(&expected) {
+            assert_box(actual, *expected, "collapsed group box after sort and fit");
+        }
+    }
+}
+
+/// Hidden and zero-height rows never move in a sort, so a collapsed group's coincident span
+/// loses a row only when the span holds a row that shows. That takes a marker offset past its
+/// cell: here the group's `from` marker sits 20 px into row 2, which is 20 px tall, and its `to`
+/// marker at the top of row 4, with row 3 at zero height between them. Once a sort moves row 2
+/// out, even between rows of equal height, the group stays collapsed when row 3, still in its
+/// span, is given a height (X38 decision c); without that sort row 3 grows it back.
+#[test]
+fn held_collapsed_group_ignores_rows_it_no_longer_spans_after_sort() {
+    use crate::{DocState, Session, Trust};
+    use gridcraft_model::{DrawingRef, LineInfo};
+    use serde_json::json;
+
+    let book = group_projection_book(0.0, r#"flipV="1" rot="16200000""#, "", true, true);
+    let past_cell = "<xdr:row>1</xdr:row><xdr:rowOff>190500</xdr:rowOff>";
+    let drawing = drawing_xml(&book).replacen("<xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff>", past_cell, 1);
+    assert!(drawing.contains(past_cell));
+    let (mut wb, _) = open_bytes("group.xlsx", &book).unwrap();
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.rows.insert(1, LineInfo { size: Some(20.0), custom: true, ..Default::default() });
+    for (row, key) in [1.0, 6.0, 2.0, 3.0, 4.0, 5.0].into_iter().enumerate() {
+        sh.set_value(CellRef::new(row as u32, 0), gridcraft_core::Value::Number(key));
+    }
+    let (wb, _) = open_bytes("group.xlsx", &with_drawing_xml(gridcraft_xlsx::write_xlsx(&wb).unwrap(), &drawing)).unwrap();
+    let session = |wb| {
+        let mut session = Session::new();
+        session.add_document(DocState::from_saved(wb, None, "Group".to_owned(), Trust::FromFile));
+        session
+    };
+    let root = |s: &Session| {
+        let sh = s.doc().unwrap().wb.sheet(0).unwrap();
+        sh.anchor_rect(&sh.raw_drawing_anchor(DrawingRef::Group(1)).unwrap())
+    };
+    let resized = |s: &Session, rows: &str, height: f64| {
+        let mut s = session((*s.doc().unwrap().wb).clone());
+        s.execute("home.rowHeight", json!({"sheet": 0, "rows": rows, "height": height})).unwrap();
+        root(&s)
+    };
+    let mut s = session(wb);
+    let collapsed = root(&s);
+    let top = s.doc().unwrap().wb.sheet(0).unwrap().row_top(3);
+    assert_eq!((collapsed.y, collapsed.h), (top, 0.0), "{collapsed:?}");
+    let grown = resized(&s, "3:3", 150.0);
+    assert!(grown.h > 0.0, "without a sort, row 3 grows the group back: {grown:?}");
+
+    // Shown rows 1, 2, 4, 5 and 6 sort; row 2 (key 6) goes to row 6. Zero-height row 3 stays.
+    s.execute("data.sort", json!({"range": "A1:D6", "header": false, "keys": [{"column": "A"}]})).unwrap();
+    let sh = s.doc().unwrap().wb.sheet(0).unwrap();
+    let keys: Vec<_> = (0..6).map(|row| sh.value(CellRef::new(row, 0))).collect();
+    assert_eq!(keys, [1.0, 3.0, 2.0, 4.0, 5.0, 6.0].map(gridcraft_core::Value::Number));
+    assert_eq!(sh.row_top(3), top, "the rows above the group keep their heights");
+    let file = sh.drawing_group(1).unwrap().file.as_ref().unwrap();
+    assert!(file.sort_lost_collapsed_rows && file.held_collapse == [None; 2], "the sort ended the hold");
+    let held = root(&s);
+    assert_eq!((held.y, held.h), (collapsed.y, 0.0), "{held:?}");
+    for (rows, height) in [("3:3", 150.0), ("6:6", 30.0)] {
+        let after = resized(&s, rows, height);
+        assert_eq!((after.y, after.h), (held.y, 0.0), "resizing {rows}: {after:?}");
+    }
+}
+
+/// Synthetic version of the Batch 5 `x38-collapsed-sort-*` fixtures: keys in A5:A10 (B:D hold
+/// the key times 10 plus 1..3), rows 7:8 saved as `ht="0" customHeight="1"` with no `hidden`
+/// flag, and a move-and-size group of two shapes anchored F7 to I9 with zero-offset markers, so
+/// its frame sits collapsed over rows 7:8.
+fn collapsed_sort_book(keys: [f64; 6]) -> Vec<u8> {
+    use gridcraft_model::{Anchor, Color, LineInfo, Shape, ShapeKind};
+
+    let mut wb = Workbook::new();
+    let sh = wb.sheet_mut(0).unwrap();
+    for (row, key) in (4..10).zip(keys) {
+        for col in 0..4 {
+            sh.set_value(CellRef::new(row, col), gridcraft_core::Value::Number(key * if col == 0 { 1.0 } else { 10.0 } + f64::from(col)));
+        }
+    }
+    for row in [6, 7] {
+        sh.rows.insert(row, LineInfo { size: Some(0.0), custom: true, ..Default::default() });
+    }
+    // A placeholder drawing for the generated package; its part is replaced below.
+    sh.shapes.push(Shape {
+        id: 2,
+        kind: ShapeKind::Rectangle,
+        anchor: Anchor { width: 40.0, height: 40.0, ..Anchor::default() },
+        fill: Color::Auto,
+        line: Color::Auto,
+        text: String::new(),
+        format: Default::default(),
+        rotation: 0.0,
+        math: Default::default(),
+    });
+    let generated = gridcraft_xlsx::write_xlsx(&wb).unwrap();
+    let (cx, cy) = (3 * 609600, 2 * 190500);
+    let leaf = |id: u32, name: &str, y: i64| {
+        format!(
+            r#"<xdr:sp><xdr:nvSpPr><xdr:cNvPr id="{id}" name="{name}"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="3048000" y="{}"/><a:ext cx="{cx}" cy="{}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:sp>"#,
+            1143000 + y,
+            cy / 2
+        )
+    };
+    let drawing = format!(
+        r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+<xdr:twoCellAnchor><xdr:from><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>6</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+<xdr:to><xdr:col>8</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>8</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="1" name="Collapsed group"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>
+<xdr:grpSpPr><a:xfrm><a:off x="3048000" y="1143000"/><a:ext cx="{cx}" cy="{cy}"/><a:chOff x="3048000" y="1143000"/><a:chExt cx="{cx}" cy="{cy}"/></a:xfrm></xdr:grpSpPr>{}{}</xdr:grpSp>
+<xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#,
+        leaf(2, "Collapsed top", 0),
+        leaf(3, "Collapsed bottom", cy / 2)
+    );
+    with_drawing_xml(generated, &drawing)
+}
+
+/// Excel for Mac 16.115.2, action probes `x38-collapsed-sort-moves` and `-stays` (Batch 5):
+/// sorting A5:D10 by column A permutes only the visible rows 5, 6, 9 and 10 among themselves.
+/// The zero-height rows 7:8 keep their keys, cells and height, as Microsoft's "Sort data in a
+/// range or table" says of hidden rows; the collapsed group stays at F7 with no height and
+/// grows back to 30 pt once rows 7 and 8 are set to 15 pt, even after saving and reopening.
+#[test]
+fn sort_leaves_zero_height_rows_and_their_collapsed_group_in_place() {
+    use crate::{DocState, Session, Trust};
+    use gridcraft_model::DrawingRef;
+    use serde_json::json;
+
+    for (keys, sorted) in
+        [([3.0, 4.0, 6.0, 5.0, 1.0, 2.0], [1.0, 2.0, 6.0, 5.0, 3.0, 4.0]), ([2.0, 1.0, 3.0, 4.0, 6.0, 5.0], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])]
+    {
+        let (wb, _) = open_bytes("collapsed.xlsx", &collapsed_sort_book(keys)).unwrap();
+        let mut s = Session::new();
+        s.add_document(DocState::from_saved(wb, None, "Collapsed".to_owned(), Trust::FromFile));
+        let sheet = |s: &Session| s.doc().unwrap().wb.sheets[0].clone();
+        let group = |sh: &gridcraft_model::Sheet| sh.anchor_rect(&sh.raw_drawing_anchor(DrawingRef::Group(1)).unwrap());
+        let before = sheet(&s);
+        let frame = group(&before);
+        assert_eq!((frame.y, frame.h), (before.row_top(6), 0.0), "{keys:?}: collapsed over rows 7:8");
+
+        s.execute("data.sort", json!({"range": "A5:D10", "header": false, "keys": [{"column": "A"}]})).unwrap();
+        let after = sheet(&s);
+        for (row, key) in (4..10).zip(sorted) {
+            for col in 0..4 {
+                let want = key * if col == 0 { 1.0 } else { 10.0 } + f64::from(col);
+                assert_eq!(after.value(CellRef::new(row, col)), gridcraft_core::Value::Number(want), "{keys:?}: row {}", row + 1);
+            }
+        }
+        assert_eq!(after.rows, before.rows, "{keys:?}: every row keeps its height");
+        assert_box(group(&after), frame, "group after the sort");
+
+        let saved = save_bytes(&s.doc().unwrap().wb, "sorted.xlsx").unwrap();
+        let (reopened, _) = open_bytes("sorted.xlsx", &saved).unwrap();
+        let reopened_sheet = reopened.sheet(0).unwrap();
+        assert_eq!((6..8).map(|r| reopened_sheet.row_height(r)).collect::<Vec<_>>(), [0.0, 0.0]);
+        for row in 4..10 {
+            for col in 0..4 {
+                let c = CellRef::new(row, col);
+                assert_eq!(reopened_sheet.value(c), after.value(c));
+            }
+        }
+        assert_box(group(reopened_sheet), frame, "reopened group after the sort");
+        let mut reopened_session = Session::new();
+        reopened_session.add_document(DocState::from_saved(reopened, None, "Sorted".to_owned(), Trust::FromFile));
+        reopened_session.execute("home.rowHeight", json!({"sheet": 0, "rows": "7:8", "points": 15})).unwrap();
+        assert_box(group(&sheet(&reopened_session)), gridcraft_model::ObjectRect { h: 40.0, ..frame }, "reopened group recovers");
+
+        s.execute("home.rowHeight", json!({"sheet": 0, "rows": "7:8", "points": 15})).unwrap();
+        let grown = sheet(&s);
+        assert_box(group(&grown), gridcraft_model::ObjectRect { h: 40.0, ..frame }, "group after rows 7:8 take 15 pt");
+
+        s.execute("edit.undo", json!({})).unwrap();
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(sheet(&s), before, "{keys:?}: undo restores the sheet");
+        s.execute("edit.redo", json!({})).unwrap();
+        assert_eq!(sheet(&s), after, "redo restores the sort");
+        s.execute("edit.redo", json!({})).unwrap();
+        assert_eq!(sheet(&s), grown, "redo restores the resize");
+    }
+}
+
+#[test]
+fn non_quarter_group_keeps_unturned_layout_and_warning() {
+    let (wb, warnings) = open_bytes("group.xlsx", &group_projection_book(20.0, r#"rot="3000000""#, "", false, false)).unwrap();
+    assert_group_projection(&wb, [[0.10, 0.20, 0.20, 0.30], [0.60, 0.70, 0.15, 0.10]]);
+    assert!(warnings.iter().any(|w| w.contains("a rotated group was laid out without its rotation")));
+    assert!(drawing_xml(&save_bytes(&wb, "group.xlsx").unwrap()).contains(r#"<a:xfrm rot="3000000">"#));
+}
+
 fn book(rtl: bool, cells: &[(&str, gridcraft_core::Value, gridcraft_model::HAlign)]) -> Workbook {
     let mut wb = Workbook::new();
     let ids: Vec<_> = cells.iter().map(|(_, _, h)| wb.styles.derive(gridcraft_model::StyleId::DEFAULT, |st| st.align.h = *h)).collect();
@@ -727,17 +1664,17 @@ fn csv_writes_displayed_text() {
         (styled("yyyy-mm-dd"), styled("$#,##0.00"), styled("0.0%"), styled("# ?/?"), styled("@"), styled("0.00"), styled("#,##0"));
     let sh = wb.sheet_mut(0).unwrap();
     let cells = [
-        ("A1", Cell { value: Value::Number(46023.0), formula: None, style: date, py: None }),
-        ("B1", Cell { value: Value::Number(1234.5), formula: None, style: money, py: None }),
-        ("C1", Cell { value: Value::Number(0.125), formula: None, style: pct, py: None }),
-        ("D1", Cell { value: Value::Number(1.5), formula: None, style: frac, py: None }),
-        ("E1", Cell { value: Value::text("007"), formula: None, style: text, py: None }),
-        ("F1", Cell { value: Value::Error(CellError::NA), formula: None, style: money, py: None }),
-        ("G1", Cell { value: Value::Bool(true), formula: None, style: StyleId::DEFAULT, py: None }),
+        ("A1", Cell { value: Value::Number(46023.0), formula: None, style: date, rich: Default::default(), py: None }),
+        ("B1", Cell { value: Value::Number(1234.5), formula: None, style: money, rich: Default::default(), py: None }),
+        ("C1", Cell { value: Value::Number(0.125), formula: None, style: pct, rich: Default::default(), py: None }),
+        ("D1", Cell { value: Value::Number(1.5), formula: None, style: frac, rich: Default::default(), py: None }),
+        ("E1", Cell { value: Value::text("007"), formula: None, style: text, rich: Default::default(), py: None }),
+        ("F1", Cell { value: Value::Error(CellError::NA), formula: None, style: money, rich: Default::default(), py: None }),
+        ("G1", Cell { value: Value::Bool(true), formula: None, style: StyleId::DEFAULT, rich: Default::default(), py: None }),
         ("A2", Cell { value: Value::Number(46024.0), style: date, ..Cell::formula(Formula::new("A1+1")) }),
-        ("B2", Cell { value: Value::Number(12345678.9), formula: None, style: fixed, py: None }),
-        ("C2", Cell { value: Value::Number(-0.25), formula: None, style: StyleId::DEFAULT, py: None }),
-        ("D2", Cell { value: Value::Number(1234567.0), formula: None, style: thousands, py: None }),
+        ("B2", Cell { value: Value::Number(12345678.9), formula: None, style: fixed, rich: Default::default(), py: None }),
+        ("C2", Cell { value: Value::Number(-0.25), formula: None, style: StyleId::DEFAULT, rich: Default::default(), py: None }),
+        ("D2", Cell { value: Value::Number(1234567.0), formula: None, style: thousands, rich: Default::default(), py: None }),
     ];
     for (a, c) in cells {
         sh.set_cell(CellRef::parse(a).unwrap(), c);
@@ -818,7 +1755,7 @@ fn delimited_exports_write_general_numbers_as_text_converts_them() {
         (Value::Number(code), unit),
     ];
     for (col, (value, style)) in cells.into_iter().enumerate() {
-        sh.set_cell(CellRef::new(0, col as u32), Cell { value, formula: None, py: None, style });
+        sh.set_cell(CellRef::new(0, col as u32), Cell { value, formula: None, py: None, style, rich: Default::default() });
     }
     for (path, sep) in [("out.csv", ","), ("out.txt", "\t")] {
         let output = String::from_utf8(save_bytes(&wb, path).unwrap()).unwrap();
@@ -936,7 +1873,7 @@ fn opening_google_sheets_export_unwraps_only_formulas_gridcraft_calculates() {
     }
     let bytes = gridcraft_xlsx::write_xlsx(&wb).unwrap();
     let (opened, _) = open_bytes("google.xlsx", &bytes).unwrap();
-    let text = |at: &str| opened.sheets[0].cells.get(CellRef::parse(at).unwrap()).and_then(|c| c.formula.as_ref()).map(|f| f.text.clone());
+    let text = |at: &str| opened.sheets[0].cells.get(CellRef::parse(at).unwrap()).and_then(|c| c.formula.as_ref()).map(|f| f.text().into_owned());
     assert_eq!(text("A1").as_deref(), Some("SUM(ROW(B1:B3))"));
     assert_eq!(text("A2").as_deref(), Some("IFERROR(__XLUDF.DUMMYFUNCTION(\"GOOGLETRANSLATE(\"\"hi\"\",\"\"en\"\",\"\"fr\"\")\"),\"salut\")"));
     assert_eq!(opened.sheets[0].cells.get(CellRef::parse("A2").unwrap()).map(|c| c.value.clone()), Some(Value::text("salut")));
@@ -1016,6 +1953,20 @@ C;Y3;X1;K\"Nuts \"\"hex\"\"\"\r\nC;X2;K40\r\nC;X3;K0.12\r\nC;X4;K4.8;ERC[-2]*RC[
 C;Y4;X1;K\"Sum\"\r\nC;X4;K9;ESUM(R[-2]C:R[-1]C)\r\nC;X5;K#DIV/0!;E1/0\r\nC;X7;K18;ESUM(C4)\r\n\
 F;P2;FG0G;Y5;X2\r\nC;Y5;X2;K45000\r\nC;X3;K\"R2C3\";E\"R2C3\"\r\nE\r\n";
 
+/// SYLK names a cell's format by its code only; the en-US short date is the built-in short date,
+/// which follows the region on screen. Another date code stays literal.
+#[test]
+fn a_sylk_short_date_is_the_built_in_short_date() {
+    let slk = "ID;PTEST;N;E\r\nP;PGeneral\r\nP;Pm/d/yyyy\r\nP;Pyyyy\\-mm\\-dd\r\n\
+F;P1;FG0G;Y1;X1\r\nC;Y1;X1;K36932\r\nF;P2;FG0G;Y1;X2\r\nC;Y1;X2;K36932\r\nE\r\n";
+    let (wb, _) = open_bytes("dates.slk", slk.as_bytes()).unwrap();
+    let sh = wb.sheet(0).unwrap();
+    let fmt = |c: u32| wb.styles.get(sh.style_id(CellRef::new(0, c))).num_fmt.clone();
+    assert_eq!(fmt(0).builtin_id(), Some(14));
+    assert_eq!(fmt(1).builtin_id(), None);
+    assert_eq!(fmt(1).as_str(), "yyyy\\-mm\\-dd");
+}
+
 #[test]
 fn sylk_files_open_with_values_formulas_formats_and_widths() {
     let (wb, warnings) = open_bytes("Parts list.slk", SYLK.as_bytes()).unwrap();
@@ -1023,7 +1974,7 @@ fn sylk_files_open_with_values_formulas_formats_and_widths() {
     let sh = wb.sheet(0).unwrap();
     assert_eq!(sh.name, "Parts list", "the sheet is named after the file");
     let at = |a: &str| CellRef::parse(a).unwrap();
-    let formula = |a: &str| sh.cell(at(a)).and_then(|c| c.formula.as_ref()).map(|f| f.text.clone());
+    let formula = |a: &str| sh.cell(at(a)).and_then(|c| c.formula.as_ref()).map(|f| f.text().into_owned());
     let text = |s: &str| gridcraft_core::Value::Text(s.into());
     assert_eq!(sh.value(at("A1")), text("Item"));
     assert_eq!(sh.value(at("A2")), text("Bolts; small"), ";; is a semicolon");
@@ -1040,7 +1991,7 @@ fn sylk_files_open_with_values_formulas_formats_and_widths() {
     assert_eq!(formula("G4").as_deref(), Some("SUM($D:$D)"), "C4 alone is the whole column");
     assert_eq!(formula("C5").as_deref(), Some("\"R2C3\""), "text in quotes isn't a reference");
     // `F;P1;X3` formats the cell on the current row only.
-    let fmt = |a: &str| wb.styles.get(sh.style_id(at(a))).num_fmt.0.to_string();
+    let fmt = |a: &str| wb.styles.get(sh.style_id(at(a))).num_fmt.as_str().to_owned();
     assert_eq!(fmt("C2"), "0.00");
     assert_eq!(fmt("C3"), "General");
     assert_eq!(fmt("B5"), "yyyy\\-mm\\-dd");
@@ -1187,6 +2138,121 @@ fn the_merge_index_holds_a_bounded_number_of_cells() {
     assert!(merge_index(&sh, rect).is_none());
 }
 
+/// A Mac sheet with the given column widths in points and wrapped Calibri 11 text per row.
+fn mac_wrapped_rows(cols_pt: &[f32], rows: &[(u32, u32, &str)]) -> Workbook {
+    use gridcraft_model::{Geometry, LineInfo, StyleId};
+    let mut wb = Workbook::new();
+    let wrap = wb.styles.derive(StyleId::DEFAULT, |s| s.align.wrap = true);
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.geometry = Geometry::Mac { digit_pt: 6 };
+    for (c, &pt) in cols_pt.iter().enumerate() {
+        sh.cols.insert(c as u32, LineInfo { size: Some(pt * (4.0 / 3.0)), ..Default::default() });
+    }
+    for &(r, c, text) in rows {
+        sh.set_value(CellRef::new(r, c), gridcraft_core::Value::text(text));
+        sh.set_style(CellRef::new(r, c), wrap);
+    }
+    fit_imported_rows(&mut wb);
+    wb
+}
+
+#[test]
+fn mac_wrap_breaks_where_whole_point_calibri_advances_do() {
+    // Excel for Mac 16.115.2, object-model measurement: wrapped Calibri 11 rows read 16 pt for one
+    // line and 32 pt for two. Latin-1 letters take their measured advances, not a full em.
+    let wb = mac_wrapped_rows(
+        &[176.0, 96.0],
+        &[
+            (0, 0, "Auditing Principles and Procedures"),
+            (1, 0, "Introduction to Financial Accounting"),
+            (2, 1, "Hjällnäs Nolgård"),
+            (3, 1, "Hedvig El Stockholm"),
+            (4, 1, "Sålanda Skepplanda"),
+        ],
+    );
+    let sh = wb.sheet(0).unwrap();
+    assert_eq!((0..5).map(|r| (sh.row_height(r) * 0.75).round()).collect::<Vec<_>>(), [16., 32., 16., 32., 16.]);
+}
+
+#[test]
+fn mac_wrap_of_unmeasured_fonts_keeps_the_estimate() {
+    // A face outside the advance tables wraps by the average-glyph estimate, as before: the same
+    // text in Calibri fits on one line, in Arial Narrow the estimate folds it.
+    use gridcraft_model::{Geometry, LineInfo, StyleId};
+    let mut wb = Workbook::new();
+    let narrow = wb.styles.derive(StyleId::DEFAULT, |s| {
+        s.align.wrap = true;
+        s.font.name = "Arial Narrow".into();
+    });
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.geometry = Geometry::Mac { digit_pt: 6 };
+    sh.cols.insert(0, LineInfo { size: Some(176.0 * (4.0 / 3.0)), ..Default::default() });
+    sh.set_value(CellRef::new(0, 0), gridcraft_core::Value::text("Auditing Principles and Procedures"));
+    sh.set_style(CellRef::new(0, 0), narrow);
+    fit_imported_rows(&mut wb);
+    assert_eq!((wb.sheet(0).unwrap().row_height(0) * 0.75).round(), 32.);
+}
+
+#[test]
+fn mac_one_row_merges_fit_their_anchor_and_covered_fonts() {
+    // Excel for Mac 16.115.2, object-model measurement: a one-row merge with Arial 14 text reads
+    // 18 pt; one with a Calibri 16 anchor and Calibri 18 covered blanks reads 24 pt. The synthetic
+    // fixture uses wrapping on the first merge and checks that a two-row merge stays out of the fit.
+    use gridcraft_model::{Geometry, StyleId};
+    let mut wb = Workbook::new();
+    let arial = wb.styles.derive(StyleId::DEFAULT, |s| {
+        s.font.name = "Arial".into();
+        s.font.size = 14.0;
+        s.align.wrap = true;
+    });
+    let c16 = wb.styles.derive(StyleId::DEFAULT, |s| s.font.size = 16.0);
+    let c18 = wb.styles.derive(StyleId::DEFAULT, |s| s.font.size = 18.0);
+    let c36 = wb.styles.derive(StyleId::DEFAULT, |s| s.font.size = 36.0);
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.geometry = Geometry::Mac { digit_pt: 6 };
+    sh.set_value(CellRef::new(0, 1), gridcraft_core::Value::text("Retainers and Identified Needs, a title far wider than the merge"));
+    for c in 1..=3 {
+        sh.set_style(CellRef::new(0, c), arial);
+    }
+    sh.merges.push(RangeRef::parse("B1:D1").unwrap());
+    sh.set_value(CellRef::new(1, 0), gridcraft_core::Value::text("Additional General Education"));
+    sh.set_style(CellRef::new(1, 0), c16);
+    for c in 1..=7 {
+        sh.set_style(CellRef::new(1, c), c18);
+    }
+    sh.merges.push(RangeRef::parse("A2:H2").unwrap());
+    sh.set_value(CellRef::new(3, 0), gridcraft_core::Value::text("Two rows"));
+    sh.set_style(CellRef::new(3, 0), c36);
+    sh.merges.push(RangeRef::parse("A4:A5").unwrap());
+    fit_imported_rows(&mut wb);
+    let sh = wb.sheet(0).unwrap();
+    assert_eq!([0, 1, 3, 4].map(|r| (sh.row_height(r) * 0.75).round()), [18., 24., 15., 15.]);
+}
+
+#[test]
+fn mac_fit_floor_is_the_column_style_font() {
+    // Excel for Mac 16.115.2, object-model measurement: with every cell and the `<col>` range that
+    // reaches the last column in Arial 8 (11 pt), a row with a thick bottom edge reads 12 pt and a
+    // plain row 11 pt, below the Normal font's 15 pt.
+    use gridcraft_model::{Geometry, LineInfo, StyleId};
+    let mut wb = Workbook::new();
+    let small = wb.styles.derive(StyleId::DEFAULT, |s| {
+        s.font.name = "Arial".into();
+        s.font.size = 8.0;
+    });
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.geometry = Geometry::Mac { digit_pt: 6 };
+    for c in 13..gridcraft_core::MAX_COLS {
+        sh.cols.insert(c, LineInfo { style: Some(small), ..Default::default() });
+    }
+    sh.set_style(CellRef::new(0, 1), small);
+    sh.set_style(CellRef::new(1, 1), small);
+    sh.rows.insert(1, LineInfo { thick_edges: (false, true), ..Default::default() });
+    fit_imported_rows(&mut wb);
+    let sh = wb.sheet(0).unwrap();
+    assert_eq!([0, 1].map(|r| (sh.row_height(r) * 0.75).round()), [11., 12.]);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn desktop_save_rejects_file_names_spelled_as_directories() {
@@ -1267,4 +2333,19 @@ fn json_without_sheets_keeps_its_text_defaults() -> std::result::Result<(), Box<
     assert_eq!(wb.text_defaults, saved.text_defaults);
     assert_eq!(wb.macros, saved.macros);
     Ok(())
+}
+
+#[test]
+fn pivot_item_number_format_uses_display_parsed_for_overlong_codes() {
+    let overlong = format!("#,##0;{}", "\"x\"".repeat(4 * gridcraft_numfmt::MAX_FORMAT_CODE_CHARS));
+    assert!(overlong.len() > 4 * gridcraft_numfmt::MAX_FORMAT_CODE_CHARS);
+
+    let f = pivot_item_number_format(&overlong);
+    assert!(f.is_general());
+    assert_eq!(f.code(), "General", "read_plain must route through display::parsed, not display::number_format");
+    assert_eq!(f, gridcraft_numfmt::NumberFormat::parse("General"));
+
+    // Positive control: normal format code is preserved.
+    let normal = pivot_item_number_format("0.00");
+    assert_eq!(normal.code(), "0.00");
 }

@@ -142,6 +142,27 @@ fn enter_pastes_the_copied_cells_and_ends_copy_mode() {
 }
 
 #[test]
+fn refused_enter_paste_keeps_the_clipboard_pending() {
+    for command in ["edit.copy", "edit.cut"] {
+        let mut h = harness(Services::default());
+        h.state_mut().run(command, json!({})).unwrap();
+        let destination = if command == "edit.cut" {
+            h.state_mut().run("home.insertSheet", json!({"name": "New", "before": 0})).unwrap();
+            "D5"
+        } else {
+            // The copied block is two columns wide and does not fit here.
+            "XFD1"
+        };
+        h.state_mut().run("selection.set", json!({"cell": destination})).unwrap();
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(h.state().session.clipboard.as_ref().map(|clip| clip.cut), Some(command == "edit.cut"));
+        assert!(h.state().message.is_some(), "{command}: the paste refusal is shown");
+        assert_eq!(value_at(&h, destination), Some(Value::Empty));
+    }
+}
+
+#[test]
 fn clicking_the_ribbon_paste_button_or_its_menu_does_not_freeze() {
     // #273: a click on Paste deadlocked the UI thread (a click-state query inside the egui context
     // lock), so the frame never returned. Run the clicks on a worker and fail on a timeout instead of
@@ -224,7 +245,7 @@ fn ribbon_paste_pastes_the_system_clipboard_like_cmd_v() {
     h.get_by_role_and_label(Role::Button, "Paste").click();
     h.run_steps(2);
     let sh = h.state().session.active().unwrap().wb.active().unwrap();
-    assert_eq!(sh.cell(CellRef::parse("B9").unwrap()).unwrap().formula.as_ref().unwrap().text, "C8*2");
+    assert_eq!(sh.cell(CellRef::parse("B9").unwrap()).unwrap().formula.as_ref().unwrap().text(), "C8*2");
 
     // Nothing on the system clipboard (an image, say): GridCraft's own copy is pasted.
     clipboard.borrow_mut().0.clear();
@@ -232,7 +253,7 @@ fn ribbon_paste_pastes_the_system_clipboard_like_cmd_v() {
     h.get_by_role_and_label(Role::Button, "Paste").click();
     h.run_steps(2);
     let sh = h.state().session.active().unwrap().wb.active().unwrap();
-    assert_eq!(sh.cell(CellRef::parse("B12").unwrap()).unwrap().formula.as_ref().unwrap().text, "C11*2");
+    assert_eq!(sh.cell(CellRef::parse("B12").unwrap()).unwrap().formula.as_ref().unwrap().text(), "C11*2");
 }
 
 #[test]
@@ -636,6 +657,19 @@ fn from_clipboard_without_a_separator_reads_text_starting_with_a_bracket_as_colu
     assert_eq!(sheets(&h), before + 2);
     assert_eq!(value_at(&h, "A1"), Some(Value::from("city")), "the key is the header");
     assert_eq!(value_at(&h, "A2"), Some(Value::from("Oslo")));
+}
+
+#[test]
+fn from_clipboard_leaves_the_whole_paste_untouched_if_it_reaches_a_pivot() {
+    let (_, services) = system_clipboard("changed;replacement");
+    let mut h = harness(services);
+    let app = h.state_mut();
+    app.run("insert.pivotTable", json!({"source": "A1:B2", "destination": "E4", "rows": ["Name"], "values": ["Score"]})).unwrap();
+    app.run("cell.set", json!({"cell": "D5", "input": "before"})).unwrap();
+    let error = app.run("data.fromClipboard", json!({"at": "D5", "delimiter": ";"})).unwrap_err();
+    assert!(error.contains("affect a PivotTable"), "{error}");
+    assert_eq!(value_at(&h, "D5"), Some(Value::from("before")));
+    assert_eq!(value_at(&h, "E5"), Some(Value::from("Ada")));
 }
 
 #[test]

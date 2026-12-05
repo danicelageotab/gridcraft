@@ -5,6 +5,7 @@
 //! gridcraft-cli convert <in> <out> [--sheet NAME]
 //! gridcraft-cli eval <formula> [--in FILE] [--sheet S] [--cell A1] [--json]
 //! gridcraft-cli cat <file> [--range A1:D20] [--sheet S] [--formulas] [--csv]
+//! gridcraft-cli display <file> --json [--sheet S] [--range A1:D20]
 //! gridcraft-cli check <file-or-dir>... [--json] [--tolerance 1e-9] [--max-report N]
 //! gridcraft-cli run [--in FILE | --sample NAME] [--cmd 'id={json}']... [--script FILE.jsonl] [--out FILE] [--print RANGE] [--quiet]
 //! gridcraft-cli commands [--json] [--search X]
@@ -32,6 +33,7 @@ macro_rules! outln {
 }
 
 mod check;
+mod display;
 mod sandbox_check;
 
 use gridcraft_engine::Session;
@@ -42,6 +44,7 @@ const USAGE: &str = "usage:
   gridcraft-cli convert <in> <out> [--sheet NAME]         xlsx/csv/tsv/json/html/pdf by extension
   gridcraft-cli eval <formula> [--in FILE] [--sheet S] [--cell A1] [--json]
   gridcraft-cli cat <file> [--range A1:D20] [--sheet S] [--formulas] [--csv]
+  gridcraft-cli display <file> --json [--sheet S] [--range A1:D20]
   gridcraft-cli check <file-or-dir>... [--json] [--tolerance 1e-9] [--max-report N]
                      cached-value calc oracle + XLSX round-trip fidelity (exit 1 on any difference)
   gridcraft-cli run [--in FILE | --sample NAME] [--cmd 'id={json}']... [--script FILE.jsonl]
@@ -58,7 +61,8 @@ const USAGE: &str = "usage:
   gridcraft-cli send <port> <method> [json]
   gridcraft-cli sandbox-check [--read PATH]... [--exec PATH]... [-- PROGRAM ARGS...]
                      whether this system confines programs (no program: a confined self-test)
-  gridcraft-cli version";
+  gridcraft-cli version
+  Workbook commands accept --region TAG (default en-US).";
 
 /// stdout went away. A reader that stopped early (a closed pipe) ends the program quietly; any
 /// other write error is reported.
@@ -114,6 +118,7 @@ fn main() -> ExitCode {
         Some("convert") => convert(rest),
         Some("eval") => eval(rest),
         Some("cat") => cat(rest),
+        Some("display") => display::run(rest),
         Some("run") => run(rest),
         Some("check") => return check::main(rest),
         Some("sandbox-check") => return sandbox_check::main(rest),
@@ -174,6 +179,16 @@ impl Args {
     fn opt(&self, name: &str) -> Option<&str> {
         self.opts.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
+    fn region(&self) -> Result<&'static gridcraft_engine::core::Region, String> {
+        use gridcraft_engine::core::region;
+        match self.opt("region") {
+            Some(tag) => region::find(tag).ok_or_else(|| {
+                let accepted = region::all().iter().map(|r| r.tag).collect::<Vec<_>>().join(", ");
+                format!("unsupported --region `{tag}`; accepted tags: {accepted}")
+            }),
+            None => Ok(region::default_region()),
+        }
+    }
     fn has(&self, name: &str) -> bool {
         self.switches.iter().any(|s| s == name)
     }
@@ -203,14 +218,14 @@ fn exec(s: &mut Session, id: &str, params: Value) -> Result<Value, String> {
     r
 }
 
-fn open(path: &str) -> Result<Session, String> {
-    let mut s = Session::new();
+fn open(path: &str, region: &'static gridcraft_engine::core::Region) -> Result<Session, String> {
+    let mut s = Session::with_region(region);
     exec(&mut s, "file.open", json!({"path": path}))?;
     Ok(s)
 }
 
-fn blank() -> Session {
-    let mut s = Session::new();
+fn blank(region: &'static gridcraft_engine::core::Region) -> Session {
+    let mut s = Session::with_region(region);
     s.new_workbook();
     s
 }
@@ -277,10 +292,10 @@ fn csv_field(s: &str, delim: char) -> String {
 // ---------------------------------------------------------------- subcommands
 
 fn info(args: &[String]) -> Result<(), String> {
-    let a = Args::parse(args, &[], &["json"])?;
+    let a = Args::parse(args, &["region"], &["json"])?;
     let path = a.pos(0, "<file>")?;
     a.no_extra(1)?;
-    let mut s = open(path)?;
+    let mut s = open(path, a.region()?)?;
     let v = exec(&mut s, "document.inspect", json!({}))?;
     if a.has("json") {
         outln!("{}", pretty(&v));
@@ -318,7 +333,7 @@ fn info(args: &[String]) -> Result<(), String> {
 }
 
 fn convert(args: &[String]) -> Result<(), String> {
-    let a = Args::parse(args, &["sheet"], &[])?;
+    let a = Args::parse(args, &["sheet", "region"], &[])?;
     let input = a.pos(0, "<in>")?;
     let out = a.pos(1, "<out>")?;
     a.no_extra(2)?;
@@ -326,7 +341,7 @@ fn convert(args: &[String]) -> Result<(), String> {
     if !pdf && gridcraft_engine::io::FileKind::from_path(out).is_none() {
         return Err(format!("{out}: unknown output format (use .xlsx, .csv, .tsv, .json, .html or .pdf)"));
     }
-    let mut s = open(input)?;
+    let mut s = open(input, a.region()?)?;
     activate_sheet(&mut s, a.opt("sheet"))?;
     if pdf {
         let result = exec(&mut s, "file.exportPdf", json!({"path": out}))?;
@@ -337,19 +352,23 @@ fn convert(args: &[String]) -> Result<(), String> {
         eprintln!("Warning: {warning}");
     }
     let d = s.doc().map_err(|e| e.to_string())?;
-    let bytes = gridcraft_engine::io::save_file_bytes(&d.wb, out).map_err(|e| e.to_string())?;
+    let (bytes, warnings) = gridcraft_engine::io::save_file_bytes(&d.wb, out).map_err(|e| e.to_string())?;
     gridcraft_engine::io::write_file(out, &bytes).map_err(|e| e.to_string())?;
     eprintln!("wrote {out} ({} bytes)", bytes.len());
+    for w in &warnings {
+        eprintln!("warning: {w}");
+    }
     Ok(())
 }
 
 fn eval(args: &[String]) -> Result<(), String> {
-    let a = Args::parse(args, &["in", "sheet", "cell"], &["json"])?;
+    let a = Args::parse(args, &["in", "sheet", "cell", "region"], &["json"])?;
     let formula = a.pos(0, "<formula>")?;
     a.no_extra(1)?;
+    let region = a.region()?;
     let mut s = match a.opt("in") {
-        Some(p) => open(p)?,
-        None => blank(),
+        Some(p) => open(p, region)?,
+        None => blank(region),
     };
     activate_sheet(&mut s, a.opt("sheet"))?;
     let formula = if formula.starts_with('=') { formula.to_string() } else { format!("={formula}") };
@@ -414,10 +433,10 @@ fn print_range(s: &mut Session, range: Option<&str>, sheet: Option<&str>, formul
 }
 
 fn cat(args: &[String]) -> Result<(), String> {
-    let a = Args::parse(args, &["range", "sheet"], &["formulas", "csv"])?;
+    let a = Args::parse(args, &["range", "sheet", "region"], &["formulas", "csv"])?;
     let path = a.pos(0, "<file>")?;
     a.no_extra(1)?;
-    let mut s = open(path)?;
+    let mut s = open(path, a.region()?)?;
     print_range(&mut s, a.opt("range"), a.opt("sheet"), a.has("formulas"), a.has("csv"))
 }
 
@@ -453,17 +472,18 @@ fn parse_command(text: &str) -> Result<Option<(String, Value)>, String> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
-    let a = Args::parse(args, &["in", "sample", "cmd", "script", "out", "print", "sheet"], &["quiet", "csv", "formulas"])?;
+    let a = Args::parse(args, &["in", "sample", "cmd", "script", "out", "print", "sheet", "region"], &["quiet", "csv", "formulas"])?;
     a.no_extra(0)?;
+    let region = a.region()?;
     let mut s = match (a.opt("in"), a.opt("sample")) {
         (Some(_), Some(_)) => return Err("give --in or --sample, not both".into()),
-        (Some(p), None) => open(p)?,
+        (Some(p), None) => open(p, region)?,
         (None, Some(name)) => {
-            let mut s = Session::new();
+            let mut s = Session::with_region(region);
             exec(&mut s, "file.new", json!({"sample": name}))?;
             s
         }
-        (None, None) => blank(),
+        (None, None) => blank(region),
     };
     let quiet = a.has("quiet");
     let mut step = 0usize;
@@ -568,7 +588,11 @@ const CONNECT_DEPRECATED: &str = "gridcraft-cli: --connect is deprecated and wil
 
 /// Validate MCP arguments without opening files, connecting or starting a server.
 fn mcp_args(args: &[String]) -> Result<Args, String> {
-    let a = Args::parse(args, &["connect", "in", "sample", "automation-read-root", "automation-write-root", "when-closed"], &["headless"])?;
+    let a = Args::parse(
+        args,
+        &["connect", "in", "sample", "region", "automation-read-root", "automation-write-root", "when-closed"],
+        &["headless"],
+    )?;
     a.no_extra(0)?;
     for option in ["automation-read-root", "automation-write-root"] {
         if a.opts.iter().filter(|(name, _)| name == option).count() > 1 {
@@ -583,6 +607,9 @@ fn mcp_args(args: &[String]) -> Result<Args, String> {
     }
     if a.opt("connect").is_some() && (a.has("headless") || a.opt("when-closed").is_some()) {
         return Err("--connect names a `gridcraft --control` app itself; --headless and --when-closed are for plain `mcp`".into());
+    }
+    if a.opt("connect").is_some() && a.opt("region").is_some() {
+        return Err("--region applies to local MCP sessions, not --connect".into());
     }
     if let Some(choice) = a.opt("when-closed") {
         if craft_control::agents::WhenAppClosed::parse(choice).is_none() {
@@ -607,7 +634,7 @@ fn mcp(args: &[String]) -> Result<(), String> {
     let read_root = a.opt("automation-read-root");
     let write_root = a.opt("automation-write-root");
     let roots = gridcraft_engine::file_access::AutomationRoots::new(read_root.map(std::path::Path::new), write_root.map(std::path::Path::new))?;
-    let headless_only = a.has("headless") || a.opt("in").is_some() || a.opt("sample").is_some();
+    let headless_only = a.has("headless") || a.opt("in").is_some() || a.opt("sample").is_some() || a.opt("region").is_some();
     let settings_dir = gridcraft_mcp::agents::settings_dir();
     let backend: Box<dyn Backend> = match (a.opt("connect"), settings_dir) {
         (Some(c), _) => {
@@ -631,15 +658,16 @@ fn mcp(args: &[String]) -> Result<(), String> {
             // an omitted one denies it, so with neither the session opens and saves nothing. With
             // roots, they apply before --in, and to worker threads as well as calls arriving over
             // MCP; without them, the --in file the command names is opened before that.
+            let region = a.region()?;
             let open_session = || -> Result<Session, String> {
                 Ok(match (a.opt("in"), a.opt("sample")) {
-                    (Some(p), _) => open(p)?,
+                    (Some(p), _) => open(p, region)?,
                     (None, Some(name)) => {
-                        let mut s = Session::new();
+                        let mut s = Session::with_region(region);
                         exec(&mut s, "file.new", json!({"sample": name}))?;
                         s
                     }
-                    (None, None) => blank(),
+                    (None, None) => blank(region),
                 })
             };
             let (session, roots) = match roots {
@@ -812,9 +840,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let input = dir.join("links.xlsx");
         let output = dir.join("links.pdf");
-        let mut s = blank();
+        let mut s = blank(gridcraft_engine::core::region::default_region());
         s.execute("insert.link", json!({"cell": "A1", "target": "https://example.org"})).unwrap();
-        let bytes = gridcraft_engine::io::save_file_bytes(&s.doc().unwrap().wb, input.to_str().unwrap()).unwrap();
+        let (bytes, _) = gridcraft_engine::io::save_file_bytes(&s.doc().unwrap().wb, input.to_str().unwrap()).unwrap();
         gridcraft_engine::io::write_file(input.to_str().unwrap(), &bytes).unwrap();
         convert(&[input.to_string_lossy().into_owned(), output.to_string_lossy().into_owned()]).unwrap();
         let pdf = std::fs::read(&output).unwrap();

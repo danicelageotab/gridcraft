@@ -145,7 +145,7 @@ fn conditional_number_format_reaches_the_cell_text() {
     let text = |row: u32, cf: &mut CfCache| {
         let c = CellRef::new(row, 0);
         let (lk, _) = look(&wb, 0, sh, c, cf);
-        display_text(&wb, sh, c, &sh.value(c), &lk.style, 200.0, 7.0).0
+        gridcraft_engine::display::grid_text(&wb, sh, c, &sh.value(c), &lk.style.num_fmt, |n| n.to_string()).text
     };
     assert_eq!(text(0, &mut cf), "1");
     assert_eq!(text(1, &mut cf), "3.00");
@@ -158,6 +158,7 @@ fn filter_menu_uses_the_table_whose_header_was_clicked() {
     let table = |id: u32, r0: u32, r1: u32| Table {
         id,
         name: format!("T{id}"),
+        xlsx_name: None,
         range: RangeRef::new(CellRef::new(r0, 0), CellRef::new(r1, 0)),
         header_row: true,
         totals_row: false,
@@ -171,14 +172,15 @@ fn filter_menu_uses_the_table_whose_header_was_clicked() {
         filter: vec![],
         table_type: None,
         connection_id: None,
+        uid: Default::default(),
         query_table: None,
     };
     let mut sh = Sheet::new("S");
     sh.tables.push(table(1, 0, 2));
     sh.tables.push(table(2, 4, 7));
-    assert_eq!(filter_table_range(&sh, 0, 4), Some(sh.tables[1].range));
-    assert_eq!(filter_table_range(&sh, 0, 0), Some(sh.tables[0].range));
-    assert_eq!(filter_table_range(&sh, 1, 4), None);
+    assert_eq!(filter_table(&sh, CellRef::new(4, 0)), sh.tables.get(1));
+    assert_eq!(filter_table(&sh, CellRef::new(0, 0)), sh.tables.first());
+    assert_eq!(filter_table(&sh, CellRef::new(4, 1)), None);
 }
 
 /// The `("Label", "id")` keys written in `src`, without separators.
@@ -530,4 +532,40 @@ fn kept_sheet_geometry_and_cf_statistics_follow_every_change() {
     assert_eq!(geo.y(&sh, 2), geo.y(&sh, 0), "rows 1 and 2 are hidden");
     assert!(!Arc::ptr_eq(&kept(&app).0, &ri));
     check_cf(&mut app);
+}
+
+#[test]
+fn paged_geo_row_height_and_cell_rect_match_autofit_delta_rows() {
+    use gridcraft_engine::model::{Font, Style, Workbook};
+    use gridcraft_engine::paper::PageGrid;
+    let mut wb = Workbook::new();
+    let segoe11 = wb.styles.intern(Style { font: Font { name: "Segoe UI".into(), size: 11.0, ..Default::default() }, ..Default::default() });
+    let big24 = wb.styles.intern(Style { font: Font { size: 24.0, ..Default::default() }, ..Default::default() });
+    {
+        let sh = wb.sheet_mut(0).unwrap();
+        for r in 0..10 {
+            sh.set_value(CellRef::new(r, 0), gridcraft_engine::core::Value::text("x"));
+        }
+        // Non-custom Segoe UI 11 in default 20px row auto-fits to 22px (+2px delta); 24pt font gets a larger delta.
+        sh.set_style(CellRef::new(2, 0), segoe11);
+        sh.set_style(CellRef::new(5, 0), big24);
+    }
+    let pg = Arc::new(PageGrid::build(&wb, 0, 50, 10).unwrap());
+    let sh = wb.sheet(0).unwrap();
+    let geo = Geo::paged(sh, Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1000.0, 800.0)), egui::Vec2::ZERO, pg.clone());
+    for row in [2u32, 5u32] {
+        let expected_h = (pg.row_y(row + 1) - pg.row_y(row)) as f32;
+        assert!(expected_h > sh.row_height(row) + 0.5, "row {row} must have an auto-fit delta");
+        assert!((pg.row_height(row) - expected_h).abs() < 1e-4);
+        assert!((geo.row_height(sh, row) - expected_h).abs() < 1e-4);
+        let y_end = geo.y_end(sh, row);
+        let next_y = geo.y(sh, row + 1);
+        assert!((y_end - next_y).abs() < 1e-4, "row {row}: y_end={y_end} vs y(row+1)={next_y}");
+        let rect = geo.cell_rect(sh, CellRef::new(row, 0));
+        assert!((rect.bottom() - next_y).abs() < 1e-4, "row {row}: cell_rect bottom={} vs y(row+1)={next_y}", rect.bottom());
+        assert_eq!(geo.row_at(sh, y_end - 0.5), row, "just above y_end hits delta row {row}");
+        assert_eq!(geo.row_at(sh, y_end + 0.5), row + 1, "just below y_end hits next row {}", row + 1);
+        let band = active_row_band(&geo, sh, row, (0, 9), (0, 3)).unwrap();
+        assert!((band.bottom() - y_end).abs() < 1e-4, "active_row_band must cover delta row height");
+    }
 }

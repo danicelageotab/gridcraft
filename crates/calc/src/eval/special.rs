@@ -1,9 +1,19 @@
-use super::{Area, BinOp, Ev, Expr, Reference, SheetSel, Value, Workbook};
+use super::{
+    Area, BinOp, CellError, Ev, Expr, ExternalBook, ExternalName, ExternalSheet, LINKED_BOOK_BITS, LINKED_SHEET_BITS, LINKED_SHEETS, Reference,
+    SheetSel, Value, Workbook,
+};
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
+pub(super) use gridcraft_formula::ast::split_external_name as external_name;
+use gridcraft_functions::is_known_function;
 
 /// SUMIF and AVERAGEIF with a sum range: Excel sizes the sum range like the criteria range.
 pub(super) fn resizes_sum_range(name: &str, args: usize) -> bool {
-    args == 3 && matches!(name, "SUMIF" | "AVERAGEIF")
+    args == 3 && (name.eq_ignore_ascii_case("SUMIF") || name.eq_ignore_ascii_case("AVERAGEIF"))
+}
+
+/// Calls whose dependencies cannot in general be determined from their argument references.
+fn has_dynamic_precedents(name: &str) -> bool {
+    ["INDIRECT", "OFFSET", "NOW", "TODAY", "RAND", "RANDBETWEEN", "RANDARRAY", "CELL", "INFO"].iter().any(|f| f.eq_ignore_ascii_case(name))
 }
 
 /// Height and width of a single-area reference or an array argument.
@@ -27,6 +37,87 @@ pub fn resized_sum_range(sum: RangeRef, height: u32, width: u32) -> RangeRef {
     RangeRef::new(sum.start, CellRef::new(row, col))
 }
 
+/// Whether argument `i` of `name` is a range parameter that takes only a reference.
+pub fn takes_reference(name: &str, i: usize) -> bool {
+    match name {
+        "SUMIF" | "AVERAGEIF" => i == 0 || i == 2,
+        "COUNTIF" | "COUNTBLANK" => i == 0,
+        "COUNTIFS" => i.is_multiple_of(2),
+        "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => i == 0 || i % 2 == 1,
+        _ => false,
+    }
+}
+
+/// `[2]Prices` (the sheet part of `'[2]Prices'!B2`) → linked workbook 2, sheet `Prices`.
+pub(super) fn external_sheet(name: &str) -> Option<(usize, &str)> {
+    let (book, sheet) = name.strip_prefix('[')?.split_once(']')?;
+    if book.is_empty() || !book.bytes().all(|b| b.is_ascii_digit()) || sheet.is_empty() {
+        return None;
+    }
+    Some((book.parse().ok()?, sheet))
+}
+
+/// The sheet number of an [`Area`] in linked workbook `book` (index into
+/// `Workbook::external_books`), sheet `sheet` (index into its `sheets`); `None` past the limits.
+pub(super) fn linked_sheet_number(book: usize, sheet: usize) -> Option<usize> {
+    (book < 1 << LINKED_BOOK_BITS && sheet < 1 << LINKED_SHEET_BITS).then_some(LINKED_SHEETS + (book << LINKED_SHEET_BITS) + sheet)
+}
+
+/// `(book, sheet)` of an area's sheet number in a linked workbook (see [`linked_sheet_number`]);
+/// `None` for a sheet of this workbook.
+pub fn linked_parts(sheet: usize) -> Option<(usize, usize)> {
+    let k = sheet.checked_sub(LINKED_SHEETS)?;
+    Some((k >> LINKED_SHEET_BITS, k & ((1 << LINKED_SHEET_BITS) - 1)))
+}
+
+/// The used range of an area's sheet (`Sheet::used_range`, which walks every stored row); for a
+/// sheet of a linked workbook, the block its saved cells cover.
+pub(crate) fn used_range_of(wb: &Workbook, sheet: usize) -> Option<RangeRef> {
+    match linked_parts(sheet) {
+        Some((book, s)) => wb.external_books.get(book)?.sheets.get(s)?.extent(),
+        None => wb.sheet(sheet)?.used_range(),
+    }
+}
+
+/// Whether a linked workbook's name `def` (parsed as `expr`) can be calculated from the values
+/// saved with the link: no `#REF!` in it, and only the link's saved sheets and names. A sheet
+/// range, a sheetless reference in a workbook-level name, a table and a sheet the link saved no
+/// cells for can't be read either.
+pub(super) fn linked_definition_readable(b: &ExternalBook, def: &ExternalName, expr: &Expr) -> bool {
+    let scope = def.sheet.and_then(|i| b.sheets.get(i));
+    let mut readable = true;
+    expr.walk(&mut |e| {
+        readable &= match e {
+            Expr::Error(CellError::Ref) | Expr::Struct(_) | Expr::LinkedRefError(_) => false,
+            Expr::Ref(r) => match &r.sheet {
+                SheetSel::Named(s) => b.sheet(s).is_some_and(|s| !s.missing),
+                SheetSel::Current => scope.is_some_and(|s| !s.missing),
+                SheetSel::Span(..) => false,
+            },
+            Expr::Name(n) => match n.rsplit_once('!') {
+                Some((s, bare)) => b.name(bare, Some(s)).is_some(),
+                None => b.name(n, scope.map(|s| s.name.as_str())).is_some(),
+            },
+            _ => true,
+        };
+    });
+    readable
+}
+
+/// A value read from a linked sheet's saved cells. When the last update of the link failed for
+/// the sheet (`refreshError`), the cells it hadn't saved read as `#REF!`. That is what Excel's
+/// caches show for them in some files and not in others (0 in others, as if blank), and nothing
+/// in the link part tells the two apart. The evaluator can note a scalar read to the host so it
+/// keeps the formula's saved value, even on a full recalculation, until the formula is re-entered
+/// or a precedent is edited. Excel's recalculation behavior here is unmeasured.
+pub fn linked_value(s: &ExternalSheet, v: Option<&Value>) -> Value {
+    match v {
+        Some(v) => v.clone(),
+        None if s.refresh_error => Value::Error(CellError::Ref),
+        None => Value::Empty,
+    }
+}
+
 /// Most expression nodes [`precedents`] visits before giving up and marking the formula dynamic.
 const MAX_PRECEDENT_NODES: usize = 1_000_000;
 
@@ -38,9 +129,113 @@ const MAX_PRECEDENT_NODES: usize = 1_000_000;
 /// (`1+1+…`, about 4,000 levels deep) never recurses. Past [`MAX_PRECEDENT_NODES`] the result
 /// is conservative: `dynamic` is set so the formula recalculates every time.
 pub fn precedents(wb: &Workbook, sheet: usize, e: &Expr) -> (Vec<Area>, bool) {
-    let mut c = Precedents { wb, sheet, out: Vec::new(), dynamic: false, boxes: Vec::new() };
+    precedents_at(wb, sheet, CellRef::default(), e)
+}
+
+/// Like [`precedents`], also resolving structured table references (`Table1[Col]`, `[@Col]`,
+/// `Table1[]`) and bare table names from a formula at `(sheet, at)`.
+pub fn precedents_at(wb: &Workbook, sheet: usize, at: CellRef, e: &Expr) -> (Vec<Area>, bool) {
+    precedents_at_shifted(wb, sheet, at, e, 0, 0)
+}
+
+/// Like [`precedents_at`], shifting relative references in `e` by `(dr, dc)` without cloning `e`.
+pub fn precedents_at_shifted(wb: &Workbook, sheet: usize, at: CellRef, e: &Expr, dr: i32, dc: i32) -> (Vec<Area>, bool) {
+    let mut c = Precedents { wb, sheet, at, shift: (i64::from(dr), i64::from(dc)), out: Vec::new(), dynamic: false, boxes: Vec::new() };
     c.collect(e);
     (c.out, c.dynamic)
+}
+
+/// Reusable precedent template for a shared formula's master expression on one sheet.
+/// Instantiating for each dependent cell shifts each `RefKind` in O(1) without walking the AST
+/// or re-resolving sheet names.
+pub struct PrecedentTemplate {
+    refs: Vec<(usize, gridcraft_formula::RefKind)>,
+    pub dynamic: bool,
+}
+
+impl PrecedentTemplate {
+    /// Builds a template for `e` on `sheet`, or `None` when `e` contains constructs whose
+    /// precedents depend on the cell's own coordinates (`Expr::Struct`, `BinOp::Range`,
+    /// `SUMIF`/`AVERAGEIF` sum-range resizing, or `GETPIVOTDATA`).
+    pub fn build(wb: &Workbook, sheet: usize, e: &Expr) -> Option<Self> {
+        let mut refs = Vec::new();
+        let mut dynamic = false;
+        let mut ok = true;
+        let mut nodes = 0usize;
+        e.walk(&mut |x| {
+            if !ok {
+                return;
+            }
+            nodes = nodes.saturating_add(1);
+            if nodes > MAX_PRECEDENT_NODES {
+                dynamic = true;
+                return;
+            }
+            match x {
+                Expr::Ref(r) => match &r.sheet {
+                    SheetSel::Current => refs.push((sheet, r.kind.clone())),
+                    SheetSel::Named(n) => {
+                        if let Some(i) = wb.sheet_index(n) {
+                            refs.push((i, r.kind.clone()));
+                        }
+                    }
+                    SheetSel::Span(a, b) => {
+                        if let (Some(i), Some(j)) = (wb.sheet_index(a), wb.sheet_index(b)) {
+                            for s in i.min(j)..=i.max(j) {
+                                refs.push((s, r.kind.clone()));
+                            }
+                        }
+                    }
+                },
+                Expr::Struct(_) | Expr::Binary(BinOp::Range, ..) => {
+                    ok = false;
+                }
+                Expr::Call(n, args) if resizes_sum_range(n, args.len()) || n.eq_ignore_ascii_case("GETPIVOTDATA") => {
+                    ok = false;
+                }
+                Expr::Call(n, _) if has_dynamic_precedents(gridcraft_formula::builtin_identity(n)) => {
+                    dynamic = true;
+                }
+                Expr::Name(n) => {
+                    dynamic = true;
+                    if !n.starts_with('[')
+                        && !n.contains('!')
+                        && wb.name(n, sheet).is_none()
+                        && let Some((si, ti)) = wb.table(n)
+                        && let Some(t) = wb.sheet(si).and_then(|s| s.tables.get(ti))
+                        && let Some(d) = t.data_range()
+                    {
+                        refs.push((
+                            si,
+                            gridcraft_formula::RefKind::Range(
+                                gridcraft_formula::Anchor { row: d.start.row, col: d.start.col, row_abs: true, col_abs: true },
+                                gridcraft_formula::Anchor { row: d.end.row, col: d.end.col, row_abs: true, col_abs: true },
+                            ),
+                        ));
+                    }
+                }
+                Expr::Call(n, _) if !is_known_function(gridcraft_formula::builtin_identity(n)) => {
+                    dynamic = true;
+                }
+                _ => {}
+            }
+        });
+        ok.then_some(PrecedentTemplate { refs, dynamic })
+    }
+
+    /// Instantiates the template at offset `(dr, dc)` from the master cell.
+    pub fn instantiate(&self, dr: i32, dc: i32) -> (Vec<Area>, bool) {
+        let (dr, dc) = (i64::from(dr), i64::from(dc));
+        let mut areas = Vec::with_capacity(self.refs.len());
+        for (si, kind) in &self.refs {
+            let shifted = if dr == 0 && dc == 0 { Some(kind.clone()) } else { gridcraft_formula::adjust::shift_ref_kind(kind, dr, dc) };
+            if let Some(k) = shifted {
+                let range = Reference { sheet: SheetSel::Current, kind: k }.range();
+                areas.push(Area { sheet: *si, range });
+            }
+        }
+        (areas, self.dynamic)
+    }
 }
 
 /// Grows the per-sheet bounding box in `boxes` to cover `area`.
@@ -64,12 +259,13 @@ enum PrecedentStep<'e> {
 struct Precedents<'w> {
     wb: &'w Workbook,
     sheet: usize,
+    at: CellRef,
+    shift: (i64, i64),
     out: Vec<Area>,
     dynamic: bool,
     /// Per-sheet bounding boxes, one list per range operator (`A1:INDEX(…)`) met so far.
     boxes: Vec<Vec<Area>>,
 }
-
 impl Precedents<'_> {
     /// Records `area`, also growing the bounding boxes of the enclosing range operator, if any.
     fn add(&mut self, area: Area, boxes: Option<usize>) {
@@ -125,29 +321,61 @@ impl Precedents<'_> {
     /// Handles one node for [`Precedents::collect`], queueing the children still to visit.
     fn visit<'e>(&mut self, x: &'e Expr, boxes: Option<usize>, pending: &mut Vec<PrecedentStep<'e>>) {
         match x {
-            Expr::Ref(r) => self.push(r, r.range(), boxes),
+            Expr::Ref(r) => {
+                let range = if self.shift == (0, 0) {
+                    Some(r.range())
+                } else {
+                    gridcraft_formula::adjust::shift_ref_kind(&r.kind, self.shift.0, self.shift.1)
+                        .map(|kind| Reference { sheet: SheetSel::Current, kind }.range())
+                };
+                if let Some(range) = range {
+                    self.push(r, range, boxes);
+                }
+            }
             // The cells SUMIF/AVERAGEIF really read from the sum range (see `resized_sum_range`); when
             // the criteria range's size isn't known statically, recalculate the formula every time.
             Expr::Call(n, args) if resizes_sum_range(n, args.len()) => match (args.first(), args.get(2)) {
                 (Some(Expr::Ref(c)), Some(Expr::Ref(s))) => {
-                    let (crit, sum) = (c.range(), s.range());
-                    self.push(s, resized_sum_range(sum, crit.height(), crit.width()), boxes);
+                    let crit = if self.shift == (0, 0) {
+                        Some(c.range())
+                    } else {
+                        gridcraft_formula::adjust::shift_ref_kind(&c.kind, self.shift.0, self.shift.1)
+                            .map(|kind| Reference { sheet: SheetSel::Current, kind }.range())
+                    };
+                    let sum = if self.shift == (0, 0) {
+                        Some(s.range())
+                    } else {
+                        gridcraft_formula::adjust::shift_ref_kind(&s.kind, self.shift.0, self.shift.1)
+                            .map(|kind| Reference { sheet: SheetSel::Current, kind }.range())
+                    };
+                    if let (Some(crit), Some(sum)) = (crit, sum) {
+                        self.push(s, resized_sum_range(sum, crit.height(), crit.width()), boxes);
+                    }
                 }
-                (_, Some(Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Array(_) | Expr::Missing)) => {}
+                (
+                    _,
+                    Some(Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::LinkedRefError(_) | Expr::Array(_) | Expr::Missing),
+                ) => {}
                 _ => self.dynamic = true,
             },
             // GETPIVOTDATA reads the report cells, so it depends on the whole report its reference
             // points into (pivot commands recalculate everything). Any other reference is dynamic.
-            Expr::Call(n, args) if n == "GETPIVOTDATA" => match args.get(1) {
+            Expr::Call(n, args) if n.eq_ignore_ascii_case("GETPIVOTDATA") => match args.get(1) {
                 Some(Expr::Ref(r)) => {
+                    let range = if self.shift == (0, 0) {
+                        Some(r.range())
+                    } else {
+                        gridcraft_formula::adjust::shift_ref_kind(&r.kind, self.shift.0, self.shift.1)
+                            .map(|kind| Reference { sheet: SheetSel::Current, kind }.range())
+                    };
                     let si = match &r.sheet {
                         SheetSel::Current => Some(self.sheet),
                         SheetSel::Named(name) => self.wb.sheet_index(name),
                         SheetSel::Span(..) => None,
                     };
-                    let report = si
-                        .and_then(|i| self.wb.sheet(i))
-                        .and_then(|sh| sh.pivots.iter().find_map(|p| p.last_range.filter(|lr| lr.intersects(&r.range()))));
+                    let report = range.and_then(|rg| {
+                        si.and_then(|i| self.wb.sheet(i)).and_then(|sh| sh.pivots.iter().find_map(|p| p.last_range.filter(|lr| lr.intersects(&rg))))
+                    });
                     match report {
                         Some(lr) => self.push(r, lr, boxes),
                         None => self.dynamic = true,
@@ -155,13 +383,26 @@ impl Precedents<'_> {
                 }
                 _ => self.dynamic = true,
             },
-            Expr::Call(n, _)
-                if matches!(n.as_str(), "INDIRECT" | "OFFSET" | "NOW" | "TODAY" | "RAND" | "RANDBETWEEN" | "RANDARRAY" | "CELL" | "INFO") =>
-            {
-                self.dynamic = true
+            Expr::Call(n, _) if has_dynamic_precedents(n) => self.dynamic = true,
+            Expr::Name(n) => {
+                self.dynamic = true;
+                if !n.starts_with('[')
+                    && !n.contains('!')
+                    && self.wb.name(n, self.sheet).is_none()
+                    && let Some((si, ti)) = self.wb.table(n)
+                    && let Some(t) = self.wb.sheet(si).and_then(|s| s.tables.get(ti))
+                    && let Some(d) = t.data_range()
+                {
+                    self.add(Area { sheet: si, range: d }, boxes);
+                }
             }
-            Expr::Name(_) | Expr::Struct(_) => self.dynamic = true,
-            Expr::Call(n, _) if gridcraft_functions::lookup(n).is_none() && !is_special(n) => self.dynamic = true,
+            Expr::Struct(s) => {
+                self.dynamic = true;
+                if let Ok(area) = super::resolve_structured(self.wb, self.sheet, self.at, s) {
+                    self.add(area, boxes);
+                }
+            }
+            Expr::Call(n, _) if !is_known_function(n) => self.dynamic = true,
             // A range ending in a function's result (`A1:INDEX(B1:B9,n)`), or a chain of plain
             // references the parser can't fold into one (`A1:B2:C3`), covers the cells between the
             // references inside it, not only those references. Both operands are visited once,
@@ -195,83 +436,86 @@ impl Precedents<'_> {
     }
 }
 
-pub(super) fn is_special(n: &str) -> bool {
-    matches!(
-        n,
-        "IF" | "IFS"
-            | "IFERROR"
-            | "IFNA"
-            | "CHOOSE"
-            | "SWITCH"
-            | "ROW"
-            | "COLUMN"
-            | "ROWS"
-            | "COLUMNS"
-            | "AREAS"
-            | "ISREF"
-            | "ISFORMULA"
-            | "FORMULATEXT"
-            | "SHEET"
-            | "SHEETS"
-            | "OFFSET"
-            | "INDIRECT"
-            | "INDEX"
-            | "CELL"
-            | "TRIMRANGE"
-            | "GETPIVOTDATA"
-            | "SUBTOTAL"
-            | "AGGREGATE"
-            | "TEXT"
-            | "LET"
-            | "LAMBDA"
-            | "ISOMITTED"
-            | "MAP"
-            | "REDUCE"
-            | "SCAN"
-            | "BYROW"
-            | "BYCOL"
-            | "MAKEARRAY"
-    )
+/// What a formula can read in this workbook besides its static references ([`precedents`]):
+/// the targets of the local names it uses, through other names too, and the tables it refers
+/// to. `names` lists those names. `None` when that isn't known without evaluating it:
+/// INDIRECT, OFFSET, CELL, INFO, a SUMIF whose criteria range isn't a reference, or a name
+/// with relative references.
+pub struct DynamicReads {
+    pub areas: Vec<Area>,
+    pub names: Vec<String>,
 }
 
-/// Names of functions the evaluator implements itself (merged into the function list for UI).
-pub const SPECIAL_FUNCTIONS: &[&str] = &[
-    "IF",
-    "IFS",
-    "IFERROR",
-    "IFNA",
-    "CHOOSE",
-    "SWITCH",
-    "ROW",
-    "COLUMN",
-    "ROWS",
-    "COLUMNS",
-    "AREAS",
-    "ISREF",
-    "ISFORMULA",
-    "FORMULATEXT",
-    "SHEET",
-    "SHEETS",
-    "OFFSET",
-    "INDIRECT",
-    "INDEX",
-    "CELL",
-    "TRIMRANGE",
-    "GETPIVOTDATA",
-    "SUBTOTAL",
-    "AGGREGATE",
-    "TEXT",
-    "LET",
-    "LAMBDA",
-    "ISOMITTED",
-    "MAP",
-    "REDUCE",
-    "SCAN",
-    "BYROW",
-    "BYCOL",
-    "MAKEARRAY",
-];
+pub fn dynamic_reads(wb: &Workbook, sheet: usize, e: &Expr) -> Option<DynamicReads> {
+    let mut out = DynamicReads { areas: Vec::new(), names: Vec::new() };
+    collect_dynamic_reads(wb, sheet, e, &mut out, 0).then_some(out)
+}
 
-pub fn is_known_function(n: &str) -> bool {
-    is_special(&n.to_ascii_uppercase()) || gridcraft_functions::lookup(n).is_some()
+fn collect_dynamic_reads(wb: &Workbook, sheet: usize, e: &Expr, out: &mut DynamicReads, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let mut known = true;
+    let tables = |out: &mut DynamicReads, si: usize, ti: usize| {
+        if let Some(t) = wb.sheet(si).and_then(|s| s.tables.get(ti)) {
+            if !out.names.iter().any(|n| n.eq_ignore_ascii_case(&t.name)) {
+                out.names.push(t.name.clone());
+            }
+            out.areas.push(Area { sheet: si, range: t.range });
+        }
+    };
+    let name = |out: &mut DynamicReads, n: &str| -> bool {
+        let (scope_sheet, bare) = match n.split_once('!') {
+            Some((s, b)) => match wb.sheet_index(s.trim_matches('\'')) {
+                Some(i) => (i, b),
+                None => return true,
+            },
+            None => (sheet, n),
+        };
+        if out.names.iter().any(|x| x.eq_ignore_ascii_case(bare)) {
+            return true;
+        }
+        out.names.push(bare.to_string());
+        if let Some(def) = wb.name(bare, scope_sheet) {
+            let scope = def.scope.unwrap_or(sheet);
+            return match gridcraft_formula::parse_name(&def.formula) {
+                Ok(expr) if !gridcraft_formula::adjust::has_relative_refs(&expr) => {
+                    out.areas.extend(precedents(wb, scope, &expr).0);
+                    collect_dynamic_reads(wb, scope, &expr, out, depth + 1)
+                }
+                Ok(_) => false,
+                Err(_) => false,
+            };
+        }
+        if let Some((si, ti)) = wb.table(bare) {
+            tables(out, si, ti);
+        }
+        // Otherwise a LET or LAMBDA variable, or a name nothing defines.
+        true
+    };
+    e.walk(&mut |x| match x {
+        Expr::Name(n) if external_name(n).is_none() => known &= name(out, n),
+        Expr::Struct(s) if s.table.is_empty() => {
+            for ti in 0..wb.sheet(sheet).map_or(0, |s| s.tables.len()) {
+                tables(out, sheet, ti);
+            }
+        }
+        Expr::Struct(s) => {
+            if let Some((si, ti)) = wb.table(&s.table) {
+                tables(out, si, ti);
+            }
+        }
+        Expr::Call(n, _) if has_dynamic_precedents(n) => known = false,
+        Expr::Call(n, args)
+            if resizes_sum_range(n, args.len()) && !matches!(args.first(), Some(Expr::Ref(_))) && matches!(args.get(2), Some(Expr::Ref(_))) =>
+        {
+            known = false;
+        }
+        // A function defined by a name (a LAMBDA), also called as `_xludf.Name`.
+        Expr::Call(n, _) if !is_known_function(n) && gridcraft_formula::file_prefix(n).is_none() => {
+            known &= name(out, gridcraft_formula::user_defined_name(n).unwrap_or(n));
+        }
+        _ => {}
+    });
+    known
 }

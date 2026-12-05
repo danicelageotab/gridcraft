@@ -16,6 +16,19 @@ GridCraft's original assets and the UI's bundled egui font inputs are listed in 
 Builds made with craft-fonts (CRAFT_FONTS_DIR) also embed the fonts listed there under the SIL Open
 Font License 1.1.
 
+Row AutoFit includes numeric advance widths (no font files) under the SIL Open Font License 1.1,
+reproduced below. Sources and checksums are recorded in ATTRIBUTION.md and
+scripts/fontmetrics/generate.py.
+
+Liberation Fonts 2.1.5:
+Digitized data copyright (c) 2010 Google Corporation
+    with Reserved Font Arimo, Tinos and Cousine.
+Copyright (c) 2012 Red Hat, Inc.
+    with Reserved Font Name Liberation.
+
+Carlito 1.104:
+Copyright 2013 The Carlito Project Authors (https://github.com/googlefonts/carlito), with Reserved Font Name "Carlito"
+
 
 The UI's egui-icons.ttf subset and emoji-icon-font.ttf fallback are provided by epaint_default_fonts
 and registered through egui's default font definitions. They derive from emoji-icon-font by

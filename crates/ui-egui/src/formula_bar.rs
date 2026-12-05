@@ -301,7 +301,11 @@ fn active_input(app: &SheetApp) -> String {
         }
         return sh
             .cell(anchor)
-            .map(|c| crate::formula_locale::display(&c.input_text(), app.ui.language.formula_locale(), &d.wb, d.wb.active_sheet()))
+            .and_then(|c| c.formula.as_ref())
+            .map(|f| {
+                let text = gridcraft_engine::display::formula_text(&d.wb, sh, anchor, f);
+                crate::formula_locale::display(&text, app.ui.language.formula_locale(), &d.wb, d.wb.active_sheet())
+            })
             .unwrap_or_default();
     }
     if let Some(c) = sh.cell(a) {
@@ -310,7 +314,8 @@ fn active_input(app: &SheetApp) -> String {
             return String::new();
         }
         return if let Some(f) = &c.formula {
-            let shown = crate::formula_locale::display(&c.input_text(), app.ui.language.formula_locale(), &d.wb, d.wb.active_sheet());
+            let text = gridcraft_engine::display::formula_text(&d.wb, sh, a, f);
+            let shown = crate::formula_locale::display(&text, app.ui.language.formula_locale(), &d.wb, d.wb.active_sheet());
             // A legacy array formula shows in braces (`{=A1:A2*2}`), as `Cell::bar_text` does.
             if f.array.is_some() { format!("{{{shown}}}") } else { shown }
         } else {
@@ -501,7 +506,22 @@ pub fn editor_widget(app: &mut SheetApp, ui: &mut egui::Ui, id: egui::Id, font: 
     let refs = formula_refs(&ed.text);
     let t = Tokens::get(ui.ctx());
     let on_sheet = id == egui::Id::unique("gridcraft.cell_editor");
-    let cell_text_color = if on_sheet { t.cell_text } else { t.text };
+    let formula_editing = ed.text.starts_with('=');
+    let (cell_text_color, cell_underline, cell_strike) = if on_sheet && !formula_editing {
+        app.session
+            .active()
+            .and_then(|d| {
+                let sh = d.wb.active()?;
+                let st = d.wb.styles.get(sh.style_id(d.selection.active));
+                let col = st.font.color.resolve(&d.wb.theme).map(theme::color32).unwrap_or(t.cell_text);
+                let ul = if st.font.underline != gridcraft_engine::model::Underline::None { egui::Stroke::new(1.0, col) } else { egui::Stroke::NONE };
+                let strike = if st.font.strike { egui::Stroke::new(1.0, col) } else { egui::Stroke::NONE };
+                Some((col, ul, strike))
+            })
+            .unwrap_or((t.cell_text, egui::Stroke::NONE, egui::Stroke::NONE))
+    } else {
+        (if on_sheet { t.cell_text } else { t.text }, egui::Stroke::NONE, egui::Stroke::NONE)
+    };
     let font2 = font.clone();
     let reading_order = cell_reading_order(app, ed.sheet, ed.cell);
     let mut layouter = move |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
@@ -511,6 +531,9 @@ pub fn editor_widget(app: &mut SheetApp, ui: &mut egui::Ui, id: egui::Id, font: 
             keep_trailing_whitespace: true,
             ..Default::default()
         };
+        let mut base_fmt = egui::TextFormat::simple(font2.clone(), cell_text_color);
+        base_fmt.underline = cell_underline;
+        base_fmt.strikethrough = cell_strike;
         let mut pos = 0usize;
         let mut spans: Vec<(usize, usize, usize)> = refs.iter().filter(|r| r.1 <= s.len()).map(|r| (r.0, r.1, r.4)).collect();
         spans.sort();
@@ -518,11 +541,11 @@ pub fn editor_widget(app: &mut SheetApp, ui: &mut egui::Ui, id: egui::Id, font: 
             if a < pos || !s.is_char_boundary(a) || !s.is_char_boundary(b) {
                 continue;
             }
-            job.append(s.get(pos..a).unwrap_or(""), 0.0, egui::TextFormat::simple(font2.clone(), cell_text_color));
+            job.append(s.get(pos..a).unwrap_or(""), 0.0, base_fmt.clone());
             job.append(s.get(a..b).unwrap_or(""), 0.0, egui::TextFormat::simple(font2.clone(), t.ref_color(idx, on_sheet)));
             pos = b;
         }
-        job.append(s.get(pos..).unwrap_or(""), 0.0, egui::TextFormat::simple(font2.clone(), cell_text_color));
+        job.append(s.get(pos..).unwrap_or(""), 0.0, base_fmt);
         job.wrap.max_width = if multiline { wrap_width } else { f32::INFINITY };
         ui.fonts_mut(|f| f.layout_job(job))
     };
@@ -854,6 +877,21 @@ fn editor_other_shortcuts(app: &mut SheetApp, ui: &mut egui::Ui, id: egui::Id, e
     if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::U)) {
         app.run_or_alert("view.expandFormulaBar", json!({}));
     }
+    for (mods, key, cmd_id) in [
+        (egui::Modifiers::COMMAND, Key::B, "home.bold"),
+        (egui::Modifiers::CTRL, Key::B, "home.bold"),
+        (egui::Modifiers::COMMAND, Key::I, "home.italic"),
+        (egui::Modifiers::CTRL, Key::I, "home.italic"),
+        (egui::Modifiers::COMMAND, Key::U, "home.underline"),
+        (egui::Modifiers::CTRL, Key::U, "home.underline"),
+        (egui::Modifiers::CTRL, Key::Num5, "home.strikethrough"),
+    ] {
+        if ui.input_mut(|i| i.consume_key(mods, key)) {
+            app.run_or_alert(cmd_id, json!({}));
+            ed.request_focus = true;
+            ed.keep_selection = true;
+        }
+    }
 }
 
 /// The formula bar in Python mode: the code editor (monospace, Python colours). Its keys are
@@ -1042,6 +1080,49 @@ mod spill_tests {
         select(&mut app, "A2");
         app.begin_edit(Some("replacement".into()), false);
         assert!(app.editor.is_some());
+    }
+
+    #[test]
+    fn x36_formula_bar_and_editor_use_table_local_syntax() {
+        let mut app = app();
+        app.run("sheet.rename", json!({"name": "Sales Data"})).unwrap();
+        app.run("range.setValues", json!({"range": "A1", "values": [["Qty", "Double"], [3], [4]]})).unwrap();
+        app.run("insert.table", json!({"range": "A1:B3", "hasHeaders": true})).unwrap();
+        set(&mut app, "B2", "=SUM(Table1[@Qty],Table1[@Qty])");
+        select(&mut app, "B2");
+        assert_eq!(active_input(&app), "=SUM([@Qty],[@Qty])");
+        app.ui.language = crate::i18n::Language::Es;
+        assert_eq!(active_input(&app), "=SUMA([@Qty];[@Qty])");
+        app.begin_edit(None, true);
+        assert_eq!(app.editor.as_ref().unwrap().text, "=SUMA([@Qty];[@Qty])");
+        app.editor.as_mut().unwrap().text = "=SUMA([@Qty];'Sales Data'!Table1[@Qty];1)".into();
+        assert!(app.commit_edit(0, 0, false, false));
+        assert_eq!(active_input(&app), "=SUMA([@Qty];[@Qty];1)");
+        assert_eq!(app.run("cell.get", json!({"cell": "B2"})).unwrap()["value"], 7.0);
+    }
+
+    #[test]
+    fn x46_editor_refuses_a_bare_structured_ref_outside_every_table() {
+        let mut app = app();
+        app.run("range.setValues", json!({"range": "A1", "values": [["Qty", "Double"], [3], [4]]})).unwrap();
+        app.run("insert.table", json!({"range": "A1:B3", "hasHeaders": true})).unwrap();
+        let undo = app.session.active().unwrap().undo.len();
+        for fill in [false, true] {
+            select(&mut app, "D2");
+            app.begin_edit(Some("=SUM([Qty])".into()), false);
+            assert!(!app.commit_edit(1, 0, false, fill), "fill {fill}");
+            let (_, msg) = app.message.take().unwrap();
+            assert!(msg.contains("There's a problem with this formula"), "{msg}");
+            assert_eq!(app.editor.as_ref().unwrap().text, "=SUM([Qty])", "the draft stays open");
+            app.cancel_edit();
+            assert_eq!(app.run("cell.get", json!({"cell": "D2"})).unwrap()["formula"], json!(null));
+        }
+        assert_eq!(app.session.active().unwrap().undo.len(), undo);
+        // In the table the same text is entered for its table.
+        select(&mut app, "B2");
+        app.begin_edit(Some("=[@Qty]*2".into()), false);
+        assert!(app.commit_edit(1, 0, false, false));
+        assert_eq!(app.run("cell.get", json!({"cell": "B2"})).unwrap()["value"], 6.0);
     }
 
     #[test]

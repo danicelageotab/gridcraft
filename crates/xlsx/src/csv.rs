@@ -40,8 +40,7 @@ pub(crate) fn sep_line(text: &str, quote: char) -> Option<(Option<char>, usize)>
     }
 }
 
-/// [`craft_csv::parse_records`] with a record kept to one field past the grid's [`MAX_COLS`], so a
-/// wider record can be told from one that fits; readers use the first `MAX_COLS`.
+/// Keep one field past the sheet boundary so import can distinguish an exact fit from truncation.
 fn parse_records(text: &str, delim: char, quote: char, on_record: impl FnMut(Vec<String>) -> bool) {
     craft_csv::parse_records(text, delim, quote, MAX_COLS as usize + 1, on_record);
 }
@@ -312,8 +311,7 @@ pub fn read_csv(bytes: &[u8], opts: &CsvOptions) -> Result<Workbook, IoError> {
     read_csv_with_report(bytes, opts).map(|(wb, _)| wb)
 }
 
-/// [`read_csv`], with the warnings an open shows: a column whose date order had to be guessed,
-/// or whose dates stayed text because it holds both orders.
+/// [`read_csv`], with the parsed extent for paste and warnings about ambiguous date orders.
 pub fn read_csv_with_report(bytes: &[u8], opts: &CsvOptions) -> Result<(Workbook, ReadReport), IoError> {
     let text = decode_text(bytes);
     let quote = if opts.quote == 0 { '"' } else { opts.quote as char };
@@ -352,16 +350,13 @@ pub fn read_csv_with_report(bytes: &[u8], opts: &CsvOptions) -> Result<(Workbook
     // The bounding box of the non-empty cells, which is the sheet's used range.
     let mut used: Option<(u32, u32, u32, u32)> = None;
     let mut too_many = false;
-    let mut widest = 0;
     parse_records(body, delim, quote, |rec| {
         if row >= MAX_ROWS {
             report.truncated = true;
             return false;
         }
-        if rec.len() > MAX_COLS as usize {
-            report.truncated = true;
-        }
-        widest = widest.max(rec.len().min(MAX_COLS as usize));
+        report.truncated |= rec.len() > MAX_COLS as usize;
+        report.fields = report.fields.max(rec.len().min(MAX_COLS as usize) as u32);
         // A blank line is an empty row.
         for (col, f) in rec.into_iter().enumerate() {
             if col as u32 >= MAX_COLS {
@@ -380,18 +375,18 @@ pub fn read_csv_with_report(bytes: &[u8], opts: &CsvOptions) -> Result<(Workbook
                     Some(code) => match fmt_cache.iter().find(|(c, _)| *c == code) {
                         Some((_, id)) => *id,
                         None => {
-                            let id = styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new(code));
+                            let id = styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::from_flattened(code));
                             fmt_cache.push((code, id));
                             id
                         }
                     },
                     None => StyleId::DEFAULT,
                 };
-                Cell { value: gridcraft_core::cap_value(p.value), formula: None, style, py: None }
+                Cell { value: gridcraft_core::cap_value(p.value), formula: None, style, rich: Default::default(), py: None }
             } else {
                 Cell::value(Value::Text(Arc::from(gridcraft_core::cap_text(f))))
             };
-            sheet.cells.set(pos, cell);
+            sheet.set_cell_record(pos, cell);
         }
         // Stop at the first record that takes the used range past the limit, before more is stored.
         if let (Some(max), Some((r0, c0, r1, c1))) = (opts.max_used_cells, used)
@@ -409,7 +404,6 @@ pub fn read_csv_with_report(bytes: &[u8], opts: &CsvOptions) -> Result<(Workbook
     wb.styles = styles;
     wb.sheets = vec![Arc::new(sheet)];
     report.records = row;
-    report.fields = u32::try_from(widest).unwrap_or(MAX_COLS);
     Ok((wb, report))
 }
 

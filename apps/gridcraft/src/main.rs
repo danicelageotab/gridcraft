@@ -408,7 +408,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
 }
 
 /// The app's own command line, once the launch profile's tokens are gone: `--control`,
-/// `--control-token`, `--sample` and the files to open. `--` ends the options, and everything after
+/// `--control-token`, `--sample`, `--region` and the files to open. `--` ends the options, and everything after
 /// it is a file, even a name that reads like one — that is how the Launcher hands a nightly its
 /// documents (`launch_profile::restore_launcher_separator` preserves the separator first), so the
 /// separator itself is never opened as a file.
@@ -424,6 +424,7 @@ struct DesktopArgs {
     /// option): the launch is refused rather than run with other folders.
     invalid: Option<String>,
     sample: Option<String>,
+    region: Option<String>,
     files: Vec<String>,
 }
 
@@ -460,12 +461,44 @@ fn desktop_args(args: &[String], control_port: Option<u16>, control_token: Optio
                 i += 1;
                 parsed.sample = Some(args.get(i).cloned().unwrap_or_else(|| "sales".into()));
             }
+            "--region" => {
+                i += 1;
+                parsed.region = args.get(i).cloned();
+            }
+            a if a.starts_with("--region=") => parsed.region = Some(a[9..].to_owned()),
             a if a.starts_with("-psn_") => {}
             a => parsed.files.push(a.to_string()),
         }
         i += 1;
     }
     parsed
+}
+
+/// The computer's formatting region (its Region setting), independent of the interface language.
+fn host_region_tag() -> Option<String> {
+    host_region_tag_from(|key| std::env::var(key).ok())
+}
+
+/// macOS and Windows keep the Region setting in the user's preferences, which a Finder, Dock or
+/// Start launch and a terminal launch share. The POSIX locale variables a shell exports (often
+/// `C`, or a fixed `en_US.UTF-8`) are not that setting, so they are not consulted there.
+#[cfg(target_os = "macos")]
+fn host_region_tag_from(_env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    Some(objc2_foundation::NSLocale::currentLocale().localeIdentifier().to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn host_region_tag_from(_env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    match winsafe::HKEY::CURRENT_USER.RegGetValue(Some("Control Panel\\International"), Some("LocaleName"), winsafe::co::RRF::RT_REG_SZ).ok()? {
+        winsafe::RegistryValue::Sz(tag) => Some(tag),
+        _ => None,
+    }
+}
+
+/// Elsewhere the POSIX variables are the setting, in their precedence for dates.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn host_region_tag_from(env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    ["LC_ALL", "LC_TIME", "LANG"].into_iter().find_map(|key| env(key).filter(|v| !v.is_empty()))
 }
 
 /// A nightly owns no control channel, and only options count: everything after `--` is a file, so a
@@ -549,20 +582,20 @@ fn main() -> eframe::Result<()> {
     let control_port: Option<u16> = (!nightly).then(|| std::env::var("GRIDCRAFT_CONTROL_PORT").ok().and_then(|p| p.parse().ok())).flatten();
     let control_token: Option<String> = (!nightly).then(|| std::env::var("GRIDCRAFT_CONTROL_TOKEN").ok()).flatten();
     let parsed = desktop_args(&args, control_port, control_token);
-    let (control_port, control_token, sample, files) =
-        (parsed.control_port, parsed.control_token.clone(), parsed.sample.clone(), parsed.files.clone());
     if let Some(problem) = &parsed.invalid {
         eprintln!("gridcraft: {problem}");
         std::process::exit(2);
     }
     // `--control`: bound now, so a taken port or a bad token fails before a window opens.
-    let control = match control_port.map(|port| bind_control(port, control_token.as_deref(), &parsed)).transpose() {
+    let control = match parsed.control_port.map(|port| bind_control(port, parsed.control_token.as_deref(), &parsed)).transpose() {
         Ok(control) => std::cell::Cell::new(control),
         Err(e) => {
             eprintln!("gridcraft: --control: {e}");
             std::process::exit(2);
         }
     };
+    let (sample, files) = (parsed.sample, parsed.files);
+    let region_tag = parsed.region.or_else(host_region_tag).unwrap_or_default();
     // The log file lives in the settings folder, next to the preferences; opened after the
     // arguments, so `--version` leaves no file behind. Records logged until now are written to it
     // first. Runs without preferences (agents' test runs) log to standard error only, so they
@@ -579,7 +612,7 @@ fn main() -> eframe::Result<()> {
             None => logger.no_file(),
         }
     }
-    let mut session = Session::new();
+    let mut session = Session::with_display_region(gridcraft_engine::core::region::lookup(&region_tag));
     if let Some(s) = &sample
         && let Err(e) = session.execute("file.new", json!({"sample": s}))
     {
@@ -758,6 +791,36 @@ mod packaging_tests {
         for ext in &mac {
             assert!(FileKind::from_path(&format!("book.{ext}")).is_some(), "GridCraft doesn't open .{ext}");
         }
+    }
+}
+
+#[cfg(test)]
+mod host_region_tests {
+    fn vars(set: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |key: &str| set.iter().find(|(name, _)| *name == key).map(|(_, value)| (*value).to_owned())
+    }
+
+    /// A terminal launch with a shell's locale variables shows dates as a Finder or Start launch
+    /// does on macOS and Windows, where the Region setting is not a process variable.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn shell_locale_variables_do_not_replace_the_region_setting() {
+        let setting = super::host_region_tag_from(vars(&[]));
+        assert!(setting.is_some());
+        for shell in [&[("LC_ALL", "C")][..], &[("LC_TIME", "C"), ("LANG", "C")], &[("LC_ALL", "ja_JP.UTF-8"), ("LC_TIME", "ja_JP.UTF-8")]] {
+            assert_eq!(super::host_region_tag_from(vars(shell)), setting, "{shell:?}");
+        }
+    }
+
+    /// Elsewhere the variables are the setting: `LC_ALL` over `LC_TIME` over `LANG`, empty unset.
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[test]
+    fn posix_locale_variables_follow_their_precedence() {
+        let tag = |set: &'static [(&'static str, &'static str)]| super::host_region_tag_from(vars(set));
+        assert_eq!(tag(&[("LC_TIME", "en_CA.UTF-8"), ("LANG", "en_US.UTF-8")]), tag(&[("LANG", "en_CA.UTF-8")]));
+        assert_eq!(tag(&[("LC_ALL", "fr_CH.UTF-8"), ("LC_TIME", "en_CA.UTF-8")]), tag(&[("LANG", "fr_CH.UTF-8")]));
+        assert_eq!(tag(&[("LC_ALL", ""), ("LANG", "de_DE.UTF-8")]), tag(&[("LANG", "de_DE.UTF-8")]));
+        assert_eq!(tag(&[]), None);
     }
 }
 

@@ -4,6 +4,7 @@ use super::editor::{in_cell_editor, list_picker, list_search, validation_arrow};
 use super::geo::Geo;
 use super::interact::{interact, paint_freeze_handles};
 use super::menus::{context_menu, error_check_tag, fill_menu, fill_options_tag, filter_menu, header_menu, object_menu};
+use super::pivot_buttons::{self, Buttons};
 use super::quadrant::{QuadrantPaint, mirror_painted, paint_quadrant};
 use super::selection::{SelectionPaintInput, paint_selection};
 use super::tables::{TableHeading, paint_filter_button, table_headings};
@@ -154,9 +155,9 @@ pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
             max_y = if pg.rows_complete { (ey as f32 - g.cells.height() / g.z).max(0.0) } else { 1.0e9 };
         }
     }
-    view.scroll.x = view.scroll.x.min(max_x);
-    view.scroll.y = view.scroll.y.min(max_y);
-    let mut geo = make_geo(app, view.scroll);
+    let (scroll_cap, geo) = edge_scroll_bounds(sh, &sel, paper, vec2(max_x, max_y), || make_geo(app, view.scroll));
+    view.scroll = view.scroll.min(scroll_cap);
+    let mut geo = geo.filter(|g| g.scroll == view.scroll).unwrap_or_else(|| make_geo(app, view.scroll));
     // Keep the active cell (or the moving end of an extension) visible after keyboard moves.
     ActiveCellVisibility { app, wb: &wb, si, sh, selection: &sel, paper, make_geo: &make_geo }.update(&mut view, &mut geo);
     // Snap scrolling to whole rows/columns at rest like Excel? Keep smooth (better on trackpads).
@@ -178,6 +179,7 @@ pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
     // not every frame.
     let cf_sheet = wb.sheets.get(si).map(Arc::downgrade);
     let mut cf = kept_cf(app, &wb, si);
+    let pivot_buttons = pivot_buttons::on_sheet(sh);
     let quads = if geo.paper.is_some() {
         crate::paper_view::paint_pages(
             crate::paper_view::PagePaintInput {
@@ -190,12 +192,24 @@ pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
                 selection: &sel,
                 outline,
                 tokens: &t,
+                pivot_buttons: &pivot_buttons,
             },
             &mut cf,
         )
     } else {
         paint_panes(
-            PanesInput { app, painter: &painter, geo: &geo, workbook: &wb, sheet_index: si, sheet: sh, selection: &sel, outline, tokens: &t },
+            PanesInput {
+                app,
+                painter: &painter,
+                geo: &geo,
+                workbook: &wb,
+                sheet_index: si,
+                sheet: sh,
+                selection: &sel,
+                outline,
+                tokens: &t,
+                pivot_buttons: &pivot_buttons,
+            },
             &mut cf,
         )
     };
@@ -238,13 +252,60 @@ pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
     if geo.paper.is_some() {
         crate::paper_view::paint_rulers(app, &painter, rect, &geo, &t);
     }
-    show_grid_interactions(app, ui, &resp, &geo, sh, &wb);
+    show_grid_interactions(app, ui, &resp, &geo, sh, &wb, &pivot_buttons);
     let track_x = vertical_scroll_track(available, rect, rtl);
     // The track starts below the column headings and frozen rows; the bar's column beside them
     // takes its colour too instead of showing a light square in dark mode.
     ui.painter().rect_filled(Rect::from_min_max(pos2(track_x.0, rect.top()), pos2(track_x.1, rect.bottom())), 0.0, t.tab_bar);
     vertical_scrollbar(app, ui, sh, &geo, track_x, max_y, &t);
     update_clipboard_repaint(app, ui, now);
+    crate::pivot_filter::show(app, ui);
+}
+
+/// A small viewport may not fit the lines after the legacy caps. Keep the selected endpoint
+/// visible on subsequent frames, without changing the scrollbar's used-range extent.
+fn edge_scroll_bounds(
+    sh: &Sheet,
+    sel: &gridcraft_engine::Selection,
+    paper: bool,
+    mut cap: egui::Vec2,
+    make_geo: impl FnOnce() -> Geo,
+) -> (egui::Vec2, Option<Geo>) {
+    if paper {
+        return (cap, None);
+    }
+    let end = sel.moving_end();
+    let row = sel.active.row.max(end.row);
+    let col = sel.active.col.max(end.col);
+    if row < MAX_ROWS - 40 && col < MAX_COLS - 20 {
+        return (cap, None);
+    }
+    let g = make_geo();
+    if row >= (MAX_ROWS - 40).max(g.fr) {
+        cap.y = cap.y.max(edge_row_scroll(&g, sh, row));
+    }
+    if col >= (MAX_COLS - 20).max(g.fc) {
+        cap.x = cap.x.max(edge_col_scroll(&g, sh, col));
+    }
+    (cap, Some(g))
+}
+
+fn edge_row_scroll(g: &Geo, sh: &Sheet, row: u32) -> f32 {
+    let frozen = g.ri.start(g.fr) as f32;
+    reveal_scroll_cap(g.ri.start(row) as f32 - frozen, sh.row_height(row), g.cells.height() - g.frozen_h, g.z)
+}
+
+fn edge_col_scroll(g: &Geo, sh: &Sheet, col: u32) -> f32 {
+    let frozen = g.ci.start(g.fc) as f32;
+    reveal_scroll_cap(g.ci.start(col) as f32 - frozen, sh.col_width(col), g.cells.width() - g.frozen_w, g.z)
+}
+
+/// Compute from the same line start as painting, not from a screen rectangle potentially
+/// millions of pixels away. Round up in scroll units so the far edge stays inside the pane.
+fn reveal_scroll_cap(start: f32, size: f32, viewport: f32, zoom: f32) -> f32 {
+    let offset = f64::from(start) + (f64::from(size) - f64::from(viewport - 2.0) / f64::from(zoom)).min(0.0);
+    let rounded = offset as f32;
+    if f64::from(rounded) < offset { rounded.next_up() } else { rounded }
 }
 
 /// The vertical scroll bar's width: none when the workbook hides it (File › Options ›
@@ -327,13 +388,17 @@ impl<F: Fn(&mut SheetApp, egui::Vec2) -> Geo> ActiveCellVisibility<'_, F> {
             crate::paper_view::ensure_covers(app, wb, si, target);
             *geo = (self.make_geo)(app, view.scroll);
         }
-        let cr = geo.cell_rect(sh, target);
-        let area = Rect::from_min_max(pos2(geo.cells.left() + geo.frozen_w, geo.cells.top() + geo.frozen_h), geo.cells.max);
+        let mut cr = geo.cell_rect(sh, target);
+        let mut area = Rect::from_min_max(pos2(geo.cells.left() + geo.frozen_w, geo.cells.top() + geo.frozen_h), geo.cells.max);
         if target.row >= geo.fr {
             if cr.top() < area.top() {
                 view.scroll.y -= (area.top() - cr.top()) / geo.z;
             } else if cr.bottom() > area.bottom() - 2.0 {
-                view.scroll.y += (cr.bottom() - area.bottom() + 2.0) / geo.z;
+                if !paper && target.row >= MAX_ROWS - 40 {
+                    view.scroll.y = view.scroll.y.max(edge_row_scroll(geo, sh, target.row));
+                } else {
+                    view.scroll.y += (cr.bottom() - area.bottom() + 2.0) / geo.z;
+                }
             }
         } else if from.is_some_and(|f| f.row >= geo.fr) {
             // A move from the scrolled rows into the frozen ones (Page Up or Ctrl+Up onto a frozen
@@ -341,11 +406,24 @@ impl<F: Fn(&mut SheetApp, egui::Vec2) -> Geo> ActiveCellVisibility<'_, F> {
             // otherwise stay out of sight.
             view.scroll.y = 0.0;
         }
+        // Scrolling to a much longer row number can widen the headings. At the physical
+        // column edge, use the post-scroll width before placing the target against it.
+        if !paper && target.col >= MAX_COLS - 20 && view.scroll.y != before.y {
+            let mut scroll = view.scroll;
+            scroll.y = scroll.y.max(0.0);
+            *geo = (self.make_geo)(app, scroll);
+            cr = geo.cell_rect(sh, target);
+            area = Rect::from_min_max(pos2(geo.cells.left() + geo.frozen_w, geo.cells.top() + geo.frozen_h), geo.cells.max);
+        }
         if target.col >= geo.fc {
             if cr.left() < area.left() {
                 view.scroll.x -= (area.left() - cr.left()) / geo.z;
             } else if cr.right() > area.right() - 2.0 {
-                view.scroll.x += ((cr.right() - area.right() + 2.0) / geo.z).min(cr.left() - area.left());
+                if !paper && target.col >= MAX_COLS - 20 {
+                    view.scroll.x = view.scroll.x.max(edge_col_scroll(geo, sh, target.col));
+                } else {
+                    view.scroll.x += ((cr.right() - area.right() + 2.0) / geo.z).min(cr.left() - area.left());
+                }
             }
         } else if from.is_some_and(|f| f.col >= geo.fc) {
             view.scroll.x = 0.0;
@@ -361,9 +439,10 @@ impl<F: Fn(&mut SheetApp, egui::Vec2) -> Geo> ActiveCellVisibility<'_, F> {
     }
 }
 
-fn show_grid_interactions(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Response, geo: &Geo, sh: &Sheet, wb: &Workbook) {
+fn show_grid_interactions(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Response, geo: &Geo, sh: &Sheet, wb: &Workbook, buttons: &Buttons<'_>) {
     let window = app.session.active_window();
     let previous_popups = (app.grid.filter_menu, app.grid.list_picker, app.grid.header_menu, app.grid.fill_menu);
+    let previous_drop = app.grid.drop_open;
     // A pan the grid never saw end (it was hidden mid-drag) must not swallow the next press.
     if app.grid.touch_pan && !resp.dragged() && !resp.drag_stopped() {
         app.grid.touch_pan = false;
@@ -375,7 +454,7 @@ fn show_grid_interactions(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Re
         }
     } else {
         crate::paper_view::interact(app, ui, resp, geo, sh, wb);
-        interact(app, ui, resp, geo, sh, wb);
+        interact(app, ui, resp, geo, sh, wb, buttons);
     }
     // A form button can switch windows and swap GridState; the old popup and geometry belong to the outgoing window.
     if app.session.active_window() != window {
@@ -394,6 +473,7 @@ fn show_grid_interactions(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Re
     list_search(app, ui, geo, sh);
     filter_menu(app, ui, geo, previous_popups.0 == app.grid.filter_menu);
     list_picker(app, ui, geo, previous_popups.1 == app.grid.list_picker);
+    crate::form_controls::drop_picker(app, ui, resp, geo, previous_drop == app.grid.drop_open);
     header_menu(app, ui, previous_popups.2 == app.grid.header_menu);
     context_menu(app, ui);
     fill_menu(app, ui, previous_popups.3 == app.grid.fill_menu);
@@ -431,10 +511,11 @@ struct PanesInput<'a> {
     selection: &'a gridcraft_engine::Selection,
     outline: Rect,
     tokens: &'a Tokens,
+    pivot_buttons: &'a Buttons<'a>,
 }
 
 fn paint_panes(input: PanesInput<'_>, cf: &mut CfCache) -> Vec<PaneQuad> {
-    let PanesInput { app, painter, geo, workbook: wb, sheet_index: si, sheet: sh, selection: sel, outline, tokens: t } = input;
+    let PanesInput { app, painter, geo, workbook: wb, sheet_index: si, sheet: sh, selection: sel, outline, tokens: t, pivot_buttons } = input;
     // Quadrants: (rows, cols, clip).
     let (sr0, sr1) = geo.scroll_rows(sh);
     let (sc0, sc1) = geo.scroll_cols(sh);
@@ -467,6 +548,7 @@ fn paint_panes(input: PanesInput<'_>, cf: &mut CfCache) -> Vec<PaneQuad> {
             cols: *cols,
             cf,
             tokens: t,
+            pivot_buttons,
             active_row,
         });
         paint_selection(SelectionPaintInput { painter: &p, geo, sheet: sh, selection: sel, outline, tokens: t, app, rows: *rows, cols: *cols });
@@ -525,7 +607,9 @@ fn vertical_scrollbar(app: &mut SheetApp, ui: &mut egui::Ui, sh: &Sheet, geo: &G
     if resp.hovered() {
         next -= ui.input(|i| i.smooth_scroll_delta.y) / geo.z;
     }
-    next = next.clamp(0.0, limit);
+    // A keyboard reveal can sit past the nominal limit; the bar may move up from there, never
+    // back towards the limit when asked to go further down.
+    next = next.clamp(0.0, limit.max(scroll));
     if next != scroll {
         if let Some(v) = app.view_mut() {
             v.scroll.y = next;
@@ -665,7 +749,7 @@ pub(crate) fn paint_headers(
                 if !done_rows.insert((rr, clip.top() as i32)) {
                     continue;
                 }
-                let h = sh.row_height(rr) * geo.z;
+                let h = geo.row_height(sh, rr) * geo.z;
                 if h <= 0.0 {
                     continue;
                 }

@@ -9,10 +9,13 @@ use craft_drawingml::color::SchemeSlot;
 use craft_drawingml::style::{ColorBase, ColorRef as DmlColor, Fill as DmlFill};
 use gridcraft_core::{CellRef, RangeRef, Value, category_levels};
 use gridcraft_formula::{BinOp, Expr, Reference, SheetSel};
-use gridcraft_model::{Chart, ChartDataTable, ChartKind, Color, DefinedName, LegendPos, LineDash, Series, Trendline, TrendlineKind, Workbook};
+use gridcraft_model::{
+    AxisNumberFormats, Chart, ChartAreaStyle, ChartDataTable, ChartKind, Color, DataLabelOverride, DataLabelPos, DataLabels, DataPointStyle,
+    DefinedName, LegendPos, LineDash, Series, Trendline, TrendlineKind, Workbook, style::apply_tint,
+};
 
 use crate::drawing::{dml_color, srgb};
-use crate::xml::{El, esc, num};
+use crate::xml::{El, esc, esc_attr, num};
 
 // ---------------------------------------------------------------- reading
 
@@ -52,6 +55,348 @@ pub(crate) fn map_dml_color(c: &DmlColor) -> Option<Color> {
         ColorBase::System { last, .. } => Some(Color::Rgb((u32::from(last.r) << 16) | (u32::from(last.g) << 8) | u32::from(last.b))),
         ColorBase::Preset { .. } => None,
     }
+}
+
+/// Maps a DrawingML `schemeClr/@val` to a model theme slot index (`0..=11`).
+fn scheme_slot(name: &str) -> Option<u8> {
+    match name {
+        "bg1" | "lt1" => Some(0),
+        "tx1" | "dk1" => Some(1),
+        "bg2" | "lt2" => Some(2),
+        "tx2" | "dk2" => Some(3),
+        "accent1" => Some(4),
+        "accent2" => Some(5),
+        "accent3" => Some(6),
+        "accent4" => Some(7),
+        "accent5" => Some(8),
+        "accent6" => Some(9),
+        "hlink" => Some(10),
+        "folHlink" => Some(11),
+        _ => None,
+    }
+}
+
+/// Extracts an ECMA-376 tint in thousandths (`-1000..=1000`) from DrawingML colour modifier
+/// children (`lumMod`, `lumOff`, `tint`, `shade`).
+fn color_mod_tint(clr: &El) -> i16 {
+    let pct = |name: &str| clr.child(name).and_then(|c| c.attr_f64("val")).filter(|v| v.is_finite()).map(|v| v / 100_000.0);
+    let lum_mod = pct("lumMod");
+    let lum_off = pct("lumOff");
+    let raw = if lum_mod.is_some() || lum_off.is_some() {
+        let m = lum_mod.unwrap_or(1.0);
+        let o = lum_off.unwrap_or(0.0);
+        if o > 0.0 {
+            o.clamp(0.0, 1.0)
+        } else if m < 1.0 {
+            (m - 1.0).clamp(-1.0, 0.0)
+        } else if o < 0.0 {
+            o.clamp(-1.0, 0.0)
+        } else {
+            0.0
+        }
+    } else if let Some(t) = pct("tint") {
+        (1.0 - t).clamp(0.0, 1.0)
+    } else if let Some(s) = pct("shade") {
+        (s - 1.0).clamp(-1.0, 0.0)
+    } else {
+        0.0
+    };
+    (raw * 1000.0).round().clamp(-1000.0, 1000.0) as i16
+}
+
+/// Colour of a DrawingML fill element (`<a:solidFill>`), honouring `srgbClr`, `sysClr`,
+/// `schemeClr`, and colour modifiers (`lumMod`, `lumOff`, `tint`, `shade`).
+pub(crate) fn chart_color(e: &El) -> Option<Color> {
+    if let Some(clr) = e.child("srgbClr")
+        && let Some(hex) = clr.attr("val")
+        && let Some(Color::Rgb(v)) = Color::from_hex(hex)
+    {
+        let tint = color_mod_tint(clr);
+        if tint != 0 {
+            let [r, g, b] = apply_tint([(v >> 16) as u8, (v >> 8) as u8, v as u8], f64::from(tint) / 1000.0);
+            return Some(Color::rgb(r, g, b));
+        }
+        return Some(Color::Rgb(v));
+    }
+    if let Some(clr) = e.child("sysClr")
+        && let Some(hex) = clr.attr("lastClr")
+        && let Some(Color::Rgb(v)) = Color::from_hex(hex)
+    {
+        let tint = color_mod_tint(clr);
+        if tint != 0 {
+            let [r, g, b] = apply_tint([(v >> 16) as u8, (v >> 8) as u8, v as u8], f64::from(tint) / 1000.0);
+            return Some(Color::rgb(r, g, b));
+        }
+        return Some(Color::Rgb(v));
+    }
+    if let Some(clr) = e.child("schemeClr")
+        && let Some(val) = clr.attr("val")
+        && let Some(slot) = scheme_slot(val)
+    {
+        return Some(Color::Theme(slot, color_mod_tint(clr)));
+    }
+    None
+}
+
+/// Parsed `<c:spPr>` fill and outline properties.
+#[derive(Default)]
+struct SpPr {
+    fill: Option<Color>,
+    no_fill: bool,
+    line_color: Option<Color>,
+    line_width: Option<f32>,
+    no_line: bool,
+}
+
+fn parse_sp_pr(sp: Option<&El>) -> SpPr {
+    let Some(sp) = sp else { return SpPr::default() };
+    let ln = sp.child("ln");
+    SpPr {
+        fill: sp.child("solidFill").and_then(chart_color),
+        no_fill: sp.child("noFill").is_some(),
+        line_color: ln.and_then(|l| l.child("solidFill")).and_then(chart_color),
+        line_width: ln.and_then(|l| l.attr_f64("w")).map(|w| (w / EMU_PER_PT) as f32).filter(|w| w.is_finite() && *w >= 0.0),
+        no_line: ln.is_some_and(|l| l.child("noFill").is_some()),
+    }
+}
+
+pub(crate) fn parse_area_style(root: Option<&El>) -> ChartAreaStyle {
+    let sp = parse_sp_pr(root.and_then(|r| r.child("spPr")));
+    ChartAreaStyle { fill: sp.fill, no_fill: sp.no_fill, line_color: sp.line_color, line_width: sp.line_width, no_line: sp.no_line }
+}
+
+const MAX_DATA_POINTS: usize = 4_096;
+
+fn parse_data_points(ser: Option<&El>) -> Vec<DataPointStyle> {
+    let Some(ser) = ser else { return Vec::new() };
+    let mut out: Vec<DataPointStyle> = Vec::new();
+    for dpt in ser.kids("dPt").take(MAX_DATA_POINTS) {
+        let Some(idx) = dpt.child_val("idx").and_then(|v| v.trim().parse::<usize>().ok()) else { continue };
+        let sp = parse_sp_pr(dpt.child("spPr"));
+        if sp.fill.is_none() && !sp.no_fill && sp.line_color.is_none() && sp.line_width.is_none() && !sp.no_line {
+            continue;
+        }
+        let style =
+            DataPointStyle { idx, fill: sp.fill, no_fill: sp.no_fill, line_color: sp.line_color, line_width: sp.line_width, no_line: sp.no_line };
+        if let Some(slot) = out.iter_mut().find(|p| p.idx == idx) {
+            *slot = style;
+        } else {
+            out.push(style);
+        }
+    }
+    out
+}
+
+/// Theme accent tints cycling beyond the six primary theme accents (matches `gridcraft_chart::resolve::CYCLE_TINTS`).
+const VARY_COLOR_TINTS: [i16; 6] = [0, 400, -250, 600, -500, 200];
+
+/// Best-effort point count of a series from its XML caches, literals, or A1 range reference.
+fn series_point_count(ser: Option<&El>, val_ref: Option<&str>, cat_ref: Option<&str>) -> usize {
+    let cache_count = |e: Option<&El>| -> Option<usize> {
+        let e = e?;
+        for tag in ["numRef", "strRef"] {
+            if let Some(r) = e.child(tag) {
+                for ctag in ["numCache", "strCache"] {
+                    if let Some(c) = r.child(ctag) {
+                        if let Some(n) = c.child_val("ptCount").and_then(|v| v.trim().parse::<usize>().ok()) {
+                            return Some(n);
+                        }
+                        let n = c.kids("pt").count();
+                        if n > 0 {
+                            return Some(n);
+                        }
+                    }
+                }
+            }
+        }
+        for tag in ["numLit", "strLit"] {
+            if let Some(l) = e.child(tag) {
+                if let Some(n) = l.child_val("ptCount").and_then(|v| v.trim().parse::<usize>().ok()) {
+                    return Some(n);
+                }
+                let n = l.kids("pt").count();
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+        None
+    };
+    if let Some(s) = ser
+        && let Some(n) = cache_count(s.child("val")).or_else(|| cache_count(s.child("cat")))
+        && n > 0
+    {
+        return n;
+    }
+    let ref_count = |f: Option<&str>| -> Option<usize> {
+        let addr = f?.trim().trim_start_matches('=');
+        let addr = addr.rsplit_once('!').map_or(addr, |(_, r)| r);
+        let r = gridcraft_core::RangeRef::parse(addr)?;
+        let count = r.count();
+        (count > 0 && count <= MAX_DATA_POINTS as u64).then_some(count as usize)
+    };
+    ref_count(val_ref).or_else(|| ref_count(cat_ref)).unwrap_or(0)
+}
+
+/// Populates theme palette fills for points lacking an explicit `<c:dPt>` when `<c:varyColors val="1"/>`
+/// is set on a single-series bar/column chart.
+fn fill_vary_colors(points: &mut Vec<DataPointStyle>, count: usize) {
+    let n = count.min(MAX_DATA_POINTS);
+    for idx in 0..n {
+        let accent = (idx % 6) as u8;
+        let cycle = (idx / 6) % VARY_COLOR_TINTS.len();
+        let tint = VARY_COLOR_TINTS.get(cycle).copied().unwrap_or(0);
+        let color = Color::Theme(4 + accent, tint);
+        if let Some(slot) = points.iter_mut().find(|p| p.idx == idx) {
+            if slot.fill.is_none() && !slot.no_fill {
+                slot.fill = Some(color);
+            }
+        } else {
+            points.push(DataPointStyle { idx, fill: Some(color), no_fill: false, line_color: None, line_width: None, no_line: false });
+        }
+    }
+}
+
+fn parse_dlbl_pos(val: &str) -> DataLabelPos {
+    match val {
+        "ctr" => DataLabelPos::Center,
+        "inEnd" => DataLabelPos::InsideEnd,
+        "inBase" => DataLabelPos::InsideBase,
+        "outEnd" => DataLabelPos::OutsideEnd,
+        "bestFit" => DataLabelPos::BestFit,
+        _ => DataLabelPos::Auto,
+    }
+}
+
+fn dlbl_pos_xml(pos: DataLabelPos) -> Option<&'static str> {
+    match pos {
+        DataLabelPos::Auto => None,
+        DataLabelPos::Center => Some("ctr"),
+        DataLabelPos::InsideEnd => Some("inEnd"),
+        DataLabelPos::InsideBase => Some("inBase"),
+        DataLabelPos::OutsideEnd => Some("outEnd"),
+        DataLabelPos::BestFit => Some("bestFit"),
+    }
+}
+
+fn opt_bool_val(e: &El, k: &str) -> Option<bool> {
+    e.child(k).map(|c| c.flag("val", true))
+}
+
+fn para_text(p: &El) -> String {
+    let mut s = String::new();
+    for child in &p.children {
+        match child.name.as_str() {
+            "r" | "fld" => {
+                if let Some(t) = child.child("t") {
+                    s.push_str(&t.text);
+                }
+            }
+            "br" => s.push('\n'),
+            _ => {}
+        }
+    }
+    s
+}
+
+fn body_rich_text(body: &El) -> String {
+    body.kids("p").map(para_text).collect::<Vec<_>>().join("\n")
+}
+
+fn parse_dlbl_override(dl: &El) -> Option<DataLabelOverride> {
+    let idx = dl.child_val("idx").and_then(|v| v.trim().parse::<usize>().ok())?;
+    Some(DataLabelOverride {
+        idx,
+        delete: bool_val(dl, "delete"),
+        show_val: opt_bool_val(dl, "showVal"),
+        show_percent: opt_bool_val(dl, "showPercent"),
+        show_cat_name: opt_bool_val(dl, "showCatName"),
+        show_ser_name: opt_bool_val(dl, "showSerName"),
+        num_fmt: typed_num_fmt(dl.child("numFmt")),
+        text: dl.child("tx").and_then(|tx| tx.child("rich")).map(body_rich_text).filter(|t| !t.is_empty()),
+    })
+}
+
+fn overlay_dlbl_point(dst: &mut DataLabelOverride, src: DataLabelOverride) {
+    if src.delete {
+        *dst = DataLabelOverride { idx: dst.idx, delete: true, ..Default::default() };
+        return;
+    }
+    dst.delete = false;
+    if src.show_val.is_some() {
+        dst.show_val = src.show_val;
+    }
+    if src.show_percent.is_some() {
+        dst.show_percent = src.show_percent;
+    }
+    if src.show_cat_name.is_some() {
+        dst.show_cat_name = src.show_cat_name;
+    }
+    if src.show_ser_name.is_some() {
+        dst.show_ser_name = src.show_ser_name;
+    }
+    if src.num_fmt.is_some() {
+        dst.num_fmt = src.num_fmt;
+    }
+    if src.text.is_some() {
+        dst.text = src.text;
+    }
+}
+
+/// Applies `<c:dLbls>` attributes/children present on `d` over `base` (used both for initial group
+/// parsing and for overlaying series `<c:dLbls>` on top of group `<c:dLbls>`).
+fn apply_dlbls_overlay(base: &mut DataLabels, d: &El) {
+    if bool_val(d, "delete") {
+        *base = DataLabels { delete: true, ..Default::default() };
+        return;
+    }
+    base.delete = false;
+    if let Some(v) = opt_bool_val(d, "showVal") {
+        base.show_val = v;
+    }
+    if let Some(v) = opt_bool_val(d, "showPercent") {
+        base.show_percent = v;
+    }
+    if let Some(v) = opt_bool_val(d, "showCatName") {
+        base.show_cat_name = v;
+    }
+    if let Some(v) = opt_bool_val(d, "showSerName") {
+        base.show_ser_name = v;
+    }
+    if let Some(v) = opt_bool_val(d, "showLeaderLines") {
+        base.show_leader_lines = v;
+    }
+    if let Some(pos) = d.child_val("dLblPos") {
+        base.pos = parse_dlbl_pos(pos);
+    }
+    if let Some(sep) = d.child("separator").map(|s| s.text.clone()).filter(|s| !s.is_empty()) {
+        base.separator = Some(sep);
+    }
+    if let Some(nf_el) = d.child("numFmt") {
+        base.num_fmt = typed_num_fmt(Some(nf_el));
+    }
+    for dl in d.kids("dLbl").take(MAX_DATA_POINTS) {
+        let Some(ov) = parse_dlbl_override(dl) else { continue };
+        if let Some(slot) = base.points.iter_mut().find(|p| p.idx == ov.idx) {
+            overlay_dlbl_point(slot, ov);
+        } else if base.points.len() < MAX_DATA_POINTS {
+            base.points.push(ov);
+        }
+    }
+}
+
+fn parse_merged_dlbls(group_dlbls: Option<&El>, ser_dlbls: Option<&El>) -> Option<DataLabels> {
+    if group_dlbls.is_none() && ser_dlbls.is_none() {
+        return None;
+    }
+    let mut out = DataLabels::default();
+    if let Some(g) = group_dlbls {
+        apply_dlbls_overlay(&mut out, g);
+    }
+    if let Some(s) = ser_dlbls {
+        apply_dlbls_overlay(&mut out, s);
+    }
+    Some(out)
 }
 
 /// Whether a line group draws markers: the group's `c:marker` is on (or missing) and not every
@@ -432,6 +777,40 @@ const DASHES: [(LineDash, &str); 11] = [
 
 const EMU_PER_PT: f64 = 12_700.0;
 
+fn bool_val(e: &El, k: &str) -> bool {
+    e.child(k).is_some_and(|c| c.flag("val", true))
+}
+
+/// A `<c:numFmt>` typed in Excel's Format pane (`sourceLinked="0"`); `None` when it follows the
+/// source cells.
+fn typed_num_fmt(e: Option<&El>) -> Option<String> {
+    let e = e.filter(|e| !e.flag("sourceLinked", false))?;
+    e.attr("formatCode").map(str::trim).filter(|c| !c.is_empty()).map(str::to_string)
+}
+
+/// The typed number format of merged group + series `<c:dLbls>` when values are shown.
+/// When a series `<c:dLbls>` omits `<c:numFmt>`, it inherits the group `<c:dLbls>`'s `<c:numFmt>`.
+/// Labels that show other numbers (percentages, bubble sizes, or scatter/bubble X values)
+/// without values keep none so formats like `0.0%` are not applied to raw values.
+fn merged_label_num_fmt(group: Option<&El>, ser: Option<&El>, xy: bool) -> Option<String> {
+    if ser.is_some_and(|s| bool_val(s, "delete")) {
+        return None;
+    }
+    let flag = |k: &str| ser.and_then(|s| opt_bool_val(s, k)).or_else(|| group.and_then(|g| opt_bool_val(g, k))).unwrap_or(false);
+    let other = flag("showPercent") || flag("showBubbleSize") || (xy && flag("showCatName"));
+    if !(flag("showVal") || !other) {
+        return None;
+    }
+    let nf_el = ser.and_then(|s| s.child("numFmt")).or_else(|| group.and_then(|g| g.child("numFmt")));
+    typed_num_fmt(nf_el)
+}
+
+/// The typed number format of an axis that is drawn: a deleted (hidden) axis keeps none, since
+/// the model draws every axis and its format would show up on an axis Excel doesn't show.
+fn axis_num_fmt(a: Option<&El>) -> Option<String> {
+    typed_num_fmt(a.filter(|a| !bool_val(a, "delete")).and_then(|a| a.child("numFmt")))
+}
+
 /// Parses a legacy OOXML `<c:style val="..."/>` index (`1..=48`), trimming surrounding spaces.
 fn parse_chart_style(val: &str) -> Option<u32> {
     val.trim().parse::<u32>().ok().filter(|s| (1..=48).contains(s))
@@ -595,49 +974,85 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
     };
     let title_of = |a: Option<&El>| a.and_then(|a| a.child("title")).map(axis_title);
     let axis_titles = if plot.is_some() { (title_of(x_ax), title_of(y_ax)) } else { dc.axis_titles.clone() };
-    // Each series element with its axes and the kind its group draws it as (a line's markers and
-    // a scatter's lines are the series' own), in the order the shared reader lists them.
-    let ser_els: Vec<(&El, bool, ChartKind)> = groups
+    // Each series element with its group, axes and the kind its group draws it as (a line's
+    // markers and a scatter's lines are the series' own), in the order the shared reader lists them.
+    let ser_els: Vec<(&El, &El, bool, ChartKind)> = groups
         .iter()
         .flat_map(|g| {
             let ids = ax_ids(g);
             let sec = !ids.is_empty() && ids != primary_axes;
             let k = group_kind(g);
-            g.kids("ser").map(move |s| (s, sec, k.map_or(first_kind, |k| series_kind_in(g, k, s))))
+            g.kids("ser").map(move |s| (s, *g, sec, k.map_or(first_kind, |k| series_kind_in(g, k, s))))
         })
         .collect();
     let series_labels = dc.series.iter().any(|s| s.data_labels == Some(true));
     let pivot = dc.pivot_source.as_deref().map(strip_book).filter(|n| !n.is_empty()).map(str::to_string);
+    let series_count = dc.series.len();
     let series = dc
         .series
         .into_iter()
         .enumerate()
         .map(|(i, s)| {
-            let (sel, sec, drawn) = match ser_els.get(i).copied() {
-                Some((el, sec, k)) => (Some(el), sec, k),
-                None => (None, s.secondary_axis, s.kind.map_or(first_kind, |k| map_chart_type(k, plot))),
+            let (sel, group_el, sec, drawn) = match ser_els.get(i).copied() {
+                Some((el, g, sec, k)) => (Some(el), Some(g), sec, k),
+                None => (None, None, s.secondary_axis, s.kind.map_or(first_kind, |k| map_chart_type(k, plot))),
             };
-            let color = s
+            let series_kind = drawn;
+            let xy = matches!(series_kind, ChartKind::Scatter | ChartKind::ScatterLines | ChartKind::Bubble);
+            let sp = parse_sp_pr(sel.and_then(|e| e.child("spPr")));
+            let color = sp
                 .fill
-                .as_ref()
-                .and_then(|f| match f {
-                    DmlFill::Solid { color } => map_dml_color(color),
-                    _ => None,
-                })
                 .or_else(|| {
-                    s.line.as_ref().and_then(|l| l.fill.as_ref()).and_then(|f| match f {
+                    s.fill.as_ref().and_then(|f| match f {
                         DmlFill::Solid { color } => map_dml_color(color),
                         _ => None,
                     })
                 })
-                .or_else(|| sel.and_then(|e| e.path(&["marker", "spPr", "solidFill"])).and_then(dml_color));
+                .or_else(|| {
+                    if matches!(
+                        series_kind,
+                        ChartKind::Line
+                            | ChartKind::LineMarkers
+                            | ChartKind::LineStacked
+                            | ChartKind::LineStacked100
+                            | ChartKind::LineStacked100Markers
+                            | ChartKind::Radar
+                            | ChartKind::ScatterLines
+                    ) {
+                        sp.line_color.or_else(|| {
+                            s.line.as_ref().and_then(|l| l.fill.as_ref()).and_then(|f| match f {
+                                DmlFill::Solid { color } => map_dml_color(color),
+                                _ => None,
+                            })
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| sel.and_then(|e| e.path(&["marker", "spPr", "solidFill"])).and_then(chart_color));
+            let mut points = parse_data_points(sel);
+            let single_bar_series = series_count == 1
+                && matches!(
+                    series_kind,
+                    ChartKind::ColumnClustered
+                        | ChartKind::ColumnStacked
+                        | ChartKind::ColumnStacked100
+                        | ChartKind::BarClustered
+                        | ChartKind::BarStacked
+                        | ChartKind::BarStacked100
+                );
+            if single_bar_series && group_el.is_some_and(|g| g.child("varyColors").is_some_and(|v| v.flag("val", true))) {
+                let n = series_point_count(sel, s.refs.values.as_deref(), s.refs.categories.as_deref());
+                fill_vary_colors(&mut points, n);
+            }
+            let data_labels = parse_merged_dlbls(group_el.and_then(|g| g.child("dLbls")), sel.and_then(|e| e.child("dLbls")));
             let mut trendline_els = sel
                 .into_iter()
                 .flat_map(|e| e.kids("trendline").take(16))
                 .filter(|e| e.child("trendlineType").and_then(|c| c.attr("val")).and_then(TrendlineType::from_xml).is_some());
             let values_el = sel.and_then(|e| e.child("val").or_else(|| e.child("yVal")));
             let series = Series {
-                name: s.refs.name.as_deref().map(chart_ref_from_file).or_else(|| (!s.name.is_empty()).then_some(s.name)),
+                name: s.refs.name.as_deref().map(chart_ref_from_file).or_else(|| literal_series_title(s.name)),
                 categories: s
                     .refs
                     .categories
@@ -664,6 +1079,12 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
                     .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("General"))
                     .map(str::to_string),
                 innermost_categories: false,
+                label_number_format: merged_label_num_fmt(group_el.and_then(|g| g.child("dLbls")), sel.and_then(|e| e.child("dLbls")), xy),
+                line_color: sp.line_color,
+                line_width: sp.line_width,
+                no_line: sp.no_line,
+                points,
+                data_labels,
             };
             // A PivotChart's series keep their cached points, sorted with them below.
             let cache = pivot.is_some().then(|| sel.map(|e| pivot_series_cache(e, budget)).unwrap_or_default());
@@ -695,15 +1116,51 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
     };
     let hole_size =
         if plot.is_some_and(|p| p.child("doughnutChart").is_some()) { (dc.hole_size * 100.0).round().clamp(10.0, 90.0) as u8 } else { 75 };
-    // No `<c:title>`: an automatic title (a lone series' name), unless the file deleted it.
+    let axis_number_formats = if let Some(plot) = plot {
+        let val_axes: Vec<&El> = plot.kids("valAx").collect();
+        let cat_ax = plot.child("catAx").or_else(|| plot.child("dateAx"));
+        let scatter = matches!(primary_kind, ChartKind::Scatter | ChartKind::ScatterLines | ChartKind::Bubble);
+        let val_ax_of = |ids: &[&str]| val_axes.iter().find(|a| a.child_val("axId").is_some_and(|v| ids.contains(&v))).copied();
+        let (x_ax, y_ax) = if scatter {
+            let own: Vec<&El> = primary_axes.iter().filter_map(|id| val_axes.iter().find(|a| a.child_val("axId") == Some(*id)).copied()).collect();
+            let horizontal = |a: &&El| matches!(a.child_val("axPos"), Some("b") | Some("t"));
+            match (own.iter().find(|a| horizontal(a)), own.iter().find(|a| !horizontal(a))) {
+                (Some(x), Some(y)) => (Some(*x), Some(*y)),
+                _ => (own.first().copied(), own.get(1).copied()),
+            }
+        } else {
+            (cat_ax, val_axes.first().copied())
+        };
+        let secondary_ids = groups.iter().map(|g| ax_ids(g)).find(|ids| !ids.is_empty() && *ids != primary_axes);
+        if scatter {
+            AxisNumberFormats { x: axis_num_fmt(x_ax), y: axis_num_fmt(y_ax), y2: None }
+        } else {
+            AxisNumberFormats {
+                x: None,
+                y: axis_num_fmt(val_ax_of(&primary_axes).or(y_ax)),
+                y2: secondary_ids.and_then(|ids| axis_num_fmt(val_ax_of(&ids))),
+            }
+        }
+    } else {
+        AxisNumberFormats::default()
+    };
+    // No `<c:title>`, or an empty `<c:title>` without `<c:tx>` (as Excel writes on blank
+    // templates): automatic title (a lone named series' name, or none when there are 0 or 2+
+    // series), unless `autoTitleDeleted` turned it off. Never fall back to craft-drawingml's
+    // placeholder `"Chart Title"`.
     let title = match root.and_then(|r| r.child("chart")) {
         Some(c) => match c.child("title") {
-            Some(t) => rich_title(t).or(dc.title),
+            Some(t) if t.child("tx").is_some() => rich_title(t),
+            Some(_) => None,
             None if c.child("autoTitleDeleted").is_some_and(|d| d.flag("val", true)) => Some(String::new()),
             None => None,
         },
         None => dc.title,
     };
+    let any_dlbls = series.iter().any(|s| s.data_labels.as_ref().is_some_and(DataLabels::shows_any));
+    let all_dlbls_explicit = !series.is_empty() && series.iter().all(|s| s.data_labels.is_some());
+    let data_labels = if all_dlbls_explicit { any_dlbls } else { any_dlbls || dc.data_labels || series_labels };
+    let area_style = parse_area_style(root);
     let mut ch = Chart {
         id: 0,
         kind: first_kind,
@@ -711,7 +1168,7 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
         title,
         series,
         legend,
-        data_labels: dc.data_labels || series_labels,
+        data_labels,
         data_table: dc.data_table.map(|t| ChartDataTable {
             show_keys: t.show_keys,
             horizontal_border: t.horizontal_border,
@@ -738,6 +1195,10 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
         source: None,
         by_rows: false,
         pivot,
+        axis_number_formats,
+        pivot_label_formats: Vec::new(),
+        area_style,
+        user_shapes: Vec::new(),
     };
     // Series of one family are one chart; series of other families make a combination chart.
     ch.set_drawn_kinds(&drawn, first_kind);
@@ -875,6 +1336,26 @@ fn is_ref(f: &str) -> bool {
     matches!(gridcraft_formula::parse(f), Ok(Expr::Ref(_)))
 }
 
+pub(crate) fn is_structured_ref(f: &str) -> bool {
+    matches!(gridcraft_formula::parse(f), Ok(Expr::Struct(r)) if !r.table.is_empty())
+}
+
+/// A series title that is a structured reference to one of the workbook's tables. Bare text the
+/// model holds as a literal (from older files and other formats) can spell a structured
+/// reference to no table: that stays literal text.
+pub(crate) fn is_table_ref(wb: &Workbook, f: &str) -> bool {
+    matches!(gridcraft_formula::parse(f), Ok(Expr::Struct(r)) if !r.table.is_empty() && wb.table(&r.table).is_some())
+}
+
+/// The series model also accepts quoted text. Keep a literal imported title from being
+/// interpreted as a formula if it spells a structured reference.
+pub(crate) fn literal_series_title(title: String) -> Option<String> {
+    if title.is_empty() {
+        return None;
+    }
+    Some(if is_structured_ref(&title) || title.starts_with('"') { format!("\"{}\"", title.replace('"', "\"\"")) } else { title })
+}
+
 /// The items of an array constant (`{1,"a";#N/A,2}`), row-major; nothing for anything else.
 fn array_items(f: &str) -> Vec<Expr> {
     match gridcraft_formula::parse(f) {
@@ -915,7 +1396,7 @@ fn chart_ref_to_file(wb: &Workbook, si: usize, f: &str) -> String {
 }
 
 /// A series name that refers to a defined name (as opposed to literal text that parses as one).
-fn is_defined_name(wb: &Workbook, si: usize, f: &str) -> bool {
+pub(crate) fn is_defined_name(wb: &Workbook, si: usize, f: &str) -> bool {
     chart_name(wb, si, f).is_some_and(|(_, _, d)| d.is_some())
 }
 
@@ -1073,7 +1554,7 @@ fn multi_level_cat(f: &str, values: &str, wb: &Workbook, si: usize) -> Option<St
 
 /// Series `s` in group `g`, drawn as kind `own`: a line or scatter series keeps its own markers
 /// or lines within its group.
-fn series_xml(s: &Series, idx: usize, g: G, own: ChartKind, wb: &Workbook, si: usize) -> String {
+fn series_xml(s: &Series, idx: usize, g: G, own: ChartKind, labels: bool, wb: &Workbook, si: usize) -> String {
     let g = match (g, group_for(own)) {
         (G::Line { grouping, .. }, G::Line { markers, .. }) => G::Line { grouping, markers },
         (G::Scatter { .. }, mine @ G::Scatter { .. }) => mine,
@@ -1081,13 +1562,25 @@ fn series_xml(s: &Series, idx: usize, g: G, own: ChartKind, wb: &Workbook, si: u
     };
     let mut x = format!("<c:ser><c:idx val=\"{idx}\"/><c:order val=\"{idx}\"/>");
     if let Some(n) = &s.name {
-        if is_ref(n) || is_defined_name(wb, si, n) {
+        if is_ref(n) || is_table_ref(wb, n) || is_defined_name(wb, si, n) {
             x.push_str(&str_data("tx", n, wb, si));
         } else {
             let _ = write!(x, "<c:tx><c:v>{}</c:v></c:tx>", esc(&literal_text(n)));
         }
     }
     let color = s.color.as_ref().and_then(|c: &Color| srgb(c, &wb.theme));
+    let line_c = s.line_color.as_ref().and_then(|c: &Color| srgb(c, &wb.theme));
+    let ln_xml = |lc: Option<&str>, lw: Option<f32>, no_line: bool| -> String {
+        if no_line {
+            return "<a:ln><a:noFill/></a:ln>".into();
+        }
+        let Some(c) = lc else { return String::new() };
+        let w_attr = lw
+            .filter(|w| w.is_finite())
+            .map(|w| format!(" w=\"{}\"", (f64::from(w) * EMU_PER_PT).round().clamp(0.0, 20_116_800.0) as i64))
+            .unwrap_or_default();
+        format!("<a:ln{w_attr}><a:solidFill>{c}</a:solidFill></a:ln>")
+    };
     let line_like = matches!(g, G::Line { .. } | G::Radar | G::Scatter { lines: true });
     match (&color, line_like) {
         (Some(c), true) => {
@@ -1100,9 +1593,14 @@ fn series_xml(s: &Series, idx: usize, g: G, own: ChartKind, wb: &Workbook, si: u
             );
         }
         (Some(c), false) => {
-            let _ = write!(x, "<c:spPr><a:solidFill>{c}</a:solidFill></c:spPr>");
+            let ln = ln_xml(line_c.as_deref(), s.line_width, s.no_line);
+            let _ = write!(x, "<c:spPr><a:solidFill>{c}</a:solidFill>{ln}</c:spPr>");
         }
         (None, _) if g == (G::Scatter { lines: false }) || g == G::Stock => x.push_str("<c:spPr><a:ln w=\"19050\"><a:noFill/></a:ln></c:spPr>"),
+        (None, false) if line_c.is_some() || s.no_line => {
+            let ln = ln_xml(line_c.as_deref(), s.line_width, s.no_line);
+            let _ = write!(x, "<c:spPr>{ln}</c:spPr>");
+        }
         _ => {}
     }
     match g {
@@ -1110,6 +1608,37 @@ fn series_xml(s: &Series, idx: usize, g: G, own: ChartKind, wb: &Workbook, si: u
         G::Line { markers: false, .. } | G::Scatter { lines: true } | G::Stock => x.push_str("<c:marker><c:symbol val=\"none\"/></c:marker>"),
         G::Bubble => x.push_str("<c:invertIfNegative val=\"0\"/>"),
         _ => {}
+    }
+    for pt in &s.points {
+        let mut sp = String::new();
+        if pt.no_fill {
+            sp.push_str("<a:noFill/>");
+        } else if let Some(c) = pt.fill.as_ref().and_then(|c| srgb(c, &wb.theme)) {
+            let _ = write!(sp, "<a:solidFill>{c}</a:solidFill>");
+        }
+        let plc = pt.line_color.as_ref().and_then(|c| srgb(c, &wb.theme));
+        sp.push_str(&ln_xml(plc.as_deref(), pt.line_width, pt.no_line));
+        if !sp.is_empty() {
+            let _ = write!(x, "<c:dPt><c:idx val=\"{}\"/><c:spPr>{sp}</c:spPr></c:dPt>", pt.idx);
+        }
+    }
+    // Emit series-level <c:dLbls> only when it carries settings beyond the group's plain showVal.
+    let needs_series_dl = |dl: &DataLabels| {
+        dl.delete
+            || dl.show_val != labels
+            || dl.show_percent
+            || dl.show_cat_name
+            || dl.show_ser_name
+            || dl.show_leader_lines
+            || dl.pos != DataLabelPos::Auto
+            || dl.separator.is_some()
+            || dl.num_fmt.is_some()
+            || !dl.points.is_empty()
+    };
+    if let Some(dl) = s.data_labels.as_ref().filter(|dl| needs_series_dl(dl)) {
+        x.push_str(&dlbls_full(dl, s.label_number_format.as_deref()));
+    } else if let Some(f) = s.label_number_format.as_deref() {
+        x.push_str(&dlbls(labels, Some(f)));
     }
     // Trendlines sit between dLbls and the data in CT_LineSer, CT_BarSer, CT_AreaSer,
     // CT_ScatterSer and CT_BubbleSer; pie and radar series have none.
@@ -1202,18 +1731,108 @@ fn trendline_xml(t: &Trendline, wb: &Workbook) -> String {
     x
 }
 
-fn dlbls(show: bool) -> String {
+/// `<c:numFmt>`: a typed format code, or "linked to source" when `None`.
+fn num_fmt_xml(code: Option<&str>) -> String {
+    match code {
+        Some(c) => format!("<c:numFmt formatCode=\"{}\" sourceLinked=\"0\"/>", esc_attr(c)),
+        None => "<c:numFmt formatCode=\"General\" sourceLinked=\"1\"/>".into(),
+    }
+}
+
+/// `<c:dLbls>`; a typed `fmt` comes first, as CT_DLbls orders it.
+fn dlbls(show: bool, fmt: Option<&str>) -> String {
     format!(
-        "<c:dLbls><c:showLegendKey val=\"0\"/><c:showVal val=\"{}\"/><c:showCatName val=\"0\"/><c:showSerName val=\"0\"/><c:showPercent val=\"0\"/><c:showBubbleSize val=\"0\"/></c:dLbls>",
+        "<c:dLbls>{}<c:showLegendKey val=\"0\"/><c:showVal val=\"{}\"/><c:showCatName val=\"0\"/><c:showSerName val=\"0\"/><c:showPercent val=\"0\"/><c:showBubbleSize val=\"0\"/></c:dLbls>",
+        fmt.map(|f| num_fmt_xml(Some(f))).unwrap_or_default(),
         show as u8
     )
 }
 
+fn dlbls_full(dl: &DataLabels, fallback_fmt: Option<&str>) -> String {
+    if dl.delete {
+        return "<c:dLbls><c:delete val=\"1\"/></c:dLbls>".into();
+    }
+    let mut out = String::from("<c:dLbls>");
+    for p in &dl.points {
+        let _ = write!(out, "<c:dLbl><c:idx val=\"{}\"/>", p.idx);
+        if p.delete {
+            out.push_str("<c:delete val=\"1\"/></c:dLbl>");
+            continue;
+        }
+        if let Some(t) = &p.text {
+            let _ = write!(out, "<c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{}</a:t></a:r></a:p></c:rich></c:tx>", esc(t));
+        }
+        if let Some(f) = p.num_fmt.as_deref() {
+            out.push_str(&num_fmt_xml(Some(f)));
+        }
+        if let Some(v) = p.show_val {
+            let _ = write!(out, "<c:showVal val=\"{}\"/>", u8::from(v));
+        }
+        if let Some(v) = p.show_cat_name {
+            let _ = write!(out, "<c:showCatName val=\"{}\"/>", u8::from(v));
+        }
+        if let Some(v) = p.show_ser_name {
+            let _ = write!(out, "<c:showSerName val=\"{}\"/>", u8::from(v));
+        }
+        if let Some(v) = p.show_percent {
+            let _ = write!(out, "<c:showPercent val=\"{}\"/>", u8::from(v));
+        }
+        out.push_str("</c:dLbl>");
+    }
+    if let Some(f) = dl.num_fmt.as_deref().or(fallback_fmt) {
+        out.push_str(&num_fmt_xml(Some(f)));
+    }
+    if let Some(pos) = dlbl_pos_xml(dl.pos) {
+        let _ = write!(out, "<c:dLblPos val=\"{pos}\"/>");
+    }
+    let _ = write!(
+        out,
+        "<c:showLegendKey val=\"0\"/><c:showVal val=\"{}\"/><c:showCatName val=\"{}\"/><c:showSerName val=\"{}\"/><c:showPercent val=\"{}\"/><c:showBubbleSize val=\"0\"/>",
+        u8::from(dl.show_val),
+        u8::from(dl.show_cat_name),
+        u8::from(dl.show_ser_name),
+        u8::from(dl.show_percent)
+    );
+    if let Some(sep) = &dl.separator {
+        let _ = write!(out, "<c:separator>{}</c:separator>", esc(sep));
+    }
+    if dl.show_leader_lines {
+        out.push_str("<c:showLeaderLines val=\"1\"/>");
+    }
+    out.push_str("</c:dLbls>");
+    out
+}
+
+fn area_style_xml(st: &ChartAreaStyle, wb: &Workbook) -> String {
+    if st.is_default() {
+        return String::new();
+    }
+    let mut inner = String::new();
+    if st.no_fill {
+        inner.push_str("<a:noFill/>");
+    } else if let Some(c) = st.fill.as_ref().and_then(|c| srgb(c, &wb.theme)) {
+        let _ = write!(inner, "<a:solidFill>{c}</a:solidFill>");
+    }
+    if st.no_line {
+        inner.push_str("<a:ln><a:noFill/></a:ln>");
+    } else if let Some(c) = st.line_color.as_ref().and_then(|c| srgb(c, &wb.theme)) {
+        let w_attr = st
+            .line_width
+            .filter(|w| w.is_finite())
+            .map(|w| format!(" w=\"{}\"", (f64::from(w) * EMU_PER_PT).round().clamp(0.0, 20_116_800.0) as i64))
+            .unwrap_or_default();
+        let _ = write!(inner, "<a:ln{w_attr}><a:solidFill>{c}</a:solidFill></a:ln>");
+    }
+    if inner.is_empty() { String::new() } else { format!("<c:spPr>{inner}</c:spPr>") }
+}
+
 /// Group `g` of `series`, each drawn as its kind in `kinds` (by series index).
 fn group_xml(g: G, series: &[(usize, &Series)], kinds: &[ChartKind], ch: &Chart, axes: (u32, u32), wb: &Workbook, si: usize) -> String {
-    let sers: String =
-        series.iter().map(|(i, s)| series_xml(s, *i, g, kinds.get(*i).copied().unwrap_or(ChartKind::ColumnClustered), wb, si)).collect();
-    let dl = dlbls(ch.data_labels);
+    let sers: String = series
+        .iter()
+        .map(|(i, s)| series_xml(s, *i, g, kinds.get(*i).copied().unwrap_or(ChartKind::ColumnClustered), ch.data_labels, wb, si))
+        .collect();
+    let dl = dlbls(ch.data_labels, None);
     let ax = format!("<c:axId val=\"{}\"/><c:axId val=\"{}\"/>", axes.0, axes.1);
     match g {
         G::Bar { bar, grouping } => {
@@ -1266,6 +1885,8 @@ struct Ax<'a> {
     grid: bool,
     title: Option<&'a str>,
     crosses_max: bool,
+    /// A typed number format (`None`: linked to source).
+    fmt: Option<&'a str>,
 }
 
 fn axis_xml(a: &Ax<'_>) -> String {
@@ -1282,9 +1903,10 @@ fn axis_xml(a: &Ax<'_>) -> String {
     if let Some(t) = a.title {
         s.push_str(&title_xml(t));
     }
+    s.push_str(&num_fmt_xml(a.fmt));
     let _ = write!(
         s,
-        "<c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"out\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"{}\"/><c:crosses val=\"{}\"/>",
+        "<c:majorTickMark val=\"out\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"{}\"/><c:crosses val=\"{}\"/>",
         a.cross,
         if a.crosses_max { "max" } else { "autoZero" }
     );
@@ -1301,8 +1923,81 @@ fn strip_book(link: &str) -> &str {
     link.strip_prefix('[').and_then(|r| r.split_once(']')).map_or(link, |(_, rest)| rest)
 }
 
+/// Locate the pivot source name's text without reserializing a kept chart or its extensions.
+fn pivot_source_name(xml: &[u8]) -> Option<(std::ops::Range<usize>, String)> {
+    use quick_xml::events::Event;
+
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut depth = 0;
+    let mut in_source = false;
+    loop {
+        let start = reader.buffer_position() as usize;
+        match reader.read_event().ok()? {
+            Event::Start(e) => {
+                match (depth, e.local_name().as_ref()) {
+                    (0, "chartSpace") => {}
+                    (0, _) | (1, "chart") => return None,
+                    (1, "pivotSource") => in_source = true,
+                    (2, "name") if in_source => {
+                        let span = reader.read_to_end(e.name()).ok()?;
+                        let end = reader.buffer_position() as usize;
+                        let name = crate::xml::parse(&xml[start..end]).ok()?.text;
+                        return Some((span.start as usize..span.end as usize, name));
+                    }
+                    _ => {}
+                }
+                depth += 1;
+            }
+            Event::End(_) if depth <= 2 => {
+                if depth == 1 || in_source {
+                    return None;
+                }
+                depth -= 1;
+            }
+            Event::End(_) => depth -= 1,
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+
+/// Patch just the link's text when its original PivotTable has a unique renamed target.
+pub(crate) fn rebind_pivot_source<'a>(data: &mut Vec<u8>, book_name: &str, rename: impl FnOnce(&str, &str) -> Option<&'a str>) -> Option<()> {
+    use std::borrow::Cow;
+
+    let xml = crate::xml::to_utf8(data);
+    let (span, link) = pivot_source_name(&xml)?;
+    let (qualifier, original) = strip_book(link.trim()).rsplit_once('!')?;
+    let name = rename(&gridcraft_core::unquote_sheet(qualifier), original.trim())?;
+    let link = format!("[{}]{}!{}", esc(book_name), esc(qualifier), esc(name));
+    match xml {
+        Cow::Borrowed(xml) => {
+            let bom = data.len() - xml.len();
+            data.splice(span.start + bom..span.end + bom, link.bytes());
+        }
+        Cow::Owned(xml) => {
+            // A kept UTF-16 chart retains both its original encoding and declaration.
+            let (bom, little_endian) = match data.as_slice() {
+                [0xFF, 0xFE, ..] => (2, true),
+                [0xFE, 0xFF, ..] => (2, false),
+                [0, ..] => (0, false),
+                _ => (0, true),
+            };
+            let offset = |i| Some(bom + 2 * std::str::from_utf8(&xml[..i]).ok()?.encode_utf16().count());
+            let units = link.encode_utf16().flat_map(|u| if little_endian { u.to_le_bytes() } else { u.to_be_bytes() });
+            data.splice(offset(span.start)?..offset(span.end)?, units);
+        }
+    }
+    Some(())
+}
+
+#[cfg(test)]
 /// Chart part XML for a model chart on sheet `si`.
 pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart, book_name: &str) -> String {
+    write_chart_with_user_shapes(wb, si, ch, book_name, None)
+}
+
+pub(crate) fn write_chart_with_user_shapes(wb: &Workbook, si: usize, ch: &Chart, book_name: &str, user_shapes: Option<&str>) -> String {
     let mut s = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><c:roundedCorners val=\"0\"/>",
     );
@@ -1418,6 +2113,7 @@ pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart, book_name: &str) -> Str
             grid: false,
             title: ch.x_title.as_deref(),
             crosses_max: false,
+            fmt: if primary_axes == Axes::Values { ch.axis_number_formats.x.as_deref() } else { None },
         }));
         s.push_str(&axis_xml(&Ax {
             cat: false,
@@ -1428,6 +2124,7 @@ pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart, book_name: &str) -> Str
             grid: ch.gridlines,
             title: ch.y_title.as_deref(),
             crosses_max: false,
+            fmt: ch.axis_number_formats.y.as_deref(),
         }));
     }
     // The secondary axes: their categories (or x values) hidden, their values on the far side.
@@ -1438,8 +2135,18 @@ pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart, book_name: &str) -> Str
         Axes::Category => (true, "b", "r"),
     };
     if !cat_pos.is_empty() {
-        s.push_str(&axis_xml(&Ax { cat, id: 3, cross: 4, pos: cat_pos, delete: true, grid: false, title: None, crosses_max: false }));
-        s.push_str(&axis_xml(&Ax { cat: false, id: 4, cross: 3, pos: val_pos, delete: false, grid: false, title: None, crosses_max: true }));
+        s.push_str(&axis_xml(&Ax { cat, id: 3, cross: 4, pos: cat_pos, delete: true, grid: false, title: None, crosses_max: false, fmt: None }));
+        s.push_str(&axis_xml(&Ax {
+            cat: false,
+            id: 4,
+            cross: 3,
+            pos: val_pos,
+            delete: false,
+            grid: false,
+            title: None,
+            crosses_max: true,
+            fmt: ch.axis_number_formats.y2.as_deref(),
+        }));
     }
     if let Some(t) = &ch.data_table {
         let _ = write!(
@@ -1462,6 +2169,11 @@ pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart, book_name: &str) -> Str
     if let Some(p) = pos {
         let _ = write!(s, "<c:legend><c:legendPos val=\"{p}\"/><c:overlay val=\"0\"/></c:legend>");
     }
-    s.push_str("<c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"gap\"/></c:chart></c:chartSpace>");
+    let sp = area_style_xml(&ch.area_style, wb);
+    let _ = write!(s, "<c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"gap\"/></c:chart>{sp}");
+    if let Some(rid) = user_shapes {
+        let _ = write!(s, "<c:userShapes r:id=\"{rid}\"/>");
+    }
+    s.push_str("</c:chartSpace>");
     s
 }

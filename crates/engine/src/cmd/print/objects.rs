@@ -146,8 +146,23 @@ pub(super) fn fallback_lines(text: &str, h: f32, line_h: f32) -> impl Iterator<I
     text.lines().take(n)
 }
 
-fn anchor_rect(sh: &Sheet, a: &Anchor) -> (f64, f64, f64, f64) {
-    (sh.col_left(a.cell.col) + a.dx as f64, sh.row_top(a.cell.row) + a.dy as f64, a.width.max(0.0) as f64, a.height.max(0.0) as f64)
+/// Object rectangle `(x, y, w, h)` in printed sheet-point coordinates relative to A1,
+/// matching the coordinate space of each page block's `[px0..px1] × [py0..py1]` bounds.
+fn anchor_printed_rect(b: &Block, sh: &Sheet, a: &Anchor) -> (f64, f64, f64, f64) {
+    let kx = f64::from(b.kx);
+    let ky = f64::from(b.ky);
+    let k = f64::from(b.k);
+    let w = f64::from(a.width.max(0.0));
+    let h = f64::from(a.height.max(0.0));
+    let cx = sh.col_left(a.cell.col);
+    let cy = b.lay.row_top(sh, a.cell.row);
+    let dx = f64::from(a.dx);
+    let dy = f64::from(a.dy);
+    match a.mode {
+        gridcraft_model::AnchorMode::Absolute => (cx * kx + dx * k, cy * ky + dy * k, w * k, h * k),
+        gridcraft_model::AnchorMode::MoveOnly => ((cx + dx) * kx, (cy + dy) * ky, w * k, h * k),
+        gridcraft_model::AnchorMode::MoveAndSize => ((cx + dx) * kx, (cy + dy) * ky, w * kx, h * ky),
+    }
 }
 
 /// Decodes an embedded picture to RGBA, downscaled to at most `max_w`×`max_h` pixels, unless the
@@ -169,33 +184,24 @@ fn decode_image(data: &[u8], max_w: u32, max_h: u32, room: u64) -> Option<Decode
 /// picture again, but the decode happens once).
 pub(super) fn draw_objects(pg: &mut Page, wb: &Workbook, si: usize, sh: &Sheet, b: &Block, pics: &mut PicCache) {
     let block = b.range();
-    let (sx0, sy0) = (sh.col_left(block.start.col), sh.row_top(block.start.row));
-    let (sx1, sy1) = (sh.col_left(block.end.col.saturating_add(1)), sh.row_top(block.end.row.saturating_add(1)));
+    let (px0, py0) = (sh.col_left(block.start.col) * f64::from(b.kx), b.lay.row_top(sh, block.start.row) * f64::from(b.ky));
+    let (px1, py1) =
+        (sh.col_left(block.end.col.saturating_add(1)) * f64::from(b.kx), b.lay.row_top(sh, block.end.row.saturating_add(1)) * f64::from(b.ky));
     let (bx, by) = (b.xs.first().copied().unwrap_or(0.0), b.ys.first().copied().unwrap_or(0.0));
     let (bw, bh) = (b.xs.last().copied().unwrap_or(bx) - bx, b.ys.last().copied().unwrap_or(by) - by);
-    let visible = |r: (f64, f64, f64, f64)| r.2 > 0.0 && r.3 > 0.0 && r.0 < sx1 && r.0 + r.2 > sx0 && r.1 < sy1 && r.1 + r.3 > sy0;
+    let visible = |r: (f64, f64, f64, f64)| r.2 > 0.0 && r.3 > 0.0 && r.0 < px1 && r.0 + r.2 > px0 && r.1 < py1 && r.1 + r.3 > py0;
     let place = |r: (f64, f64, f64, f64)| {
-        (b.text_x(bx + ((r.0 - sx0) as f32) * b.k, r.2 as f32 * b.k), by + ((r.1 - sy0) as f32) * b.k, r.2 as f32 * b.k, r.3 as f32 * b.k)
+        let ox = bx + (r.0 - px0) as f32;
+        let oy = by + (r.1 - py0) as f32;
+        let w = r.2 as f32;
+        let h = r.3 as f32;
+        (b.text_x(ox, w), oy, w, h)
     };
     pg.save();
     pg.clip_rect(b.text_x(bx, bw), by, bw, bh);
     draw_sparklines(pg, wb, si, sh, b, block);
-    for (imi, im) in sh.images.iter().enumerate() {
-        let r = anchor_rect(sh, &im.anchor);
-        if !visible(r) {
-            continue;
-        }
-        let (x, y, w, h) = place(r);
-        // About 150 dpi is plenty for print.
-        let (mw, mh) = (((w / 72.0) * 150.0).ceil().clamp(1.0, 4000.0) as u32, ((h / 72.0) * 150.0).ceil().clamp(1.0, 4000.0) as u32);
-        let room = pg.image_room();
-        if let Some(decoded) = pics.get(PicKey::Floating(si, imi), || decode_image(&im.data, mw, mh, room)) {
-            let (px, pw, ph) = &*decoded;
-            pg.image_rgba(Rect::new(x, y, w, h), px, [*pw, *ph]);
-        }
-    }
     for shp in &sh.shapes {
-        let r = anchor_rect(sh, &shp.anchor);
+        let r = anchor_printed_rect(b, sh, &shp.anchor);
         if !visible(r) {
             continue;
         }
@@ -221,16 +227,32 @@ pub(super) fn draw_objects(pg: &mut Page, wb: &Workbook, si: usize, sh: &Sheet, 
         }
         draw_shape(pg, wb, shp, b, (x, y, w, h));
     }
-    for (chi, ch) in sh.charts.iter().enumerate() {
-        let r = anchor_rect(sh, &ch.anchor);
+    for (imi, im) in sh.images.iter().enumerate() {
+        let r = anchor_printed_rect(b, sh, &im.anchor);
         if !visible(r) {
             continue;
         }
-        let (x, y, _, _) = place(r);
+        let (x, y, w, h) = place(r);
+        // About 150 dpi is plenty for print.
+        let (mw, mh) = (((w / 72.0) * 150.0).ceil().clamp(1.0, 4000.0) as u32, ((h / 72.0) * 150.0).ceil().clamp(1.0, 4000.0) as u32);
+        let room = pg.image_room();
+        if let Some(decoded) = pics.get(PicKey::Floating(si, imi), || decode_image(&im.data, mw, mh, room)) {
+            let (px, pw, ph) = &*decoded;
+            pg.image_rgba(Rect::new(x, y, w, h), px, [*pw, *ph]);
+        }
+    }
+    for (chi, ch) in sh.charts.iter().enumerate() {
+        let r = anchor_printed_rect(b, sh, &ch.anchor);
+        if !visible(r) {
+            continue;
+        }
+        let (x, y, w, h) = place(r);
+        let chart_w = if b.k > 0.0 { w / b.k } else { ch.anchor.width.max(0.0) };
+        let chart_h = if b.k > 0.0 { h / b.k } else { ch.anchor.height.max(0.0) };
         // As for pictures, each page gets its own copy of the drawing commands.
         let prims = pics.chart((si, chi), || {
             let data = gridcraft_chart::resolve(wb, si, ch);
-            gridcraft_chart::render(ch, &data, r.2 as f32, r.3 as f32, &PdfMeasure)
+            gridcraft_chart::render(ch, &data, chart_w, chart_h, &PdfMeasure)
         });
         if let Some(prims) = prims {
             draw_prims(pg, prims, Xf { ox: x, oy: y, k: b.k });
@@ -315,22 +337,41 @@ fn draw_shape(pg: &mut Page, wb: &Workbook, shp: &gridcraft_model::Shape, b: &Bl
     let text_box = shp.kind == ShapeKind::TextBox;
     let size = fm.font_size.unwrap_or(11.0).clamp(1.0, 4000.0) * b.scale;
     let font = Font::styled(Font::family_for(fm.font.as_deref().unwrap_or("")), fm.bold, fm.italic);
-    let color = fm.text_color.and_then(|c| rgb_of(c, wb)).unwrap_or([0, 0, 0]);
+    let default_color = match fill {
+        Some([fr, fg, fb]) if shp.kind != ShapeKind::WordArt => {
+            let luma = 0.299 * f32::from(fr) + 0.587 * f32::from(fg) + 0.114 * f32::from(fb);
+            if luma < 128.0 { [255, 255, 255] } else { [0, 0, 0] }
+        }
+        _ => [0, 0, 0],
+    };
+    let color = fm.text_color.and_then(|c| rgb_of(c, wb)).unwrap_or(default_color);
     let align = fm.align.unwrap_or(if text_box { ShapeTextAlign::Left } else { ShapeTextAlign::Center });
     let anchor = fm.anchor.unwrap_or(if text_box { ShapeTextAnchor::Top } else { ShapeTextAnchor::Middle });
-    let lines = wrap_lines(&shp.text, font, size, (w - 4.0 * b.k).max(size), TextDirection::Auto);
+    let r_inset = 2.0 * b.k;
+    let l_indent =
+        if fm.left_indent.is_finite() && fm.left_indent > 0.0 { (fm.left_indent * b.scale).min((w - 2.0 * r_inset).max(0.0) * 0.6) } else { 0.0 };
+    let l_inset = r_inset + l_indent;
+    let wrap_w = (w - l_inset - r_inset).max(size);
+    let lines = wrap_lines(&shp.text, font, size, wrap_w, TextDirection::Auto);
     let block_h = lines.len().min(500) as f32 * size * 1.2;
     let mut yy = match anchor {
-        ShapeTextAnchor::Top => y + 2.0 * b.k,
+        ShapeTextAnchor::Top => y + r_inset,
         ShapeTextAnchor::Middle => y + (h - block_h) / 2.0,
-        ShapeTextAnchor::Bottom => y + h - 2.0 * b.k - block_h,
+        ShapeTextAnchor::Bottom => y + h - r_inset - block_h,
     } + size * 0.8;
+    let needs_clip = angle == 0.0
+        && (block_h + 2.0 * r_inset > h
+            || lines.iter().take(500).any(|l| gridcraft_pdf::text_width_with_direction(font, size, &l.text, l.direction) > w - l_inset - r_inset));
+    if needs_clip {
+        pg.save();
+        pg.clip_rect(x, y, w, h);
+    }
     for l in lines.iter().take(500) {
         let lw = gridcraft_pdf::text_width_with_direction(font, size, &l.text, l.direction);
         let lx = match align {
-            ShapeTextAlign::Left => x + 2.0 * b.k,
-            ShapeTextAlign::Center => x + (w - lw) / 2.0,
-            ShapeTextAlign::Right => x + w - 2.0 * b.k - lw,
+            ShapeTextAlign::Left => x + l_inset,
+            ShapeTextAlign::Center => x + l_inset + ((w - l_inset - r_inset) - lw) / 2.0,
+            ShapeTextAlign::Right => x + w - r_inset - lw,
         };
         // WordArt's drop shadow: the line again, offset, in the shadow colour (under the text).
         if let Some(sc) = fm.text_shadow.and_then(|c| rgb_of(c, wb)) {
@@ -352,5 +393,8 @@ fn draw_shape(pg: &mut Page, wb: &Workbook, shp: &gridcraft_model::Shape, b: &Bl
         let [tx, ty] = turn([lx, yy]);
         pg.text_rotated_with_direction(Baseline { origin: Point::new(tx, ty), angle }, size, font, color, &l.text, l.direction);
         yy += size * 1.2;
+    }
+    if needs_clip {
+        pg.restore();
     }
 }

@@ -40,6 +40,8 @@ fn workbook(categories: &str, values: &str) -> Workbook {
             quartiles: Default::default(),
             number_format: None,
             innermost_categories: false,
+            label_number_format: None,
+            ..Default::default()
         }],
         legend: LegendPos::Bottom,
         data_labels: false,
@@ -51,8 +53,12 @@ fn workbook(categories: &str, values: &str) -> Workbook {
         x_title: None,
         y_title: None,
         source: None,
-        by_rows: false,
         pivot: None,
+        by_rows: false,
+        axis_number_formats: Default::default(),
+        pivot_label_formats: Vec::new(),
+        area_style: Default::default(),
+        user_shapes: Vec::new(),
     });
     Workbook { sheets: vec![Arc::new(s)], ..Workbook::default() }
 }

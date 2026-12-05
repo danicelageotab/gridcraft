@@ -25,11 +25,414 @@ impl T {
         self.wb.sheet_mut(0).unwrap().cells.set(c(at), cell);
         self.calc.cells_changed(&mut self.wb, &[(0, c(at))]);
     }
+    fn set_legacy_array(&mut self, at: &str, input: &str, range: &str) {
+        let mut formula = Formula::new(input);
+        formula.array = gridcraft_core::RangeRef::parse(range);
+        assert!(formula.array.is_some(), "{range}");
+        std::sync::Arc::make_mut(&mut self.wb.sheets[0]).cells.set(c(at), Cell::formula(formula));
+        self.calc.cells_changed(&mut self.wb, &[(0, c(at))]);
+    }
     fn get(&self, at: &str) -> Value {
         self.wb.sheet(0).unwrap().value(c(at))
     }
     fn num(&self, at: &str) -> f64 {
         self.get(at).as_f64().unwrap_or_else(|| panic!("{at} = {:?}", self.get(at)))
+    }
+}
+
+#[test]
+fn unary_plus_preserves_values_but_not_reference_identity() {
+    let mut t = T::new();
+    t.set("A1", "TRUE");
+    t.set("B1", "=+TRUE");
+    t.set("B2", "=+A1");
+    t.set("B3", "=TYPE(+\"3\")");
+    t.set("B4", "=IF(+A2=\"\",\"\",+A2)");
+    t.set("B5", "=+A2");
+    t.set("B6", "=+A1+1");
+    t.set("B7", "=-A1");
+    t.set("B8", "=+{TRUE;\"3\";#N/A}");
+    t.set("B11", "=ISREF(+A1)");
+
+    assert_eq!(t.get("B1"), Value::Bool(true));
+    assert_eq!(t.get("B2"), Value::Bool(true));
+    assert_eq!(t.num("B3"), 2.0);
+    assert_eq!(t.get("B4"), Value::text(""));
+    assert_eq!((t.num("B5"), t.num("B6"), t.num("B7")), (0.0, 2.0, -1.0));
+    assert_eq!(t.get("B8"), Value::Bool(true));
+    assert_eq!(t.get("B9"), Value::text("3"));
+    assert_eq!(t.get("B10"), Value::Error(CellError::NA));
+    assert_eq!(t.get("B11"), Value::Bool(false));
+}
+
+#[test]
+fn transition_arithmetic_uses_the_formula_worksheet() {
+    let mut t = T::new();
+    t.wb.sheets.push(std::sync::Arc::new(gridcraft_model::Sheet::new("Ordinary")));
+    t.wb.sheet_mut(0).unwrap().transition_evaluation = true;
+    t.wb.sheet_mut(1).unwrap().cells.set(c("A1"), Cell::value(Value::text("text")));
+    t.wb.sheet_mut(1).unwrap().cells.set(c("B1"), Cell::formula(Formula::new("=Sheet1!A1+2")));
+    t.wb.sheet_mut(1).unwrap().cells.set(c("C1"), Cell::formula(Formula::new("=ROUND(SUM(Sheet1!B1:C1),2)")));
+    t.set("A1", "text");
+    t.set("B1", "=4+(Ordinary!A1-2)/2");
+    t.set("C1", "=SUM({\"-\",2}+1)");
+    t.set("D1", "=7+\"comment\"/2");
+    t.set("E1", "=1/A1");
+    t.set("F1", "=A1&#N/A");
+    t.set("G1", "=A1&\"!\"");
+    t.set("H1", "=2+-A1");
+    t.calc.recalc_all(&mut t.wb);
+
+    assert_eq!((t.num("B1"), t.num("C1"), t.num("D1"), t.num("H1")), (3.0, 4.0, 7.0, 2.0));
+    assert_eq!(t.get("E1"), Value::Error(CellError::Div0));
+    assert_eq!(t.get("F1"), Value::Error(CellError::NA));
+    assert_eq!(t.get("G1"), Value::text("text!"));
+    assert_eq!(t.wb.sheet(1).unwrap().value(c("B1")), Value::Error(CellError::Value));
+    assert_eq!(t.wb.sheet(1).unwrap().value(c("C1")), Value::number(7.0));
+}
+
+#[test]
+fn transition_comparisons_coerce_blank_and_empty_text() {
+    for transition in [false, true] {
+        let mut t = T::new();
+        t.wb.sheet_mut(0).unwrap().transition_evaluation = transition;
+        t.set("A2", "=\"\"");
+        t.set("B1", "=IF(A1=\" \",12.5,0)");
+        t.set("B2", "=IF(0=A2,\"\",4)");
+        t.set("B3", "=\"abc\"=0");
+        t.set("B4", "=\"\"=\" \"");
+        t.set("B5", "=A1=#N/A");
+        assert_eq!(t.num("B1"), if transition { 12.5 } else { 0.0 });
+        assert_eq!(t.get("B2"), if transition { Value::text("") } else { Value::number(4.0) });
+        assert_eq!(t.get("B3"), Value::Bool(transition));
+        assert_eq!(t.get("B4"), Value::Bool(false));
+        assert_eq!(t.get("B5"), Value::Error(CellError::NA));
+    }
+}
+
+fn set_transition(t: &mut T, enabled: bool) {
+    if let Some(sheet) = t.wb.sheet_mut(0) {
+        sheet.transition_evaluation = enabled;
+    }
+}
+
+#[test]
+fn measured_transition_comparisons() {
+    for transition in [false, true] {
+        let mut t = T::new();
+        set_transition(&mut t, transition);
+        t.set("A2", "=\"\"");
+        t.set("A3", "text");
+        t.set("A4", "=\"1\"");
+        t.set("A5", "FALSE");
+        t.set("A6", "TRUE");
+        for (formula, ordinary, lotus) in [
+            ("=A1=A3", false, true),
+            ("=A4=A1", false, true),
+            ("=A3<>0", true, false),
+            ("=0<>A4", true, false),
+            ("=\" \"<1", false, true),
+            ("=A4>1", true, false),
+            ("=A5<=\"1\"", false, true),
+            ("=1>=A6", false, true),
+            ("=A5=A2", false, true),
+            ("=A2=0", false, true),
+            ("=A3=A4", false, false),
+            ("=A2<A4", true, true),
+        ] {
+            t.set("B1", formula);
+            assert_eq!(t.get("B1"), Value::Bool(if transition { lotus } else { ordinary }), "{formula}");
+        }
+    }
+}
+
+#[test]
+fn measured_transition_concat_blank() {
+    for transition in [false, true] {
+        let mut t = T::new();
+        set_transition(&mut t, transition);
+        t.set("A2", "=\"\"");
+        let blank = if transition { Value::Error(CellError::Value) } else { Value::text("x") };
+        for (formula, expected) in [
+            ("=\"x\"&A1", blank.clone()),
+            ("=IF(A1=\"\",\"x\"&A1,\"no\")", blank),
+            ("=A1&A1", if transition { Value::Error(CellError::Value) } else { Value::text("") }),
+            ("=1&A1", if transition { Value::Error(CellError::Value) } else { Value::text("1") }),
+            ("=\"\"&A1", if transition { Value::Error(CellError::Value) } else { Value::text("") }),
+            ("=A1&\"\"", if transition { Value::Error(CellError::Value) } else { Value::text("") }),
+            ("=INDEX(A1:A2,1)&\"x\"", if transition { Value::Error(CellError::Value) } else { Value::text("x") }),
+            ("=IF(TRUE,A1)&\"x\"", if transition { Value::Error(CellError::Value) } else { Value::text("x") }),
+            // Not measured: empty text keeps the previous result.
+            ("=\"x\"&A2", Value::text("x")),
+            ("=\"x\"&#N/A", Value::Error(CellError::NA)),
+        ] {
+            t.set("B1", formula);
+            assert_eq!(t.get("B1"), expected, "{formula}");
+        }
+        t.set("B3", "=A1:A2&\"x\"");
+        assert_eq!(t.get("B3"), if transition { Value::Error(CellError::Value) } else { Value::text("x") });
+        assert_eq!(t.get("B4"), Value::text("x"));
+    }
+}
+
+#[test]
+fn measured_transition_average_text_literal() {
+    for transition in [false, true] {
+        let mut t = T::new();
+        set_transition(&mut t, transition);
+        t.set("A1", "-1");
+        t.set("A2", "=\"1\"");
+        t.set("A3", "text");
+        t.set("B1", "=AVERAGE(A1:A3)");
+        t.set("B2", "=AVERAGE(-1,\"1\")");
+        t.set("B3", "=AVERAGE(-1,\"abc\")");
+        t.set("B4", "=AVERAGE(-1,\"\")");
+        t.set("B5", "=AVERAGE(-1,A2)");
+        t.set("B6", "=AVERAGE(-1,A4)");
+        t.set("B7", "=AVERAGE(-1,TRUE)");
+        assert_eq!(t.get("B1"), Value::number(-1.0));
+        assert_eq!(t.get("B2"), Value::number(if transition { -0.5 } else { 0.0 }));
+        let expected = if transition { Value::number(-0.5) } else { Value::Error(CellError::Value) };
+        assert_eq!([t.get("B3"), t.get("B4")], [expected.clone(), expected]);
+        assert_eq!([t.num("B5"), t.num("B6"), t.num("B7")], [-1.0, -1.0, 0.0]);
+    }
+}
+
+#[test]
+fn measured_transition_database_plain_text_criterion() {
+    for transition in [false, true] {
+        let mut t = T::new();
+        set_transition(&mut t, transition);
+        for (at, input) in
+            [("A1", "Color"), ("A2", "Blue"), ("A3", "Bluebird"), ("A4", "Bluesky"), ("A5", "DarkBlue"), ("B1", "Color"), ("B2", "Blue")]
+        {
+            t.set(at, input);
+        }
+        t.set("C1", "=DCOUNTA(A1:A5,1,B1:B2)");
+        assert_eq!(t.get("C1"), Value::number(if transition { 1.0 } else { 3.0 }));
+        t.set("B2", "Blue*");
+        assert_eq!(t.get("C1"), Value::number(3.0));
+    }
+}
+
+#[test]
+fn measured_transition_datevalue_non_text() {
+    for transition in [false, true] {
+        let mut t = T::new();
+        set_transition(&mut t, transition);
+        t.set("A1", "=\"08/14 \"");
+        t.set("B1", "=DATEVALUE(A1+1)");
+        t.set("B2", "=DATEVALUE(A1)");
+        t.set("B3", "=DATEVALUE(A1)+1");
+        t.set("A3", "5");
+        assert_eq!(t.get("B1"), if transition { Value::number(1.0) } else { Value::Error(CellError::Value) });
+        assert!(t.num("B2") > 0.0);
+        assert_eq!(t.num("B3"), t.num("B2") + 1.0);
+        for (formula, value) in [
+            ("=DATEVALUE(1)", 1.0),
+            ("=DATEVALUE(0)", 0.0),
+            ("=DATEVALUE(1.5)", 1.5),
+            ("=DATEVALUE(-5)", -5.0),
+            ("=DATEVALUE(TRUE)", 1.0),
+            ("=DATEVALUE(A2)", 0.0),
+            ("=DATEVALUE(A3)", 5.0),
+            ("=DATEVALUE(A1-1)", -1.0),
+            ("=DATEVALUE(A1*1)", 0.0),
+            ("=DATEVALUE(2958466)", 2_958_466.0),
+            ("=DATEVALUE(1E9)", 1e9),
+        ] {
+            t.set("B4", formula);
+            assert_eq!(t.get("B4"), if transition { Value::number(value) } else { Value::Error(CellError::Value) }, "{formula}");
+        }
+        t.set("B4", "=DATEVALUE(A1&\"\")");
+        assert_eq!(t.get("B4"), t.get("B2"));
+        t.set("B4", "=DATEVALUE(\"5\")");
+        assert_eq!(t.get("B4"), Value::Error(CellError::Value));
+    }
+}
+
+#[test]
+fn measured_aggregate_reference_form_rejects_computed_arrays() {
+    for transition in [false, true] {
+        let mut t = T::new();
+        set_transition(&mut t, transition);
+        for (at, input) in [("A1", "-1"), ("A2", "=\"1\""), ("A3", "a"), ("B1", "y"), ("B2", "n"), ("B3", "y")] {
+            t.set(at, input);
+        }
+        t.set("C1", "=AGGREGATE(2,6,A1:A3/(B1:B3=\"y\"))");
+        t.set("C2", "=AGGREGATE(2,6,(A1:A3+0)/(B1:B3=\"y\"))");
+        t.set("C3", "=AGGREGATE(2,6,A1:A3)");
+        t.set("C4", "=AGGREGATE(2,6,-1)");
+        assert_eq!([t.get("C1"), t.get("C2")], [Value::Error(CellError::Value), Value::Error(CellError::Value)]);
+        assert_eq!([t.get("C3"), t.get("C4")], [Value::number(1.0), Value::number(1.0)]);
+    }
+}
+
+#[test]
+fn measured_aggregate_reference_form_rejects_array_constants() {
+    for transition in [false, true] {
+        let mut t = T::new();
+        set_transition(&mut t, transition);
+        for (name, formula) in [("ArrConst", "={1,2,3}"), ("ArrExpr", "={1,2}*1")] {
+            t.wb.names.push(gridcraft_model::DefinedName {
+                name: name.into(),
+                scope: None,
+                formula: formula.into(),
+                comment: String::new(),
+                hidden: false,
+                uid: Default::default(),
+                legacy_grid: false,
+            });
+        }
+        for (at, input) in [("A1", "1"), ("A2", "2"), ("A3", "3")] {
+            t.set(at, input);
+        }
+        for code in 1..=13 {
+            t.set("B1", &format!("=AGGREGATE({code},6,{{1,2,3}})"));
+            assert_eq!(t.get("B1"), Value::Error(CellError::Value), "code={code}, transition={transition}");
+        }
+        for formula in [
+            "=AGGREGATE(9,6,ArrConst)",
+            "=AGGREGATE(9,6,A1:A3,{1,2})",
+            "=AGGREGATE(9,6,ArrExpr)",
+            "=AGGREGATE(9,6,LET(x,{1,2,3},x))",
+            "=AGGREGATE(9,6,(A1:A3)*1)",
+        ] {
+            t.set("B1", formula);
+            assert_eq!(t.get("B1"), Value::Error(CellError::Value), "{formula}");
+        }
+        t.set("B1", "=AGGREGATE(14,6,{1,2,3},1)");
+        assert_eq!(t.get("B1"), Value::number(3.0));
+    }
+}
+
+#[test]
+fn measured_multisheet_reference_in_arithmetic_and_sum() {
+    for transition in [false, true] {
+        let mut t = T::new();
+        set_transition(&mut t, transition);
+        for (name, value) in [("First", 2.0), ("Last", 3.0)] {
+            let mut sheet = gridcraft_model::Sheet::new(name);
+            sheet.set_value(c("A1"), Value::number(value));
+            t.wb.sheets.push(std::sync::Arc::new(sheet));
+        }
+        t.set("A1", "=First:Last!A1+0");
+        // The legacy workbook importer inserts implicit intersection in scalar context.
+        t.set("A3", "=@First:Last!A1+0");
+        t.set("A2", "=SUM(First:Last!A1)");
+        assert_eq!(t.get("A1"), Value::Error(CellError::Ref));
+        assert_eq!(t.get("A3"), Value::Error(CellError::Ref));
+        assert_eq!(t.get("A2"), Value::number(5.0));
+    }
+}
+
+#[test]
+fn transition_arithmetic_in_a_sheet_scoped_name_follows_the_formula_worksheet() {
+    let mut t = T::new();
+    t.wb.sheets.push(std::sync::Arc::new(gridcraft_model::Sheet::new("Ordinary")));
+    t.wb.sheet_mut(0).unwrap().transition_evaluation = true;
+    for (name, scope) in [("Flagged", Some(0)), ("Plain", Some(1)), ("Book", None)] {
+        t.wb.names.push(gridcraft_model::DefinedName {
+            name: name.into(),
+            scope,
+            formula: "\"text\"+2".into(),
+            comment: String::new(),
+            hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
+        });
+    }
+    let ordinary = t.wb.sheet_mut(1).unwrap();
+    ordinary.cells.set(c("A1"), Cell::formula(Formula::new("=Sheet1!Flagged")));
+    ordinary.cells.set(c("A2"), Cell::formula(Formula::new("=Plain")));
+    ordinary.cells.set(c("A3"), Cell::formula(Formula::new("=Book")));
+    t.set("A1", "=Flagged");
+    t.set("A2", "=Ordinary!Plain");
+    t.set("A3", "=Book");
+    t.calc.recalc_all(&mut t.wb);
+
+    // The worksheet holding the formula decides, not the sheet the name is scoped to.
+    assert_eq!((t.num("A1"), t.num("A2"), t.num("A3")), (2.0, 2.0, 2.0));
+    for at in ["A1", "A2", "A3"] {
+        assert_eq!(t.wb.sheet(1).unwrap().value(c(at)), Value::Error(CellError::Value), "Ordinary!{at}");
+    }
+}
+
+#[test]
+fn transition_arithmetic_applies_to_aggregate_filtered_division() {
+    let mut t = T::new();
+    t.wb.sheet_mut(0).unwrap().transition_evaluation = true;
+    for (at, input) in [("A1", "5"), ("A2", "text"), ("A3", "7"), ("B1", "y"), ("B2", "y"), ("B3", "y")] {
+        t.set(at, input);
+    }
+    t.set("C1", "=AGGREGATE(15,6,A1:A3/(B1:B3=\"y\"),1)");
+    // Text divided by TRUE contributes a zero to SMALL on the transition sheet.
+    assert_eq!(t.get("C1"), Value::number(0.0));
+
+    // Trailing blanks match zero too, so this case must evaluate the full range.
+    t.set("B1", "=\"\"");
+    t.set("B2", "0");
+    t.set("C2", "=AGGREGATE(14,6,A1:A64/(B1:B64=0),63)");
+    assert_eq!(t.get("C2"), Value::number(0.0));
+}
+
+#[test]
+fn transition_aggregate_filtered_division_matches_boolean_to_number() {
+    let mut t = T::new();
+    set_transition(&mut t, true);
+    for (at, input) in [("A1", "5"), ("B1", "1"), ("A65", "7"), ("B65", "TRUE")] {
+        t.set(at, input);
+    }
+    // Both fast calls must run in one pass to share the cached column and warm its index.
+    if let Some(sheet) = t.wb.sheet_mut(0) {
+        for (at, formula) in [
+            ("C1", "=AGGREGATE(14,6,A1:A100/(B1:B100=1),1)"),
+            ("C2", "=AGGREGATE(14,6,(A1:A100/(B1:B100=1))*1,1)"),
+            ("C3", "=AGGREGATE(14,6,A1:A100/(B1:B100=1),2)"),
+        ] {
+            sheet.cells.set(c(at), Cell::formula(Formula::new(formula)));
+        }
+    }
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!([t.get("C1"), t.get("C2")], [Value::number(7.0), Value::number(7.0)]);
+    assert_eq!(t.get("C3"), Value::number(5.0));
+}
+
+/// The AGGREGATE filtered-division shortcut gives what the general path gives (the same formula
+/// wrapped in `*1`, which the shortcut does not take), on ordinary and transition sheets: text,
+/// errors, blanks, empty text and spaces on both sides, trailing blanks past the used range,
+/// predicates that match nothing, and an error key.
+#[test]
+fn aggregate_filtered_division_shortcut_matches_the_general_path() {
+    for transition in [false, true] {
+        let mut t = T::new();
+        t.wb.sheet_mut(0).unwrap().transition_evaluation = transition;
+        let nums = ["5", "text", "=1/0", "TRUE", "", "=\"\"", "3", "=\"4\"", "2"];
+        let conds = ["y", " ", "", "=\"\"", "0", "=1/0", "Y", "=\" \"", "1", "FALSE"];
+        for r in 1..=70 {
+            for (col, input) in [("A", nums[r % nums.len()]), ("B", conds[r * 7 / 3 % conds.len()])] {
+                if !input.is_empty() {
+                    t.set(&format!("{col}{r}"), input);
+                }
+            }
+        }
+        let mut mismatches = Vec::new();
+        let mut row = 1;
+        for key in ["\"y\"", "\" \"", "\"\"", "0", "1", "FALSE", "#N/A"] {
+            for op in ["=", "<>", "<", ">", "<=", ">="] {
+                for end in [3, 70, 100] {
+                    let body = format!("A1:A{end}/(B1:B{end}{op}{key})");
+                    t.set(&format!("D{row}"), &format!("=AGGREGATE(14,6,{body},1)"));
+                    t.set(&format!("E{row}"), &format!("=AGGREGATE(14,6,({body})*1,1)"));
+                    let (fast, general) = (t.get(&format!("D{row}")), t.get(&format!("E{row}")));
+                    if fast != general {
+                        mismatches.push(format!("AGGREGATE(14,6,{body},1): {fast:?} vs {general:?}"));
+                    }
+                    row += 1;
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "transition={transition}: {mismatches:#?}");
     }
 }
 
@@ -60,6 +463,8 @@ fn spill_range_operator() {
         formula: "Sheet1!$B$1#".into(),
         comment: String::new(),
         hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
     });
     t.set("E1", "=SUM(Seq)*10");
     assert_eq!(t.num("E1"), 30.0);
@@ -114,6 +519,840 @@ fn chains_out_of_order() {
 }
 
 #[test]
+fn references_into_linked_workbooks_read_the_saved_values() {
+    use gridcraft_model::{ExternalBook, ExternalName, ExternalSheet};
+    let mut t = T::new();
+    let prices = ExternalSheet {
+        name: "P&L Prices".into(),
+        cells: vec![(c("A1"), Value::text("gas")), (c("B1"), Value::Number(4.5)), (c("A2"), Value::text("power")), (c("B2"), Value::Number(61.0))],
+        ..Default::default()
+    };
+    let rates = ExternalSheet { name: "Rates".into(), cells: vec![(c("C3"), Value::Number(2.0))], ..Default::default() };
+    let failed = ExternalSheet { name: "Failed".into(), cells: vec![(c("A1"), Value::Number(9.0))], refresh_error: true, ..Default::default() };
+    let unreadable = ExternalSheet { name: "Unreadable".into(), refresh_error: true, ..Default::default() };
+    let names = vec![
+        ExternalName { name: "Gas".into(), sheet: None, refers_to: "'P&L Prices'!$B$1".into() },
+        ExternalName { name: "Rate".into(), sheet: Some(1), refers_to: "$C$3".into() },
+        // Names inside a linked name are the linked workbook's too.
+        ExternalName { name: "GasTwice".into(), sheet: None, refers_to: "Gas*2".into() },
+        ExternalName { name: "RatePlus".into(), sheet: Some(1), refers_to: "Rate+GasTwice".into() },
+        // A sheet range or a sheetless reference in a workbook-level name can't be resolved
+        // from the saved values (and must not read this workbook's cells).
+        ExternalName { name: "Span".into(), sheet: None, refers_to: "Rates:Failed!$A$1".into() },
+        ExternalName { name: "Loose".into(), sheet: None, refers_to: "$E$9".into() },
+    ];
+    t.wb.external_books =
+        vec![ExternalBook::default(), ExternalBook { sheets: vec![prices, rates, failed, unreadable], names, ..Default::default() }].into();
+    t.wb.names.push(gridcraft_model::DefinedName {
+        name: "Price".into(),
+        scope: None,
+        formula: "'[2]P&L Prices'!$A$1:$B$65536".into(),
+        comment: String::new(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
+    t.set("A1", "='[2]P&L Prices'!B2*2");
+    t.set("A2", "=VLOOKUP(\"gas\",Price,2,FALSE)");
+    t.set("A3", "=SUM('[2]P&L Prices'!B1:B9)+[2]Rates!C3");
+    t.set("A4", "=[2]Rates!A1");
+    assert_eq!((t.num("A1"), t.num("A2"), t.num("A3"), t.num("A4")), (122.0, 4.5, 67.5, 0.0));
+    // A sheet the link didn't save, or a book that isn't linked, is #REF! as before.
+    t.set("A5", "=[2]Other!A1");
+    t.set("A6", "=[1]Rates!C3");
+    t.set("A7", "='[3]Rates'!C3");
+    for at in ["A5", "A6", "A7"] {
+        assert_eq!(t.get(at), Value::Error(CellError::Ref), "{at}");
+    }
+    // A sheet whose last refresh failed keeps its saved cells; anything else in it is #REF!.
+    t.set("A8", "=[2]Failed!A1+[2]Failed!B1");
+    t.set("A9", "=[2]Failed!A1");
+    t.set("A10", "=SUM([2]Failed!A1:B1)");
+    assert_eq!((t.get("A8"), t.num("A9"), t.get("A10")), (Value::Error(CellError::Ref), 9.0, Value::Error(CellError::Ref)));
+    // A reference Excel found deleted in a linked workbook is #REF!.
+    t.set("A14", "=[2]Rates!#REF!+1");
+    assert_eq!(t.get("A14"), Value::Error(CellError::Ref));
+    // A whole column, or more columns than a block can hold, reaches the same uncached cells, and
+    // every cell of a failed sheet that saved none is #REF!.
+    t.set("A11", "=SUM([2]Failed!A:A)");
+    t.set("A12", "=SUM([2]Failed!A1:A2)");
+    t.set("A13", "=SUM([2]Failed!A:Z)");
+    t.set("A15", "=[2]Unreadable!C3");
+    for at in ["A11", "A12", "A13", "A15"] {
+        assert_eq!(t.get(at), Value::Error(CellError::Ref), "{at}");
+    }
+    // The linked workbook's own names: workbook-scoped and sheet-scoped.
+    t.set("B1", "=[2]!Gas*10");
+    t.set("B2", "=[2]Rates!Rate+1");
+    assert_eq!((t.num("B1"), t.num("B2")), (45.0, 3.0));
+    t.set("B3", "=[2]!Missing");
+    assert_eq!(t.get("B3"), Value::Error(CellError::Ref));
+    t.set("E9", "100");
+    t.set("B4", "=[2]!GasTwice");
+    t.set("B5", "=[2]Rates!RatePlus");
+    t.set("B6", "=[2]!Span");
+    t.set("B7", "=[2]!Loose");
+    assert_eq!((t.num("B4"), t.num("B5")), (9.0, 11.0));
+    assert_eq!((t.get("B6"), t.get("B7")), (Value::Error(CellError::Ref), Value::Error(CellError::Ref)));
+    // SUMIF and friends need references; Excel can't read a closed workbook through them.
+    t.set("C1", "=SUMIF('[2]P&L Prices'!A1:A2,\"gas\",'[2]P&L Prices'!B1:B2)");
+    t.set("C2", "=COUNTIF(#REF!,\">0\")");
+    t.set("C3", "=SUMIF(Price,\"gas\")");
+    assert_eq!(
+        (t.get("C1"), t.get("C2"), t.get("C3")),
+        (Value::Error(CellError::Value), Value::Error(CellError::Ref), Value::Error(CellError::Value))
+    );
+    // Linked sheets print as Excel writes them: quoted only when the sheet name needs it.
+    let f = t.wb.sheet(0).unwrap().cells.get(c("A3")).and_then(|x| x.formula.clone()).unwrap();
+    assert_eq!(gridcraft_formula::print(&f.expr().unwrap()), "SUM('[2]P&L Prices'!B1:B9)+[2]Rates!C3");
+}
+
+#[test]
+fn external_names_resolve_on_sheets_with_literal_exclamation_marks() {
+    use gridcraft_model::{ExternalBook, ExternalName, ExternalSheet};
+    let mut t = T::new();
+    let sheet = ExternalSheet {
+        name: "A!B's".into(),
+        cells: vec![(c("A1"), Value::Number(4.0)), (c("X1"), Value::Number(3.0)), (c("A2"), Value::Number(9.0))],
+        ..Default::default()
+    };
+    let names = vec![
+        ExternalName { name: "Rates".into(), sheet: Some(0), refers_to: "$A$1:$A$2".into() },
+        ExternalName { name: "Rates".into(), sheet: None, refers_to: "'A!B''s'!$X$1".into() },
+        ExternalName { name: "Alias".into(), sheet: None, refers_to: "'A!B''s'!Rates".into() },
+    ];
+    t.wb.external_books = vec![ExternalBook { sheets: vec![sheet], names, ..Default::default() }].into();
+    for (at, text, value) in [
+        ("B1", "='[1]A!B''s'!X1", 3.0),
+        ("B2", "=@'[1]A!B''s'!Rates", 9.0),
+        ("C2", "=[1]!Rates", 3.0),
+        ("D2", "=SUMPRODUCT(SQRT('[1]A!B''s'!Rates))", 5.0),
+        ("E2", "=SUM([1]!Alias)", 13.0),
+    ] {
+        t.set(at, text);
+        assert_eq!(t.get(at), Value::Number(value), "{text}");
+    }
+    // An index too large for any link names no linked workbook, like `[2]` here.
+    for (at, text) in [("F2", "=[2]!Rates"), ("G2", "=[18446744073709551616]!Rates")] {
+        t.set(at, text);
+        assert_eq!(t.get(at), Value::Error(CellError::Ref), "{text}");
+    }
+}
+
+#[test]
+fn linked_names_that_cannot_be_calculated_keep_their_saved_value() {
+    use gridcraft_model::{ExternalBook, ExternalName, ExternalSheet};
+    let mut t = T::new();
+    let data = ExternalSheet { name: "Data".into(), cells: vec![(c("A1"), Value::Number(7.0))], ..Default::default() };
+    let failed = ExternalSheet { name: "Failed".into(), cells: vec![], refresh_error: true, ..Default::default() };
+    let name = |name: &str, refers_to: &str| ExternalName { name: name.into(), sheet: None, refers_to: refers_to.into() };
+    let names = vec![
+        name("Broken", "#REF!"),
+        // Saved without a definition.
+        name("Blank", ""),
+        name("Span", "Data:Failed!$A$1"),
+        name("Loose", "$E$9"),
+        name("Elsewhere", "Gone!$A$1"),
+        name("Inner", "Undefined*2"),
+        name("Good", "Data!$A$1"),
+    ];
+    t.wb.external_books = vec![ExternalBook { sheets: vec![data, failed], names, ..Default::default() }].into();
+    // Cells as read from a file: the formula and the value Excel saved for it.
+    let saved = [
+        ("B1", "=[1]!Broken", Value::Number(20.0)),
+        ("B2", "=[1]!Blank", Value::text("KW")),
+        ("B3", "=[1]!Span", Value::Number(3.0)),
+        ("B4", "=[1]!Loose", Value::Number(4.0)),
+        ("B5", "=[1]!Elsewhere", Value::Number(5.0)),
+        ("B6", "=[1]!Inner+1", Value::Number(6.0)),
+        ("B7", "=[1]!Good*2", Value::Number(99.0)),
+        ("B8", "=[1]!Undefined", Value::Number(8.0)),
+        ("B9", "=[1]Failed!B1", Value::Number(9.0)),
+        ("B10", "=B1+1", Value::Number(0.0)),
+        ("B11", "=[1]!Broken", Value::Empty),
+    ];
+    for (at, formula, value) in saved {
+        let mut cell = Cell::formula(Formula::new(formula));
+        cell.value = value;
+        t.wb.sheet_mut(0).unwrap().cells.set(c(at), cell);
+    }
+    t.calc.recalc_all(&mut t.wb);
+    let expect = |t: &T| {
+        // Linked values only change when the link is updated, so Excel keeps showing these.
+        assert_eq!(t.num("B1"), 20.0);
+        assert_eq!(t.get("B2"), Value::text("KW"));
+        assert_eq!([t.num("B3"), t.num("B4"), t.num("B5"), t.num("B6")], [3.0, 4.0, 5.0, 6.0]);
+        // What the saved values can answer is calculated, and users of a kept value see it.
+        assert_eq!((t.num("B7"), t.num("B10")), (14.0, 21.0));
+        // A name the link doesn't define, a cell of a refresh-error sheet that saved no cells,
+        // and a formula with no saved value are still #REF!.
+        for at in ["B8", "B9", "B11"] {
+            assert_eq!(t.get(at), Value::Error(CellError::Ref), "{at}");
+        }
+    };
+    expect(&t);
+    // Recalculating again keeps them.
+    t.set("E9", "100");
+    t.calc.recalc_all(&mut t.wb);
+    expect(&t);
+}
+
+/// Excel-cached values in the public fuse corpus file 0003fea7…: `IFERROR(VLOOKUP(…,'[1]PIVOT FOR
+/// FTES SUBJECT TOTALS'!$A:M,…),"")` shows 0 where the key's row is saved but the hit cell isn't,
+/// on a sheet whose last refresh failed. Converted Enron workbooks show `#REF!` for such cells, so
+/// a formula reading one keeps its saved value; one that only reads saved cells is calculated.
+#[test]
+fn uncached_cells_of_a_failed_linked_sheet_keep_the_saved_formula_value() {
+    use gridcraft_model::{ExternalBook, ExternalSheet};
+    let mut t = T::new();
+    let cells = vec![(c("A1"), Value::text("ACCT")), (c("B1"), Value::Number(16.7)), (c("A2"), Value::text("ADS"))];
+    let partial = ExternalSheet { name: "Pivot".into(), cells, refresh_error: true, ..Default::default() };
+    t.wb.external_books = vec![ExternalBook { sheets: vec![partial], ..Default::default() }].into();
+    let saved = [
+        ("B1", "=IFERROR(VLOOKUP(\"ACCT\",[1]Pivot!$A:M,3,FALSE),\"\")", Value::Number(0.0)),
+        ("B2", "=[1]Pivot!X338", Value::Number(0.0)),
+        ("B3", "=B2+1", Value::Number(1.0)),
+        ("B4", "=VLOOKUP(\"ACCT\",[1]Pivot!$A:M,2,FALSE)", Value::Number(3.0)),
+        ("B5", "=[1]Pivot!C9", Value::Error(CellError::Ref)),
+        ("B6", "=A1+[1]Pivot!X338+[1]Pivot!B1", Value::Number(42.0)),
+        ("B7", "=SUM([1]Pivot!A1:C1)", Value::Number(42.0)),
+    ];
+    for (at, formula, value) in saved {
+        let mut cell = Cell::formula(Formula::new(formula));
+        cell.value = value;
+        t.wb.sheet_mut(0).unwrap().cells.set(c(at), cell);
+    }
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!((t.num("B1"), t.num("B2"), t.num("B3"), t.num("B4")), (0.0, 0.0, 1.0, 16.7));
+    assert_eq!(t.get("B5"), Value::Error(CellError::Ref));
+    assert_eq!(t.get("B6"), Value::Number(42.0));
+    assert_eq!(t.get("B7"), Value::Error(CellError::Ref));
+    t.set("A2", "1");
+    assert_eq!(t.get("B6"), Value::Number(42.0));
+    t.set("A1", "1");
+    assert_eq!(t.get("B6"), Value::Error(CellError::Ref));
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!(t.get("B6"), Value::Error(CellError::Ref));
+    // Entered again, they are calculated: the uncached cell is #REF!.
+    t.set("B1", "=IFERROR(VLOOKUP(\"ACCT\",[1]Pivot!$A:M,3,FALSE),\"\")");
+    t.set("B2", "=[1]Pivot!X338");
+    assert_eq!((t.get("B1"), t.get("B2"), t.get("B3")), (Value::text(""), Value::Error(CellError::Ref), Value::Error(CellError::Ref)));
+}
+
+#[test]
+fn linked_dynamic_array_keeps_saved_spill_values_after_recalc() {
+    use gridcraft_core::RangeRef;
+    use gridcraft_model::{ExternalBook, ExternalSheet};
+    let mut t = T::new();
+    t.wb.external_books =
+        vec![ExternalBook { opaque: true, sheets: vec![ExternalSheet { name: "Data".into(), ..Default::default() }], ..Default::default() }].into();
+    let sh = t.wb.sheet_mut(0).unwrap();
+    sh.cells.set(c("A1"), Cell { value: Value::Number(10.0), ..Cell::formula(Formula::new("=[1]Data!A1:A2")) });
+    sh.spill_ranges.insert(c("A1"), RangeRef::parse("A1:A2").unwrap());
+    sh.spill.insert(c("A2"), Value::Number(20.0));
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!((t.get("A1"), t.get("A2")), (Value::Number(10.0), Value::Number(20.0)));
+}
+
+#[test]
+fn linked_dynamic_array_through_defined_name_keeps_saved_spill_values() {
+    use gridcraft_core::RangeRef;
+    use gridcraft_model::{DefinedName, ExternalBook, ExternalSheet};
+    let mut t = T::new();
+    t.wb.external_books =
+        vec![ExternalBook { opaque: true, sheets: vec![ExternalSheet { name: "Data".into(), ..Default::default() }], ..Default::default() }].into();
+    t.wb.names.push(DefinedName {
+        name: "Price".into(),
+        scope: None,
+        formula: "'[1]Data'!A1:A2".into(),
+        comment: String::new(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
+    let sh = t.wb.sheet_mut(0).unwrap();
+    sh.cells.set(c("A1"), Cell { value: Value::Number(10.0), ..Cell::formula(Formula::new("=Price")) });
+    sh.spill_ranges.insert(c("A1"), RangeRef::parse("A1:A2").unwrap());
+    sh.spill.insert(c("A2"), Value::Number(20.0));
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!((t.get("A1"), t.get("A2")), (Value::Number(10.0), Value::Number(20.0)));
+}
+
+#[test]
+fn linked_dynamic_array_through_an_external_name_keeps_saved_spill_values() {
+    use gridcraft_core::RangeRef;
+    use gridcraft_model::ExternalBook;
+    let mut t = T::new();
+    t.wb.external_books = vec![ExternalBook { opaque: true, ..Default::default() }].into();
+    let sh = t.wb.sheet_mut(0).unwrap();
+    sh.cells.set(c("A1"), Cell { value: Value::Number(10.0), ..Cell::formula(Formula::new("=[1]!Arr")) });
+    sh.spill_ranges.insert(c("A1"), RangeRef::parse("A1:A2").unwrap());
+    sh.spill.insert(c("A2"), Value::Number(20.0));
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!((t.get("A1"), t.get("A2")), (Value::Number(10.0), Value::Number(20.0)));
+}
+
+#[test]
+fn a_kept_value_gives_way_when_what_the_formula_reads_here_changes() {
+    use gridcraft_model::{ExternalBook, ExternalName};
+    let mut t = T::new();
+    let names = vec![ExternalName { name: "Broken".into(), sheet: None, refers_to: "#REF!".into() }];
+    t.wb.external_books = vec![ExternalBook { names, ..Default::default() }].into();
+    let saved = [
+        ("A1", "5", Value::Number(5.0)),
+        ("B1", "=IFERROR([1]!Broken,A1*3)", Value::Number(15.0)),
+        ("C1", "=IF(A1>0,A1*2,[1]!Broken)", Value::Number(10.0)),
+        ("D1", "=[1]!Broken+A1", Value::Number(25.0)),
+        ("E1", "=SUM([1]!Broken,A1)", Value::Number(25.0)),
+        ("F1", "=[1]!Broken", Value::Number(9.0)),
+        ("G1", "=F1*2", Value::Number(18.0)),
+    ];
+    for (at, input, value) in saved {
+        let mut cell = if input.starts_with('=') { Cell::formula(Formula::new(input)) } else { Cell::value(value.clone()) };
+        cell.value = value;
+        t.wb.sheet_mut(0).unwrap().cells.set(c(at), cell);
+    }
+    t.calc.recalc_all(&mut t.wb);
+    let nums = |t: &T| ["B1", "C1", "D1", "E1", "F1", "G1"].map(|a| t.get(a));
+    let n = Value::Number;
+    // Loaded (or F9): what Excel saved stays.
+    assert_eq!(nums(&t), [n(15.0), n(10.0), n(25.0), n(25.0), n(9.0), n(18.0)]);
+    // An edit of a cell they read calculates them: the name is #REF!, as typed.
+    t.set("A1", "-1");
+    let r = Value::Error(CellError::Ref);
+    assert_eq!(nums(&t), [n(-3.0), r.clone(), r.clone(), r, n(9.0), n(18.0)]);
+    // F9 again: formulas that read only the link keep what they show.
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!((t.get("F1"), t.get("G1")), (n(9.0), n(18.0)));
+}
+
+#[test]
+fn dde_and_ole_links_read_saved_items_and_keep_other_values() {
+    use gridcraft_model::ExternalBook;
+    let mut t = T::new();
+    // [1] a DDE link with item ENE saved as 85.33; [2] an OLE link (or one whose part is missing).
+    let dde = ExternalBook { opaque: true, items: vec![("ENE".into(), Value::Number(85.33))], ..Default::default() };
+    let ole = ExternalBook { opaque: true, ..Default::default() };
+    t.wb.external_books = vec![dde, ole].into();
+    let saved = [
+        ("A1", "=[1]!ENE", Value::Number(1.0)),
+        ("A2", "=[1]!ene*2", Value::Number(2.0)),
+        ("A3", "=[1]!NoValues", Value::Number(3.0)),
+        ("A4", "=[2]!Item", Value::Number(4.0)),
+        ("A5", "=[2]Sheet!A1+1", Value::Number(5.0)),
+        ("A6", "=A1+A4", Value::Number(0.0)),
+    ];
+    for (at, formula, value) in saved {
+        let mut cell = Cell::formula(Formula::new(formula));
+        cell.value = value;
+        t.wb.sheet_mut(0).unwrap().cells.set(c(at), cell);
+    }
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!((t.num("A1"), t.num("A2")), (85.33, 170.66));
+    assert_eq!([t.num("A3"), t.num("A4"), t.num("A5")], [3.0, 4.0, 5.0]);
+    assert!((t.num("A6") - 89.33).abs() < 1e-9, "{}", t.num("A6"));
+}
+
+#[test]
+fn quoted_dde_items_read_their_saved_values() {
+    use gridcraft_core::Array;
+    use gridcraft_model::ExternalBook;
+    let mut t = T::new();
+    // An item that isn't a plain word is quoted in the formula (`''` for a quote), not in the link.
+    let column = Value::from(Array::new(3, 1, vec![Value::text("first"), Value::text("second"), Value::text("third")]).unwrap());
+    let items = vec![("'bid[slot]!ask'".into(), column), ("it's".into(), Value::Number(7.0))];
+    t.wb.external_books = vec![ExternalBook { opaque: true, items, ..Default::default() }].into();
+    t.set("A1", "=ROWS([1]!'''bid[slot]!ask''')");
+    t.set("A2", "=INDEX([1]!'''bid[slot]!ask''',3)");
+    t.set("A3", "=[1]!'it''s'*2");
+    assert_eq!((t.num("A1"), t.get("A2"), t.num("A3")), (3.0, Value::text("third"), 14.0));
+    t.set("B1", "=@[1]!'''bid[slot]!ask'''");
+    let mut cse = Formula::new("=[1]!'''bid[slot]!ask'''");
+    cse.array = gridcraft_core::RangeRef::parse("C1:C2");
+    t.wb.sheet_mut(0).unwrap().cells.set(c("C1"), Cell::formula(cse));
+    t.calc.cells_changed(&mut t.wb, &[(0, c("C1"))]);
+    assert_eq!(
+        [t.get("B1"), t.get("B2"), t.get("C1"), t.get("C2")],
+        [Value::text("first"), Value::Empty, Value::text("first"), Value::text("second")]
+    );
+}
+
+#[test]
+fn if_family_range_arguments_with_a_deleted_linked_reference_are_ref() {
+    let mut t = T::new();
+    t.set("A1", "1");
+    for (at, f) in [("B1", "=SUMIF([1]S!#REF!,1)"), ("B2", "=COUNTIFS([1]S!#REF!,1)"), ("B3", "=SUMIF(#REF!,1)")] {
+        t.set(at, f);
+        assert_eq!(t.get(at), Value::Error(CellError::Ref), "{f}");
+    }
+}
+
+#[test]
+fn references_into_linked_workbooks_keep_their_position_and_size() {
+    use gridcraft_model::{ExternalBook, ExternalSheet};
+    let mut t = T::new();
+    // Data!A1:B6: a header row, then items a..e priced 10..14.
+    let mut cells = vec![(c("A1"), Value::text("Item")), (c("B1"), Value::text("Price"))];
+    for (i, item) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
+        cells.push((CellRef::new(i as u32 + 1, 0), Value::text(item)));
+        cells.push((CellRef::new(i as u32 + 1, 1), Value::Number(10.0 + i as f64)));
+    }
+    cells.sort_by_key(|(p, _)| *p);
+    t.wb.external_books =
+        vec![ExternalBook { sheets: vec![ExternalSheet { name: "Data".into(), cells, ..Default::default() }], ..Default::default() }].into();
+    // `@` takes the cell on the formula's row (or column), as for this workbook's references.
+    for at in ["D2", "D3", "D4", "D5", "D6"] {
+        t.set(at, "=@[1]Data!B:B");
+    }
+    assert_eq!([t.num("D2"), t.num("D3"), t.num("D4"), t.num("D5"), t.num("D6")], [10.0, 11.0, 12.0, 13.0, 14.0]);
+    t.set("F4", "=@[1]Data!B3:B6");
+    t.set("F9", "=@[1]Data!B3:B6");
+    t.set("B10", "=@[1]Data!A1:B1");
+    assert_eq!((t.num("F4"), t.get("F9"), t.get("B10")), (12.0, Value::Error(CellError::Value), Value::text("Price")));
+    // The reference keeps the size written, past the last saved cell.
+    t.set("G1", "=ROWS([1]Data!A:A)");
+    t.set("G2", "=ROWS([1]Data!A1:A100000)");
+    t.set("G3", "=COLUMNS([1]Data!1:1)");
+    t.set("G4", "=INDEX([1]Data!B:B,4)");
+    t.set("G5", "=INDEX([1]Data!A:A,10)");
+    t.set("G6", "=SUM([1]Data!B:B)+VLOOKUP(\"c\",[1]Data!A:B,2,FALSE)");
+    t.set("G7", "=ISREF([1]Data!B2)");
+    assert_eq!(
+        (t.num("G1"), t.num("G2"), t.num("G3"), t.num("G4"), t.num("G5"), t.num("G6"), t.get("G7")),
+        (1_048_576.0, 100_000.0, 16_384.0, 12.0, 0.0, 72.0, Value::Bool(true))
+    );
+    t.set("G8", "=SUM(TRIMRANGE([1]Data!B:B))");
+    assert_eq!(t.num("G8"), 60.0);
+    // INDIRECT reads another workbook only while it is open.
+    t.set("H1", "=INDIRECT(\"[1]Data!B2\")");
+    assert_eq!(t.get("H1"), Value::Error(CellError::Ref));
+}
+
+#[test]
+fn linked_sheets_saved_without_cells_keep_the_saved_values() {
+    use gridcraft_model::{ExternalBook, ExternalSheet};
+    let mut t = T::new();
+    // The link names the sheets but saved no `sheetData` for them: nothing to calculate with.
+    let missing = |name: &str| ExternalSheet { name: name.into(), missing: true, ..Default::default() };
+    let saved_one = ExternalSheet { name: "Kept".into(), cells: vec![(c("A1"), Value::Number(3.0))], ..Default::default() };
+    t.wb.external_books = vec![ExternalBook { sheets: vec![missing("Rates"), missing("Census"), saved_one], ..Default::default() }].into();
+    let saved = [
+        ("A1", "=[1]Rates!$W$29", Value::text("")),
+        ("A2", "='[1]Census'!B33", Value::Number(1.0)),
+        ("A3", "=SUM([1]Census!A1:A9)+1", Value::Number(7.0)),
+        ("A4", "=A2+[1]Kept!A1", Value::Number(0.0)),
+    ];
+    for (at, formula, value) in saved {
+        let mut cell = Cell::formula(Formula::new(formula));
+        cell.value = value;
+        t.wb.sheet_mut(0).unwrap().cells.set(c(at), cell);
+    }
+    for _ in 0..2 {
+        t.calc.recalc_all(&mut t.wb);
+        assert_eq!((t.get("A1"), t.num("A2"), t.num("A3")), (Value::text(""), 1.0, 7.0));
+        // A sheet the link did save is read, and formulas over kept values see them.
+        assert_eq!(t.num("A4"), 4.0);
+    }
+}
+
+#[test]
+fn lookups_distinguish_failed_linked_caches_from_local_index_errors() {
+    use gridcraft_model::{ExternalBook, ExternalSheet};
+    let mut t = T::new();
+    // Synthetic failed sheet with no cached cells. The opspackage cache shows #N/A when the
+    // lookup index itself reads an uncached cell (#REF!) of the failed table's sheet.
+    let data = ExternalSheet { name: "Data".into(), refresh_error: true, ..Default::default() };
+    t.wb.external_books = vec![ExternalBook { sheets: vec![data], ..Default::default() }].into();
+    t.set("A1", "46349");
+    t.set("B1", "=VLOOKUP(A1,[1]Data!$E$1:$FM$65536,[1]Data!$FI$1)");
+    t.set("B2", "=-VLOOKUP(A1,'[1]Data'!$B$4:$AM$3999,'[1]Data'!$AA$1,FALSE)");
+    t.set("B3", "=HLOOKUP(A1,[1]Data!$A$1:$Z$9,[1]Data!$A$12)");
+    t.set("B4", "=SUMPRODUCT([1]Data!C1:C9,[1]Data!D1:D9)");
+    t.set("B8", "=VLOOKUP(1/0,[1]Data!$A$1:$B$9,2)");
+    t.set("B9", "=VLOOKUP(A1,[1]Data!A1:B9,1/0,FALSE)");
+    t.set("B10", "=VLOOKUP(A1,[1]Data!A1:B9,2,#NAME?)");
+    t.set("B11", "=HLOOKUP(A1,[1]Data!A1:B9,10,FALSE)");
+    let na = Value::Error(CellError::NA);
+    assert_eq!([t.get("B1"), t.get("B2"), t.get("B3")], [na.clone(), na.clone(), na]);
+    assert_eq!((t.get("B4"), t.get("B8")), (Value::Error(CellError::Ref), Value::Error(CellError::Div0)));
+    assert_eq!(
+        [t.get("B9"), t.get("B10"), t.get("B11")],
+        [Value::Error(CellError::Div0), Value::Error(CellError::Name), Value::Error(CellError::Ref)]
+    );
+    // The Enron larryoptmodel.xlsx cache keeps a computed index error on a miss, including
+    // when the error comes from an inner HLOOKUP; a cell-read index is resolved only on a hit.
+    for (at, v) in [("D1", "x"), ("D2", "y"), ("E1", "1"), ("E2", "2"), ("D3", "=1/0")] {
+        t.set(at, v);
+    }
+    t.set("B5", "=VLOOKUP(\"y\",D1:E2,1/0,FALSE)");
+    t.set("B6", "=VLOOKUP(\"z\",D1:E2,1/0,FALSE)");
+    t.set("B7", "=VLOOKUP(\"z\",{\"x\",1;\"y\",2},#NAME?,FALSE)");
+    t.set("B12", "=VLOOKUP(\"z\",D1:E2,HLOOKUP(1/0,D1:E2,2,FALSE),FALSE)");
+    t.set("B13", "=HLOOKUP(\"z\",D1:E2,HLOOKUP(1/0,D1:E2,2,FALSE),FALSE)");
+    t.set("B14", "=VLOOKUP(\"z\",D1:E2,D3,FALSE)");
+    t.set("B15", "=VLOOKUP(\"z\",D1:E2,9,FALSE)");
+    t.set("B16", "=VLOOKUP(\"z\",{\"x\",1;\"y\",2},9,FALSE)");
+    let div0 = Value::Error(CellError::Div0);
+    assert_eq!([t.get("B5"), t.get("B6"), t.get("B7")], [div0.clone(), div0.clone(), Value::Error(CellError::Name)]);
+    assert_eq!([t.get("B12"), t.get("B13")], [div0.clone(), div0]);
+    assert_eq!([t.get("B14"), t.get("B15"), t.get("B16")], [const { Value::Error(CellError::NA) }; 3]);
+}
+
+#[test]
+fn lookup_multi_area_index_errors_on_reference_and_evaluated_tables() {
+    let mut t = T::new();
+    for (at, input) in [("D1", "1"), ("D2", "2"), ("E1", "10"), ("E2", "20"), ("G3", "=1/0"), ("G4", "=NA()")] {
+        t.set(at, input);
+    }
+    // A reference table cannot dereference a multi-area index. An evaluated table lifts it in a
+    // dynamic formula; a legacy array rejects it (below).
+    t.set("A1", "=VLOOKUP(9,D1:E2,(G3,G4),FALSE)");
+    t.set("A2", "=VLOOKUP(9,{1,10;2,20},(G3,G4),FALSE)");
+    t.set("A3", "=VLOOKUP(2,D1:E2,(G3,G4),FALSE)");
+    t.set("A4", "=VLOOKUP(2,{1,10;2,20},(D1,D2),FALSE)");
+    assert_eq!(
+        ["A1", "A2", "B2", "A3", "A4", "B4"].map(|at| t.get(at)),
+        [
+            Value::Error(CellError::NA),
+            Value::Error(CellError::NA),
+            Value::Error(CellError::NA),
+            Value::Error(CellError::Ref),
+            Value::Number(2.0),
+            Value::Number(20.0),
+        ],
+    );
+}
+
+#[test]
+fn legacy_array_lookup_rejects_multi_area_index_on_hit_only() {
+    // Excel for Mac 16.115.2, object-model measurement of a synthetic workbook. The HLOOKUP
+    // variant transposes the table and index references to exercise the same rule by row.
+    for (func, d2, e1, table, index) in [("VLOOKUP", "2", "10", "{1,10;2,20}", "(D1,D2)"), ("HLOOKUP", "10", "2", "{1,2;10,20}", "(D1,E1)")] {
+        let mut t = T::new();
+        for (at, input) in [("D1", "1"), ("D2", d2), ("E1", e1), ("E2", "20"), ("G3", "=1/0"), ("G4", "=NA()")] {
+            t.set(at, input);
+        }
+        t.set_legacy_array("A1", &format!("={func}(2,{table},{index},FALSE)"), "A1:B1");
+        let reference_error = Value::Error(CellError::Ref);
+        assert_eq!([t.get("A1"), t.get("B1")], [reference_error.clone(), reference_error.clone()], "{func}");
+
+        t.set_legacy_array("A2", &format!("={func}(9,D1:E2,(G3,G4),FALSE)"), "A2");
+        t.set_legacy_array("A3", &format!("={func}(9,{table},(G3,G4),FALSE)"), "A3:B3");
+        t.set_legacy_array("A4", &format!("={func}(2,D1:E2,(G3,G4),FALSE)"), "A4");
+        assert_eq!([t.get("A2"), t.get("A3"), t.get("B3")], [const { Value::Error(CellError::NA) }; 3], "{func}");
+        assert_eq!(t.get("A4"), reference_error, "{func}");
+    }
+}
+
+#[test]
+fn legacy_lookup_truncates_cell_text_indexes_before_bounds() {
+    // Excel for Mac 16.115.2, object-model measurement of a synthetic workbook. HLOOKUP
+    // transposes the table. Each lookup is a single-cell legacy array formula.
+    for (func, d2, e1) in [("VLOOKUP", "2", "10"), ("HLOOKUP", "10", "2")] {
+        let mut t = T::new();
+        for (at, input) in [("D1", "1"), ("D2", d2), ("E1", e1), ("E2", "20")] {
+            t.set(at, input);
+        }
+        let value_error = Value::Error(CellError::Value);
+        for (i, (input, expected)) in [
+            ("'-0.5", value_error.clone()),
+            ("'1.5", Value::Number(2.0)),
+            ("'.9", value_error.clone()),
+            ("' 0.9", value_error.clone()),
+            ("'90%", value_error.clone()),
+            ("'0.5e0", value_error.clone()),
+            ("=\"0.9\"", value_error),
+            ("'2", Value::Number(20.0)),
+            ("'1.0", Value::Number(2.0)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = i + 1;
+            let at = format!("A{row}");
+            t.set(&format!("H{row}"), input);
+            let formula = format!("={func}(2,D1:E2,H{row},FALSE)");
+            t.set_legacy_array(&at, &formula, &at);
+            assert_eq!(t.get(&at), expected, "{formula} with index {input}");
+        }
+    }
+}
+
+#[test]
+fn legacy_array_lookup_index_rules_cover_inferred_index_shapes() {
+    // Inferred from the measured union and text cases: every index that evaluates to more
+    // than one area is rejected on a hit, while one-area indexes keep their array lifting, and
+    // cell text is read as any text-to-number coercion reads it.
+    let mut t = T::new();
+    t.wb.sheets.push(std::sync::Arc::new(gridcraft_model::Sheet::new("Sheet2")));
+    for (at, input) in [("D1", "1"), ("D2", "2"), ("K1", "=SEQUENCE(2)"), ("H1", "'1.5e0"), ("H2", "'$1.50"), ("H3", "'(1)")] {
+        t.set(at, input);
+    }
+    for (name, formula) in [("Two", "Sheet1!$D$1,Sheet1!$D$2"), ("One", "Sheet1!$D$1:$D$2")] {
+        t.wb.names.push(gridcraft_model::DefinedName {
+            name: name.into(),
+            scope: None,
+            formula: formula.into(),
+            comment: String::new(),
+            hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
+        });
+    }
+    let reference_error = Value::Error(CellError::Ref);
+    for (row, index, expected) in [
+        (1, "Two", [reference_error.clone(), reference_error.clone()]),
+        (2, "CHOOSE(1,(D1,D2))", [reference_error.clone(), reference_error.clone()]),
+        (3, "Sheet1:Sheet2!D2", [reference_error.clone(), reference_error]),
+        (4, "One", [Value::Number(2.0), Value::Number(2.0)]),
+        (5, "D1:D2", [Value::Number(2.0), Value::Number(2.0)]),
+        (6, "K1#", [Value::Number(2.0), Value::Number(2.0)]),
+    ] {
+        let formula = format!("=VLOOKUP(2,{{1,10;2,20}},{index},FALSE)");
+        t.set_legacy_array(&format!("A{row}"), &formula, &format!("A{row}:B{row}"));
+        assert_eq!([t.get(&format!("A{row}")), t.get(&format!("B{row}"))], expected, "{formula}");
+    }
+    for (row, expected) in [(1, Value::Number(2.0)), (2, Value::Number(2.0)), (3, Value::Error(CellError::Value))] {
+        let at = format!("F{row}");
+        t.set_legacy_array(&at, &format!("=VLOOKUP(2,{{1,10;2,20}},H{row},FALSE)"), &at);
+        assert_eq!(t.get(&at), expected, "H{row}");
+    }
+}
+
+#[test]
+fn legacy_lookup_array_mode_preserves_error_precedence() {
+    // Excel for Mac 16.115.2, object-model measurement of a synthetic workbook with
+    // a mode column containing FALSE, invalid text, and TRUE.
+    let mut t = T::new();
+    for (at, input) in [("D1", "1"), ("D2", "2"), ("E1", "10"), ("E2", "20"), ("H1", "=FALSE()"), ("H2", "x"), ("H3", "=TRUE()")] {
+        t.set(at, input);
+    }
+    t.set_legacy_array("A1", "=VLOOKUP(2,D1:E2,2,H1:H3)", "A1:A3");
+    t.set_legacy_array("A4", "=VLOOKUP(2,D1:E2,1/0,H1:H3)", "A4:A6");
+    assert_eq!([t.get("A1"), t.get("A2"), t.get("A3")], [Value::Number(20.0), Value::Error(CellError::Value), Value::Number(20.0)]);
+    assert_eq!([t.get("A4"), t.get("A5"), t.get("A6")], [const { Value::Error(CellError::Div0) }; 3]);
+}
+
+// Excel for Mac 16.115.2, Batch 5 lookup-vlookup and lookup-hlookup: the rows and expected
+// displayed errors/values below follow the reports, including the text-index readbacks.
+#[test]
+fn lookup_argument_order_matches_batch5() {
+    use CellError::{Div0, NA, Name, Ref, Value as ValueError};
+
+    let indexes = ["2", "1/0", "#NAME?", "5", "0", "$G$1", "$G$2", "$G$3", "$G$4"];
+    let hit = [None, Some(Div0), Some(Name), Some(Ref), Some(ValueError), Some(Ref), Some(ValueError), Some(Ref), Some(Ref)];
+    let miss = [Some(NA), Some(Div0), Some(Name), Some(NA), Some(NA), Some(NA), Some(NA), Some(NA), Some(NA)];
+    let invalid_mode = [
+        Some(ValueError),
+        Some(Div0),
+        Some(Name),
+        Some(ValueError),
+        Some(ValueError),
+        Some(ValueError),
+        Some(ValueError),
+        Some(ValueError),
+        Some(ValueError),
+    ];
+    let cases = [
+        (2, "FALSE", hit),
+        (9, "FALSE", miss),
+        (2, "TRUE", hit),
+        (9, "TRUE", hit),
+        (0, "TRUE", miss),
+        (2, r#""x""#, invalid_mode),
+        (9, r#""x""#, invalid_mode),
+    ];
+    let mut mismatches = Vec::new();
+    for (func, d2, e1, array) in [("VLOOKUP", "2", "10", "{1,10;2,20}"), ("HLOOKUP", "10", "2", "{1,2;10,20}")] {
+        let mut t = T::new();
+        for (at, input) in [("D1", "1"), ("D2", d2), ("E1", e1), ("E2", "20"), ("G1", "abc"), ("G2", "'0.9"), ("G3", "=1/0"), ("G4", "=NA()")] {
+            t.set(at, input);
+        }
+        assert_eq!(t.get("G2"), Value::text("0.9"));
+        // The measured reference table (column A), then the same table as an array constant
+        // (column B), which takes the evaluated-table path rather than the reference one.
+        for (col, table) in [("A", "$D$1:$E$2"), ("B", array)] {
+            let formulas = cases.into_iter().flat_map(|(key, mode, expected)| {
+                indexes
+                    .into_iter()
+                    .zip(expected)
+                    .map(move |(index, error)| (format!("={func}({key},{table},{index},{mode})"), error.map_or(Value::Number(20.0), Value::Error)))
+            });
+            let array_control = (func == "VLOOKUP" && col == "A").then(|| ("=VLOOKUP(9,{1,2;3,4},#NAME?,FALSE)".to_owned(), Value::Error(Name)));
+            for (i, (formula, expected)) in formulas.chain(array_control).enumerate() {
+                let at = format!("{col}{}", i + 1);
+                t.set(&at, &formula);
+                let got = t.get(&at);
+                if got != expected {
+                    mismatches.push(format!("{at} {formula}: expected {expected:?}, got {got:?}"));
+                }
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn lookup_error_precedence_applies_to_each_lifted_index() {
+    let mut t = T::new();
+    t.set("A1", "x");
+    t.set("B1", "1");
+    for (col, table) in [("D", "A1:B1"), ("E", r#"{"x",1}"#)] {
+        t.set(&format!("{col}1"), &format!(r#"=VLOOKUP("z",{table},{{#DIV/0!;2;9}},FALSE)"#));
+        t.set(&format!("{col}4"), &format!(r#"=VLOOKUP("z",{table},1/0,#NAME?)"#));
+        let got = [1, 2, 3, 4].map(|r| t.get(&format!("{col}{r}")));
+        assert_eq!(got, [CellError::Div0, CellError::NA, CellError::NA, CellError::Name].map(Value::Error), "{table}");
+        t.set(&format!("{col}5"), &format!(r#"=VLOOKUP("z",{table},{{#DIV/0!;2;9}},"x")"#));
+        let got = [5, 6, 7].map(|r| t.get(&format!("{col}{r}")));
+        assert_eq!(got, [CellError::Div0, CellError::Value, CellError::Value].map(Value::Error), "{table}");
+    }
+}
+
+#[test]
+fn lookups_into_unreadable_links_still_lift_over_arrays() {
+    use gridcraft_model::{ExternalBook, ExternalSheet};
+    let mut t = T::new();
+    let sheet = ExternalSheet { name: "Data".into(), refresh_error: true, ..Default::default() };
+    t.wb.external_books = vec![ExternalBook { sheets: vec![sheet], ..Default::default() }].into();
+    t.set("A1", "=VLOOKUP({1;#DIV/0!},[1]Data!A1:B2,{2;2},FALSE)");
+    t.set("C1", "=HLOOKUP(1,[1]Data!A1:B2,2,{TRUE,FALSE})");
+    t.set("E1", "=VLOOKUP(1,[1]Data!A1:B2,{#REF!;#DIV/0!},FALSE)");
+    t.set("F1", "=HLOOKUP(1,[1]Data!A1:B2,2,#NAME?)");
+    t.set("G1", "=VLOOKUP(1,[1]Data!A1:B2,#REF!,#NAME?)");
+    let na = Value::Error(CellError::NA);
+    assert_eq!([t.get("A1"), t.get("A2")], [na.clone(), Value::Error(CellError::Div0)]);
+    assert_eq!([t.get("C1"), t.get("D1")], [na.clone(), na]);
+    assert_eq!([t.get("E1"), t.get("E2"), t.get("F1")], [Value::Error(CellError::NA), Value::Error(CellError::Div0), Value::Error(CellError::Name)]);
+    assert_eq!(t.get("G1"), Value::Error(CellError::Ref));
+}
+
+/// X15's argument coercion holds over a linked table too: an index read from a cell as text that
+/// isn't a whole number is `#REF!`, and a search mode read from a cell as text is `#VALUE!`.
+#[test]
+fn lookups_into_linked_tables_coerce_cell_arguments_as_local_ones() {
+    use gridcraft_model::{ExternalBook, ExternalSheet};
+    let mut t = T::new();
+    let data = ExternalSheet { name: "Data".into(), cells: vec![(c("A1"), Value::text("x")), (c("B1"), Value::Number(10.0))], ..Default::default() };
+    t.wb.external_books = vec![ExternalBook { sheets: vec![data], ..Default::default() }].into();
+    t.set("D1", "abc");
+    t.set("D2", "=\"TRUE\"");
+    t.set("D3", "=\"2\"");
+    t.set("D4", "=1/0");
+    for (at, table) in [("A", "[1]Data!A1:B2"), ("B", "F1:G2")] {
+        t.set(&format!("{at}1"), &format!("=VLOOKUP(\"x\",{table},D1,FALSE)"));
+        t.set(&format!("{at}2"), &format!("=VLOOKUP(\"x\",{table},2,D2)"));
+        t.set(&format!("{at}3"), &format!("=VLOOKUP(\"x\",{table},D3,FALSE)"));
+        t.set(&format!("{at}4"), &format!("=VLOOKUP(\"x\",{table},D4,FALSE)"));
+    }
+    t.set("F1", "x");
+    t.set("G1", "10");
+    for col in ["A", "B"] {
+        let got = [1, 2, 3, 4].map(|r| t.get(&format!("{col}{r}")));
+        assert_eq!(got, [Value::Error(CellError::Ref), Value::Error(CellError::Value), Value::Number(10.0), Value::Error(CellError::Ref)], "{col}");
+    }
+    // Direct linked tables keep X15's linked coercion; Batch 5 only measured local tables.
+    t.set("D5", "'0.9");
+    t.set("A5", "=VLOOKUP(\"x\",[1]Data!A1:B2,D5,FALSE)");
+    assert_eq!(t.get("A5"), Value::Error(CellError::Ref));
+}
+
+#[test]
+fn linked_blank_cells_are_not_uncached_cells() {
+    use gridcraft_model::{ExternalBook, ExternalSheet};
+    let mut t = T::new();
+    let failed = ExternalSheet { name: "Failed".into(), refresh_error: true, cells: vec![(c("A1"), Value::Empty)], ..Default::default() };
+    let empty = ExternalSheet { name: "Empty".into(), ..Default::default() };
+    t.wb.external_books = vec![ExternalBook { sheets: vec![failed, empty], ..Default::default() }].into();
+    for (at, formula) in [
+        ("A1", "=ISBLANK([1]Failed!A1)"),
+        ("B1", "=ISBLANK([1]Failed!A1:A2)"),
+        ("C1", "=VLOOKUP(1,[1]Failed!A1:B2,#REF!,FALSE)"),
+        ("D1", "=VLOOKUP(1,[1]Empty!A1:B2,#REF!,FALSE)"),
+    ] {
+        t.set(at, formula);
+    }
+    assert_eq!([t.get("A1"), t.get("B1"), t.get("B2")], [Value::Bool(true), Value::Bool(true), Value::Bool(false)]);
+    assert_eq!([t.get("C1"), t.get("D1")], [const { Value::Error(CellError::Ref) }; 2]);
+}
+
+#[test]
+fn approximate_lookups_over_a_whole_linked_column_search_the_whole_column() {
+    use gridcraft_model::{ExternalBook, ExternalSheet};
+    let mut t = T::new();
+    // Sort!C10:C147: a 3, a heading, ascending dates 35462.. in C12:C142, then 5s in C143:C147;
+    // D holds a value only beside the dates.
+    let mut cells = vec![(c("C10"), Value::Number(3.0)), (c("C11"), Value::text("ER Date"))];
+    for r in 12..=142u32 {
+        cells.push((CellRef::new(r - 1, 2), Value::Number(35_462.0 + 91.0 * f64::from(r - 12))));
+        cells.push((CellRef::new(r - 1, 3), Value::Number(f64::from(r))));
+    }
+    for r in 143..=147u32 {
+        cells.push((CellRef::new(r - 1, 2), Value::Number(5.0)));
+    }
+    cells.sort_by_key(|(p, _)| *p);
+    t.wb.external_books =
+        vec![ExternalBook { sheets: vec![ExternalSheet { name: "Sort".into(), cells: cells.clone(), ..Default::default() }], ..Default::default() }]
+            .into();
+    // Excel's bisection starts at the middle of the column, far past the saved cells: its first
+    // probe is the last number saved, a 5 below the key, so it answers with C147's row.
+    t.set("A1", "=VLOOKUP(35797,[1]Sort!$C:$Z,2,TRUE)");
+    t.set("A2", "=LOOKUP(35797,[1]Sort!$C:$C,[1]Sort!$D:$D)");
+    t.set("A3", "=LOOKUP(35797,[1]Sort!$C:$D)");
+    t.set("A4", "=HLOOKUP(5,[1]Sort!$1:$2,2)");
+    assert_eq!([t.num("A1"), t.num("A2"), t.num("A3")], [0.0, 0.0, 0.0]);
+    assert_eq!(t.get("A4"), Value::Error(CellError::NA));
+    // A block of the size written is searched as such.
+    t.set("A5", "=VLOOKUP(35797,[1]Sort!$C$1:$D$147,2,TRUE)");
+    assert_eq!(t.num("A5"), 15.0);
+    // This workbook's own whole columns are searched over the used range, as before.
+    for (p, v) in cells {
+        let text = match v {
+            Value::Number(n) => n.to_string(),
+            Value::Text(s) => s.to_string(),
+            _ => continue,
+        };
+        t.set(&p.to_string(), &text);
+    }
+    t.set("A6", "=VLOOKUP(35797,$C:$D,2,TRUE)");
+    assert_eq!(t.num("A6"), 15.0);
+}
+
+#[test]
+fn offset_refuses_a_base_in_a_linked_workbook() {
+    use gridcraft_model::{ExternalBook, ExternalSheet};
+    let mut t = T::new();
+    // Curve!D8:D10 = 37 and Backup!D38 = 39: the saved link has every cell OFFSET would read,
+    // but Excel takes the ISERROR branch while the source workbook is closed (enron
+    // "West NatGas Prices 1031", PowerPrices!D9).
+    let curve = (8..=10).map(|r| (CellRef::new(r - 1, 3), Value::Number(37.0))).collect();
+    let backup = vec![(c("D38"), Value::Number(39.0))];
+    t.wb.external_books = vec![ExternalBook {
+        sheets: vec![
+            ExternalSheet { name: "Curve".into(), cells: curve, ..Default::default() },
+            ExternalSheet { name: "Backup".into(), cells: backup, ..Default::default() },
+        ],
+        ..Default::default()
+    }]
+    .into();
+    t.set("A1", "=OFFSET([1]Curve!$D$6,2,0,3,1)");
+    t.set("A2", "=IF(ISERROR(AVERAGE(OFFSET([1]Curve!$D$6,2,0,3,1))),[1]Backup!$D$38,0)");
+    t.set("A3", "=SUM(OFFSET(B1,0,0,2,1))");
+    assert_eq!((t.get("A1"), t.num("A2"), t.num("A3")), (Value::Error(CellError::Value), 39.0, 0.0));
+}
+
+#[test]
+fn if_family_ranges_inside_lambdas_stay_references() {
+    // MAP/BYROW hand their LAMBDA ranges of this workbook: COUNTIF and SUMIF take them.
+    let mut t = T::new();
+    for (at, v) in [("E1", "1"), ("F1", "-2"), ("G1", "3"), ("E2", "-1"), ("F2", "5"), ("G2", "6")] {
+        t.set(at, v);
+    }
+    t.set("H1", "=BYROW(E1:G2,LAMBDA(r,COUNTIF(r,\">0\")))");
+    t.set("I1", "=MAP(E1:E2,LAMBDA(x,SUMIF(x,\">0\")))");
+    assert_eq!((t.num("H1"), t.num("H2"), t.num("I1"), t.num("I2")), (2.0, 2.0, 1.0, 0.0));
+}
+
+#[test]
 fn xlookup_returns_a_reference() {
     let mut t = T::new();
     for (i, (k, v)) in [("a", 1), ("b", 2), ("c", 3), ("d", 4)].iter().enumerate() {
@@ -144,6 +1383,32 @@ fn xlookup_returns_a_reference() {
     assert_eq!(t.num("D8"), 20.0);
     t.set("D9", "=XLOOKUP(\"b\",A1:A6,B1:B6)");
     assert_eq!(t.num("D9"), 2.0);
+}
+
+/// CELL's `info_type` is read in the language of the locale in effect: French Excel takes
+/// `"adresse"` (poi StringContinueRecords.xls caches `$AV$3` for it), English gives `#VALUE!`.
+#[test]
+fn cell_info_type_is_read_in_the_language_of_the_locale() {
+    use gridcraft_core::locale::{FR_FR, scoped};
+    fn at(t: &mut T, formula: &str) -> Value {
+        t.set("D1", formula);
+        t.get("D1")
+    }
+    let mut t = T::new();
+    t.set("B3", "x");
+    assert_eq!(at(&mut t, "=CELL(\"address\",B3)"), Value::from("$B$3"));
+    assert_eq!(at(&mut t, "=CELL(\"adresse\",B3)"), Value::Error(CellError::Value));
+    scoped(&FR_FR, || {
+        assert_eq!(at(&mut t, "=CELL(\"adresse\",B3)"), Value::from("$B$3"));
+        assert_eq!(at(&mut t, "=CELL(\"ADRESSE\",B3)"), Value::from("$B$3"));
+        assert_eq!(at(&mut t, "=CELL(\"ligne\",B3)"), Value::Number(3.0));
+        assert_eq!(at(&mut t, "=CELL(\"col\",B3)"), Value::Number(2.0));
+        assert_eq!(at(&mut t, "=CELL(\"contenu\",B3)"), Value::from("x"));
+        assert_eq!(at(&mut t, "=CELL(\"type\",B3)"), Value::from("l"));
+        // Only the spellings of Microsoft's French page: not the English ones, not `colonne`.
+        assert_eq!(at(&mut t, "=CELL(\"address\",B3)"), Value::Error(CellError::Value));
+        assert_eq!(at(&mut t, "=CELL(\"colonne\",B3)"), Value::Error(CellError::Value));
+    });
 }
 
 #[test]
@@ -386,6 +1651,79 @@ fn text_joins_convert_numbers_to_15_significant_digits() {
     }
 }
 
+impl T {
+    /// Sets a cell with a number format.
+    fn set_formatted(&mut self, at: &str, input: &str, code: &str) {
+        let style = self.wb.styles.intern(gridcraft_model::Style { num_fmt: gridcraft_model::NumFmt::new(code), ..Default::default() });
+        let cell = if input.starts_with('=') {
+            Cell { style, ..Cell::formula(Formula::new(input)) }
+        } else {
+            Cell { style, ..Cell::value(gridcraft_core::parse::parse_input(input, self.wb.date_system).value) }
+        };
+        self.wb.sheet_mut(0).unwrap().cells.set(c(at), cell);
+        self.calc.cells_changed(&mut self.wb, &[(0, c(at))]);
+    }
+}
+
+/// Excel with "Set precision as displayed" (`calcPr fullPrecision="0"`) stores a formula result as
+/// the number its format shows, and the formulas that read the cell get that number: `=D10*0.05`
+/// in a `#,##0` cell is 6872, not 6871.9, and what reads it is 6872 too. General, text, date and
+/// fraction formats keep the full value. Without the option nothing is rounded.
+#[test]
+fn precision_as_displayed_stores_what_the_format_shows() {
+    let build = |pad: bool| {
+        let mut t = T::new();
+        t.wb.calc.precision_as_displayed = pad;
+        t.set("A1", "4925");
+        t.set_formatted("B1", "=A1/12", "#,##0.00");
+        t.set("C1", "=B1*12");
+        t.set_formatted("D1", "=0.004/12*2+0.0035/12*10", "0.00%");
+        t.set_formatted("E1", "=D1*A1", "0");
+        t.set("F1", "=A1/7");
+        t.set_formatted("G1", "=A1/7", "0.0;(0.0)");
+        t.set_formatted("H1", "=-A1/7", "0.0;(0.0)");
+        t.set_formatted("I1", "=A1/7", "@");
+        t.set_formatted("J1", "=A1/7", "d/m/yyyy");
+        t
+    };
+    let on = build(true);
+    assert_eq!(on.get("B1"), Value::Number(410.42));
+    // Read in the same pass, whichever formula is calculated first.
+    assert_eq!(on.num("C1"), 410.42 * 12.0);
+    assert_eq!(on.get("D1"), Value::Number(0.0036));
+    assert_eq!(on.get("E1"), Value::Number(18.0));
+    assert_eq!(on.num("F1"), 4925.0 / 7.0);
+    assert_eq!((on.get("G1"), on.get("H1")), (Value::Number(703.6), Value::Number(-703.6)));
+    assert_eq!((on.num("I1"), on.num("J1")), (4925.0 / 7.0, 4925.0 / 7.0));
+    // A full recalculation gives the same, and an edit reaches the dependents rounded.
+    let mut on = on;
+    on.calc.recalc_all(&mut on.wb);
+    assert_eq!((on.num("B1"), on.num("C1")), (410.42, 410.42 * 12.0));
+    on.set("A1", "100");
+    assert_eq!((on.num("B1"), on.num("C1"), on.num("E1")), (8.33, 8.33 * 12.0, 0.0));
+    let off = build(false);
+    assert_eq!((off.num("B1"), off.num("C1")), (4925.0 / 12.0, 4925.0));
+    let d1 = 0.004 / 12.0 * 2.0 + 0.0035 / 12.0 * 10.0;
+    assert_eq!(off.num("E1"), d1 * 4925.0);
+}
+
+/// A dynamic array rounds each element by the format of the cell it spills into.
+#[test]
+fn precision_as_displayed_rounds_spilled_cells_by_their_own_format() {
+    let mut t = T::new();
+    t.wb.calc.precision_as_displayed = true;
+    let one = t.wb.styles.intern(gridcraft_model::Style { num_fmt: gridcraft_model::NumFmt::new("0.0"), ..Default::default() });
+    let none = t.wb.styles.intern(gridcraft_model::Style { num_fmt: gridcraft_model::NumFmt::new("0"), ..Default::default() });
+    {
+        let sh = t.wb.sheet_mut(0).unwrap();
+        sh.set_style(c("A2"), one);
+        sh.set_style(c("A3"), none);
+    }
+    t.set_formatted("A1", "=SEQUENCE(3)/3*10", "0.00");
+    assert_eq!((t.num("A1"), t.num("A2"), t.num("A3")), (3.33, 6.7, 10.0));
+    t.set("B1", "=SUM(A1#)");
+    assert_eq!(t.num("B1"), 3.33 + 6.7 + 10.0);
+}
 #[test]
 fn circular_references_without_iterative_calculation() {
     let mut t = T::new();
@@ -797,6 +2135,7 @@ fn arrays_do_not_spill_in_tables() {
     t.wb.sheet_mut(0).unwrap().tables.push(gridcraft_model::Table {
         id: 1,
         name: "Table1".into(),
+        xlsx_name: None,
         range: gridcraft_core::RangeRef::parse("B3:C6").unwrap(),
         header_row: true,
         totals_row: false,
@@ -810,6 +2149,7 @@ fn arrays_do_not_spill_in_tables() {
         filter: vec![],
         table_type: None,
         connection_id: None,
+        uid: Default::default(),
         query_table: None,
     });
     t.set("C4", "=SEQUENCE(2)");
@@ -826,7 +2166,9 @@ fn one_value_array_in_a_table_is_not_a_spill() {
     // Excel shows a one-value dynamic-array result in a table column; two or more is #SPILL! (#2335).
     let table = |range: &str| gridcraft_model::Table {
         id: 1,
+        uid: Default::default(),
         name: "Table1".into(),
+        xlsx_name: None,
         range: gridcraft_core::RangeRef::parse(range).unwrap(),
         header_row: true,
         totals_row: false,
@@ -917,6 +2259,8 @@ fn references_functions() {
         formula: "Sheet1!$A$3".into(),
         comment: String::new(),
         hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
     });
     t.calc.rebuild(&t.wb);
     t.set("C3", "=INDIRECT(\"Third\",FALSE)");
@@ -961,6 +2305,89 @@ fn indirect_r1c1_valid_references() {
     }
 }
 
+/// Excel 365: R1C1 offsets wrap around the sheet's edges, `R2`, `C2`, `C`, `R1:R2` are whole rows
+/// and columns, an empty a1 argument means R1C1, and a bad a1 argument is an error.
+#[test]
+fn indirect_r1c1_wraps_and_takes_whole_rows_and_columns() {
+    let mut t = T::new();
+    t.set("F1048576", "42");
+    t.set("B1", "2");
+    t.set("B2", "5");
+    t.set("C2", "11");
+    t.set("D3", "100");
+    t.set("F6", "=INDIRECT(\"R[-6]C\",FALSE)");
+    t.set("A1048576", "=INDIRECT(\"R[1]C[1]\",FALSE)");
+    t.set("H5", "=INDIRECT(\"R2C2\",)");
+    t.set("H6", "=SUM(INDIRECT(\"C2\",FALSE))");
+    t.set("H7", "=SUM(INDIRECT(\"R2\",FALSE))");
+    t.set("H8", "=SUM(INDIRECT(\"C2:C3\",FALSE))");
+    t.set("H9", "=SUM(INDIRECT(\"R1:R2\",FALSE))");
+    t.set("D10", "=COLUMN(INDIRECT(\"C\",FALSE))+ROWS(INDIRECT(\"C\",FALSE))");
+    t.set("A11", "=SUM(INDIRECT(\"C[1]\",FALSE))");
+    t.set("H12", "=INDIRECT(\"R1C1\",\"no\")");
+    t.set("H13", "=INDIRECT(\"R1C1\",1/0)");
+    assert_eq!(t.num("F6"), 42.0);
+    assert_eq!(t.num("A1048576"), 2.0);
+    assert_eq!(t.num("H5"), 5.0);
+    assert_eq!(t.num("H6"), 7.0);
+    assert_eq!(t.num("H7"), 16.0);
+    assert_eq!(t.num("H8"), 18.0);
+    assert_eq!(t.num("H9"), 18.0);
+    assert_eq!(t.num("D10"), 4.0 + 1_048_576.0);
+    assert_eq!(t.num("A11"), 7.0);
+    assert_eq!(t.get("H12"), Value::Error(CellError::Value));
+    assert_eq!(t.get("H13"), Value::Error(CellError::Div0));
+    t.set("H14", "=INDIRECT(\"R[-9223372036854775808]C\",FALSE)");
+    t.set("H15", "=INDIRECT(\"RC[9223372036854775807]\",FALSE)");
+    t.set("H16", "=INDIRECT(\"B2\",TRUE)");
+    t.set("H17", "=INDIRECT(\"XFE1\",TRUE)");
+    assert_eq!(t.get("H14"), Value::Error(CellError::Ref));
+    assert_eq!(t.get("H15"), Value::Error(CellError::Ref));
+    assert_eq!(t.get("H16"), Value::Number(5.0));
+    assert_eq!(t.get("H17"), Value::Error(CellError::Ref));
+}
+
+/// Excel 365: an OFFSET height or width between 0 and 1 is one cell, larger fractions truncate.
+#[test]
+fn offset_fractional_sizes_below_one_are_one_cell() {
+    let mut t = T::new();
+    for (at, v) in [("B2", "1"), ("B3", "2"), ("C2", "10"), ("C3", "20")] {
+        t.set(at, v);
+    }
+    t.set("E1", "=SUM(OFFSET(A1,1,1,2,0.9))");
+    t.set("E2", "=SUM(OFFSET(A1,1,1,2,1.9))");
+    t.set("E3", "=SUM(OFFSET(A1,1,1,0.5,2))");
+    t.set("E4", "=SUM(OFFSET(A1,1,1,2,0))");
+    t.set("E5", "=SUM(OFFSET(A1,1,1,-0.5,2))");
+    t.set("E6", "=SUM(OFFSET(A1,1,1,2,-0.5))");
+    assert_eq!(t.num("E1"), 3.0);
+    assert_eq!(t.num("E2"), 3.0);
+    assert_eq!(t.num("E3"), 11.0);
+    assert_eq!(t.get("E4"), Value::Error(CellError::Ref));
+    assert_eq!(t.get("E5"), Value::Error(CellError::Ref));
+    assert_eq!(t.get("E6"), Value::Error(CellError::Ref));
+}
+
+/// An array is one area: INDEX of it with another area number is #REF! (Excel 365).
+#[test]
+fn index_of_an_array_takes_area_one_only() {
+    let mut t = T::new();
+    t.set("A1", "=INDEX({1,2,3},1,2,1)");
+    t.set("A2", "=INDEX({1,2,3},1,0,2)");
+    t.set("A3", "=INDEX(5,1,1,2)");
+    t.set("B1", "=INDEX({1,2,3},{1;1},0,2)");
+    t.set("C1", "=INDEX({1,2,3},{1;1},0,1)");
+    assert_eq!(t.num("A1"), 2.0);
+    assert_eq!(t.get("A2"), Value::Error(CellError::Ref));
+    assert_eq!(t.get("A3"), Value::Error(CellError::Ref));
+    for at in ["B1", "B2"] {
+        assert_eq!(t.get(at), Value::Error(CellError::Ref));
+    }
+    for at in ["C1", "C2"] {
+        assert_eq!(t.get(at), Value::Error(CellError::Calc));
+    }
+}
+
 #[test]
 fn relative_names() {
     let mut t = T::new();
@@ -973,6 +2400,8 @@ fn relative_names() {
             formula: formula.into(),
             comment: String::new(),
             hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
         });
     }
     t.calc.rebuild(&t.wb);
@@ -985,6 +2414,67 @@ fn relative_names() {
     assert_eq!(t.num("B4"), 80.0);
     t.set("A6", "=SUM(Above3)");
     assert_eq!(t.num("A6"), 120.0);
+}
+
+#[test]
+fn legacy_grid_names_wrap_on_the_biff8_grid() {
+    // An `.xls` name keeps its residue on Compatibility Mode's 65,536 × 256 grid: `Attend` is six
+    // rows up (A65531 seen from A1), `Left` one column left (IV1), `Ahead` 200 columns right.
+    let mut t = T::new();
+    for (name, formula, legacy_grid) in [
+        ("Attend", "Sheet1!A65531", true),
+        ("Left", "Sheet1!IV1", true),
+        ("Ahead", "Sheet1!GS1", true),
+        ("Pinned", "Sheet1!$C65531", true),
+        ("Modern", "Sheet1!A65531", false),
+    ] {
+        t.wb.names.push(gridcraft_model::DefinedName {
+            name: name.into(),
+            scope: None,
+            formula: formula.into(),
+            comment: String::new(),
+            hidden: false,
+            uid: Default::default(),
+            legacy_grid,
+        });
+    }
+    t.calc.rebuild(&t.wb);
+    // Six up from F21 is F15; on the big grid the residue would read F65551.
+    t.set("F15", "15");
+    t.set("F65551", "65551");
+    t.set("F21", "=Attend");
+    assert_eq!(t.num("F21"), 15.0);
+    // One left from B22 is A22; on the big grid IV1 would be 255 columns right, IW22.
+    t.set("A22", "22");
+    t.set("IW22", "257");
+    t.set("B22", "=Left");
+    assert_eq!(t.num("B22"), 22.0);
+    // From column A, one left wraps to IV, the legacy grid's last column, not XFD.
+    t.set("IV5", "256");
+    t.set("XFD5", "16384");
+    t.set("A5", "=Left");
+    assert_eq!(t.num("A5"), 256.0);
+    // 200 right from CW (column 101) wraps past IV to AS; on the big grid it would be KO.
+    t.set("AS7", "45");
+    t.set("KO7", "301");
+    t.set("CW7", "=Ahead");
+    assert_eq!(t.num("CW7"), 45.0);
+    // A caller past the legacy grid still folds its relative targets into it: six up from row
+    // 100,000 is row 99,994, which is row 34,458 modulo 65,536.
+    t.set("C34458", "34458");
+    t.set("C99994", "99994");
+    t.set("C100000", "=Attend");
+    assert_eq!(t.num("C100000"), 34458.0);
+    // A `$` column stays put while the relative row wraps: six up from H9 is row 3, column C.
+    t.set("C3", "3");
+    t.set("C65539", "65539");
+    t.set("H9", "=Pinned");
+    assert_eq!(t.num("H9"), 3.0);
+    // An ordinary name with the same text wraps on the big grid.
+    t.set("F27", "=Modern");
+    assert_eq!(t.num("F27"), 0.0);
+    t.set("F21", "=Modern");
+    assert_eq!(t.num("F21"), 65551.0);
 }
 
 #[test]
@@ -1091,6 +2581,207 @@ fn let_lambda_names_ignore_case_in_any_script() {
 }
 
 #[test]
+fn builtin_call_spelling_does_not_change_dispatch() {
+    let mut t = T::new();
+    t.wb.names.push(gridcraft_model::DefinedName {
+        name: "IsRef".into(),
+        scope: None,
+        formula: "LAMBDA(x,FALSE)".into(),
+        comment: String::new(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
+    t.set("A1", "1");
+    // Bypass the parser's uppercasing: a stored AST can already have the old spelling.
+    let formula = Formula::from_expr(gridcraft_formula::Expr::Call("IsRef".into(), vec![gridcraft_formula::parse("A1").unwrap()]));
+    assert_eq!(formula.text(), "IsRef(A1)");
+    t.wb.sheet_mut(0).unwrap().cells.set(c("B1"), Cell::formula(formula));
+    t.calc.cells_changed(&mut t.wb, &[(0, c("B1"))]);
+    assert_eq!(t.get("B1"), Value::Bool(true));
+}
+
+/// Batch 5 `x30-lambda-collisions`: `_xludf.` calls the workbook name, never the built-in, and
+/// follows what the name reads; a LET variable holding a LAMBDA comes before a newer function
+/// of its name. An unprefixed call in the model is the built-in, and so is a LET-bound call of
+/// an older function (unmeasured).
+#[test]
+fn future_function_names_bind_xludf_calls_and_let_variables() {
+    let mut t = T::new();
+    t.wb.names.push(gridcraft_model::DefinedName {
+        name: "VStack".into(),
+        scope: None,
+        formula: "LAMBDA(x,$D$1+x)".into(),
+        comment: String::new(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
+    t.set("D1", "10");
+    t.set("B1", "=_xludf.VStack(1)");
+    assert_eq!(t.num("B1"), 11.0);
+    t.set("D1", "20");
+    assert_eq!(t.num("B1"), 21.0);
+    t.set("B2", "=VSTACK(1)");
+    assert_eq!(t.num("B2"), 1.0);
+    t.set("B3", "=LET(vstack,LAMBDA(x,5),vstack(1))");
+    assert_eq!(t.num("B3"), 5.0);
+    t.set("B4", "=LET(sum,LAMBDA(x,5),sum(1))");
+    assert_eq!(t.num("B4"), 1.0);
+    t.set("B5", "=LAMBDA(_xludf.VStack(1))()");
+    assert_eq!(t.num("B5"), 21.0);
+}
+
+/// An explicitly qualified call of a newer function binds the built-in even where a LET or
+/// LAMBDA variable of its name is in scope: Excel gives 1 for
+/// `LET(vstack,LAMBDA(x,5),_xlfn.VSTACK(1))`, while the unprefixed call in the same LET still
+/// takes the variable (5) and, with a workbook LAMBDA `VStack`, `_xlfn.VSTACK(1)` outside any LET
+/// is the built-in and `_xludf.VStack(1)` the name (Excel for Mac 16.115.2, object-model
+/// measurement of a synthetic workbook). The model keeps the qualification only where a variable
+/// would otherwise take the call.
+#[test]
+fn qualified_builtin_call_beats_a_let_variable_of_its_name() {
+    let mut t = T::new();
+    t.wb.names.push(gridcraft_model::DefinedName {
+        name: "VStack".into(),
+        scope: None,
+        formula: "LAMBDA(x,\"lam\")".into(),
+        comment: String::new(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
+    let text = |t: &T, at: &str| t.wb.sheet(0).unwrap().cell(c(at)).and_then(|cell| cell.formula.as_ref()).map(|f| f.text().into_owned());
+    t.set("A1", "=LET(vstack,LAMBDA(x,5),_xlfn.VSTACK(1))");
+    assert_eq!(t.num("A1"), 1.0);
+    assert_eq!(text(&t, "A1").as_deref(), Some("LET(vstack,LAMBDA(x,5),_xlfn.VSTACK(1))"));
+    t.set("A2", "=LET(vstack,LAMBDA(x,5),VSTACK(1))");
+    assert_eq!(t.num("A2"), 5.0);
+    t.set("A3", "=_xlfn.VSTACK(1)");
+    assert_eq!(t.num("A3"), 1.0);
+    assert_eq!(text(&t, "A3").as_deref(), Some("VSTACK(1)"));
+    t.set("A4", "=_xludf.VStack(1)");
+    assert_eq!(t.get("A4"), Value::text("lam"));
+    // A LAMBDA parameter shadows like a LET name; `_xlws.` functions keep their full prefix.
+    t.set("A5", "=LAMBDA(vstack,_xlfn.VSTACK(1))(LAMBDA(x,5))");
+    assert_eq!(t.num("A5"), 1.0);
+    t.set("A6", "=LET(filter,LAMBDA(x,5),_xlfn._xlws.FILTER(8,TRUE))");
+    assert_eq!(t.num("A6"), 8.0);
+    assert_eq!(text(&t, "A6").as_deref(), Some("LET(filter,LAMBDA(x,5),_xlfn._xlws.FILTER(8,TRUE))"));
+    // Without a variable of its name in scope (a LET name is not in scope in its own value), the
+    // prefix carries nothing and the model drops it as usual.
+    t.set("A7", "=LET(vstack,_xlfn.VSTACK(2),a,1,_xlfn.VSTACK(vstack+a))");
+    assert_eq!(text(&t, "A7").as_deref(), Some("LET(vstack,VSTACK(2),a,1,_xlfn.VSTACK(vstack+a))"));
+    assert_eq!(t.num("A7"), 3.0);
+    t.set("A8", "=LET(a,1,_xlfn.VSTACK(a))");
+    assert_eq!(text(&t, "A8").as_deref(), Some("LET(a,1,VSTACK(a))"));
+}
+
+#[test]
+fn qualified_builtin_preserves_nested_binders_and_lambda_tail_dispatch() {
+    let mut t = T::new();
+    let mut failures = Vec::new();
+    for (at, formula, expected) in [
+        ("A1", "=LET(let,LAMBDA(x,99),_xlfn.LET(vstack,LAMBDA(x,5),_xlfn.VSTACK(1)))", 1.0),
+        ("A2", "=LET(lambda,LAMBDA(x,99),_xlfn.LAMBDA(vstack,_xlfn.VSTACK(2))(LAMBDA(x,5)))", 2.0),
+        ("A3", "=LET(ifna,LAMBDA(x,5),LAMBDA(_xlfn.IFNA(NA(),8))())", 8.0),
+        ("A4", "=LET(single,LAMBDA(x,5),_xlfn.SINGLE(3))", 3.0),
+        ("A5", "=LET(vstack,LAMBDA(x,5),LAMBDA(LET(vstack,_xlfn.VSTACK(4),vstack))())", 4.0),
+        ("A6", "=LET(vstack,LAMBDA(x,5),_xlws.VSTACK(1))", 5.0),
+        ("A7", "=LET(filter,LAMBDA(x,5),LAMBDA(_xlfn._xlws.FILTER(8,TRUE))())", 8.0),
+    ] {
+        t.set(at, formula);
+        let actual = t.get(at);
+        if actual != Value::Number(expected) {
+            failures.push((formula, actual, expected));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn qualified_future_call_is_not_resolved_as_a_defined_name() {
+    let mut t = T::new();
+    t.wb.names.push(gridcraft_model::DefinedName {
+        name: "_xlfn.TRANSLATE".into(),
+        scope: None,
+        formula: "LAMBDA(x,99)".into(),
+        comment: String::new(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
+    t.set("A1", "=LET(translate,LAMBDA(x,5),LAMBDA(_xlfn.TRANSLATE(1))())");
+    assert_eq!(t.get("A1"), Value::Error(CellError::Name));
+}
+
+/// Integration X51 (X41 × X42): an index computed by a `_xludf.` name call is an index
+/// expression, like the unprefixed call of the same LAMBDA. Its error beats a missed key and
+/// invalid mode text (X41), and a valid index is resolved only on a hit.
+#[test]
+fn name_bound_lookup_index_takes_the_x41_expression_order() {
+    let mut t = T::new();
+    for (name, formula) in [("Bad", "LAMBDA(1/0)"), ("Two", "LAMBDA(2)")] {
+        t.wb.names.push(gridcraft_model::DefinedName {
+            name: name.into(),
+            scope: None,
+            formula: formula.into(),
+            comment: String::new(),
+            hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
+        });
+    }
+    for (at, input) in [("D1", "1"), ("D2", "2"), ("E1", "10"), ("E2", "20")] {
+        t.set(at, input);
+    }
+    let cases = [
+        ("9", "Bad", "FALSE", Value::Error(CellError::Div0)),
+        ("2", "Bad", r#""x""#, Value::Error(CellError::Div0)),
+        ("2", "Two", "FALSE", Value::Number(20.0)),
+        ("9", "Two", "FALSE", Value::Error(CellError::NA)),
+    ];
+    for (row, (key, name, mode, expected)) in cases.into_iter().enumerate() {
+        for (col, call) in [("A", format!("_xludf.{name}()")), ("B", format!("{name}()"))] {
+            let at = format!("{col}{}", row + 1);
+            let formula = format!("=VLOOKUP({key},D1:E2,{call},{mode})");
+            t.set(&at, &formula);
+            assert_eq!(t.get(&at), expected, "{at} {formula}");
+        }
+    }
+}
+
+/// `text` parsed, with its outer call spelled `name`, as a stored tree may still spell it.
+fn respelled_call(text: &str, name: &str) -> Formula {
+    let Ok(gridcraft_formula::Expr::Call(_, args)) = gridcraft_formula::parse(text) else { panic!("{text} is not a call") };
+    Formula::from_expr(gridcraft_formula::Expr::Call(name.into(), args))
+}
+
+/// A mixed-case spelling of a built-in keeps the built-in's dependencies and result layout, not
+/// only its value: INDIRECT recalculates when the cell it names changes, and PIVOTBY keeps its
+/// empty combinations blank.
+#[test]
+fn builtin_call_spelling_keeps_dependencies_and_layout() {
+    let mut t = T::new();
+    t.set("A1", "1");
+    t.wb.sheet_mut(0).unwrap().cells.set(c("B1"), Cell::formula(respelled_call("INDIRECT(\"A1\")", "Indirect")));
+    t.calc.cells_changed(&mut t.wb, &[(0, c("B1"))]);
+    assert_eq!(t.num("B1"), 1.0);
+    t.set("A1", "5");
+    assert_eq!(t.num("B1"), 5.0);
+    for (i, (k, col, v)) in [("a", "x", 1), ("b", "x", 2), ("a", "y", 3)].iter().enumerate() {
+        t.set(&format!("D{}", i + 1), k);
+        t.set(&format!("E{}", i + 1), col);
+        t.set(&format!("F{}", i + 1), &v.to_string());
+    }
+    t.wb.sheet_mut(0).unwrap().cells.set(c("H1"), Cell::formula(respelled_call("PIVOTBY(D1:D3,E1:E3,F1:F3,SUM)", "PivotBy")));
+    t.calc.cells_changed(&mut t.wb, &[(0, c("H1"))]);
+    assert_eq!((t.get("I1"), t.num("I3")), (Value::from("x"), 2.0));
+    // b has no y value: the report leaves that cell blank.
+    assert_eq!(t.get("J3"), Value::Empty);
+}
+
+#[test]
 fn functions_given_by_name() {
     let mut t = T::new();
     for (i, (k, v)) in [("a", 1), ("b", -2), ("a", 3)].iter().enumerate() {
@@ -1150,6 +2841,8 @@ fn lambda_argument_count() {
         formula: "LAMBDA(a,b,a+b)".into(),
         comment: String::new(),
         hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
     });
     t.calc.rebuild(&t.wb);
     let omit = "LAMBDA(x,y,IF(ISOMITTED(y),\"Missing\",x+y))";
@@ -1186,6 +2879,8 @@ fn a_lambda_that_calls_itself_without_end_is_num_on_a_small_stack() {
                 formula: "LAMBDA(n,LOOP(n))".into(),
                 comment: String::new(),
                 hidden: false,
+                uid: Default::default(),
+                legacy_grid: false,
             });
             t.calc.rebuild(&t.wb);
             let endless = "=LET(f,LAMBDA(g,x,g(g,x)),f(f,1))";
@@ -1218,6 +2913,8 @@ fn a_recursive_lambda_stops_at_the_same_call_on_any_stack_size() {
                     formula: "LAMBDA(n,IF(n=0,0,1+CNT(n-1)))".into(),
                     comment: String::new(),
                     hidden: false,
+                    uid: Default::default(),
+                    legacy_grid: false,
                 });
                 // W's call to `f` is a tail call, so a wrapped call level costs one call in progress, not two. A tail call reuses its frame, so the tail chain is bounded by `MAX_TAIL_CALLS`, as in Excel
                 // (5,459 ok, 5,460 #NUM!). F(F,n) otherwise has n + 1 calls in progress at its deepest; W adds
@@ -1236,6 +2933,31 @@ fn a_recursive_lambda_stops_at_the_same_call_on_any_stack_size() {
 }
 
 #[test]
+fn tail_call_uses_defined_name_shift_and_restores_the_shared_formula_shift() {
+    let mut t = T::new();
+    for (at, value) in [("A1", "100"), ("A2", "200"), ("B1", "3"), ("B2", "9")] {
+        t.set(at, value);
+    }
+    t.wb.names.push(gridcraft_model::DefinedName {
+        name: "ADD_STORED".into(),
+        scope: None,
+        formula: "LAMBDA(n,n+$B1)".into(),
+        comment: String::new(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
+    let sh = t.wb.sheet_mut(0).unwrap();
+    for (at, text) in [("C1", "LAMBDA(x,ADD_STORED(x))(A1)+A1"), ("D1", "LAMBDA(x,0+ADD_STORED(x))(A1)+A1")] {
+        let base = std::sync::Arc::new(gridcraft_formula::parse(text).unwrap());
+        sh.cells.set(c(at), Cell::formula(Formula::from_shared(base, 1, 0)));
+    }
+    t.calc.recalc_all(&mut t.wb);
+    // Both arguments and the caller's final A1 use A2. The defined name's body uses B1.
+    assert_eq!((t.num("C1"), t.num("D1")), (403.0, 403.0));
+}
+
+#[test]
 fn a_tail_recursive_lambda_reaches_excels_depth_on_a_small_stack() {
     // Excel (measured): a tail countdown is 0 at 5,000 and 5,459 and #NUM! at 5,460 and 10,000.
     let run = |stack: usize| {
@@ -1249,6 +2971,8 @@ fn a_tail_recursive_lambda_reaches_excels_depth_on_a_small_stack() {
                     formula: "LAMBDA(n,IF(n=0,0,TAILN(n-1)))".into(),
                     comment: String::new(),
                     hidden: false,
+                    uid: Default::default(),
+                    legacy_grid: false,
                 });
                 let tail = |n: u32| format!("=LET(F,LAMBDA(me,n,IF(n=0,0,me(me,n-1))),F(F,{n}))");
                 // The same chain through parentheses and an applied lambda, and one that returns the base case's value.
@@ -1320,7 +3044,15 @@ fn a_recursive_lambda_that_reads_another_cells_recursive_lambda_shares_the_stack
 #[test]
 fn names_and_sheets() {
     let mut t = T::new();
-    t.wb.names.push(gridcraft_model::DefinedName { name: "Rate".into(), scope: None, formula: "0.5".into(), comment: String::new(), hidden: false });
+    t.wb.names.push(gridcraft_model::DefinedName {
+        name: "Rate".into(),
+        scope: None,
+        formula: "0.5".into(),
+        comment: String::new(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
     t.wb.sheets.push(std::sync::Arc::new(gridcraft_model::Sheet::new("Data")));
     t.wb.sheet_mut(1).unwrap().set_value(c("A1"), Value::Number(8.0));
     t.calc.rebuild(&t.wb);
@@ -1336,7 +3068,15 @@ fn name_referring_to_several_ranges() {
     let mut t = T::new();
     // As Excel writes it in `<definedName>`: a union with no parentheses around it.
     let union = "Sheet1!$A$1:$A$2,Sheet1!$C$1:$C$2";
-    t.wb.names.push(gridcraft_model::DefinedName { name: "u".into(), scope: None, formula: union.into(), comment: String::new(), hidden: false });
+    t.wb.names.push(gridcraft_model::DefinedName {
+        name: "u".into(),
+        scope: None,
+        formula: union.into(),
+        comment: String::new(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
     for (at, v) in [("A1", "1"), ("A2", "2"), ("C1", "5"), ("C2", "7")] {
         t.set(at, v);
     }
@@ -1349,6 +3089,31 @@ fn name_referring_to_several_ranges() {
     assert_eq!(t.num("E1"), 78.0);
 }
 
+#[test]
+fn linked_saved_value_recalculates_through_union_name() {
+    use gridcraft_model::DefinedName;
+    let mut t = T::new();
+    t.wb.names.push(DefinedName {
+        name: "u".into(),
+        scope: None,
+        formula: "Sheet1!$A$1:$A$2,Sheet1!$C$1:$C$2".into(),
+        comment: String::new(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
+    for (at, value) in [("A1", "1"), ("A2", "2"), ("C1", "5"), ("C2", "7")] {
+        t.set(at, value);
+    }
+    let mut cell = Cell::formula(Formula::new("=[1]!Broken+SUM(u)"));
+    cell.value = Value::Number(99.0);
+    t.wb.external_books = vec![gridcraft_model::ExternalBook { opaque: true, ..Default::default() }].into();
+    t.wb.sheet_mut(0).unwrap().cells.set(c("E1"), cell);
+    t.calc.cells_changed(&mut t.wb, &[(0, c("E1"))]);
+    assert_eq!(t.get("E1"), Value::Number(99.0));
+    t.set("A1", "3");
+    assert_eq!(t.get("E1"), Value::Error(CellError::Ref));
+}
 #[test]
 fn legacy_array_formulas_fill_their_range() {
     let mut t = T::new();
@@ -1562,6 +3327,7 @@ fn subtotal_skips_filtered_rows() {
     sh.tables.push(gridcraft_model::Table {
         id: 1,
         name: "Sales".into(),
+        xlsx_name: None,
         range: gridcraft_core::RangeRef::parse("A1:A7").unwrap(),
         header_row: true,
         totals_row: false,
@@ -1583,6 +3349,7 @@ fn subtotal_skips_filtered_rows() {
         filter: crit(),
         table_type: None,
         connection_id: None,
+        uid: Default::default(),
         query_table: None,
     });
     sh.autofilter = Some(AutoFilter { range: gridcraft_core::RangeRef::parse("C1:C7").unwrap(), criteria: crit() });
@@ -1706,6 +3473,8 @@ fn sumif_resized_sum_range_on_another_sheet_and_through_a_name() {
         formula: "Data!$B$1".into(),
         comment: String::new(),
         hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
     });
     for (r, k) in ["a", "b", "a"].iter().enumerate() {
         t.set(&format!("A{}", r + 1), k);
@@ -1885,6 +3654,8 @@ impl T {
             formula: body.into(),
             comment: String::new(),
             hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
         });
     }
 }
@@ -2002,6 +3773,8 @@ fn a_sheet_scoped_name_snaps_on_its_own_sheet() {
         formula: "S2!$A$1-S2!$B$1".into(),
         comment: String::new(),
         hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
     });
     t.set("D1", "=S2!Loc*1");
     t.set("D2", "=S2!Loc");
@@ -2454,6 +4227,43 @@ fn trim_references() {
 }
 
 #[test]
+fn bare_trim_name_calls_a_workbook_lambda() {
+    let mut t = T::new();
+    t.wb.names.push(gridcraft_model::DefinedName {
+        name: "_TRO_ALL".into(),
+        scope: None,
+        formula: "LAMBDA(x,x+1)".into(),
+        comment: String::new(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
+    t.calc.rebuild(&t.wb);
+    t.set("A1", "=_TRO_ALL(41)");
+    t.set("A2", "=FORMULATEXT(A1)");
+    assert_eq!((t.get("A1"), t.get("A2")), (Value::number(42.0), Value::text("=_TRO_ALL(41)")));
+}
+
+#[test]
+fn bare_trim_name_calls_a_let_lambda() {
+    let mut t = T::new();
+    t.set("A1", "=LET(_TRO_ALL,LAMBDA(x,x+1),_TRO_ALL(41))");
+    assert_eq!(t.get("A1"), Value::number(42.0));
+}
+
+#[test]
+fn bare_trim_name_is_unknown_and_prefixed_trim_still_evaluates() {
+    let mut t = T::new();
+    t.set("C3", "1");
+    t.set("D5", "2");
+    t.set("J1", "=ROWS(_xlfn._TRO_ALL(A1:E10))");
+    t.set("J2", "=COLUMNS(_XlFn._tro_all(A1:E10))");
+    t.set("J3", "=_TRO_ALL(41)");
+    assert_eq!((t.num("J1"), t.num("J2")), (3.0, 2.0));
+    assert_eq!(t.get("J3"), Value::Error(CellError::Name));
+}
+
+#[test]
 fn lookup_of_an_empty_cell_stays_blank() {
     // #374: B1 (the value for key "k") is empty.
     let mut t = T::new();
@@ -2502,6 +4312,32 @@ fn blank_lookup_values_match_excel_windows_observation() {
 }
 
 #[test]
+fn cell_prefix_reports_the_alignment_of_text() {
+    use gridcraft_model::{Alignment, HAlign, Style};
+    let mut t = T::new();
+    for (cell, input, align, want) in [
+        ("A1", "label", HAlign::General, "'"),
+        ("A2", "label", HAlign::Left, "'"),
+        ("A3", "label", HAlign::Center, "^"),
+        ("A4", "label", HAlign::Right, "\""),
+        ("A5", "label", HAlign::Fill, "\\"),
+        ("A6", "label", HAlign::Justify, ""),
+        ("A7", "42", HAlign::Center, ""),
+        ("A8", "=\"\"", HAlign::Center, ""),
+        ("A9", "", HAlign::Center, ""),
+        // Public Excel caches: a formula's text result has no label prefix, whatever its alignment.
+        ("A10", "=\"label\"", HAlign::Center, ""),
+        ("A11", "=A1", HAlign::General, ""),
+    ] {
+        t.set(cell, input);
+        let id = t.wb.styles.intern(Style { align: Alignment { h: align, ..Default::default() }, ..Default::default() });
+        t.wb.sheet_mut(0).unwrap().set_style(c(cell), id);
+        t.set("B1", &format!("=CELL(\"prefix\",{cell})"));
+        assert_eq!(t.get("B1"), Value::text(want), "{cell}");
+    }
+}
+
+#[test]
 fn written_blank_lookup_argument_is_numeric_zero() {
     // #4044: `XMATCH(, array)` writes a blank argument, which Excel reads as numeric zero. Only a
     // reference to a blank cell (B1 here) is a blank lookup value.
@@ -2514,6 +4350,19 @@ fn written_blank_lookup_argument_is_numeric_zero() {
     assert_eq!(t.get("A2"), Value::Error(CellError::NA));
     assert_eq!(t.get("A3"), Value::Number(10.0));
     assert_eq!(t.get("A4"), Value::from("none"));
+
+    // With two range arguments XLOOKUP takes the reference-returning path.
+    t.set("C1", "0");
+    t.set("C2", "1");
+    t.set("D1", "10");
+    t.set("D2", "20");
+    t.set("D3", "30");
+    t.set("A5", "=CELL(\"address\",XLOOKUP(,C1:C3,D1:D3))");
+    t.set("A6", "=CELL(\"address\",XLOOKUP(B1,C1:C3,D1:D3))");
+    t.set("A7", "=XLOOKUP(B1,C1:C2,D1:D2,\"none\")");
+    assert_eq!(t.get("A5"), Value::from("$D$1"));
+    assert_eq!(t.get("A6"), Value::from("$D$3"));
+    assert_eq!(t.get("A7"), Value::from("none"));
 }
 
 #[test]
@@ -2529,6 +4378,19 @@ fn cell_width_is_the_column_width_dialog_value_rounded() {
         t.set(at, &format!("=CELL(\"width\",{col}1)"));
     }
     assert_eq!([t.num("H1"), t.num("H2"), t.num("H3"), t.num("H4"), t.num("H5")], [8.0, 11.0, 12.0, 11.0, 3.0]);
+}
+
+#[test]
+fn cell_width_uses_mac_geometry_for_explicit_and_inherited_columns() {
+    // W1, W3 and W4: CELL rounds the displayed character width, not the model pixels.
+    let mut t = T::new();
+    let sh = t.wb.sheet_mut(0).unwrap();
+    sh.geometry = gridcraft_model::Geometry::Mac { digit_pt: 6 };
+    sh.default_col_width = sh.geometry.inherited_width_px(false, None, None);
+    sh.cols.insert(1, gridcraft_model::LineInfo { size: Some(sh.geometry.stored_width_px(12.0)), ..Default::default() });
+    t.set("A2", "=CELL(\"width\",A1)");
+    t.set("B2", "=CELL(\"width\",B1)");
+    assert_eq!([t.num("A2"), t.num("B2")], [10.0, 11.0]);
 }
 
 /// Expected results are Excel's, from Apache POI's `DGet.xls` (rows 46-49): a criteria cell holding
@@ -2809,6 +4671,8 @@ fn analysis_toolpak_value_params_reject_multi_cell_references() {
         formula: "Sheet1!$A$1:$A$3".into(),
         comment: String::new(),
         hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
     });
     let value = Value::Error(CellError::Value);
     for f in [
@@ -3216,6 +5080,27 @@ fn text_before_after_empty_instance_defaults_to_one() {
     assert_eq!(t.get("A4"), Value::Error(CellError::Value));
 }
 
+/// SUMPRODUCT reads a one-cell reference as an array, written with two corners or one, so text
+/// there is 0: Excel 16.114 calculates `SUMPRODUCT(A1,B1)`, `SUMPRODUCT(A1:A1,B1:B1)` and
+/// `SUMPRODUCT(A1:A1,B1)` over the text "4" (a formula's or typed) and 2 as 0, and
+/// `SUMPRODUCT(B1:B1,B1)` as 4.
+#[test]
+fn sumproduct_reads_a_one_cell_reference_as_an_array() {
+    let mut t = T::new();
+    t.set("A1", "=\"4\"");
+    t.set("B1", "2");
+    t.set("A2", "'4");
+    t.set("C1", "=SUMPRODUCT(A1:A1,B1:B1)");
+    t.set("C2", "=SUMPRODUCT(A1,B1)");
+    t.set("C3", "=SUMPRODUCT(B1:B1,B1)");
+    t.set("C4", "=SUMPRODUCT(A2,B1)");
+    t.set("C5", "=SUMPRODUCT(A2:A2,B1)");
+    for at in ["C1", "C2", "C4", "C5"] {
+        assert_eq!(t.get(at), Value::Number(0.0), "{at}");
+    }
+    assert_eq!(t.get("C3"), Value::Number(4.0));
+}
+
 #[test]
 fn loan_schedule_residue_keeps_excels_sign() {
     // A synthetic monthly loan schedule: interest on the opening balance, principal = PMT - interest,
@@ -3240,16 +5125,12 @@ fn loan_schedule_residue_keeps_excels_sign() {
     // Excel's values (Value2) for the same synthetic inputs.
     // The leftover (2^-30 in Excel) is 12 payments' worth of rounding, so a one-ULP libm difference
     // moves it by as much as its own size: only its sign is checked, and the 13th period must exist.
-    let positive = |cell: &str| match t.get(cell) {
-        Value::Number(x) => assert!(x > 0.0 && x < 1e-6, "{cell}: {x}"),
-        other => panic!("{cell}: expected a small positive number, got {other:?}"),
-    };
-    positive("N4");
-    positive("O8");
-    match t.get("O7") {
-        Value::Number(x) => assert!((x - 418025.37230211904).abs() < 1e-3, "O7: {x}"),
-        other => panic!("O7: expected a number, got {other:?}"),
+    for cell in ["N4", "O8"] {
+        let value = t.get(cell);
+        assert!(matches!(value, Value::Number(x) if x > 0.0 && x < 1e-6), "{cell}: {value:?}");
     }
+    let value = t.get("O7");
+    assert!(matches!(value, Value::Number(x) if (x - 418025.37230211904).abs() < 1e-3), "O7: {value:?}");
     assert_eq!(t.get("P7"), Value::Text("".into()));
 }
 
@@ -3594,7 +5475,7 @@ fn graph_built_from_text_only_formulas_matches_cached() {
             // E1 does not parse, so it has no tree either way and only covers the `None` branch.
             let mut formula = Formula::new(f);
             if !cached {
-                formula.expr = None;
+                formula.drop_cached_expr();
             }
             t.wb.sheet_mut(0).unwrap().cells.set(c(at), Cell::formula(formula));
         }
@@ -3607,7 +5488,7 @@ fn graph_built_from_text_only_formulas_matches_cached() {
         // A text-only formula that is rewritten through `cells_changed` joins the graph too.
         let mut formula = Formula::new("=A1+100");
         if !cached {
-            formula.expr = None;
+            formula.drop_cached_expr();
         }
         t.wb.sheet_mut(0).unwrap().cells.set(c("F1"), Cell::formula(formula));
         t.calc.cells_changed(&mut t.wb, &[(0, c("F1"))]);
@@ -3627,7 +5508,13 @@ fn plant_python(t: &mut T, at: &str, cached: Value, result: Value) -> (usize, Ce
     use gridcraft_model::python::{PyCode, PyOutput};
     let output = PyOutput { value: result, type_name: "list".into(), preview: String::new(), convertible: true };
     let py = PyCode { output: Some(output), ..PyCode::new("[5, 6]") };
-    let cell = Cell { value: cached, formula: None, style: gridcraft_model::StyleId::default(), py: Some(std::sync::Arc::new(py)) };
+    let cell = Cell {
+        value: cached,
+        formula: None,
+        style: gridcraft_model::StyleId::default(),
+        rich: Default::default(),
+        py: Some(std::sync::Arc::new(py)),
+    };
     t.wb.sheet_mut(0).unwrap().cells.set(c(at), cell);
     (0, c(at))
 }
@@ -3679,6 +5566,478 @@ fn formulas_read_a_dirty_python_cell_after_it_is_laid_out() {
     t.set("B2", "");
     assert_eq!((t.num("B1"), t.num("B2")), (5.0, 6.0));
     assert_eq!((t.num("A1"), t.num("A2"), t.num("A3")), (5.0, 100.0, 111.0));
+}
+
+#[test]
+fn vlookup_hlookup_and_lookup_do_not_trigger_false_circular_refs_across_unused_columns() {
+    use gridcraft_model::{Table, TableColumn};
+    let mut t = T::new();
+    // Minimal repro from the corpus audit:
+    // B2:B3 look up column 3 (G) of E2:G4, while F2:F3 (column 2 of E2:G4) look up column 3 (C)
+    // of A2:C4, and G2:G3 depend on F2:F3. Neither VLOOKUP ever reads column 2 of A2:C4 (B2:B4),
+    // so there is no cycle.
+    for (r, (k, c_val)) in [(2, ("k1", 100.0)), (3, ("k2", 200.0)), (4, ("k3", 300.0))] {
+        t.set(&format!("A{r}"), k);
+        t.set(&format!("C{r}"), &c_val.to_string());
+        t.set(&format!("E{r}"), k);
+        t.set(&format!("B{r}"), &format!("=VLOOKUP(A{r},$E$2:$G$4,3,FALSE)"));
+        t.set(&format!("F{r}"), &format!("=VLOOKUP(E{r},$A$2:$C$4,3,FALSE)"));
+        t.set(&format!("G{r}"), &format!("=F{r}*2"));
+    }
+    assert!(t.calc.circular.is_empty(), "false circular refs: {:?}", t.calc.circular);
+    assert_eq!((t.num("B2"), t.num("B3"), t.num("B4")), (200.0, 400.0, 600.0));
+    assert_eq!((t.num("F2"), t.num("F3"), t.num("F4")), (100.0, 200.0, 300.0));
+    assert_eq!((t.num("G2"), t.num("G3"), t.num("G4")), (200.0, 400.0, 600.0));
+    t.set("H2", "=VLOOKUP(\"k4\",$A$2:$C$4,3,)");
+    assert_eq!(t.get("H2"), Value::Error(CellError::NA));
+
+    // Same pattern inside a structured table `T[]` where column 2 (`calc1`) looks up column 4
+    // (`calc2`) across `T[]`, and `T[]` itself spans `calc1`.
+    let mut t2 = T::new();
+    t2.wb.sheet_mut(0).unwrap().tables.push(Table {
+        id: 1,
+        name: "T".into(),
+        xlsx_name: None,
+        range: gridcraft_core::RangeRef::parse("A1:D3").unwrap(),
+        header_row: true,
+        totals_row: false,
+        style: String::new(),
+        columns: ["k", "calc1", "base", "calc2"]
+            .into_iter()
+            .map(|n| TableColumn {
+                name: n.into(),
+                totals: Default::default(),
+                totals_label: None,
+                formula: None,
+                unique_name: None,
+                query_field_id: None,
+                xml: None,
+            })
+            .collect(),
+        banded_rows: false,
+        banded_cols: false,
+        first_col: false,
+        last_col: false,
+        filter_button: false,
+        filter: vec![],
+        table_type: None,
+        connection_id: None,
+        query_table: None,
+        uid: Default::default(),
+    });
+    for (c, h) in [("A1", "k"), ("B1", "calc1"), ("C1", "base"), ("D1", "calc2")] {
+        t2.set(c, h);
+    }
+    t2.set("A2", "1");
+    t2.set("C2", "15");
+    t2.set("A3", "2");
+    t2.set("C3", "25");
+    t2.set("B2", "=VLOOKUP([@k],T[],4,FALSE)");
+    t2.set("B3", "=VLOOKUP([@k],T[],4,FALSE)");
+    t2.set("D2", "=[@base]*2");
+    t2.set("D3", "=[@base]*2");
+    assert!(t2.calc.circular.is_empty(), "false table circular refs: {:?}", t2.calc.circular);
+    assert_eq!((t2.num("B2"), t2.num("B3"), t2.num("D2"), t2.num("D3")), (30.0, 50.0, 30.0, 50.0));
+
+    // HLOOKUP and LOOKUP also avoid evaluating unused rows/columns of their lookup range.
+    t2.set("F1", "10");
+    t2.set("G1", "20");
+    t2.set("F2", "=HLOOKUP(10,$F$1:$G$3,3,FALSE)");
+    t2.set("G2", "=HLOOKUP(20,$F$1:$G$3,3,FALSE)");
+    t2.set("F3", "100");
+    t2.set("G3", "=LOOKUP(10,$F$1:$G$1,$F$3:$G$3)*3");
+    assert!(t2.calc.circular.is_empty());
+    assert_eq!((t2.num("F2"), t2.num("G2"), t2.num("G3")), (100.0, 300.0, 300.0));
+}
+
+#[test]
+fn getpivotdata_reads_pivot_table_and_plain_cell_reports() {
+    use gridcraft_model::{PivotField, PivotFilter, PivotFunc, PivotLayout, PivotTable, PivotValue};
+    let mut t = T::new();
+    // Rendered PivotTable on Sheet1:
+    // Row 1: Region filter = "North"
+    // Row 3: Column Labels (B3="Column Labels")
+    // Row 4: A4="Row Labels", B4="Q1", C4="Q2", D4="Grand Total"
+    // Row 5: A5="Bikes",      B5=120,  C5=180,  D5=300
+    // Row 6: A6="Cars",       B6=50,   C6=70,   D6=120
+    // Row 7: A7="Grand Total",B7=170,  C7=250,  D7=420
+    t.set("A1", "Region");
+    t.set("B1", "North");
+    t.set("B3", "Column Labels");
+    t.set("A4", "Row Labels");
+    t.set("B4", "Q1");
+    t.set("C4", "Q2");
+    t.set("D4", "Grand Total");
+    t.set("A5", "Bikes");
+    t.set("B5", "120");
+    t.set("C5", "180");
+    t.set("D5", "300");
+    t.set("A6", "Cars");
+    t.set("B6", "50");
+    t.set("C6", "70");
+    t.set("D6", "120");
+    t.set("A7", "Grand Total");
+    t.set("B7", "170");
+    t.set("C7", "250");
+    t.set("D7", "420");
+    t.wb.sheet_mut(0).unwrap().pivots.push(PivotTable {
+        id: 1,
+        name: "PivotTable1".into(),
+        source: "Data!$A$1:$D$10".into(),
+        anchor: CellRef::parse("A3").unwrap(),
+        last_range: gridcraft_core::RangeRef::parse("A1:D7"),
+        layout: PivotLayout::Compact,
+        grand_totals_rows: true,
+        grand_totals_cols: true,
+        subtotals: true,
+        subtotals_top: true,
+        show_headers: true,
+        rows: vec![PivotField { source_col: "Category".into(), ..Default::default() }],
+        columns: vec![PivotField { source_col: "Quarter".into(), ..Default::default() }],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..Default::default() }],
+        filters: vec![PivotFilter { source_col: "Region".into(), selected: Some(vec!["North".into()]), ..PivotFilter::default() }],
+        ..Default::default()
+    });
+
+    t.set("F1", "=GETPIVOTDATA(\"Sales\",$A$3)");
+    t.set("F2", "=GETPIVOTDATA(\"Sum of Sales\",$A$3,\"Category\",\"Bikes\")");
+    t.set("F3", "=GETPIVOTDATA(\"Sales\",$A$3,\"Category\",\"Cars\",\"Quarter\",\"Q2\")");
+    t.set("F4", "=GETPIVOTDATA(\"Sales\",$A$3,\"Quarter\",\"Q1\")");
+    t.set("F5", "=GETPIVOTDATA(\"Sales\",$A$3,\"Region\",\"North\",\"Category\",\"Bikes\",\"Quarter\",\"Q1\")");
+    t.set("F6", "=GETPIVOTDATA(\"Sales\",$A$3,\"Region\",\"South\")");
+    t.set("F7", "=GETPIVOTDATA(\"Missing\",$A$3)");
+    assert_eq!((t.num("F1"), t.num("F2"), t.num("F3"), t.num("F4"), t.num("F5")), (420.0, 300.0, 70.0, 170.0, 120.0));
+    assert_eq!((t.get("F6"), t.get("F7")), (Value::Error(CellError::Ref), Value::Error(CellError::Ref)));
+
+    // Plain-cell PivotTable fallback (when an external/DataModel cache was kept as plain cells).
+    t.set("H1", "Department");
+    t.set("I1", "Sum of Headcount");
+    t.set("H2", "Engineering");
+    t.set("I2", "85");
+    t.set("H3", "Grand Total");
+    t.set("I3", "140");
+    t.set("J1", "=GETPIVOTDATA(\"Headcount\",$H$1)");
+    t.set("J2", "=GETPIVOTDATA(\"Sum of Headcount\",$H$1,\"Department\",\"Engineering\")");
+    t.set("J3", "=GETPIVOTDATA(\"Sum of Headcount\",$H$1,\"Bogus\",\"Engineering\")");
+    t.set("J4", "=GETPIVOTDATA(\"Sum of Headcount\",$H$1,\"Department\",\"Missing\")");
+    t.set("J5", "=GETPIVOTDATA(\"Headcount\",$XFD$1048576)");
+    // 2D plain-cell PivotTable where the same item label ("North") appears on both axes.
+    t.set("L1", "Sum of Revenue");
+    t.set("M1", "Origin");
+    t.set("L2", "Destination");
+    t.set("M2", "North");
+    t.set("N2", "South");
+    t.set("O2", "Grand Total");
+    t.set("L3", "North");
+    t.set("M3", "10");
+    t.set("N3", "25");
+    t.set("O3", "35");
+    t.set("L4", "Grand Total");
+    t.set("M4", "10");
+    t.set("N4", "25");
+    t.set("O4", "35");
+    t.set("P1", "=GETPIVOTDATA(\"Revenue\",$L$1,\"Destination\",\"North\",\"Origin\",\"South\")");
+    // Unrelated third-column cell (T6) outside a 2-column report (R1:S5) must not bridge into R7:S7,
+    // and a dependent formula in S3 reading an active GETPIVOTDATA cell (U1) must not record #CIRC!.
+    t.set("R1", "Department");
+    t.set("S1", "Sales");
+    t.set("R2", "Engineering");
+    t.set("S2", "85");
+    t.set("S3", "=IF(U1>0,GETPIVOTDATA(\"Sales\",$R$1,\"Department\",\"Engineering\"),0)");
+    t.set("R4", "Operations");
+    t.set("S4", "55");
+    t.set("R5", "Grand Total");
+    t.set("S5", "140");
+    t.set("T6", "Note outside report");
+    t.set("R7", "Grand Total");
+    t.set("S7", "999");
+    t.set("U1", "=GETPIVOTDATA(\"Sales\",$R$1,\"Department\",\"Operations\")");
+    t.set("U2", "=GETPIVOTDATA(\"Sales\",$R$1)");
+    assert_eq!((t.num("U1"), t.num("U2"), t.num("S3")), (55.0, 140.0, 85.0));
+    assert!(t.calc.circular.is_empty());
+    assert_eq!((t.num("J1"), t.num("J2"), t.num("P1")), (140.0, 85.0, 25.0));
+    assert_eq!((t.get("J3"), t.get("J4"), t.get("J5")), (Value::Error(CellError::Ref), Value::Error(CellError::Ref), Value::Error(CellError::Ref)));
+}
+
+#[test]
+fn getpivotdata_covers_outline_tabular_compact_multi_values_subtotals_and_grand_total_flags() {
+    use gridcraft_model::{PivotField, PivotFunc, PivotLayout, PivotTable, PivotValue};
+    let mut t = T::new();
+    // 1. Tabular layout with 2 row fields (Category, Sub), bottom subtotals, and 2 value fields on columns:
+    // Row 1: A1="Category", B1="Sub", C1="Sum of Sales", D1="Count of Sales"
+    // Row 2: A2="Bikes",    B2="Road", C2=100,           D2=2
+    // Row 3: A3="",         B3="Mtn",  C3=150,           D3=3
+    // Row 4: A4="Bikes Total", B4="",  C4=250,           D4=5
+    // Row 5: A5="Grand Total", B5="",  C5=250,           D5=5
+    for (cell, val) in [
+        ("A1", "Category"),
+        ("B1", "Sub"),
+        ("C1", "Sum of Sales"),
+        ("D1", "Count of Sales"),
+        ("A2", "Bikes"),
+        ("B2", "Road"),
+        ("C2", "100"),
+        ("D2", "2"),
+        ("B3", "Mtn"),
+        ("C3", "150"),
+        ("D3", "3"),
+        ("A4", "Bikes Total"),
+        ("C4", "250"),
+        ("D4", "5"),
+        ("A5", "Grand Total"),
+        ("C5", "250"),
+        ("D5", "5"),
+    ] {
+        t.set(cell, val);
+    }
+    t.wb.sheet_mut(0).unwrap().pivots.push(PivotTable {
+        id: 1,
+        name: "TabularPT".into(),
+        source: "Data!$A$1:$C$5".into(),
+        anchor: CellRef::parse("A1").unwrap(),
+        last_range: gridcraft_core::RangeRef::parse("A1:D5"),
+        layout: PivotLayout::Tabular,
+        grand_totals_rows: true,
+        grand_totals_cols: true,
+        subtotals: true,
+        subtotals_top: false,
+        show_headers: true,
+        rows: vec![PivotField { source_col: "Category".into(), ..Default::default() }, PivotField { source_col: "Sub".into(), ..Default::default() }],
+        columns: vec![],
+        values: vec![
+            PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..Default::default() },
+            PivotValue { source_col: "Sales".into(), func: PivotFunc::Count, name: "Count of Sales".into(), ..Default::default() },
+        ],
+        ..Default::default()
+    });
+    t.set("F1", "=GETPIVOTDATA(\"Sum of Sales\",$A$1,\"Category\",\"Bikes\",\"Sub\",\"Mtn\")");
+    t.set("F2", "=GETPIVOTDATA(\"Count of Sales\",$A$1,\"Category\",\"Bikes\",\"Sub\",\"Road\")");
+    t.set("F3", "=GETPIVOTDATA(\"Sum of Sales\",$A$1,\"Category\",\"Bikes\")");
+    t.set("F4", "=GETPIVOTDATA(\"Count of Sales\",$A$1)");
+    t.set("F5", "=GETPIVOTDATA(\"Sum of Sales\",$A$1,\"Category\",\"Missing\")");
+    assert_eq!((t.num("F1"), t.num("F2"), t.num("F3"), t.num("F4")), (150.0, 2.0, 250.0, 5.0));
+    assert_eq!(t.get("F5"), Value::Error(CellError::Ref));
+
+    // 2. Outline layout with top subtotals and grand_totals_cols = false:
+    // Row 8:  A8="Category", B8="Sub", C8="Sum of Sales"
+    // Row 9:  A9="Bikes",    B9="",    C9=250 (top subtotal on the outer item's header row)
+    // Row 10: A10="",        B10="Road", C10=100
+    for (cell, val) in [("A8", "Category"), ("B8", "Sub"), ("C8", "Sum of Sales"), ("A9", "Bikes"), ("C9", "250"), ("B10", "Road"), ("C10", "100")] {
+        t.set(cell, val);
+    }
+    t.wb.sheet_mut(0).unwrap().pivots.push(PivotTable {
+        id: 2,
+        name: "OutlinePT".into(),
+        source: "Data!$A$1:$C$5".into(),
+        anchor: CellRef::parse("A8").unwrap(),
+        last_range: gridcraft_core::RangeRef::parse("A8:C10"),
+        layout: PivotLayout::Outline,
+        grand_totals_rows: false,
+        grand_totals_cols: false,
+        subtotals: true,
+        subtotals_top: true,
+        show_headers: true,
+        rows: vec![PivotField { source_col: "Category".into(), ..Default::default() }, PivotField { source_col: "Sub".into(), ..Default::default() }],
+        columns: vec![],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..Default::default() }],
+        ..Default::default()
+    });
+    t.set("G1", "=GETPIVOTDATA(\"Sum of Sales\",$A$8,\"Category\",\"Bikes\")");
+    t.set("G2", "=GETPIVOTDATA(\"Sum of Sales\",$A$8,\"Category\",\"Bikes\",\"Sub\",\"Road\")");
+    t.set("G3", "=GETPIVOTDATA(\"Sum of Sales\",$A$8)");
+    assert_eq!((t.num("G1"), t.num("G2")), (250.0, 100.0));
+    assert_eq!(t.get("G3"), Value::Error(CellError::Ref), "grand total disabled must return #REF!");
+
+    // 3. Compact layout with values_on_rows = true:
+    // Row 13: A13="Row Labels",     B13="Value"
+    // Row 14: A14="Bikes",          B14=""
+    // Row 15: A15="Sum of Sales",   B15=250
+    // Row 16: A16="Count of Sales", B16=5
+    // Row 17: A17="Total Sum of Sales", B17=250
+    // Row 18: A18="Total Count of Sales", B18=5
+    for (cell, val) in [
+        ("A13", "Row Labels"),
+        ("B13", "Value"),
+        ("A14", "Bikes"),
+        ("A15", "Sum of Sales"),
+        ("B15", "250"),
+        ("A16", "Count of Sales"),
+        ("B16", "5"),
+        ("A17", "Total Sum of Sales"),
+        ("B17", "250"),
+        ("A18", "Total Count of Sales"),
+        ("B18", "5"),
+    ] {
+        t.set(cell, val);
+    }
+    t.wb.sheet_mut(0).unwrap().pivots.push(PivotTable {
+        id: 3,
+        name: "CompactValuesOnRowsPT".into(),
+        source: "Data!$A$1:$C$5".into(),
+        anchor: CellRef::parse("A13").unwrap(),
+        last_range: gridcraft_core::RangeRef::parse("A13:B18"),
+        layout: PivotLayout::Compact,
+        grand_totals_rows: true,
+        grand_totals_cols: true,
+        subtotals: true,
+        subtotals_top: true,
+        show_headers: true,
+        values_on_rows: true,
+        rows: vec![PivotField { source_col: "Category".into(), ..Default::default() }],
+        columns: vec![],
+        values: vec![
+            PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..Default::default() },
+            PivotValue { source_col: "Sales".into(), func: PivotFunc::Count, name: "Count of Sales".into(), ..Default::default() },
+        ],
+        ..Default::default()
+    });
+    t.set("H1", "=GETPIVOTDATA(\"Sum of Sales\",$A$13,\"Category\",\"Bikes\")");
+    t.set("H2", "=GETPIVOTDATA(\"Count of Sales\",$A$13,\"Category\",\"Bikes\")");
+    t.set("H3", "=GETPIVOTDATA(\"Count of Sales\",$A$13)");
+    assert_eq!((t.num("H1"), t.num("H2"), t.num("H3")), (250.0, 5.0, 5.0));
+}
+
+#[test]
+fn full_column_match_and_sumifs_scale() {
+    use gridcraft_model::{Cell, Formula, Sheet};
+    let mut wb = Workbook::new();
+    wb.sheets.clear();
+    let mut data = Sheet::new("Data");
+    let mut summary = Sheet::new("Summary");
+    let mut report = Sheet::new("Report");
+    let fcell = |f: String| Cell {
+        value: Value::Empty,
+        formula: Some(Formula::new(&f).into()),
+        style: Default::default(),
+        rich: Default::default(),
+        py: None,
+    };
+    let vcell = |v: Value| Cell { value: v, formula: None, style: Default::default(), rich: Default::default(), py: None };
+    for r in 12u32..2_500 {
+        let row1 = r + 1;
+        let asset_idx = (r - 12) / 31;
+        let asset_name = Value::from(format!("Item-{asset_idx:04}"));
+        data.set_cell(CellRef::new(r, 0), vcell(asset_name));
+        data.set_cell(CellRef::new(r, 6), vcell(Value::Number(1.25)));
+        data.set_cell(CellRef::new(r, 7), vcell(Value::Number(45.0)));
+
+        report.set_cell(CellRef::new(r, 0), fcell(format!("Data!A{row1}")));
+        report.set_cell(CellRef::new(r, 5), fcell(format!("IF(ROW(A{row1})=MATCH(A{row1},A:A,0),TRUE,FALSE)")));
+        report.set_cell(CellRef::new(r, 6), fcell(format!("IFERROR(AVERAGE(H{row1}/Summary!$E$5,I{row1}/Summary!$E$6,J{row1}/Summary!$E$7),\"\")")));
+        report.set_cell(CellRef::new(r, 7), fcell(format!("IF(F{row1},SUMIFS(K:K,N:N,A{row1}&\"_\"),\"NA\")")));
+        report.set_cell(CellRef::new(r, 8), fcell(format!("IF(F{row1},SUMIFS(L:L,N:N,A{row1}&\"_\"),\"NA\")")));
+        report.set_cell(CellRef::new(r, 9), fcell(format!("IF(F{row1},SUMIFS(M:M,N:N,A{row1}&\"_\"),\"NA\")")));
+        report.set_cell(CellRef::new(r, 10), fcell(format!("Data!G{row1}")));
+        report.set_cell(CellRef::new(r, 11), fcell(format!("Data!H{row1}")));
+        report.set_cell(CellRef::new(r, 12), fcell(format!("IF(L{row1}>0,1,0)")));
+        report.set_cell(CellRef::new(r, 13), fcell(format!("A{row1}&\"_\"")));
+    }
+    summary.set_cell(CellRef::new(4, 4), fcell("MAX(Report!H:H)".into()));
+    summary.set_cell(CellRef::new(5, 4), fcell("MAX(Report!I:I)".into()));
+    summary.set_cell(CellRef::new(6, 4), fcell("MAX(Report!J:J)".into()));
+    wb.sheets.push(std::sync::Arc::new(data));
+    wb.sheets.push(std::sync::Arc::new(summary));
+    wb.sheets.push(std::sync::Arc::new(report));
+
+    let mut calc = Calc::new();
+    calc.recalc_all(&mut wb);
+
+    let rep = wb.sheet(2).unwrap_or_else(|| panic!("Report"));
+    assert_eq!(rep.value(CellRef::new(12, 5)), Value::Bool(true));
+    assert_eq!(rep.value(CellRef::new(13, 5)), Value::Bool(false));
+    assert_eq!(rep.value(CellRef::new(12, 7)), Value::Number(31.0 * 1.25));
+    assert_eq!(rep.value(CellRef::new(12, 8)), Value::Number(31.0 * 45.0));
+    assert_eq!(rep.value(CellRef::new(12, 9)), Value::Number(31.0));
+    assert_eq!(rep.value(CellRef::new(13, 7)), Value::from("NA"));
+}
+
+#[test]
+fn wide_table_vlookup_text_and_numeric_keys_and_unused_columns() {
+    use gridcraft_model::{Cell, Formula, Sheet};
+    let mut wb = Workbook::new();
+    wb.sheets.clear();
+    let mut data = Sheet::new("Data");
+    let mut report = Sheet::new("Report");
+    let fcell = |f: String| Cell {
+        value: Value::Empty,
+        formula: Some(Formula::new(&f).into()),
+        style: Default::default(),
+        rich: Default::default(),
+        py: None,
+    };
+    let vcell = |v: Value| Cell { value: v, formula: None, style: Default::default(), rich: Default::default(), py: None };
+    for r in 0u32..4_000 {
+        let row1 = r + 1;
+        // Column F (col 5): text key; Column G (col 6): value; Column H (col 7): numeric key; Column I (col 8): value.
+        data.set_cell(CellRef::new(r, 5), vcell(Value::from(format!("Key-{r:04}"))));
+        data.set_cell(CellRef::new(r, 6), vcell(Value::Number(f64::from(r) * 2.0)));
+        data.set_cell(CellRef::new(r, 7), vcell(Value::Number(f64::from(r) + 10_000.0)));
+        data.set_cell(CellRef::new(r, 8), vcell(Value::Number(f64::from(r) * 3.0)));
+        // Column CV (col 99): formula that reads Report!B{row1} (would be a circular reference if VLOOKUP read unused columns).
+        data.set_cell(CellRef::new(r, 99), fcell(format!("Report!B{row1}+1")));
+
+        report.set_cell(CellRef::new(r, 0), vcell(Value::from(format!("Key-{r:04}"))));
+        report.set_cell(CellRef::new(r, 1), fcell(format!("VLOOKUP(A{row1},Data!F:CV,2,0)")));
+        report.set_cell(CellRef::new(r, 2), vcell(Value::Number(f64::from(r) + 10_000.0)));
+        report.set_cell(CellRef::new(r, 3), fcell(format!("VLOOKUP(C{row1},Data!H:CV,2,0)")));
+    }
+    wb.sheets.push(std::sync::Arc::new(data));
+    wb.sheets.push(std::sync::Arc::new(report));
+
+    let mut calc = Calc::new();
+    calc.recalc_all(&mut wb);
+
+    let rep = wb.sheet(1).unwrap_or_else(|| panic!("Report"));
+    assert_eq!(rep.value(CellRef::new(0, 1)), Value::Number(0.0));
+    assert_eq!(rep.value(CellRef::new(3_999, 1)), Value::Number(3_999.0 * 2.0));
+    assert_eq!(rep.value(CellRef::new(0, 3)), Value::Number(0.0));
+    assert_eq!(rep.value(CellRef::new(3_999, 3)), Value::Number(3_999.0 * 3.0));
+}
+
+#[test]
+fn aggregate_skip_errors_over_large_bounded_range_expression_trims_to_used_range() {
+    let mut t = T::new();
+    for (r, (k, v)) in [("K1", 10.0), ("K2", 20.0), ("K1", 35.0), ("K2", 50.0)].into_iter().enumerate() {
+        let row1 = r + 2;
+        t.set(&format!("A{row1}"), k);
+        t.set(&format!("B{row1}"), &v.to_string());
+    }
+    t.set("C2", "=IFERROR(AGGREGATE(15,6,B3:$B$100000/(A3:$A$100000=A2),1),\"\")");
+    t.set("C3", "=IFERROR(AGGREGATE(15,6,B4:$B$100000/(A4:$A$100000=A3),1),\"\")");
+    t.set("C4", "=IFERROR(AGGREGATE(15,6,B5:$B$100000/(A5:$A$100000=A4),1),\"\")");
+    assert_eq!(t.get("C2"), Value::Number(35.0));
+    assert_eq!(t.get("C3"), Value::Number(50.0));
+    assert_eq!(t.get("C4"), Value::from(""));
+}
+
+#[test]
+fn aggregate_skip_errors_preserves_nested_countif_and_empty_matching_ranges() {
+    let mut t = T::new();
+    t.set("A1", "10");
+    t.set("A2", "");
+    t.set("B3", "7");
+    t.set("C1", "=AGGREGATE(9,6,COUNTIF(A1:A100000,\"\"))");
+    t.set("C2", "=AGGREGATE(15,6,B3:$B$20000/(A3:$A$20000=A2),1)");
+    assert_eq!(t.get("C1"), Value::Number(99_999.0));
+    assert_eq!(t.get("C2"), Value::Number(0.0));
+}
+
+#[test]
+fn aggregate_filtered_div_sees_current_pass_spill_extent() {
+    let mut t = T::new();
+    t.set("A1", "=SEQUENCE(5)");
+    t.set("B1", "=SEQUENCE(5,1,10,10)");
+    t.set("C1", "=AGGREGATE(15,6,B1:$B$100000/(A1:$A$100000=4),1)");
+    assert_eq!(t.get("C1"), Value::Number(40.0));
+}
+
+#[test]
+fn vlookup_array_fallback_evaluates_table_expression_once() {
+    let mut t = T::new();
+    // With calc.rng seeded to 1, the first xorshift64* draw is < 0.5 and the second is >= 0.5.
+    // Evaluating the table argument twice would pick the second branch instead of the first.
+    t.set("A1", "=VLOOKUP(1,IF(RAND()<0.5,{1,10},{1,20}),2,0)");
+    assert_eq!(t.get("A1"), Value::Number(10.0));
 }
 
 #[test]
@@ -3780,6 +6139,59 @@ fn overlapping_spill_edit_sequences_match_a_full_recalc() {
     }
 }
 
+/// An Excel 2013 cache is read again with SUMPRODUCT taking a reference to one cell as the value
+/// in it (`OneCellReading::Scalar`), so text there is `#VALUE!`; every other evaluation reads it
+/// as an array, as above. A workbook saved by Excel 15.0300 caches `#VALUE!`
+/// for the shape of `nested` below, where Excel 16.114 calculates `#DIV/0!`: SUMPRODUCT is 0 over
+/// the empty text, the divisor `SQRT(0)` is 0, and the error of a division's left operand comes
+/// before its division by zero (`=NA()/0` is `#N/A`, `=("a"+1)/SQRT(SUM(Z20)*SUM(Z20))` `#VALUE!`).
+#[test]
+fn sumproduct_reads_a_one_cell_reference_as_its_value_for_an_excel_2013_cache() {
+    use crate::eval::OneCellReading::{Array, Scalar};
+    let mut t = T::new();
+    t.set("A1", "=IF(FALSE,1,\"\")");
+    t.set("A2", "=\"4\"");
+    t.set("B1", "2");
+    t.set("B2", "3");
+    let eval = |formula: &str, reading| {
+        let e = gridcraft_formula::parse(formula).unwrap();
+        crate::recalc::evaluate_expr_as(&t.wb, 0, c("D1"), &e, reading)
+    };
+    let (value, zero) = (Value::Error(CellError::Value), Value::Number(0.0));
+    // A reference to one cell, however it is written, over text.
+    for f in [
+        "SUMPRODUCT(A1,B1)",
+        "SUMPRODUCT(A1:A1,B1:B1)",
+        "SUMPRODUCT(A2,B1)",
+        "SUMPRODUCT(B1,A2:A2)",
+        "SUMPRODUCT(INDEX(A1:A2,2),B1)",
+        "SUMPRODUCT(OFFSET(A1,0,0),B1)",
+        "SUMPRODUCT(INDEX(A1:A2,1):INDEX(A1:A2,1),INDEX(B1:B2,1):INDEX(B1:B2,1))",
+    ] {
+        assert_eq!(eval(f, Scalar), value, "{f}");
+        assert_eq!(eval(f, Array), zero, "{f}");
+    }
+    // Numbers, and arrays of more than one cell, are read the same way.
+    for (f, want) in [
+        ("SUMPRODUCT(B1,B1)", 4.0),
+        ("SUMPRODUCT(B1:B1,B1)", 4.0),
+        ("SUMPRODUCT(INDEX(B1:B2,1):INDEX(B1:B2,1),B1)", 4.0),
+        ("SUMPRODUCT(A1:A2,B1:B2)", 0.0),
+        ("SUMPRODUCT(B1:B2,B1:B2)", 13.0),
+    ] {
+        for reading in [Array, Scalar] {
+            assert_eq!(eval(f, reading), Value::Number(want), "{f}");
+        }
+    }
+    // Nested in a division, as in that workbook.
+    let (text, number) = ("INDEX(A1:A2,1):INDEX(A1:A2,1)", "INDEX(B1:B2,1):INDEX(B1:B2,1)");
+    let nested = format!("IF(TRUE,SUMPRODUCT({text},{number})/SQRT(SUM({text})*SUM(A1)),\"\")");
+    assert_eq!(eval(&nested, Array), Value::Error(CellError::Div0));
+    assert_eq!(eval(&nested, Scalar), value);
+    // Calculating a cell reads it as an array.
+    t.set("D1", &format!("={nested}"));
+    assert_eq!(t.get("D1"), Value::Error(CellError::Div0));
+}
 /// A computed criterion whose formula runs a database function over the same criteria counts as
 /// not met inside itself: before, each record's check ran the function again for every record, at
 /// every level, so the work grew exponentially with the nesting allowed.
@@ -3794,4 +6206,859 @@ fn computed_criterion_that_reenters_itself_is_not_met() {
     t.set("N47", "=DCOUNT($F$2:$G$7,\"age\",$N$46:$N$47)>0");
     t.set("B60", "=DCOUNT($F$2:$G$7,\"age\",N46:N47)");
     assert_eq!(t.num("B60"), 0.0);
+}
+
+/// A criteria range that computes an error (INDIRECT of text that names no range) is that error:
+/// the *IF(S) functions take a reference there, so Excel doesn't count the error as a cell.
+#[test]
+fn criteria_range_given_an_error_is_that_error() {
+    let mut t = T::new();
+    t.set("A1", "TableName[ColumnName]");
+    t.set("B1", "=COUNTIF(INDIRECT(A1),\">= \"&MIN(INDIRECT(A1)))");
+    t.set("B2", "=SUMIF(INDIRECT(A1),1)");
+    t.set("B3", "=COUNTIFS(A1:A2,\"x\",INDIRECT(A1),1)");
+    t.set("B4", "=SUMIFS(A1:A2,INDIRECT(A1),1)");
+    t.set("B5", "=COUNTIF(INDIRECT(\"A1\"),\"T*\")");
+    for at in ["B1", "B2", "B3", "B4"] {
+        assert_eq!(t.get(at), Value::Error(CellError::Ref), "{at}");
+    }
+    assert_eq!(t.num("B5"), 1.0);
+}
+
+/// A whole-column or whole-row criteria range covers every cell of it, blanks past the used range
+/// included: Excel 365 gives `COUNTIF($G:$G,"<>23")` = 1048575 over a column holding one 23, and
+/// `COUNTIF($Y:$Y,"")` counts the empty cells of the whole column.
+#[test]
+fn whole_column_criteria_ranges_count_the_blanks_past_the_used_range() {
+    let mut t = T::new();
+    t.set("A1", "23");
+    t.set("A2", "x");
+    t.set("B1", "1");
+    t.set("C5", "q");
+    t.set("D1", "=COUNTIF(A:A,\"<>23\")");
+    t.set("D2", "=COUNTIF(A:A,\"\")");
+    t.set("D3", "=COUNTIFS(A:A,\"<>x\",B:B,\"\")");
+    t.set("D4", "=COUNTBLANK(A:A)");
+    t.set("D5", "=COUNTIF(A:A,\">0\")");
+    t.set("D6", "=SUMIFS(B:B,A:A,\"<>x\")");
+    t.set("D7", "=COUNTIF(5:5,\"<>q\")");
+    assert_eq!(t.num("D1"), 1_048_575.0);
+    assert_eq!(t.num("D2"), 1_048_574.0);
+    assert_eq!(t.num("D3"), 1_048_574.0);
+    assert_eq!(t.num("D4"), 1_048_574.0);
+    assert_eq!(t.num("D5"), 1.0);
+    assert_eq!(t.num("D6"), 1.0);
+    assert_eq!(t.num("D7"), 16_383.0);
+}
+
+#[test]
+fn single_criterion_aggregates_match_blanks_past_the_used_range() {
+    let mut t = T::new();
+    let mut data = gridcraft_model::Sheet::new("Data");
+    data.set_value(c("B1"), Value::Number(99.0));
+    data.set_value(c("B8"), Value::Number(4.0));
+    data.set_value(c("B10"), Value::Number(12.0));
+    t.wb.sheets.push(std::sync::Arc::new(data));
+    t.calc.rebuild(&t.wb);
+    t.set("A1", "occupied");
+    t.set("C1", "=SUMIF(A:A,\"\",Data!B1)");
+    t.set("C2", "=AVERAGEIF(A:A,\"\",Data!B1)");
+    assert_eq!(t.get("C1"), Value::Number(16.0));
+    assert_eq!(t.get("C2"), Value::Number(8.0));
+}
+
+#[test]
+fn getpivotdata_matches_blank_items_and_numeric_tolerance_and_captions() {
+    use gridcraft_model::{PivotDataCell, PivotField, PivotFunc, PivotItemRef, PivotTable, PivotValue};
+    let mut t = T::new();
+    // Synthetic rendered PivotTable at A3:C6 with an empty intersection cell (B5) and a (blank) row item (A6).
+    t.set("A3", "Row Labels");
+    t.set("B3", "1");
+    t.set("C3", "Grand Total");
+    t.set("A4", "Alpha");
+    t.set("B4", "42");
+    t.set("C4", "42");
+    t.set("A5", "Beta");
+    t.set("C5", "10");
+    t.set("A6", "(blank)");
+    t.set("B6", "7");
+    t.set("C6", "7");
+    let pt = PivotTable {
+        id: 1,
+        name: "Pivot1".into(),
+        anchor: CellRef::parse("A3").unwrap(),
+        last_range: gridcraft_core::RangeRef::parse("A3:C6"),
+        rows: vec![PivotField { source_col: "Group".into(), caption: Some("DisplayGroup".into()), ..Default::default() }],
+        columns: vec![PivotField { source_col: "Bin".into(), ..Default::default() }],
+        values: vec![PivotValue { source_col: "Amt".into(), func: PivotFunc::Sum, name: "Sum of Amt".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let it = |f: &str, l: &str, v: Value| PivotItemRef { field: f.into(), label: l.into(), value: v };
+    pt.data_index.set_cells(vec![
+        PivotDataCell {
+            data_field: "Sum of Amt".into(),
+            source_col: "Amt".into(),
+            items: vec![it("Group", "Alpha", Value::text("Alpha")), it("Bin", "1", Value::Number(1.0 + 1e-13))],
+            row: 1,
+            col: 1,
+        },
+        PivotDataCell {
+            data_field: "Sum of Amt".into(),
+            source_col: "Amt".into(),
+            items: vec![it("Group", "Beta", Value::text("Beta")), it("Bin", "1", Value::Number(1.0))],
+            row: 2,
+            col: 1,
+        },
+        PivotDataCell {
+            data_field: "Sum of Amt".into(),
+            source_col: "Amt".into(),
+            items: vec![it("Group", "(blank)", Value::Empty), it("Bin", "1", Value::Number(1.0))],
+            row: 3,
+            col: 1,
+        },
+        PivotDataCell {
+            data_field: "Sum of Amt".into(),
+            source_col: "Amt".into(),
+            items: vec![it("Group", "Zero", Value::text("Zero")), it("Bin", "0", Value::Number(0.0))],
+            row: 1,
+            col: 2,
+        },
+    ]);
+    t.wb.sheet_mut(0).unwrap().pivots.push(pt);
+
+    // Omitted item arg `,,` and `""` both match the `(blank)` item.
+    t.set("E1", r#"=GETPIVOTDATA("Sum of Amt",$A$3,"Group",,"Bin",1)"#);
+    t.set("E2", r#"=GETPIVOTDATA("Sum of Amt",$A$3,"Group","","Bin",1)"#);
+    // 1e-12 relative numeric tolerance matches `1` against `1 + 1e-13`, and field caption matches `Group`.
+    t.set("E3", r#"=GETPIVOTDATA("Amt",$A$3,"DisplayGroup","Alpha","Bin",1)"#);
+    // Empty intersection cell in the report returns Empty (coercing to 0 in `<>0`), not `#REF!`.
+    t.set("E4", r#"=IF(GETPIVOTDATA("Amt",$A$3,"Group","Beta","Bin",1)<>0,1,0)"#);
+    // Pure relative tolerance (no 1.0 absolute floor): `0` matches `0`, NOT `1e-13`.
+    t.set("E5", r#"=GETPIVOTDATA("Amt",$A$3,"Group","Zero","Bin",0)"#);
+    t.set("E6", r#"=GETPIVOTDATA("Amt",$A$3,"Group","Zero","Bin",1E-13)"#);
+    assert_eq!((t.num("E1"), t.num("E2"), t.num("E3"), t.num("E4"), t.num("E5")), (7.0, 7.0, 42.0, 0.0, 42.0));
+    assert_eq!(t.get("E6"), Value::Error(CellError::Ref));
+}
+
+#[test]
+fn getpivotdata_prefers_exact_numeric_over_tolerance_and_label_hit() {
+    use gridcraft_model::{PivotDataCell, PivotField, PivotFunc, PivotItemRef, PivotTable, PivotValue};
+    let mut t = T::new();
+    t.set("A3", "Row Labels");
+    t.set("B3", "1");
+    t.set("A4", "Near-near");
+    t.set("B4", "10");
+    t.set("A5", "Near-exact");
+    t.set("B5", "20");
+    t.set("A6", "Label-0.6");
+    t.set("B6", "5");
+    t.set("A7", "Label-tol");
+    t.set("B7", "30");
+    t.set("A8", "LabelOnly");
+    t.set("B8", "50");
+    let pt = PivotTable {
+        id: 1,
+        name: "Pivot1".into(),
+        anchor: CellRef::parse("A3").unwrap(),
+        last_range: gridcraft_core::RangeRef::parse("A3:B8"),
+        rows: vec![PivotField { source_col: "Group".into(), ..Default::default() }],
+        columns: vec![PivotField { source_col: "Bin".into(), ..Default::default() }],
+        values: vec![PivotValue { source_col: "Amt".into(), func: PivotFunc::Sum, name: "Sum of Amt".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let it = |f: &str, l: &str, v: Value| PivotItemRef { field: f.into(), label: l.into(), value: v };
+    let cell = |group: &str, val: f64, row: u32| PivotDataCell {
+        data_field: "Sum of Amt".into(),
+        source_col: "Amt".into(),
+        items: vec![it("Group", group, Value::text(group)), it("Bin", "1", Value::Number(val))],
+        row,
+        col: 1,
+    };
+    pt.data_index.set_cells(vec![
+        // `0.9999999999995` precedes `1.0` and both display as `"1"`.
+        cell("Near", 0.999_999_999_999_5, 1),
+        cell("Near", 1.0, 2),
+        // `0.6` (label hit `"1"`) precedes `1.0 + 1e-13` (tolerance hit).
+        cell("Label", 0.6, 3),
+        cell("Label", 1.0 + 1e-13, 4),
+        // Only a formatted-label hit exists.
+        cell("LabelOnly", 0.6, 5),
+    ]);
+    t.wb.sheet_mut(0).unwrap().pivots.push(pt);
+
+    // Exact `1` must hit `1.0` (20), not the preceding near-equal `0.9999999999995` (10).
+    t.set("E1", r#"=GETPIVOTDATA("Amt",$A$3,"Group","Near","Bin",1)"#);
+    // Exact `0.9999999999995` still hits its own item (10).
+    t.set("E2", r#"=GETPIVOTDATA("Amt",$A$3,"Group","Near","Bin",0.9999999999995)"#);
+    // No exact item: `1 + 6e-13` is within 1e-12 of `1.0` (not `0.9999999999995`) -> 20.
+    t.set("E3", r#"=GETPIVOTDATA("Amt",$A$3,"Group","Near","Bin",1+6E-13)"#);
+    // No exact item: `1 + 1e-13` matches via tolerance, preferring the nearest item (`1.0`, 20)
+    // over the earlier but farther tolerant item (`0.9999999999995`, 10).
+    t.set("E4", r#"=GETPIVOTDATA("Amt",$A$3,"Group","Near","Bin",1+1E-13)"#);
+    // No exact item: tolerance match (`1 + 1e-13`, 30) beats formatted-label hash hit (`0.6`, 5).
+    t.set("E5", r#"=GETPIVOTDATA("Amt",$A$3,"Group","Label","Bin",1)"#);
+    // Neither exact nor tolerant: falls back to formatted-label hit (`0.6`, 50).
+    t.set("E6", r#"=GETPIVOTDATA("Amt",$A$3,"Group","LabelOnly","Bin",1)"#);
+    assert_eq!((t.num("E1"), t.num("E2"), t.num("E3"), t.num("E4"), t.num("E5"), t.num("E6")), (20.0, 10.0, 20.0, 20.0, 30.0, 50.0));
+}
+
+#[test]
+fn getpivotdata_keeps_blank_queries_separate_from_literal_blank_item() {
+    use gridcraft_model::{PivotDataCell, PivotField, PivotFunc, PivotItemRef, PivotTable, PivotValue};
+    let make = |items: Vec<(Value, &str)>| {
+        let mut t = T::new();
+        t.set("A3", "Row Labels");
+        t.set("B3", "Sum of Amt");
+        let mut cells = Vec::new();
+        for (idx, (val, total)) in items.iter().enumerate() {
+            let r = idx as u32 + 1;
+            t.set(&format!("A{}", 3 + r), "(blank)");
+            t.set(&format!("B{}", 3 + r), total);
+            cells.push(PivotDataCell {
+                data_field: "Sum of Amt".into(),
+                source_col: "Amt".into(),
+                items: vec![PivotItemRef { field: "Group".into(), label: "(blank)".into(), value: val.clone() }],
+                row: r,
+                col: 1,
+            });
+        }
+        let pt = PivotTable {
+            id: 1,
+            name: "Pivot1".into(),
+            anchor: CellRef::parse("A3").unwrap(),
+            last_range: gridcraft_core::RangeRef::parse(&format!("A3:B{}", 3 + items.len())),
+            rows: vec![PivotField { source_col: "Group".into(), ..Default::default() }],
+            values: vec![PivotValue { source_col: "Amt".into(), func: PivotFunc::Sum, name: "Sum of Amt".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        pt.data_index.set_cells(cells);
+        t.wb.sheet_mut(0).unwrap().pivots.push(pt);
+        t.set("E1", r#"=GETPIVOTDATA("Amt",$A$3,"Group","")"#);
+        t.set("E2", r#"=GETPIVOTDATA("Amt",$A$3,"Group",)"#);
+        t.set("E3", r#"=GETPIVOTDATA("Amt",$A$3,"Group",Z1)"#);
+        t.set("E4", r#"=GETPIVOTDATA("Amt",$A$3,"Group","(blank)")"#);
+        t
+    };
+
+    // Literal `"(blank)"` precedes genuinely empty item: blank queries hit empty (7), literal hits literal (100).
+    let lit_first = make(vec![(Value::text("(blank)"), "100"), (Value::Empty, "7")]);
+    assert_eq!((lit_first.num("E1"), lit_first.num("E2"), lit_first.num("E3"), lit_first.num("E4")), (7.0, 7.0, 7.0, 100.0));
+
+    // Genuinely empty item precedes literal `"(blank)"`: still kept separate.
+    let empty_first = make(vec![(Value::Empty, "7"), (Value::text("(blank)"), "100")]);
+    assert_eq!((empty_first.num("E1"), empty_first.num("E2"), empty_first.num("E3"), empty_first.num("E4")), (7.0, 7.0, 7.0, 100.0));
+
+    // Only literal `"(blank)"` exists: blank queries must NOT match it (`#REF!`), literal matches (100).
+    let lit_only = make(vec![(Value::text("(blank)"), "100")]);
+    assert_eq!(lit_only.get("E1"), Value::Error(CellError::Ref));
+    assert_eq!(lit_only.get("E2"), Value::Error(CellError::Ref));
+    assert_eq!(lit_only.get("E3"), Value::Error(CellError::Ref));
+    assert_eq!(lit_only.num("E4"), 100.0);
+
+    // Only genuinely empty item exists: blank queries match it, and literal `"(blank)"` falls back to it.
+    let empty_only = make(vec![(Value::Empty, "7")]);
+    assert_eq!((empty_only.num("E1"), empty_only.num("E2"), empty_only.num("E3"), empty_only.num("E4")), (7.0, 7.0, 7.0, 7.0));
+}
+
+#[test]
+fn getpivotdata_per_pair_scoring_mixed_pairs_and_blank_plus_bin() {
+    use gridcraft_model::{PivotDataCell, PivotField, PivotFunc, PivotItemRef, PivotTable, PivotValue};
+    let it = |f: &str, l: &str, v: Value| PivotItemRef { field: f.into(), label: l.into(), value: v };
+
+    // 1. Mixed numeric pairs: fields `A` and `B` both formatted `"0"`.
+    //    Row 1: `(A=0.6, B=0.6) -> 5` (2 fallbacks); Row 2: `(A=1.0, B=0.6) -> 20` (1 exact + 1 fallback).
+    //    Query `(A=1, B=1)` must pick Row 2 (`20`), not Row 1 (`5`).
+    let mut t = T::new();
+    t.set("A3", "A");
+    t.set("B3", "1");
+    t.set("A4", "1");
+    t.set("B4", "5");
+    t.set("A5", "1");
+    t.set("B5", "20");
+    let pt = PivotTable {
+        id: 1,
+        name: "Pivot1".into(),
+        anchor: CellRef::parse("A3").unwrap(),
+        last_range: gridcraft_core::RangeRef::parse("A3:B5"),
+        rows: vec![PivotField { source_col: "A".into(), ..Default::default() }],
+        columns: vec![PivotField { source_col: "B".into(), ..Default::default() }],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    pt.data_index.set_cells(vec![
+        PivotDataCell {
+            data_field: "Sum of Sales".into(),
+            source_col: "Sales".into(),
+            items: vec![it("A", "1", Value::Number(0.6)), it("B", "1", Value::Number(0.6))],
+            row: 1,
+            col: 1,
+        },
+        PivotDataCell {
+            data_field: "Sum of Sales".into(),
+            source_col: "Sales".into(),
+            items: vec![it("A", "1", Value::Number(1.0)), it("B", "1", Value::Number(0.6))],
+            row: 2,
+            col: 1,
+        },
+    ]);
+    t.wb.sheet_mut(0).unwrap().pivots.push(pt);
+    t.set("E1", r#"=GETPIVOTDATA("Sales",$A$3,"A",1,"B",1)"#);
+    assert_eq!(t.num("E1"), 20.0);
+
+    // 2. Empty-first Group + literal `"(blank)"` item + Bin label fallback (`0.6` formatted `"1"`):
+    //    querying `Group="(blank)"` + `Bin=1` must hit the literal `"(blank)"` cell (1 exact + 1 fallback),
+    //    not the preceding Empty cell (2 fallbacks), while blank `Group=""` + `Bin=1` hits the Empty cell.
+    let mut t2 = T::new();
+    t2.set("A3", "Group");
+    t2.set("B3", "1");
+    t2.set("A4", "(blank)");
+    t2.set("B4", "7");
+    t2.set("A5", "(blank)");
+    t2.set("B5", "100");
+    let pt2 = PivotTable {
+        id: 1,
+        name: "Pivot1".into(),
+        anchor: CellRef::parse("A3").unwrap(),
+        last_range: gridcraft_core::RangeRef::parse("A3:B5"),
+        rows: vec![PivotField { source_col: "Group".into(), ..Default::default() }],
+        columns: vec![PivotField { source_col: "Bin".into(), ..Default::default() }],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    pt2.data_index.set_cells(vec![
+        PivotDataCell {
+            data_field: "Sum of Sales".into(),
+            source_col: "Sales".into(),
+            items: vec![it("Group", "(blank)", Value::Empty), it("Bin", "1", Value::Number(0.6))],
+            row: 1,
+            col: 1,
+        },
+        PivotDataCell {
+            data_field: "Sum of Sales".into(),
+            source_col: "Sales".into(),
+            items: vec![it("Group", "(blank)", Value::text("(blank)")), it("Bin", "1", Value::Number(0.6))],
+            row: 2,
+            col: 1,
+        },
+    ]);
+    t2.wb.sheet_mut(0).unwrap().pivots.push(pt2);
+    t2.set("E1", r#"=GETPIVOTDATA("Sales",$A$3,"Group","(blank)","Bin",1)"#);
+    t2.set("E2", r#"=GETPIVOTDATA("Sales",$A$3,"Group","","Bin",1)"#);
+    t2.set("E3", r#"=GETPIVOTDATA("Sales",$A$3,"Group",,"Bin",1)"#);
+    assert_eq!((t2.num("E1"), t2.num("E2"), t2.num("E3")), (100.0, 7.0, 7.0));
+}
+
+#[test]
+fn getpivotdata_rejects_duplicate_canonical_and_caption_alias() {
+    use gridcraft_model::{PivotDataCell, PivotField, PivotFunc, PivotItemRef, PivotTable, PivotValue};
+    let mut t = T::new();
+    t.set("A3", "Area");
+    t.set("B3", "Widget");
+    t.set("A4", "East");
+    t.set("B4", "42");
+    let pt = PivotTable {
+        id: 1,
+        name: "Pivot1".into(),
+        anchor: CellRef::parse("A3").unwrap(),
+        last_range: gridcraft_core::RangeRef::parse("A3:B4"),
+        rows: vec![PivotField { source_col: "Region".into(), caption: Some("Area".into()), ..Default::default() }],
+        columns: vec![PivotField { source_col: "Product".into(), ..Default::default() }],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let it = |f: &str, l: &str, v: Value| PivotItemRef { field: f.into(), label: l.into(), value: v };
+    pt.data_index.set_cells(vec![PivotDataCell {
+        data_field: "Sum of Sales".into(),
+        source_col: "Sales".into(),
+        items: vec![it("Region", "East", Value::text("East")), it("Product", "Widget", Value::text("Widget"))],
+        row: 1,
+        col: 1,
+    }]);
+    t.wb.sheet_mut(0).unwrap().pivots.push(pt);
+    // Valid single-reference queries by canonical name or custom caption still work.
+    t.set("E1", r#"=GETPIVOTDATA("Sales",$A$3,"Region","East","Product","Widget")"#);
+    t.set("E2", r#"=GETPIVOTDATA("Sales",$A$3,"Area","East","Product","Widget")"#);
+    // Naming the same field via canonical name AND custom caption must return #REF! (not match Region twice).
+    t.set("E3", r#"=GETPIVOTDATA("Sales",$A$3,"Region","East","Area","East")"#);
+    t.set("E4", r#"=GETPIVOTDATA("Sales",$A$3,"Area","East","Region","East")"#);
+    assert_eq!((t.num("E1"), t.num("E2")), (42.0, 42.0));
+    assert_eq!(t.get("E3"), Value::Error(CellError::Ref));
+    assert_eq!(t.get("E4"), Value::Error(CellError::Ref));
+}
+
+#[test]
+fn criteria_range_error_propagates_through_ifs_functions() {
+    let mut t = T::new();
+    for (r, (k, v)) in [("a", "10"), ("a", "20"), ("b", "30")].iter().enumerate() {
+        t.set(&format!("A{}", r + 1), k);
+        t.set(&format!("B{}", r + 1), v);
+    }
+    t.set("D1", "missing");
+    t.set("E1", r#"=AVERAGEIFS(B1:B3,A1:A3,"a",OFFSET(B1:B3,0,MATCH(D1,A1:A3,0)),">0")"#);
+    t.set("E2", r#"=SUMIFS(B1:B3,A1:A3,"a",OFFSET(B1:B3,0,MATCH(D1,A1:A3,0)),">0")"#);
+    t.set("E3", r#"=COUNTIFS(A1:A3,"a",OFFSET(B1:B3,0,MATCH(D1,A1:A3,0)),">0")"#);
+    t.set("E4", r#"=MAXIFS(B1:B3,OFFSET(B1:B3,0,MATCH(D1,A1:A3,0)),">0")"#);
+    t.set("E5", r#"=MINIFS(B1:B3,OFFSET(B1:B3,0,MATCH(D1,A1:A3,0)),">0")"#);
+    for cell in ["E1", "E2", "E3", "E4", "E5"] {
+        assert_eq!(t.get(cell), Value::Error(CellError::NA), "{cell} should propagate #N/A");
+    }
+}
+
+#[test]
+fn array_if_dereferences_selected_blank_cells_to_zero() {
+    let mut t = T::new();
+    // A1:A4 are flags (1, 1, 1, 0); B1:B4 are (10, 20, <blank>, 99).
+    t.set("A1", "1");
+    t.set("A2", "1");
+    t.set("A3", "1");
+    t.set("A4", "0");
+    t.set("B1", "10");
+    t.set("B2", "20");
+    t.set("B4", "99");
+    // Array-mode IF selects {10, 20, 0, FALSE}: COUNT sees 3 numbers (including 0 from blank B3),
+    // AVERAGE is (10 + 20 + 0) / 3 = 10, and STDEV.P is sqrt(((0)^2 + 10^2 + (-10)^2) / 3) = sqrt(200/3).
+    t.set("D1", "=COUNT(IF(A1:A4=1,B1:B4))");
+    t.set("D2", "=AVERAGE(IF(A1:A4=1,B1:B4))");
+    t.set("D3", "=STDEV.P(IF(A1:A4=1,B1:B4))");
+    assert_eq!(t.num("D1"), 3.0);
+    assert_eq!(t.num("D2"), 10.0);
+    assert!((t.num("D3") - (200.0_f64 / 3.0).sqrt()).abs() < 1e-12);
+}
+
+#[test]
+fn binary_arithmetic_coerces_left_operand_before_right_error() {
+    let mut t = T::new();
+    t.set("A1", "no");
+    t.set("B1", "=NA()");
+    t.set("C1", "=A1-#REF!");
+    t.set("C2", "=A1-B1");
+    t.set("C3", "=A1+1/0");
+    t.set("C4", "=(1/0)-#REF!");
+    t.set("C5", "=1-#REF!");
+    assert_eq!(t.get("C1"), Value::Error(CellError::Value));
+    assert_eq!(t.get("C2"), Value::Error(CellError::Value));
+    assert_eq!(t.get("C3"), Value::Error(CellError::Value));
+    assert_eq!(t.get("C4"), Value::Error(CellError::Div0));
+    assert_eq!(t.get("C5"), Value::Error(CellError::Ref));
+}
+
+#[test]
+fn sum_and_average_prioritize_direct_expression_errors_over_range_errors() {
+    let mut t = T::new();
+    t.set("A1", "10");
+    t.set("A2", "=1/0");
+    t.set("B1", "=1/0");
+    t.set("C1", "=#REF!");
+    t.set("C2", "text");
+    t.set("D1", "=SUM(A1:A2,#REF!,B1)");
+    t.set("D2", "=AVERAGE(A1:A2,#REF!)");
+    t.set("D3", "=SUM(C1,-C2)");
+    t.set("D4", "=COUNT(A1:A2,#REF!)");
+    t.set("D5", "=SUM(A1:A2,C1)");
+    assert_eq!(t.get("D1"), Value::Error(CellError::Ref));
+    assert_eq!(t.get("D2"), Value::Error(CellError::Ref));
+    assert_eq!(t.get("D3"), Value::Error(CellError::Value));
+    assert_eq!(t.num("D4"), 1.0);
+    // Two range/cell references (no direct expression error): left-to-right range error wins.
+    assert_eq!(t.get("D5"), Value::Error(CellError::Div0));
+}
+
+#[test]
+fn shared_formula_eval_indexed_countif_and_indexed_filter_match_exact_semantics() {
+    let mut t = T::new();
+    for r in 1..=120u32 {
+        t.set(&format!("A{r}"), &(r % 10).to_string());
+        t.set(&format!("B{r}"), if r % 2 == 0 { "good" } else { "bad" });
+        t.set(&format!("C{r}"), &(r * 10).to_string());
+    }
+    t.set("A121", "'5");
+    t.set("B121", "good");
+    t.set("C121", "9999");
+    let base_cf = std::sync::Arc::new(gridcraft_formula::parse("COUNTIF($A$1:$A$121,A1)").unwrap());
+    let base_flt = std::sync::Arc::new(gridcraft_formula::parse("INDEX(FILTER($C$1:$C$121,($A$1:$A$121=A1)*($B$1:$B$121=\"good\")),1)").unwrap());
+    {
+        let sh = t.wb.sheet_mut(0).unwrap();
+        for r in 0..120u32 {
+            sh.cells.set(CellRef::new(r, 3), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_cf), r as i32, 0)));
+            sh.cells.set(CellRef::new(r, 4), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_flt), r as i32, 0)));
+        }
+    }
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!(t.num("D5"), 13.0);
+    assert_eq!(t.num("D15"), 13.0);
+    assert_eq!(t.num("D2"), 12.0);
+    assert_eq!(t.num("E2"), 20.0);
+    assert_eq!(t.num("E12"), 20.0);
+    assert_eq!(t.get("E5"), Value::Error(CellError::Calc));
+    t.set("F1", "=COUNTIFS($A$1:$A$121,5,$B$1:$B$121,\"good\")");
+    t.set("F2", "=COUNTIFS($A$1:$A$121,2,$B$1:$B$121,\"good\")");
+    assert_eq!(t.num("F1"), 1.0);
+    assert_eq!(t.num("F2"), 12.0);
+}
+
+#[test]
+fn shared_aggregate_filtered_div_applies_shift_identically_to_owned() {
+    let mut t = T::new();
+    for r in 2..=21u32 {
+        t.set(&format!("A{r}"), if r % 5 == 2 { "3" } else { "1" });
+        t.set(&format!("C{r}"), &(r * 10).to_string());
+        t.set(&format!("D{r}"), &(r * 100).to_string());
+        t.set(&format!("E{r}"), &(r * 1000).to_string());
+    }
+    let base = std::sync::Arc::new(gridcraft_formula::parse("AGGREGATE(14,6,C$2:C$21/($A$2:$A$21=3),1)").unwrap());
+    {
+        let sh = t.wb.sheet_mut(0).unwrap();
+        for dc in 0..3i32 {
+            sh.cells.set(CellRef::new(29, 6 + dc as u32), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base), 0, dc)));
+        }
+    }
+    t.set("G31", "=AGGREGATE(14,6,C$2:C$21/($A$2:$A$21=3),1)");
+    t.set("H31", "=AGGREGATE(14,6,D$2:D$21/($A$2:$A$21=3),1)");
+    t.set("I31", "=AGGREGATE(14,6,E$2:E$21/($A$2:$A$21=3),1)");
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!([t.num("G30"), t.num("H30"), t.num("I30")], [170.0, 1700.0, 17000.0]);
+    assert_eq!([t.num("G30"), t.num("H30"), t.num("I30")], [t.num("G31"), t.num("H31"), t.num("I31")]);
+}
+
+#[test]
+fn shared_external_name_ignores_caller_shift() {
+    use gridcraft_model::{ExternalBook, ExternalName, ExternalSheet};
+    let mut t = T::new();
+    let data = ExternalSheet {
+        name: "Data".into(),
+        cells: vec![(c("A1"), Value::Number(10.0)), (c("A2"), Value::Number(20.0)), (c("A3"), Value::Number(30.0))],
+        refresh_error: false,
+        missing: false,
+    };
+    let book2 = ExternalBook {
+        sheets: vec![data],
+        names: vec![ExternalName { name: "RelExt".into(), sheet: None, refers_to: "Data!A1".into() }],
+        ..Default::default()
+    };
+    t.wb.external_books = vec![ExternalBook::default(), book2].into();
+    t.set("B1", "1");
+    t.set("B2", "2");
+    t.set("B3", "3");
+    let base_bare = std::sync::Arc::new(gridcraft_formula::parse("[2]!RelExt").unwrap());
+    let base_plus = std::sync::Arc::new(gridcraft_formula::parse("B1+[2]!RelExt").unwrap());
+    {
+        let sh = t.wb.sheet_mut(0).unwrap();
+        for dr in 0..3i32 {
+            sh.cells.set(CellRef::new(dr as u32, 2), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_bare), dr, 0)));
+            sh.cells.set(CellRef::new(dr as u32, 3), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_plus), dr, 0)));
+        }
+    }
+    t.set("E1", "=[2]!RelExt");
+    t.set("E2", "=[2]!RelExt");
+    t.set("E3", "=[2]!RelExt");
+    t.set("F1", "=B1+[2]!RelExt");
+    t.set("F2", "=B2+[2]!RelExt");
+    t.set("F3", "=B3+[2]!RelExt");
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!([t.num("C1"), t.num("C2"), t.num("C3")], [10.0, 10.0, 10.0]);
+    assert_eq!([t.num("C1"), t.num("C2"), t.num("C3")], [t.num("E1"), t.num("E2"), t.num("E3")]);
+    assert_eq!([t.num("D1"), t.num("D2"), t.num("D3")], [11.0, 12.0, 13.0]);
+    assert_eq!([t.num("D1"), t.num("D2"), t.num("D3")], [t.num("F1"), t.num("F2"), t.num("F3")]);
+}
+
+#[test]
+fn shared_if_family_shifted_off_grid_ref_returns_ref_error() {
+    let mut t = T::new();
+    t.set("A2", "x");
+    t.set("B2", "5");
+    let formulas = [
+        ("C1", "SUMIFS(B2:B5,A2:A5,\"x\")"),
+        ("C2", "COUNTIFS(A2:A5,\"x\")"),
+        ("C3", "MAXIFS(B2:B5,A2:A5,\"x\")"),
+        ("C4", "SUMIF(A2:A5,\"x\",B2:B5)"),
+        ("C5", "COUNTIF(A2:A5,\"x\")"),
+    ];
+    {
+        let sh = t.wb.sheet_mut(0).unwrap();
+        for (at, text) in formulas {
+            let base = std::sync::Arc::new(gridcraft_formula::parse(text).unwrap());
+            sh.cells.set(c(at), Cell::formula(Formula::from_shared(base, -2, 0)));
+        }
+    }
+    t.calc.recalc_all(&mut t.wb);
+    for (at, text) in formulas {
+        assert_eq!(t.get(at), Value::Error(CellError::Ref), "{at}: {text}");
+    }
+}
+
+#[test]
+fn getpivotdata_memoizes_failed_pivot_indexer_per_pass_and_invalidates_across_passes() {
+    use gridcraft_model::{PIVOT_INDEXER, PivotDataCell, PivotField, PivotIndexError, PivotItemRef, PivotTable, PivotValue};
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    // 0 = Stale, 1 = Ok, 2 = Other
+    static MODE: AtomicU8 = AtomicU8::new(0);
+
+    fn test_indexer(_wb: &Workbook, _sheet: usize, pt: &PivotTable) -> Result<Vec<PivotDataCell>, PivotIndexError> {
+        if pt.name != "__w5_memoize_pivot__" {
+            return Err(PivotIndexError::Other("unmatched test pivot".into()));
+        }
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        match MODE.load(Ordering::SeqCst) {
+            0 => Err(PivotIndexError::Stale),
+            1 => Ok(vec![PivotDataCell {
+                row: 1,
+                col: 1,
+                data_field: "Sales".into(),
+                source_col: "Sales".into(),
+                items: vec![PivotItemRef { field: "Region".into(), label: "West".into(), value: Value::text("West") }],
+            }]),
+            _ => Err(PivotIndexError::Other("broken source".into())),
+        }
+    }
+
+    let _ = PIVOT_INDEXER.set(test_indexer);
+    let mut t = T::new();
+    {
+        let sh = t.wb.sheet_mut(0).unwrap();
+        sh.set_value(c("A1"), Value::text("Region"));
+        sh.set_value(c("B1"), Value::text("Sales"));
+        sh.set_value(c("A2"), Value::text("West"));
+        sh.set_value(c("B2"), Value::Number(250.0));
+        let pt = PivotTable {
+            id: 1,
+            name: "__w5_memoize_pivot__".into(),
+            anchor: c("A1"),
+            last_range: Some(gridcraft_core::RangeRef::new(c("A1"), c("B2"))),
+            rows: vec![PivotField { source_col: "Region".into(), ..Default::default() }],
+            values: vec![PivotValue { name: "Sales".into(), source_col: "Sales".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        sh.pivots.push(pt);
+        for r in 0..40u32 {
+            sh.cells.set(CellRef::new(r, 4), Cell::formula(Formula::new(r#"GETPIVOTDATA("Sales",$A$1,"Region","West")"#)));
+        }
+    }
+
+    // Pass 1: Stale error must be memoized across all 40 formulas (1 indexer call, not 40),
+    // leaving `pt.data_index` unpolluted (`None`).
+    MODE.store(0, Ordering::SeqCst);
+    CALLS.store(0, Ordering::SeqCst);
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1, "stale pivot indexer must run at most once per pass");
+    assert!(t.wb.sheet(0).unwrap().pivots[0].data_index.cells().is_none(), "stale failure must not pollute PivotLookup");
+    for r in 0..40u32 {
+        assert_eq!(t.wb.sheet(0).unwrap().value(CellRef::new(r, 4)), Value::Error(CellError::Ref));
+    }
+
+    // Pass 2: Other error must also be memoized once per pass and use sheet-scan fallback.
+    MODE.store(2, Ordering::SeqCst);
+    CALLS.store(0, Ordering::SeqCst);
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1, "Other pivot indexer error must run at most once per pass");
+    assert!(t.wb.sheet(0).unwrap().pivots[0].data_index.cells().is_none());
+    for r in 0..40u32 {
+        assert_eq!(t.wb.sheet(0).unwrap().value(CellRef::new(r, 4)), Value::Number(250.0));
+    }
+
+    // Pass 3: After source/report is fixed, the new pass retries cleanly, populates `data_index`,
+    // and subsequent passes need 0 indexer calls.
+    MODE.store(1, Ordering::SeqCst);
+    CALLS.store(0, Ordering::SeqCst);
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    assert!(t.wb.sheet(0).unwrap().pivots[0].data_index.cells().is_some());
+    for r in 0..40u32 {
+        assert_eq!(t.wb.sheet(0).unwrap().value(CellRef::new(r, 4)), Value::Number(250.0));
+    }
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1, "populated data_index must skip indexer on later passes");
+}
+
+struct SpFixture {
+    t: T,
+    alice_qty: f64,
+    alice_2026: f64,
+    alice_count_2026: f64,
+    blank_a_qty: f64,
+    zero_a_qty: f64,
+    alice_zero_f: f64,
+    a_eq_zero_rows: f64,
+}
+
+fn build_sp_fixture() -> SpFixture {
+    let mut t = T::new();
+    t.set("A1", "Rep");
+    t.set("B1", "Qty");
+    t.set("C1", "Year1");
+    t.set("D1", "Year2");
+    t.set("E1", "Status");
+    // Anchor used_range to row 120 so rows 101..=120 are trailing empty rows inside A:A / B:B.
+    t.set("M120", "end");
+
+    let mut fx = SpFixture {
+        t,
+        alice_qty: 0.0,
+        alice_2026: 0.0,
+        alice_count_2026: 0.0,
+        blank_a_qty: 0.0,
+        zero_a_qty: 0.0,
+        alice_zero_f: 0.0,
+        a_eq_zero_rows: 20.0, // rows 101..=120 have empty A (equals "" and 0)
+    };
+    for r in 2..=100u32 {
+        let rep = match r % 5 {
+            0 => "Alice",
+            1 => "Bob",
+            2 => "",
+            3 => "0",
+            _ => "Carol",
+        };
+        if !rep.is_empty() {
+            fx.t.set(&format!("A{r}"), rep);
+        }
+        let qty = (r * 3) as f64;
+        fx.t.set(&format!("B{r}"), &qty.to_string());
+        let odd_f = if r % 2 == 1 {
+            fx.t.set(&format!("F{r}"), &qty.to_string());
+            qty
+        } else {
+            0.0
+        };
+        let y1 = if r % 3 == 0 { 2026 } else { 2025 };
+        let y2 = if r % 4 == 0 { 2026 } else { 2024 };
+        fx.t.set(&format!("C{r}"), &y1.to_string());
+        fx.t.set(&format!("D{r}"), &y2.to_string());
+        fx.t.set(&format!("E{r}"), if r % 7 == 0 { "Omitted" } else { "Active" });
+        let yr_weight = f64::from(u8::from(y1 == 2026) + u8::from(y2 == 2026));
+        match rep {
+            "Alice" => {
+                fx.alice_qty += odd_f;
+                fx.alice_2026 += qty * yr_weight;
+                fx.alice_count_2026 += yr_weight;
+                fx.alice_zero_f += f64::from(u8::from(r % 2 == 0));
+            }
+            "" => {
+                fx.blank_a_qty += odd_f;
+                fx.zero_a_qty += odd_f;
+                fx.a_eq_zero_rows += 1.0;
+            }
+            "0" => {
+                fx.zero_a_qty += odd_f;
+                fx.a_eq_zero_rows += 1.0;
+            }
+            _ => {}
+        }
+    }
+    fx
+}
+
+#[test]
+fn sumproduct_full_column_fast_path_preserves_excel_semantics() {
+    let mut fx = build_sp_fixture();
+    let t = &mut fx.t;
+    // Repeat queries so 2nd+ calls build and use TextIndex / CriteriaNumberIndex / empty_eq_index.
+    t.set("H1", r#"=SUMPRODUCT((A:A="Alice")*(F:F))"#);
+    t.set("H2", r#"=SUMPRODUCT((A:A="Alice")*(F:F))"#);
+    t.set("H3", r#"=SUMPRODUCT((A:A="Bob")*(F:F))"#);
+    // Text header in B1 inside `*` must produce #VALUE! even when A1="Rep" != "Alice".
+    t.set("H4", r#"=SUMPRODUCT((A:A="Alice")*(B:B))"#);
+    // Comma-separated value column B:B with text header "Qty" in B1 ignores text as 0 (no #VALUE!).
+    t.set("H5", r#"=SUMPRODUCT(B:B,(A:A="Alice")*((C:C=2026)+(D:D=2026)))"#);
+    t.set("H6", r#"=SUMPRODUCT((A:A="Alice")*((C:C=2026)+(D:D=2026)))"#);
+    // Blank = "" and Blank = 0 must include empty cells (and trailing empty rows for *5!).
+    t.set("H7", r#"=SUMPRODUCT((A:A="")*(F:F))"#);
+    t.set("H8", r#"=SUMPRODUCT((A:A=0)*(F:F))"#);
+    t.set("H9", r#"=SUMPRODUCT((A:A="Alice")*(F:F=0))"#);
+    t.set("H10", r#"=SUMPRODUCT((A:A=0)*5)"#);
+    // Error propagation & mismatched shapes.
+    t.set("H11", r#"=SUMPRODUCT((F:F)*(1/0))"#);
+    t.set("H12", r#"=SUMPRODUCT(A1:A100,B1:B101)"#);
+    // Unary -- coercion.
+    t.set("H13", r#"=SUMPRODUCT(--(A:A="Alice"),F:F)"#);
+    // Unary plus preserves the booleans, which SUMPRODUCT ignores in an array.
+    t.set("H14", r#"=SUMPRODUCT(+(A:A="Alice"),F:F)"#);
+
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!(t.num("H1"), fx.alice_qty);
+    assert_eq!(t.num("H2"), fx.alice_qty);
+    assert_eq!(t.get("H4"), Value::Error(CellError::Value));
+    assert_eq!(t.num("H5"), fx.alice_2026);
+    assert_eq!(t.num("H6"), fx.alice_count_2026);
+    assert_eq!(t.num("H7"), fx.blank_a_qty);
+    assert_eq!(t.num("H8"), fx.zero_a_qty);
+    assert_eq!(t.num("H9"), fx.alice_zero_f);
+    assert_eq!(t.num("H10"), fx.a_eq_zero_rows * 5.0);
+    assert_eq!(t.get("H11"), Value::Error(CellError::Div0));
+    assert_eq!(t.get("H12"), Value::Error(CellError::Value));
+    assert_eq!(t.num("H13"), fx.alice_qty);
+    assert_eq!(t.num("H14"), 0.0);
+
+    // Error cell on a non-matching row (row 3 has A3="0" != "Alice") must still propagate #N/A!
+    t.set("F3", "=NA()");
+    assert_eq!(t.get("H1"), Value::Error(CellError::NA));
+    assert_eq!(t.get("H2"), Value::Error(CellError::NA));
+}
+
+#[test]
+fn filter_full_column_empty_key_fast_path_preserves_excel_semantics() {
+    let mut fx = build_sp_fixture();
+    let t = &mut fx.t;
+    t.set("J1", "ID");
+    t.set("K1", "Flag");
+    t.set("L1", "Out");
+    for r in 2..=120u32 {
+        t.set(&format!("J{r}"), &format!("id{r}"));
+        t.set(&format!("K{r}"), if r % 2 == 0 { "good" } else { "bad" });
+        t.set(&format!("L{r}"), &r.to_string());
+    }
+    // J:J has no empty cells -> FILTER with empty key Z1/Z2 returns #CALC! via empty_eq_positions.
+    t.set("H14", r#"=IFERROR(INDEX(FILTER(L:L,(J:J=Z1)*(K:K="good")),1),"none")"#);
+    t.set("H15", r#"=IFERROR(INDEX(FILTER(L:L,(J:J=Z2)*(K:K="good")),1),"none")"#);
+    // A:A DOES have empty cells (row 2 has A2 empty and E2="Active") -> returns row 2's B2 (6).
+    t.set("H16", r#"=INDEX(FILTER(B:B,(A:A=Z1)*(E:E="Active")),1)"#);
+    t.set("H17", r#"=INDEX(FILTER(B:B,(A:A=Z2)*(E:E="Active")),1)"#);
+
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!(t.get("H14"), Value::text("none"));
+    assert_eq!(t.get("H15"), Value::text("none"));
+    assert_eq!(t.num("H16"), 6.0);
+    assert_eq!(t.num("H17"), 6.0);
+}
+
+#[test]
+fn filter_on_a_transition_sheet_matches_numeric_zero_against_text() {
+    let mut t = T::new();
+    set_transition(&mut t, true);
+    t.set("A1", "yes");
+    t.set("A2", "0");
+    t.set("A64", "no");
+    // Two calls in one pass let the ordinary text index warm up. That index cannot
+    // find the second match: Lotus treats a text operand as zero against a number.
+    for at in ["B1", "B2"] {
+        t.set(at, r#"=INDEX(FILTER(SEQUENCE(64),A1:A64="yes"),2)"#);
+    }
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!((t.num("B1"), t.num("B2")), (2.0, 2.0));
+}
+
+#[test]
+fn countif_sumif_ifs_agree_between_scan_and_index_on_multichar_unicode_lowercase() {
+    let mut t = T::new();
+    for r in 1..=100u32 {
+        t.set(&format!("A{r}"), if r <= 50 { "\u{0130}" } else { "x" });
+        t.set(&format!("B{r}"), &r.to_string());
+        t.set(&format!("C{r}"), if r <= 40 { "i" } else { "y" });
+    }
+    // 1st query scans; 2nd+ queries exercise TextIndex — all must agree on U+0130 `İ` <-> `i`.
+    t.set("D1", r#"=COUNTIF(A1:A100,"i")"#);
+    t.set("D2", r#"=COUNTIF(A1:A100,"i")"#);
+    t.set("D3", r#"=SUMIF(A1:A100,"i",B1:B100)"#);
+    t.set("D4", r#"=COUNTIFS(A1:A100,"i")"#);
+    t.set("D5", r#"=COUNTIF(C1:C100,"İ")"#);
+    t.set("D6", r#"=COUNTIF(C1:C100,"İ")"#);
+
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!(t.num("D1"), 50.0);
+    assert_eq!(t.num("D2"), 50.0);
+    assert_eq!(t.num("D3"), (1..=50).sum::<u32>() as f64);
+    assert_eq!(t.num("D4"), 50.0);
+    assert_eq!(t.num("D5"), 40.0);
+    assert_eq!(t.num("D6"), 40.0);
 }

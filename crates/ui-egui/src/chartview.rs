@@ -1,16 +1,31 @@
 //! Floating objects on the sheet: charts (rendered by `gridcraft-chart` into primitives that
 //! we paint with egui), pictures, shapes, equations, slicers and form controls (`form_controls.rs`).
 
-use std::sync::Arc;
-
 use egui::epaint::{PathShape, PathStroke};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use gridcraft_chart::{ChartLabels, HAlign, Prim, VAlign};
-use gridcraft_engine::model::{Anchor, ObjKind, ObjRef, ShapeKind, Sheet, Workbook};
+use gridcraft_engine::model::{Anchor, DrawingRef, ObjKind, ObjRef, ShapeKind, Sheet, Slicer, Workbook};
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 use crate::SheetApp;
 use crate::grid::Geo;
 use crate::theme::{self, Tokens};
+
+/// The slicer's tiles, computed once per workbook version. Every change to a document, undoable or
+/// not (recalculation, refresh), installs a new `Arc<Workbook>`; the cache holds a `Weak` to the one
+/// it was built from, so a new version is always told apart (the allocation, and so its address,
+/// stays reserved while the `Weak` lives) without a strong reference that would make the next edit's
+/// `Arc::make_mut` copy the whole workbook.
+fn cached_slicer_items<'a>(app: &'a mut SheetApp, wb: &Workbook, si: usize, sl: &Slicer) -> &'a [gridcraft_engine::pivot::SlicerTile] {
+    let cur = app.session.active().map(|d| Arc::downgrade(&d.wb));
+    let fresh = matches!((&app.grid.slicer_tiles, &cur), (Some((Some(built), _)), Some(cur)) if Weak::ptr_eq(built, cur));
+    if !fresh {
+        app.grid.slicer_tiles = None;
+    }
+    let (_, tiles) = app.grid.slicer_tiles.get_or_insert_with(|| (cur, HashMap::new()));
+    tiles.entry((si, sl.id)).or_insert_with(|| gridcraft_engine::cmd::slicer::slicer_items(wb, si, sl))
+}
 
 fn rgba(c: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
@@ -195,23 +210,41 @@ fn area_mesh(v: &[Pos2], col: Color32) -> egui::Mesh {
     mesh
 }
 
+/// Contrast-aware default text colour when a shape's run omits an explicit fill.
+fn shape_default_text_color(sp: &gridcraft_engine::model::Shape, wb: &Workbook) -> Color32 {
+    if sp.kind == ShapeKind::WordArt {
+        return Color32::BLACK;
+    }
+    match sp.fill.resolve(&wb.theme) {
+        Some([fr, fg, fb]) => {
+            let luma = 0.299 * f32::from(fr) + 0.587 * f32::from(fg) + 0.114 * f32::from(fb);
+            if luma < 128.0 { Color32::WHITE } else { Color32::BLACK }
+        }
+        None => Color32::BLACK,
+    }
+}
+
 /// A shape's text with its formatting: size, bold/italic, typeface, colour, outline, horizontal
-/// alignment and vertical anchor. Shapes other than text boxes default to white text centred in
-/// the shape; text boxes to black text at the top left.
+/// alignment and vertical anchor.
 fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Shape, r: Rect, z: f32) {
     use gridcraft_engine::model::{ShapeTextAlign, ShapeTextAnchor};
     let f = &sp.format;
-    let word_art = sp.kind == ShapeKind::WordArt;
     let text_box = sp.kind == ShapeKind::TextBox;
     let align = f.align.unwrap_or(if text_box { ShapeTextAlign::Left } else { ShapeTextAlign::Center });
     let anchor = f.anchor.unwrap_or(if text_box { ShapeTextAnchor::Top } else { ShapeTextAnchor::Middle });
-    let default_color = if text_box || word_art { Color32::BLACK } else { Color32::WHITE };
+    let default_color = shape_default_text_color(sp, wb);
     let color = f.text_color.and_then(|c| c.resolve(&wb.theme)).map(theme::color32).unwrap_or(default_color);
     // Default 14 px (as before); a set size is in points.
     let size = f.font_size.map_or(14.0, |pt| pt * 96.0 / 72.0).clamp(1.0, 2000.0) * z;
     let family = theme::cell_family(f.font.as_deref().unwrap_or(""), f.bold, f.italic);
-    let inset = 4.0;
-    let width = (r.width() - 2.0 * inset).max(1.0);
+    let inset = 4.0 * z;
+    let l_indent = if f.left_indent.is_finite() && f.left_indent > 0.0 {
+        (f.left_indent * 96.0 / 72.0 * z).min((r.width() - 2.0 * inset).max(0.0) * 0.6)
+    } else {
+        0.0
+    };
+    let l_inset = inset + l_indent;
+    let width = (r.width() - l_inset - inset).max(1.0);
     let mut job = egui::text::LayoutJob::simple(sp.text.clone(), FontId::new(size, family), color, width);
     job.halign = match align {
         ShapeTextAlign::Left => egui::Align::LEFT,
@@ -220,9 +253,9 @@ fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Sh
     };
     let g = p.layout_job(job);
     let x = match align {
-        ShapeTextAlign::Left => r.left() + inset,
-        ShapeTextAlign::Center => r.center().x,
-        ShapeTextAlign::Right => r.right() - inset,
+        ShapeTextAlign::Left => r.left() + l_inset - g.rect.left(),
+        ShapeTextAlign::Center => (r.left() + l_inset + r.right() - inset) / 2.0 - g.rect.center().x,
+        ShapeTextAlign::Right => r.right() - inset - g.rect.right(),
     };
     let y = match anchor {
         ShapeTextAnchor::Top => r.top() + inset,
@@ -294,7 +327,7 @@ pub(crate) fn objects_hidden(wb: &Workbook) -> bool {
     wb.show_objects == gridcraft_engine::model::ShowObjects::None
 }
 
-pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Workbook>, si: usize, sh: &Sheet) -> Vec<PaintedObject> {
+pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Workbook>, si: usize, sh: &Sheet) -> Vec<PaintedObject> {
     let mut painted = Vec::new();
     if objects_hidden(wb) {
         return painted;
@@ -414,14 +447,16 @@ pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Wor
             continue;
         }
         let start = p.add(egui::Shape::Noop);
-        // Soft shadow + white card.
-        p.rect_filled(r.translate(vec2(0.0, 1.5)), 2.0, Color32::from_black_alpha(18));
-        p.rect_filled(r, 0.0, Tokens::get(p.ctx()).grid_bg);
+        // Soft shadow + white card, unless the chart area explicitly has noFill (transparent).
+        if !ch.area_style.no_fill {
+            p.rect_filled(r.translate(vec2(0.0, 1.5)), 2.0, Color32::from_black_alpha(18));
+            p.rect_filled(r, 0.0, Tokens::get(p.ctx()).grid_bg);
+        }
         let prims = chart_prims(app, p, geo.z, wb, si, ci, ch);
         paint_prims(&p.with_clip_rect(r.intersect(p.clip_rect())), r.min, &prims, geo.z);
         done(start, r);
     }
-    paint_slicers(p, geo, wb, si, sh);
+    paint_slicers(app, p, geo, wb, si, sh);
     // Form controls sit above every other object.
     let hover = p.ctx().input(|i| i.pointer.hover_pos()).map(|h| geo.mirror_pos(h)).filter(|h| geo.in_cells(*h));
     for c in &sh.controls {
@@ -431,7 +466,10 @@ pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Wor
             continue;
         }
         let start = p.add(egui::Shape::Noop);
-        crate::form_controls::paint(p, r, c, geo.z, crate::form_controls::look(app, geo, c, r, hover));
+        // A drop-down shows its chosen item as the source cell shows it now.
+        let shown =
+            if c.kind == gridcraft_engine::model::ControlKind::Drop { gridcraft_engine::cmd::controls::drop_shown(wb, si, c) } else { String::new() };
+        crate::form_controls::paint(p, r, c, geo.z, crate::form_controls::look(app, geo, c, r, hover), &shown);
         done(start, r);
     }
     // The selected object's frame and handles go over every object, and move with it on a
@@ -445,6 +483,7 @@ pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Wor
         crate::frame::paint(p, r, deg, rotates, resizes);
         done(start, r);
     }
+
     painted
 }
 
@@ -453,15 +492,16 @@ pub struct SlicerLayout {
     pub header: Rect,
     /// Clear-filter button in the header.
     pub clear: Rect,
-    /// One rect per value tile, in order.
+    /// Rects for the visible value tiles, in order.
     pub tiles: Vec<Rect>,
 }
 
-pub fn slicer_layout(rect: Rect, z: f32, n: usize, columns: u32) -> SlicerLayout {
+/// `row_height`: the slicer's button height in pixels (`None`: the default).
+pub fn slicer_layout(rect: Rect, z: f32, n: usize, columns: u32, row_height: Option<f32>) -> SlicerLayout {
     let header_h = 26.0 * z;
     let pad = 6.0 * z;
     let gap = 3.0 * z;
-    let tile_h = 22.0 * z;
+    let tile_h = row_height.filter(|h| h.is_finite()).unwrap_or(22.0).clamp(8.0, 400.0) * z;
     let header = Rect::from_min_size(rect.min, vec2(rect.width(), header_h));
     let cb = 16.0 * z;
     let clear = Rect::from_min_size(pos2(header.right() - pad - cb, header.top() + (header_h - cb) / 2.0), vec2(cb, cb));
@@ -470,8 +510,10 @@ pub fn slicer_layout(rect: Rect, z: f32, n: usize, columns: u32) -> SlicerLayout
     let inner_top = header.bottom() + pad;
     let inner_w = (rect.width() - 2.0 * pad).max(1.0);
     let tile_w = ((inner_w - (cols - 1.0) * gap) / cols).max(1.0);
-    let mut tiles = Vec::with_capacity(n);
-    for i in 0..n {
+    let rows = if inner_top <= rect.bottom() { ((rect.bottom() - inner_top) / (tile_h + gap)).floor() as usize + 1 } else { 0 };
+    let visible = n.min(rows.saturating_mul(columns.max(1) as usize));
+    let mut tiles = Vec::with_capacity(visible);
+    for i in 0..visible {
         let col = (i as f32) % cols;
         let row = (i as f32 / cols).floor();
         let x = inner_left + col * (tile_w + gap);
@@ -481,15 +523,15 @@ pub fn slicer_layout(rect: Rect, z: f32, n: usize, columns: u32) -> SlicerLayout
     SlicerLayout { header, clear, tiles }
 }
 
-fn paint_slicers(p: &Painter, geo: &Geo, wb: &Workbook, si: usize, sh: &Sheet) {
+fn paint_slicers(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Workbook, si: usize, sh: &Sheet) {
     let tk = theme::Tokens::get(p.ctx());
     for sl in &sh.slicers {
         let r = anchor_rect(geo, sh, &sl.anchor);
         if !r.intersects(p.clip_rect()) {
             continue;
         }
-        let items = gridcraft_engine::cmd::slicer::slicer_items(wb, si, sl);
-        let lay = slicer_layout(r, geo.z, items.len(), sl.columns);
+        let items = cached_slicer_items(app, wb, si, sl);
+        let lay = slicer_layout(r, geo.z, items.len(), sl.columns, sl.row_height);
         let radius = 4.0 * geo.z;
         // Card + soft shadow.
         p.rect_filled(r.translate(vec2(0.0, 1.5)), radius, Color32::from_black_alpha(18));
@@ -498,22 +540,28 @@ fn paint_slicers(p: &Painter, geo: &Geo, wb: &Workbook, si: usize, sh: &Sheet) {
         // Header.
         p.rect_filled(lay.header, radius, tk.accent_soft);
         p.rect_filled(Rect::from_min_max(pos2(lay.header.left(), lay.header.bottom() - radius), lay.header.max), 0.0, tk.accent_soft);
-        let cap = if sl.caption.is_empty() { sl.column.clone() } else { sl.caption.clone() };
+        let cap = if sl.caption.is_empty() { sl.field() } else { &sl.caption };
         p.text(lay.header.left_center() + vec2(8.0 * geo.z, 0.0), Align2::LEFT_CENTER, cap, theme::ui_bold(12.5 * geo.z), tk.accent_dark);
         // Clear-filter button (tinted when a filter is active).
-        let filtered = sl.selected.is_some();
+        let filtered = gridcraft_engine::cmd::slicer::slicer_is_filtered(wb, sl);
         if let Some(icon) = crate::icons::from_name("filter") {
             crate::icons::paint(p, lay.clear, icon, if filtered { tk.accent } else { tk.text_dim });
         }
         // Value tiles.
-        for ((val, on), tr) in items.iter().zip(&lay.tiles) {
+        for (tile, tr) in items.iter().zip(&lay.tiles) {
             if !r.contains(tr.left_top()) {
                 continue; // overflowed the card; skip (no scroll yet)
             }
-            let (fill, fg) = if *on { (tk.accent, tk.on_accent) } else { (tk.hover, tk.text_dim) };
+            // Items with no data under the PivotTables' other filters are dimmed.
+            let (fill, fg) = match (tile.selected, tile.has_data) {
+                (true, true) => (tk.accent, tk.on_accent),
+                (true, false) => (tk.accent_soft, tk.text_dim),
+                (false, true) => (tk.hover, tk.text_dim),
+                (false, false) => (tk.window, tk.text_dim),
+            };
             p.rect_filled(*tr, 3.0 * geo.z, fill);
             let cp = p.with_clip_rect(tr.intersect(p.clip_rect()));
-            cp.text(tr.left_center() + vec2(6.0 * geo.z, 0.0), Align2::LEFT_CENTER, val, theme::ui_font(12.0 * geo.z), fg);
+            cp.text(tr.left_center() + vec2(6.0 * geo.z, 0.0), Align2::LEFT_CENTER, &tile.label, theme::ui_font(12.0 * geo.z), fg);
         }
     }
 }
@@ -526,7 +574,7 @@ pub enum SlicerAction {
 
 /// A click on a slicer's value tile or clear button, if any. A click elsewhere in a slicer returns
 /// `None` so the caller can treat it as a select/drag on the object.
-pub fn slicer_click(geo: &Geo, sh: &Sheet, wb: &Workbook, si: usize, p: Pos2) -> Option<(u32, SlicerAction)> {
+pub fn slicer_click(app: &mut SheetApp, geo: &Geo, sh: &Sheet, wb: &Workbook, si: usize, p: Pos2) -> Option<(u32, SlicerAction)> {
     if !geo.cells.contains(p) || objects_hidden(wb) {
         return None;
     }
@@ -535,14 +583,14 @@ pub fn slicer_click(geo: &Geo, sh: &Sheet, wb: &Workbook, si: usize, p: Pos2) ->
         if !r.contains(p) {
             continue;
         }
-        let items = gridcraft_engine::cmd::slicer::slicer_items(wb, si, sl);
-        let lay = slicer_layout(r, geo.z, items.len(), sl.columns);
+        let items = cached_slicer_items(app, wb, si, sl);
+        let lay = slicer_layout(r, geo.z, items.len(), sl.columns, sl.row_height);
         if lay.clear.contains(p) {
             return Some((sl.id, SlicerAction::Clear));
         }
-        for ((val, _on), tr) in items.iter().zip(&lay.tiles) {
+        for (tile, tr) in items.iter().zip(&lay.tiles) {
             if r.contains(tr.left_top()) && tr.contains(p) {
-                return Some((sl.id, SlicerAction::Toggle(val.clone())));
+                return Some((sl.id, SlicerAction::Toggle(tile.key.clone())));
             }
         }
         return None; // inside this (topmost) slicer, but on its header/background → select/drag
@@ -646,10 +694,7 @@ pub fn object_rect(geo: &Geo, sh: &Sheet, o: ObjRef) -> Option<Rect> {
     sh.object_anchor(o).map(|a| anchor_rect(geo, sh, &a))
 }
 
-/// The resize handle of the selected object under `p`, with the object and its rect. Handles
-/// reach a little outside their object, so they win over [`hit`], but like it only over the cell
-/// area: a handle that lies under the headers, the formula bar or a scroll bar leaves the press
-/// to them. Nothing while objects are hidden.
+/// Resize handle (0..8) of the selected floating object under `p`, or `None`.
 pub fn selected_handle(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(ObjRef, Rect, crate::objects::Handle)> {
     if !geo.cells.contains(p) || app.session.active().is_some_and(|d| objects_hidden(&d.wb)) {
         return None;
@@ -674,10 +719,8 @@ pub fn selected_rotate(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option
     (rotates && matches!(crate::frame::grab_at(r, deg, true, p), Some(crate::frame::Grab::Rotate))).then_some((o, r))
 }
 
-/// The topmost object under `p` and its rect: form controls paint on top, so they are hit first,
-/// then slicers, charts, pictures and shapes (equations included), each from the top of its stack.
-/// Nothing is hit outside the cell area or while objects are hidden.
-pub fn hit(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(ObjRef, Rect)> {
+/// The topmost leaf object under `p`, a grouped one as itself: (object, rect).
+pub fn hit_object(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(ObjRef, Rect)> {
     if !geo.cells.contains(p) || app.session.active().is_some_and(|d| objects_hidden(&d.wb)) {
         return None;
     }
@@ -713,6 +756,21 @@ pub fn hit(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(ObjRef, Re
         }
     }
     None
+}
+
+/// Returns the outermost group under `p`, so clicking a member selects its group like Excel.
+pub fn hit(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(ObjRef, Rect)> {
+    let (obj, r) = hit_object(app, geo, sh, p)?;
+    let member = match obj.kind {
+        ObjKind::Chart => DrawingRef::Chart(obj.id),
+        ObjKind::Image => DrawingRef::Image(obj.id),
+        ObjKind::Shape | ObjKind::Equation => DrawingRef::Shape(obj.id),
+        ObjKind::Slicer | ObjKind::Group | ObjKind::Control => return Some((obj, r)),
+    };
+    match sh.outer_group(member).and_then(|g| Some((g, sh.group_anchor(g)?))) {
+        Some((g, a)) => Some((ObjRef::new(ObjKind::Group, g), anchor_rect(geo, sh, &a))),
+        None => Some((obj, r)),
+    }
 }
 
 /// The colour ink is painted in: a highlighter (a stroke over 8 pt wide) is translucent, by its
@@ -794,6 +852,73 @@ pub(crate) mod tests {
     use gridcraft_chart::Measure;
 
     use super::*;
+    use gridcraft_engine::model::{Anchor, PivotSort, Slicer, SlicerCrossFilter, SlicerPivot, SlicerSource};
+    use serde_json::json;
+
+    #[test]
+    fn slicer_tile_cache_refreshes_after_source_edit() {
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        session
+            .execute("range.setValues", json!({"range": "A1:B4", "values": [["Region", "Sales"], ["East", 1], ["West", 2], ["North", 3]]}))
+            .unwrap();
+        session.execute("insert.pivotTable", json!({"source": "A1:B4", "destination": "D1", "rows": ["Region"], "values": ["Sales"]})).unwrap();
+        let mut app = SheetApp::new(session, Default::default());
+        {
+            let d = app.session.doc_mut().unwrap();
+            let sheet = d.wb.active_sheet();
+            let name = d.wb.sheet(sheet).unwrap().name.clone();
+            let pivot = &d.wb.sheet(sheet).unwrap().pivots[0];
+            let slicer = Slicer {
+                id: 100,
+                source: SlicerSource::Pivot {
+                    pivots: vec![SlicerPivot { sheet: name, name: pivot.name.clone(), id: Some(pivot.id) }],
+                    field: "Region".into(),
+                    sort: PivotSort::Asc,
+                    cross_filter: SlicerCrossFilter::default(),
+                    show_missing: true,
+                },
+                caption: "Region".into(),
+                anchor: Anchor::default(),
+                columns: 1,
+                name: String::new(),
+                style: String::new(),
+                row_height: None,
+                imported_cache: Default::default(),
+            };
+            std::sync::Arc::make_mut(&mut d.wb).sheet_mut(sheet).unwrap().slicers.push(slicer);
+        }
+        let wb = app.session.active().unwrap().wb.clone();
+        let slicer = wb.active().unwrap().slicers[0].clone();
+        let strong = Arc::strong_count(&wb);
+        let before: Vec<_> = cached_slicer_items(&mut app, &wb, wb.active_sheet(), &slicer).iter().map(|x| x.label.clone()).collect();
+        assert_eq!(before, ["East", "North", "West"]);
+        // The cache holds no strong reference, so the next edit doesn't copy the workbook.
+        assert_eq!(Arc::strong_count(&wb), strong);
+
+        app.session.execute("cell.set", json!({"cell": "A2", "input": "South"})).unwrap();
+        let wb = app.session.active().unwrap().wb.clone();
+        let slicer = wb.active().unwrap().slicers[0].clone();
+        let after: Vec<_> = cached_slicer_items(&mut app, &wb, wb.active_sheet(), &slicer).iter().map(|x| x.label.clone()).collect();
+        assert_eq!(after, ["North", "South", "West"]);
+
+        // A source value that changes only on a manual recalculation (not undoable, so the
+        // document revision stays) still refreshes the tiles.
+        app.session.execute("cell.set", json!({"cell": "F1", "input": "West"})).unwrap();
+        app.session.execute("cell.set", json!({"cell": "A3", "input": "=F1"})).unwrap();
+        app.session.execute("formulas.calculationOptions", json!({"mode": "manual"})).unwrap();
+        app.session.execute("cell.set", json!({"cell": "F1", "input": "Central"})).unwrap();
+        let tiles = |app: &mut SheetApp| {
+            let wb = app.session.active().unwrap().wb.clone();
+            let slicer = wb.active().unwrap().slicers[0].clone();
+            cached_slicer_items(app, &wb, wb.active_sheet(), &slicer).iter().map(|x| x.label.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(tiles(&mut app), ["North", "South", "West"]);
+        let revision = app.session.active().unwrap().revision;
+        app.session.execute("formulas.calculateNow", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().revision, revision);
+        assert_eq!(tiles(&mut app), ["Central", "North", "South"]);
+    }
 
     thread_local! {
         /// Charts resolved and rendered on this thread (a test runs on its own thread).
@@ -818,5 +943,27 @@ pub(crate) mod tests {
             out.textures_delta.clear();
         }
         assert!(checked);
+    }
+
+    #[test]
+    fn shape_default_text_color_contrasts_with_fill() {
+        use gridcraft_engine::model::{Color, Shape, ShapeKind};
+        let wb = Workbook::new();
+        let mut sp = Shape {
+            id: 1,
+            kind: ShapeKind::RoundedRectangle,
+            anchor: Anchor::default(),
+            fill: Color::Rgb(0xCCF0FC),
+            line: Color::Auto,
+            text: "Light callout".into(),
+            format: Default::default(),
+            rotation: 0.0,
+            math: Default::default(),
+        };
+        assert_eq!(shape_default_text_color(&sp, &wb), Color32::BLACK);
+        sp.fill = Color::Rgb(0x1B365D);
+        assert_eq!(shape_default_text_color(&sp, &wb), Color32::WHITE);
+        sp.fill = Color::Auto;
+        assert_eq!(shape_default_text_color(&sp, &wb), Color32::BLACK);
     }
 }

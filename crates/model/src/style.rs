@@ -119,6 +119,12 @@ pub struct Theme {
     pub colors: [u32; 12],
     pub major_font: String,
     pub minor_font: String,
+    /// Imported without a heading Latin typeface; `major_font` is the model's fallback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub major_latin_unset: bool,
+    /// Imported without a body Latin typeface; `minor_font` is the model's fallback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub minor_latin_unset: bool,
     /// The heading font's East Asian typeface (`<a:ea>`); empty when the file did not set one.
     #[serde(default)]
     pub major_font_ea: String,
@@ -149,6 +155,8 @@ impl Default for Theme {
             colors: [0xFFFFFF, 0x000000, 0xE8E8E8, 0x0E2841, 0x156082, 0xE97132, 0x196B24, 0x0F9ED5, 0xA02B93, 0x4EA72E, 0x467886, 0x96607D],
             major_font: crate::DEFAULT_FONT.into(),
             minor_font: crate::DEFAULT_FONT.into(),
+            major_latin_unset: false,
+            minor_latin_unset: false,
             major_font_ea: String::new(),
             minor_font_ea: String::new(),
             major_font_cs: String::new(),
@@ -186,6 +194,10 @@ pub struct Font {
     pub underline: Underline,
     pub strike: bool,
     pub color: Color,
+    /// The cell font was imported with `<color auto="1"/>`, rather than the default Text 1.
+    /// Both have the same model colour; this preserves the XLSX spelling on save.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_color: bool,
     pub vert: VertAlign,
     /// Windows character set the font was chosen for (178 = Arabic); kept so Excel substitutes a font for the same script.
     #[serde(default)]
@@ -193,10 +205,17 @@ pub struct Font {
     /// Font family class (1 roman, 2 swiss, 3 modern…); `None` is swiss, the default.
     #[serde(default)]
     pub family: Option<u8>,
-    /// The font follows the theme's body font (`<scheme val="minor"/>`) while its face is the
-    /// theme's minor font. Fonts derived from it (bold, a colour, a size) keep the link.
+    /// The font follows the theme's body font (`<scheme val="minor"/>`). Edits to weight,
+    /// colour or size keep the link; the writer checks it against the workbook's theme.
     #[serde(default = "default_minor")]
     pub minor: bool,
+    /// The font follows the theme's heading font (`<scheme val="major"/>`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub major: bool,
+    /// The `<name>` a theme-linked font had in the file, when it differs from the theme
+    /// typeface `name` shows; written back while the link holds, so an unedited save keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_name: Option<Arc<str>>,
     /// Outlined (hollow) letters: an XLSX `<outline/>`. Kept and saved; GridCraft does not
     /// draw it yet (the letters render solid). Always serialized, like the other flags, so a
     /// whole style sent back through `home.formatCells` (the Format Cells dialog) clears it.
@@ -213,7 +232,10 @@ impl Hash for Font {
     fn hash<H: Hasher>(&self, h: &mut H) {
         self.name.hash(h);
         self.size.to_bits().hash(h);
-        (self.bold, self.italic, self.underline, self.strike, self.color, self.vert, self.charset, self.family, self.minor, self.outline).hash(h);
+        (self.bold, self.italic, self.underline, self.strike, self.color, self.vert, self.charset, self.family, self.minor, self.major, self.outline)
+            .hash(h);
+        self.stored_name.hash(h);
+        self.auto_color.hash(h);
     }
 }
 
@@ -227,10 +249,13 @@ impl Default for Font {
             underline: Underline::None,
             strike: false,
             color: Color::Auto,
+            auto_color: false,
             vert: VertAlign::Baseline,
             charset: None,
             family: None,
             minor: true,
+            major: false,
+            stored_name: None,
             outline: false,
         }
     }
@@ -266,11 +291,15 @@ pub struct Fill {
     /// Pattern foreground (the solid colour for `Solid`).
     pub fg: Color,
     pub bg: Color,
+    /// Read from a `<gradientFill>`, which is modelled and painted as a solid fill of its first
+    /// stop's colour (`pattern` is `Solid`, `fg` the stop colour).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gradient: bool,
 }
 
 impl Fill {
     pub fn solid(c: Color) -> Fill {
-        Fill { pattern: PatternType::Solid, fg: c, bg: Color::Auto }
+        Fill { pattern: PatternType::Solid, fg: c, bg: Color::Auto, gradient: false }
     }
 }
 
@@ -416,10 +445,11 @@ pub struct Style {
 }
 
 /// The parts a differential format states at a value its `Style` can't tell from unset: a dxf's
-/// default parts are unset, so a bold turned off, a face, a size or a protection that matches the
-/// defaults would otherwise read as nothing. The values are the style's own; this records that
-/// the format states them, and only where they match the defaults, so a format built in the app
-/// and the same format read back from a file stay equal.
+/// default parts are unset, so a bold turned off, an automatic colour, a face, a size or a
+/// protection that matches the defaults would otherwise read as nothing. The values are the
+/// style's own; this records that the format states them, and only where they match the
+/// defaults, so a format built in the app and the same format read back from a file stay equal.
+/// A stated part overrides the cell's own when a conditional format applies the style.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DxfStated {
     pub bold: bool,
@@ -429,28 +459,79 @@ pub struct DxfStated {
     #[serde(default)]
     pub outline: bool,
     pub underline: bool,
+    /// An automatic font colour (`<color auto="1"/>`), which `Color::Auto` can't tell from unset.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub color: bool,
     pub size: bool,
     pub name: bool,
     /// `<scheme val>`: the theme font the face follows (`major`, `minor` or `none`).
     pub scheme: Option<String>,
     pub protection: bool,
+    /// `<numFmt>` explicitly stated as `"General"` in a differential format.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub num_fmt: bool,
 }
 
+/// A literal format code, or a short date whose pattern is chosen at display time.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct NumFmt(pub Arc<str>);
+#[serde(untagged)]
+pub enum NumFmt {
+    Code(Arc<str>),
+    Builtin { builtin: gridcraft_core::region::RegionalDateFormat },
+}
 
 impl Default for NumFmt {
     fn default() -> Self {
-        NumFmt(Arc::from("General"))
+        Self::new("General")
     }
 }
 
 impl NumFmt {
     pub fn new(s: &str) -> NumFmt {
-        NumFmt(Arc::from(s))
+        Self::Code(Arc::from(s))
     }
+
+    pub fn from_builtin_id(id: u32) -> Option<Self> {
+        gridcraft_core::region::RegionalDateFormat::from_id(id).map(|builtin| Self::Builtin { builtin })
+    }
+
+    /// A format from a source that carries a code but never a built-in ID: a date recognised in
+    /// typed or CSV input, and XLS and SYLK cell formats as their readers flatten them. There the
+    /// en-US spellings of IDs 14 and 22 stand for those built-ins, as saving always read them;
+    /// any other code is literal. XLSX states which one it means and doesn't come through here.
+    pub fn from_flattened(code: &str) -> Self {
+        use gridcraft_core::region::RegionalDateFormat;
+        let us = gridcraft_core::region::default_region();
+        [RegionalDateFormat::ShortDate, RegionalDateFormat::ShortDateTime]
+            .into_iter()
+            .find(|f| f.pattern(us) == code)
+            .map_or_else(|| Self::new(code), |builtin| Self::Builtin { builtin })
+    }
+
+    pub fn builtin_id(&self) -> Option<u32> {
+        match self {
+            Self::Builtin { builtin } => Some(*builtin as u32),
+            Self::Code(_) => None,
+        }
+    }
+
+    /// The stable, en-US spelling, independent of where a workbook is opened.
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.display_code(gridcraft_core::region::default_region())
+    }
+
+    /// The format as rendered; literal codes are never localized here.
+    pub fn display_code(&self, region: &gridcraft_core::Region) -> &str {
+        match self {
+            Self::Builtin { builtin } => builtin.pattern(region),
+            Self::Code(code) => code,
+        }
+    }
+}
+
+impl From<&str> for NumFmt {
+    fn from(code: &str) -> Self {
+        Self::new(code)
     }
 }
 
@@ -481,7 +562,10 @@ impl StyleTable {
     pub fn get(&self, id: StyleId) -> &Style {
         self.styles.get(id.0 as usize).or_else(|| self.styles.first()).unwrap_or(&DEFAULT_STYLE)
     }
-    pub fn intern(&mut self, s: Style) -> StyleId {
+    pub fn intern(&mut self, mut s: Style) -> StyleId {
+        // `auto_color` only spells an automatic colour; a font recoloured since keeps none, so it
+        // interns with the same font recoloured from Text 1.
+        s.font.auto_color &= s.font.color == Color::Auto;
         if self.index.is_empty() && !self.styles.is_empty() {
             self.rebuild_index();
         }
@@ -538,6 +622,17 @@ mod tests {
         assert_eq!(styles.derive(context, |s| s.align.reading_order = None), StyleId::DEFAULT);
     }
 
+    /// A font read as `<color auto="1"/>` stays apart from Text 1 while automatic; recoloured,
+    /// it is the same style as a Text 1 font given that colour, so a save writes one font.
+    #[test]
+    fn recolouring_an_explicit_automatic_font_drops_its_spelling() {
+        let mut t = StyleTable::default();
+        let auto = t.derive(StyleId::DEFAULT, |s| s.font.auto_color = true);
+        assert_ne!(auto, StyleId::DEFAULT);
+        let red = Color::rgb(255, 0, 0);
+        assert_eq!(t.derive(auto, |s| s.font.color = red), t.derive(StyleId::DEFAULT, |s| s.font.color = red));
+    }
+
     #[test]
     fn interning() {
         let mut t = StyleTable::default();
@@ -567,6 +662,19 @@ mod tests {
         let mut stated = serde_json::to_value(DxfStated::default())?;
         assert!(stated.as_object_mut().ok_or("none")?.remove("outline").is_some());
         assert_eq!(serde_json::from_value::<DxfStated>(stated)?, DxfStated::default());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_auto_colour_reads_old_json_and_roundtrips() -> Result<(), Box<dyn std::error::Error>> {
+        let mut font = serde_json::to_value(Font { auto_color: true, ..Font::default() })?;
+        let mut dxf = serde_json::to_value(DxfStated { color: true, ..DxfStated::default() })?;
+        assert!(serde_json::from_value::<Font>(font.clone())?.auto_color);
+        assert!(serde_json::from_value::<DxfStated>(dxf.clone())?.color);
+        assert!(font.as_object_mut().ok_or("font object")?.remove("auto_color").is_some());
+        assert!(dxf.as_object_mut().ok_or("dxf object")?.remove("color").is_some());
+        assert_eq!(serde_json::from_value::<Font>(font)?, Font::default());
+        assert_eq!(serde_json::from_value::<DxfStated>(dxf)?, DxfStated::default());
         Ok(())
     }
 
@@ -634,5 +742,27 @@ mod tests {
         assert!(json.contains("major_font_ea") && json.contains("游ゴシック"), "{json}");
         assert_eq!(serde_json::from_str::<Theme>(&json)?, t);
         Ok(())
+    }
+
+    #[test]
+    fn regional_formats_are_distinct_from_legacy_json_codes() -> serde_json::Result<()> {
+        let literal: super::NumFmt = serde_json::from_str(r#""m/d/yyyy""#)?;
+        let builtin = super::NumFmt::from_builtin_id(14).unwrap();
+        let ca = gridcraft_core::region::lookup("en-CA");
+        assert_eq!(literal.as_str(), builtin.as_str());
+        assert_ne!(literal.display_code(ca), builtin.display_code(ca));
+        assert_eq!(serde_json::from_str::<super::NumFmt>(&serde_json::to_string(&builtin)?)?, builtin);
+        Ok(())
+    }
+
+    #[test]
+    fn only_exact_flattened_spellings_become_regional_dates() {
+        use super::NumFmt;
+        for (code, id) in [("m/d/yyyy", 14), ("m/d/yyyy h:mm", 22)] {
+            assert_eq!(NumFmt::from_flattened(code).builtin_id(), Some(id));
+        }
+        for code in ["M/D/YYYY", "m/d/yy", "m/d/yyyy hh:mm", "m/d/yyyy ", "yyyy-mm-dd"] {
+            assert_eq!(NumFmt::from_flattened(code), NumFmt::new(code));
+        }
     }
 }

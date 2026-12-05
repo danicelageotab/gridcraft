@@ -1221,7 +1221,7 @@ fn nonlinear_sensitivity_signs_follow_the_goal() {
 
 fn formula(s: &Session, a1: &str) -> String {
     let d = s.doc().unwrap();
-    d.wb.active().unwrap().cell(CellRef::parse(a1).unwrap()).and_then(|c| c.formula.as_ref()).map(|f| f.text.clone()).unwrap_or_default()
+    d.wb.active().unwrap().cell(CellRef::parse(a1).unwrap()).and_then(|c| c.formula.as_ref()).map(|f| f.text().into_owned()).unwrap_or_default()
 }
 
 #[test]
@@ -1325,6 +1325,8 @@ fn reset_all_masks_a_workbook_level_model_and_keeps_other_sheets_models() {
                 formula: formula.into(),
                 comment: String::new(),
                 hidden: true,
+                uid: Default::default(),
+                legacy_grid: false,
             });
         }
     }
@@ -1419,6 +1421,8 @@ fn saving_and_resetting_a_model_keep_the_users_own_solver_names() {
         formula: formula.into(),
         comment: String::new(),
         hidden,
+        uid: Default::default(),
+        legacy_grid: false,
     };
     {
         let d = s.doc_mut().unwrap();
@@ -1689,6 +1693,8 @@ fn excel_iteration_and_time_limits_are_not_read_as_gridcraft_options() {
                 formula: formula.into(),
                 comment: String::new(),
                 hidden: true,
+                uid: Default::default(),
+                legacy_grid: false,
             });
         }
     }

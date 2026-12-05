@@ -278,9 +278,19 @@ fn save(app: &mut SheetApp, out: &mut Outcome) {
     if !app.commit_edit(0, 0, false, false) {
         return;
     }
-    if app.session.active().is_some_and(|d| d.path.is_some()) {
-        app.run_or_alert("file.save", json!({}));
-        out.close = true;
+    let web = app.services.pick_save.is_none() && (app.services.host_save.is_some() || app.services.download.is_some());
+    let has_path = app.session.active().is_some_and(|d| d.path.is_some());
+    let has_web_xlsx =
+        web && app.session.active().is_some_and(|d| d.wb.source_path.is_some() && d.content_kind == Some(gridcraft_engine::io::FileKind::Xlsx));
+    if has_path {
+        match app.run("file.save", json!({})) {
+            Ok(_) => out.close = true,
+            Err(e) => app.message = Some(("GridCraft".into(), crate::clean_error(&e))),
+        }
+    } else if has_web_xlsx {
+        if app.save_as_xlsx(false) {
+            out.close = true;
+        }
     } else {
         out.page = Some(Page::SaveAs);
     }
@@ -449,6 +459,7 @@ fn recent_list(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &mut Ou
 }
 
 /// What the file system said about a recent workbook.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Modified {
     /// When it was last changed, in seconds since 1970.
@@ -716,16 +727,11 @@ fn save_as(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcom
     });
     ui.add_space(14.0);
     // Desktop: the system Save dialog. Web: the file downloads.
-    let web = app.services.pick_save.is_none() && app.services.download.is_some();
+    let web = app.services.pick_save.is_none() && (app.services.host_save.is_some() || app.services.download.is_some());
     let label = if web { format!("{} (.{fmt})", lang.tr("Download")) } else { lang.tr("Browse…").to_string() };
     if square_button(ui, Icon::OpenFolder, &label).clicked() && app.commit_edit(0, 0, false, false) {
         if fmt == "xlsx" {
-            let before = app.session.active().map(|d| (d.path.clone(), d.is_dirty()));
-            app.open_dialog("saveAs", json!({}));
-            let after = app.session.active().map(|d| (d.path.clone(), d.is_dirty()));
-            // A question about what the save would lose shows over the sheet.
-            let asking = app.dialog.as_ref().is_some_and(|d| d.name() == "saveLoss");
-            if after != before || asking || app.services.pick_save.is_none() {
+            if app.save_as_xlsx(true) || app.dialog.as_ref().is_some_and(|d| d.name() == "saveLoss") {
                 out.close = true;
             }
         } else if export_as(app, fmt) {
@@ -795,14 +801,14 @@ pub fn export_as(app: &mut SheetApp, fmt: &str) -> bool {
             }
         };
     }
-    app.store_view_state();
-    match app.session.run("file.saveBytes", json!({"format": fmt})) {
+    match app.run("file.saveBytes", json!({"format": fmt})) {
         Ok(r) => {
             let bytes = r.get("base64").and_then(Json::as_str).and_then(gridcraft_engine::io::base64_decode);
             let name = r.get("name").and_then(Json::as_str).map_or_else(|| format!("{stem}.{fmt}"), str::to_string);
             match (bytes, &app.services.download) {
                 (Some(b), Some(dl)) => {
                     dl(&name, &b);
+                    app.show_save_warnings(&r);
                     true
                 }
                 _ => false,

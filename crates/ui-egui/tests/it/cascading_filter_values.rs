@@ -36,10 +36,11 @@ fn a_header_only_tables_popup_has_no_value_choices() {
     session.execute("selection.set", json!({"cell": "B3"})).unwrap();
     let mut h = common::os_harness(session, egui::os::OperatingSystem::Windows);
     click_filter(&mut h, "B3");
-    assert_eq!(h.state().grid.filter_menu.map(|(col, row, _)| (col, row)), Some((1, 2)));
+    assert_eq!(h.state().grid.filter_menu.map(|menu| (menu.header.col, menu.header.row)), Some((1, 2)));
     let sh = h.state().session.active().unwrap().wb.active().unwrap();
     assert_eq!(sh.tables[0].range.height(), 1);
-    assert_eq!(sh.autofilter.as_ref().unwrap().range.a1(), "B3:C3");
+    // The table owns its filter buttons: the popup creates no worksheet filter over it.
+    assert!(sh.autofilter.is_none(), "{:?}", sh.autofilter);
     assert_eq!(h.state().grid.filter_checks, Some(vec![]));
     assert!(h.query_by_label("(Blanks)").is_none());
     key(&mut h, Key::Escape, Modifiers::NONE);
@@ -67,7 +68,7 @@ fn switching_filter_columns_discards_old_edits_and_recomputes_eligible_choices()
     assert!(h.state().grid.filter_search.is_empty());
 
     click_filter(&mut h, "A1");
-    assert_eq!(h.state().grid.filter_menu.map(|(col, _, _)| col), Some(0));
+    assert_eq!(h.state().grid.filter_menu.map(|menu| menu.header.col), Some(0));
     assert!(h.state().grid.filter_search.is_empty(), "the new column starts without the old search");
     assert!(h.query_by_label("East").is_some(), "the new column's choices must remain available");
     click_filter(&mut h, "B1");
@@ -121,12 +122,12 @@ fn switching_filter_columns_keeps_another_windows_pending_choices() {
 
     h.state_mut().enter_window(first);
     h.run_steps(2);
-    assert_eq!(h.state().grid.filter_menu.map(|(col, _, _)| col), Some(1));
+    assert_eq!(h.state().grid.filter_menu.map(|menu| menu.header.col), Some(1));
     click_filter(&mut h, "A1");
-    assert_eq!(h.state().grid.filter_menu.map(|(col, _, _)| col), Some(0));
+    assert_eq!(h.state().grid.filter_menu.map(|menu| menu.header.col), Some(0));
     h.state_mut().enter_window(second);
     h.run_steps(3);
-    assert_eq!(h.state().grid.filter_menu.map(|(col, _, _)| col), Some(1));
+    assert_eq!(h.state().grid.filter_menu.map(|menu| menu.header.col), Some(1));
     assert!(h.query_by_label("Alpha").is_none(), "switching the other window's column must keep this search");
     assert_eq!(h.get_by_label("Beta").accesskit_node().toggled(), Some(egui::accesskit::Toggled::False), "its unsaved checkbox stays unchecked");
     if let Some(path) = image {
@@ -168,7 +169,7 @@ fn a_form_button_window_switch_keeps_the_incoming_filter_edits() {
 
     h.state_mut().enter_window(first);
     h.run_steps(2);
-    assert_eq!(h.state().grid.filter_menu.map(|(col, _, _)| col), Some(0));
+    assert_eq!(h.state().grid.filter_menu.map(|menu| menu.header.col), Some(0));
     let app = h.state();
     let sh = app.session.doc().unwrap().wb.active().unwrap();
     let geo = grid::Geo::new(sh, app.grid.rect.unwrap(), app.view().scroll);
@@ -181,7 +182,7 @@ fn a_form_button_window_switch_keeps_the_incoming_filter_edits() {
     }
     h.run_steps(3);
     assert_eq!(h.state().session.active_window(), Some(second), "the real button action switches windows during grid interaction");
-    assert_eq!(h.state().grid.filter_menu.map(|(col, _, _)| col), Some(1));
+    assert_eq!(h.state().grid.filter_menu.map(|menu| menu.header.col), Some(1));
     assert_eq!(h.state().grid.filter_search, "Bet", "the outgoing popup must not clear the incoming search");
     assert_eq!(h.state().grid.filter_checks, checks, "the incoming window keeps its unsaved checkbox edits");
     assert_eq!(h.get_by_label("Beta").accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));

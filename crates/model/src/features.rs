@@ -10,8 +10,10 @@ mod pivot;
 mod print;
 
 pub use pivot::{
-    PIVOT_INDEXER, PivotCalcField, PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotIndexer, PivotItemRef, PivotLayout,
-    PivotLookup, PivotScopeItem, PivotShowAs, PivotSort, PivotTable, PivotValue, pivot_key,
+    Binding, BindingKind, PIVOT_INDEXER, PivotCacheId, PivotCalcField, PivotColRole, PivotCustomStyle, PivotDataCell, PivotDateGroup, PivotField,
+    PivotFilter, PivotFunc, PivotIndexError, PivotIndexer, PivotItemRef, PivotLayout, PivotLookup, PivotRowRole, PivotScopeItem, PivotShowAs,
+    PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions, PivotTable, PivotValue, SourceBinding, WorksheetSourceAttrs,
+    X14CacheId, pivot_key,
 };
 pub use print::{EditRange, HfPage, LineInfo, Orientation, PageOrder, PrintSettings, SheetProtection, password_hash};
 
@@ -83,7 +85,11 @@ pub struct XmlColumnPr {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Table {
     pub id: u32,
+    /// The display name used in formulas, commands and the UI (XLSX `displayName`).
     pub name: String,
+    /// The XLSX object-model `name`, kept only when imported with a different spelling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xlsx_name: Option<String>,
     /// Whole table including header and totals rows.
     pub range: RangeRef,
     pub header_row: bool,
@@ -106,6 +112,9 @@ pub struct Table {
     /// The connection (`xl/connections.xml`) an XML table is bound through.
     #[serde(default)]
     pub connection_id: Option<u32>,
+    /// The table's identity while the app runs ([`crate::DefinitionUid`]). Not in JSON or the file.
+    #[serde(skip)]
+    pub uid: crate::DefinitionUid,
     /// The XML of the table's query table part (`xl/queryTables/…`), kept as read so the table
     /// stays attached to its data connection. Never refreshed.
     #[serde(default)]
@@ -121,6 +130,17 @@ impl Table {
         }
         Some(RangeRef::new(CellRef::new(r0, self.range.start.col), CellRef::new(r1, self.range.end.col)))
     }
+    /// Header and data rows of a table AutoFilter, excluding the totals row.
+    pub fn autofilter_range(&self) -> Option<RangeRef> {
+        let end_row = self.range.end.row.checked_sub(u32::from(self.totals_row))?;
+        (self.header_row && end_row >= self.range.start.row).then(|| RangeRef::new(self.range.start, CellRef::new(end_row, self.range.end.col)))
+    }
+
+    /// Older GridCraft versions used a worksheet AutoFilter over the whole table as a proxy.
+    pub fn matches_autofilter(&self, range: RangeRef) -> bool {
+        self.autofilter_range().is_some_and(|canonical| range == canonical || range == self.range)
+    }
+
     pub fn header_range(&self) -> Option<RangeRef> {
         self.header_row.then(|| RangeRef::new(self.range.start, CellRef::new(self.range.start.row, self.range.end.col)))
     }
@@ -447,6 +467,27 @@ pub struct NoteBox {
     pub size_pt: Option<(f64, f64)>,
 }
 
+impl NoteBox {
+    /// The box a note made here gets: two columns right of its cell, four rows tall, 108 x 59.25 pt.
+    /// A box read from a file that equals it is kept as `None`, so a note's model survives a save.
+    pub const DEFAULT: NoteBox = NoteBox {
+        from: NoteCorner { col: 1, col_px: 15, row: 0, row_px: 2 },
+        to: NoteCorner { col: 3, col_px: 15, row: 4, row_px: 16 },
+        size_pt: Some(NoteBox::DEFAULT_SIZE_PT),
+    };
+    pub const DEFAULT_SIZE_PT: (f64, f64) = (108.0, 59.25);
+
+    /// The top-left and bottom-right corners of the box of a note at `cell`: each corner's cell,
+    /// kept on the sheet, and its column and row pixel offsets into that cell.
+    pub fn corners(&self, cell: CellRef) -> [(CellRef, u32, u32); 2] {
+        let at = |base: u32, d: i64, max: u32| (i64::from(base) + d).clamp(0, i64::from(max) - 1) as u32;
+        let corner = |k: &NoteCorner| {
+            (CellRef::new(at(cell.row, k.row, gridcraft_core::MAX_ROWS), at(cell.col, k.col, gridcraft_core::MAX_COLS)), k.col_px, k.row_px)
+        };
+        [corner(&self.from), corner(&self.to)]
+    }
+}
+
 /// One corner of a [`NoteBox`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteCorner {
@@ -457,6 +498,7 @@ pub struct NoteCorner {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "SavedHyperlink")]
 pub struct Hyperlink {
     /// URL, `mailto:`, a file path (`Book.xlsx`, `Book.xlsx#Sheet1!A2`), or an in-workbook location
     /// like `Sheet2!A1`.
@@ -464,8 +506,32 @@ pub struct Hyperlink {
     pub tooltip: Option<String>,
     /// The target is outside this workbook (Excel's "Existing File or Web Page"): a relationship in
     /// the file, not a `location`. A bare file name can't be told from a defined name by its text.
-    #[serde(default)]
     pub external: bool,
+}
+
+#[derive(Deserialize)]
+struct SavedHyperlink {
+    target: String,
+    tooltip: Option<String>,
+    #[serde(default, deserialize_with = "present_link_kind")]
+    external: Option<bool>,
+}
+
+fn present_link_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(d).map(Some)
+}
+
+impl From<SavedHyperlink> for Hyperlink {
+    fn from(saved: SavedHyperlink) -> Self {
+        let external = saved.external.unwrap_or_else(|| {
+            // Flagless JSON relied on the old XLSX writer to recognize these targets.
+            let target = saved.target.trim();
+            target.contains("://")
+                || target.starts_with("\\\\")
+                || target.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("mailto") || scheme.eq_ignore_ascii_case("file"))
+        });
+        Self { target: saved.target, tooltip: saved.tooltip, external }
+    }
 }
 
 // ---------------------------------------------------------------- drawing objects
@@ -549,6 +615,139 @@ pub enum QuartileMethod {
     Inclusive,
 }
 
+/// Per-point visual override (`<c:dPt><c:spPr>`), keyed by 0-based point index.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DataPointStyle {
+    /// 0-based point index (`<c:idx val="…"/>`).
+    pub idx: usize,
+    /// Explicit solid fill colour (`<a:solidFill>`). `None` keeps automatic/series fill.
+    pub fill: Option<Color>,
+    /// Explicit transparent fill (`<a:noFill/>`).
+    pub no_fill: bool,
+    /// Explicit outline colour (`<a:ln><a:solidFill>`).
+    pub line_color: Option<Color>,
+    /// Explicit outline width in points (`<a:ln w="…"/>` / 12700).
+    pub line_width: Option<f32>,
+    /// Explicit no outline (`<a:ln><a:noFill/></a:ln>`).
+    pub no_line: bool,
+}
+
+/// Placement of a series' data labels (`<c:dLblPos>`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DataLabelPos {
+    #[default]
+    Auto,
+    Center,
+    InsideEnd,
+    InsideBase,
+    OutsideEnd,
+    BestFit,
+}
+
+/// Per-point data label override (`<c:dLbl>`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DataLabelOverride {
+    pub idx: usize,
+    pub delete: bool,
+    pub show_val: Option<bool>,
+    pub show_percent: Option<bool>,
+    pub show_cat_name: Option<bool>,
+    pub show_ser_name: Option<bool>,
+    pub num_fmt: Option<String>,
+    pub text: Option<String>,
+}
+
+/// Full `<c:dLbls>` configuration for a series (or inherited from its chart group).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DataLabels {
+    pub delete: bool,
+    pub show_val: bool,
+    pub show_percent: bool,
+    pub show_cat_name: bool,
+    pub show_ser_name: bool,
+    pub show_leader_lines: bool,
+    pub pos: DataLabelPos,
+    pub separator: Option<String>,
+    /// Typed number format (`<c:numFmt sourceLinked="0"/>`), including percentage formats.
+    pub num_fmt: Option<String>,
+    pub points: Vec<DataLabelOverride>,
+}
+
+impl DataLabels {
+    /// Whether any visible label component is enabled on the series or on a point override.
+    pub fn shows_any(&self) -> bool {
+        if self.delete {
+            return false;
+        }
+        self.show_val
+            || self.show_percent
+            || self.show_cat_name
+            || self.show_ser_name
+            || self.points.iter().any(|p| {
+                !p.delete
+                    && (p.text.is_some()
+                        || p.show_val == Some(true)
+                        || p.show_percent == Some(true)
+                        || p.show_cat_name == Some(true)
+                        || p.show_ser_name == Some(true))
+            })
+    }
+}
+
+/// Chart area (`<c:chartSpace><c:spPr>`) fill and outer border styling.
+/// Default (`no_fill: false, no_line: false, fill: None, line_color: None`) draws the standard
+/// white background and light-grey outer frame.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartAreaStyle {
+    pub fill: Option<Color>,
+    pub no_fill: bool,
+    pub line_color: Option<Color>,
+    pub line_width: Option<f32>,
+    pub no_line: bool,
+}
+
+impl ChartAreaStyle {
+    pub fn is_default(&self) -> bool {
+        self.fill.is_none() && !self.no_fill && self.line_color.is_none() && self.line_width.is_none() && !self.no_line
+    }
+}
+
+/// Embedded chart-relative shape / text callout (`<c:userShapes>`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartUserShape {
+    /// Left edge as a fraction of chart width (`0.0..=1.0`).
+    pub x: f32,
+    /// Top edge as a fraction of chart height (`0.0..=1.0`).
+    pub y: f32,
+    /// Width as a fraction of chart width (`0.0..=1.0`), used when `abs_width` is `None`.
+    pub w: f32,
+    /// Height as a fraction of chart height (`0.0..=1.0`), used when `abs_height` is `None`.
+    pub h: f32,
+    /// Fixed width in points/pixels (`<cdr:absSizeAnchor>`).
+    pub abs_width: Option<f32>,
+    /// Fixed height in points/pixels (`<cdr:absSizeAnchor>`).
+    pub abs_height: Option<f32>,
+    /// Cached or literal text (`<a:t>` from `<a:r>` or `<a:fld>`).
+    pub text: String,
+    /// Optional worksheet cell reference (`textlink="..."` / `f="..."`) evaluated live.
+    pub text_link: Option<String>,
+    pub fill: Option<Color>,
+    pub no_fill: bool,
+    pub line_color: Option<Color>,
+    pub line_width: Option<f32>,
+    pub no_line: bool,
+    pub text_color: Option<Color>,
+    pub font_size: Option<f32>,
+    pub bold: bool,
+    pub align: Option<ShapeTextAlign>,
+    pub anchor: Option<ShapeTextAnchor>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Series {
     /// Formula text for the series name (`Sheet1!$B$1`) or a literal.
@@ -580,6 +779,25 @@ pub struct Series {
     /// cache of every level; a PivotChart reads that back with this flag set again.
     #[serde(default)]
     pub innermost_categories: bool,
+    /// Data label number format typed for the labels (`dLbls/numFmt` with `sourceLinked="0"`);
+    /// `None` shows the values in their source cells' format.
+    #[serde(default)]
+    pub label_number_format: Option<String>,
+    /// Series-level outline colour (`<c:spPr><a:ln><a:solidFill>`), used on bar/column/pie/doughnut.
+    #[serde(default)]
+    pub line_color: Option<Color>,
+    /// Series-level outline width in points (`<c:spPr><a:ln w="…"/>`).
+    #[serde(default)]
+    pub line_width: Option<f32>,
+    /// Explicit no outline (`<c:spPr><a:ln><a:noFill/></a:ln>`).
+    #[serde(default)]
+    pub no_line: bool,
+    /// Per-point colour/outline overrides (`<c:dPt>`).
+    #[serde(default)]
+    pub points: Vec<DataPointStyle>,
+    /// Structured data label settings (`<c:dLbls>` and per-point `<c:dLbl>`).
+    #[serde(default)]
+    pub data_labels: Option<DataLabels>,
 }
 
 /// Regression a trendline fits (`c:trendlineType`).
@@ -638,6 +856,18 @@ pub struct Trendline {
     pub dash: Option<LineDash>,
 }
 
+/// Number formats typed on a chart's axes (`c:numFmt` with `sourceLinked="0"`); `None` follows the
+/// source cells, as Excel's "Linked to source" does.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AxisNumberFormats {
+    /// The horizontal value axis of scatter and bubble charts.
+    pub x: Option<String>,
+    /// The (primary) value axis.
+    pub y: Option<String>,
+    /// The secondary value axis of a combo chart.
+    pub y2: Option<String>,
+}
 impl Trendline {
     /// Longest forward / backward forecast kept from a file or a command, in x units. Excel's own
     /// limit is unconfirmed; the renderer additionally bounds the forecast by the plot's slot budget.
@@ -701,6 +931,20 @@ pub struct Chart {
     /// whenever the PivotTable is refreshed or its layout changes.
     #[serde(default)]
     pub pivot: Option<String>,
+    #[serde(default)]
+    pub axis_number_formats: AxisNumberFormats,
+    /// A PivotChart's typed data label formats by series items (column items, then the value
+    /// field when there are several), as of its last refresh. A refresh that drops series keeps
+    /// theirs here, so they come back with their format. Only the current series' formats are
+    /// saved.
+    #[serde(default)]
+    pub pivot_label_formats: Vec<(Vec<String>, String)>,
+    /// Chart area fill and outer border (`<c:chartSpace><c:spPr>`).
+    #[serde(default)]
+    pub area_style: ChartAreaStyle,
+    /// Chart-relative shapes / text callouts (`<c:userShapes>`).
+    #[serde(default)]
+    pub user_shapes: Vec<ChartUserShape>,
 }
 
 /// Whether a series of kind `b` can be drawn in a chart of kind `a` without making it a combo:
@@ -1048,18 +1292,130 @@ pub enum ControlKind {
     Button,
     Slider,
     Spin,
+    /// A drop-down list: picks one item of a source range and writes its 1-based position to
+    /// the linked cell.
+    Drop,
+    /// A check box: unchecked, checked or mixed ([`CheckState`]), written to the linked cell as
+    /// FALSE, TRUE or #N/A.
+    Check,
 }
 
 impl ControlKind {
-    /// The kind's name in the window: Button, Slider, Spin Button.
+    /// The kind's name in the window: Button, Slider, Spin Button, Drop-down, Check Box.
     pub fn label(self) -> &'static str {
         match self {
             ControlKind::Button => "Button",
             ControlKind::Slider => "Slider",
             ControlKind::Spin => "Spin Button",
+            ControlKind::Drop => "Drop-down",
+            ControlKind::Check => "Check Box",
         }
     }
 }
+
+/// A check box's state (`checked`: `Unchecked`, `Checked`, `Mixed`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CheckState {
+    #[default]
+    Unchecked,
+    Checked,
+    /// Neither: the box is shaded, and the linked cell holds #N/A.
+    Mixed,
+}
+
+impl CheckState {
+    /// The state's name in `control.list`: `unchecked`, `checked`, `mixed`.
+    pub fn name(self) -> &'static str {
+        match self {
+            CheckState::Unchecked => "unchecked",
+            CheckState::Checked => "checked",
+            CheckState::Mixed => "mixed",
+        }
+    }
+
+    /// The state's number, as legacy VML writes it (`x:Checked`): 0, 1, 2.
+    pub fn number(self) -> u32 {
+        match self {
+            CheckState::Unchecked => 0,
+            CheckState::Checked => 1,
+            CheckState::Mixed => 2,
+        }
+    }
+
+    /// The state with [`CheckState::number`] `n`.
+    pub fn from_number(n: u32) -> Option<CheckState> {
+        match n {
+            0 => Some(CheckState::Unchecked),
+            1 => Some(CheckState::Checked),
+            2 => Some(CheckState::Mixed),
+            _ => None,
+        }
+    }
+
+    /// The state a click leaves: a checked box clears, any other is checked.
+    pub fn toggled(self) -> CheckState {
+        if self == CheckState::Checked { CheckState::Unchecked } else { CheckState::Checked }
+    }
+}
+
+/// How a check box's caption is set in its legacy VML text box, kept as read for saving: the
+/// `style` of the `<div>` around it and the attributes of the `<font>` inside that, if any.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptionMarkup {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub div_style: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font: Option<Vec<(String, String)>>,
+}
+
+/// How a check box's legacy VML shape is drawn, kept as read for saving, so a check box from a
+/// file is written back with the look it had: the shape's paint attributes (`filled`,
+/// `fillcolor`, `stroked`, `strokecolor`, `strokeweight`), the attributes of its `v:fill`,
+/// `o:lock` and `v:path` (`None`: the file left that element out; names without their prefix),
+/// and whether its client data said `x:AutoFill False`, `x:AutoLine False` and
+/// `x:TextVAlign Center`. The reader only keeps a check box editable when all of these hold
+/// values it knows.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckVmlLook {
+    pub paint: Vec<(String, String)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Vec<(String, String)>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock: Option<Vec<(String, String)>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<Vec<(String, String)>>,
+    pub auto_fill_off: bool,
+    pub auto_line_off: bool,
+    pub text_v_center: bool,
+}
+
+/// Which automatic formatting flags the worksheet `<controlPr>` explicitly sets to false.
+/// An unset flag is omitted on save. These flags are independent of the legacy VML shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckSheetAutoFlags {
+    pub fill_off: bool,
+    pub line_off: bool,
+}
+
+/// How a drop-down list is drawn and edited (`dropStyle`). Spreadsheet applications write
+/// `combo` for the form drop-down; the others are kept as read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DropStyle {
+    /// A closed box with an arrow that opens the list.
+    #[default]
+    Combo,
+    /// As `Combo`, with an editable box.
+    ComboEdit,
+    /// The list always open.
+    Simple,
+}
+
+/// The rows a new drop-down list shows before it scrolls.
+pub const DROP_LINES_DEFAULT: u32 = 8;
 
 /// The largest value a slider or spin button takes (Excel's scroll bar limit). Values are whole
 /// numbers from 0 to this.
@@ -1096,7 +1452,30 @@ pub enum MacroInput {
     Fixed(String),
 }
 
-/// A form control (button, slider, spin button) floating over the sheet.
+/// Drop-down display settings from one file representation. Presence is significant: the
+/// worksheet control properties and its legacy VML fallback need not specify the same settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DropDisplay {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_three_d: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_three_d2: Option<bool>,
+    /// Scroll bar width in pixels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scroll_width: Option<u32>,
+    /// Number of top list entries hidden by scrolling (not the selected row).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scroll_offset: Option<u32>,
+}
+
+impl DropDisplay {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A form control (button, slider, spin button, drop-down, check box) floating over the sheet.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FormControl {
@@ -1105,7 +1484,7 @@ pub struct FormControl {
     pub anchor: Anchor,
     /// The name shown in the Selection Pane (`Button 3`); empty means the kind and id.
     pub name: String,
-    /// The caption of a button.
+    /// The caption of a button or a check box.
     pub text: String,
     /// The linked cell as reference text: `$B$2` on the control's own sheet, or `Sheet2!$B$2`.
     /// Structural edits rewrite it like a formula reference.
@@ -1126,6 +1505,48 @@ pub struct FormControl {
     pub print: bool,
     /// Locked when the sheet is protected.
     pub locked: bool,
+    /// The cells a drop-down lists, as reference text (`$AJ$6:$AJ$12`, or `Lists!$A$1:$A$9`).
+    /// Structural edits rewrite it like [`FormControl::link`].
+    pub list_range: Option<String>,
+    /// A drop-down's chosen item, 1-based (0: none). The linked cell holds it too.
+    pub selected: u32,
+    /// The rows a drop-down's open list shows before it scrolls (at least 1).
+    pub drop_lines: u32,
+    /// How a drop-down is drawn (`dropStyle`), kept for saving.
+    pub drop_style: DropStyle,
+    #[serde(skip_serializing_if = "DropDisplay::is_empty")]
+    pub drop_display: DropDisplay,
+    #[serde(skip_serializing_if = "DropDisplay::is_empty")]
+    pub drop_vml_display: DropDisplay,
+    /// A check box's state. The linked cell holds it too (TRUE, FALSE, #N/A).
+    pub checked: CheckState,
+    /// A check box drawn flat (`noThreeD`), as the file says it; `None` when it says nothing
+    /// (3-D shading).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_three_d: Option<bool>,
+    /// The x14 caption lock; `None` uses the new-control default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_lock_text: Option<bool>,
+    /// The legacy VML caption lock, when the file explicitly gives one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_vml_lock_text: Option<bool>,
+    /// The legacy shape explicitly requests tight wrapping.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub check_vml_wrap_tight: bool,
+    /// The legacy shape's look as read (paint, `v:fill`, `o:lock` with its aspect-ratio lock,
+    /// `v:path`, text fitting); `None`: GridCraft's own look for a new check box.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_vml_look: Option<CheckVmlLook>,
+    /// Worksheet flags as read; `None`: generate them from the VML settings or new-control defaults.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_sheet_auto_flags: Option<CheckSheetAutoFlags>,
+    /// The macro a check box's file assigns it, as written (`[0]!Toggled`): kept for saving,
+    /// never run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept_macro: Option<String>,
+    /// How a check box's caption is set in its VML text box, as read; `None`: a plain caption.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption_markup: Option<CaptionMarkup>,
 }
 
 impl Default for FormControl {
@@ -1146,12 +1567,27 @@ impl Default for FormControl {
             action: None,
             print: true,
             locked: true,
+            list_range: None,
+            selected: 0,
+            drop_lines: DROP_LINES_DEFAULT,
+            drop_style: DropStyle::Combo,
+            drop_display: DropDisplay::default(),
+            drop_vml_display: DropDisplay::default(),
+            checked: CheckState::Unchecked,
+            no_three_d: None,
+            check_lock_text: None,
+            check_vml_lock_text: None,
+            check_vml_wrap_tight: false,
+            check_vml_look: None,
+            check_sheet_auto_flags: None,
+            kept_macro: None,
+            caption_markup: None,
         }
     }
 }
 
 impl FormControl {
-    /// The name shown for the control: its own, else `Button 3`, `Slider 4`, `Spin Button 5`.
+    /// The name shown for the control: its own, else `Button 3`, `Slider 4`, `Check Box 5`.
     pub fn display_name(&self) -> String {
         if self.name.trim().is_empty() { format!("{} {}", self.kind.label(), self.id) } else { self.name.clone() }
     }
@@ -1159,7 +1595,7 @@ impl FormControl {
     /// Checks the numbers of a slider or spin button: 0 ≤ min < max ≤ 30000, 1 ≤ step ≤ max − min,
     /// and (sliders) page ≥ step. Each rule has its own message.
     pub fn check_numbers(&self) -> Result<(), String> {
-        if self.kind == ControlKind::Button {
+        if matches!(self.kind, ControlKind::Button | ControlKind::Drop | ControlKind::Check) {
             return Ok(());
         }
         if self.max > CONTROL_MAX {
@@ -1217,6 +1653,7 @@ pub enum ObjKind {
     Shape,
     Slicer,
     Equation,
+    Group,
     Control,
 }
 
@@ -1231,13 +1668,14 @@ impl ObjKind {
             ObjKind::Shape => "shape",
             ObjKind::Slicer => "slicer",
             ObjKind::Equation => "equation",
+            ObjKind::Group => "group",
             ObjKind::Control => "control",
         }
     }
 
     /// The kind named `s` (any letter case).
     pub fn parse(s: &str) -> Option<ObjKind> {
-        ObjKind::ALL.into_iter().find(|k| k.name().eq_ignore_ascii_case(s))
+        if s.eq_ignore_ascii_case("group") { Some(ObjKind::Group) } else { ObjKind::ALL.into_iter().find(|k| k.name().eq_ignore_ascii_case(s)) }
     }
 }
 
@@ -1297,6 +1735,13 @@ pub struct ShapeFormat {
     pub anchor: Option<ShapeTextAnchor>,
     /// Paragraphs run right to left (`a:pPr rtl`).
     pub rtl: bool,
+    /// Left paragraph indent in points (`a:pPr/@marL` in EMU/12700, or `a:pPr/@lvl` × 27 pt).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub left_indent: f32,
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1343,6 +1788,9 @@ pub enum FilterCriterion {
     AboveAverage(bool),
     FillColor(Color),
     FontColor(Color),
+    /// A font-colour criterion imported as `<color auto="1"/>`. Matches the same cells as
+    /// `FontColor(Color::Auto)`, but preserves the differential colour spelling on save.
+    AutomaticFontColor,
     /// Rows whose cell shows icon `id` (0-based; `None` = no icon) of conditional-format icon set
     /// `set` (`iconFilter`). Kept from files; re-applying the filter leaves those rows as they are.
     Icon {
@@ -1358,24 +1806,132 @@ pub struct AutoFilter {
     pub criteria: Vec<(u32, FilterCriterion)>,
 }
 
-/// A slicer: an on-sheet filter widget bound to one column of a table. Clicking its value tiles
-/// sets that column's `FilterCriterion::Values` in the sheet's [`AutoFilter`] and re-applies it,
-/// so a slicer is just a visual front-end over the existing filter machinery.
+/// A slicer: an on-sheet filter widget whose value tiles drive an existing filter, so a slicer is
+/// just a visual front-end over the filter machinery (see [`SlicerSource`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Slicer {
     pub id: u32,
-    /// Name of the table this slicer filters.
-    pub table: String,
-    /// Header name of the filtered column within the table.
-    pub column: String,
-    /// Caption shown in the slicer header (defaults to the column name).
+    /// What the slicer filters, and where its selection lives.
+    #[serde(flatten)]
+    pub source: SlicerSource,
+    /// Caption shown in the slicer header (defaults to the column or field name).
     pub caption: String,
     pub anchor: Anchor,
-    /// Selected display values. `None` means every value (no filter from this slicer); an empty
-    /// list means nothing is selected (all rows hidden), matching Excel's "clear all buttons".
-    pub selected: Option<Vec<String>>,
     /// Number of button columns in the layout (Excel default 1).
     pub columns: u32,
+    /// The slicer's name (unique in a workbook; Excel's Slicer Settings "Name"). Empty: derived
+    /// from the caption when saved.
+    #[serde(default)]
+    pub name: String,
+    /// Slicer style name (`SlicerStyleLight1`…). Empty: the default style.
+    #[serde(default)]
+    pub style: String,
+    /// Button height in pixels; `None` uses the default.
+    #[serde(default)]
+    pub row_height: Option<f32>,
+    /// XLSX cache provenance used only to preserve the cache's name (and a table slicer's item
+    /// options) on save.
+    #[serde(skip)]
+    pub imported_cache: SlicerCacheOrigin,
+}
+
+/// The XLSX cache name and the identity of its workbook marker, if present.
+/// Not part of the slicer's editable content.
+#[derive(Clone, Debug, Default)]
+pub struct SlicerCacheOrigin {
+    pub name: String,
+    pub marker: Option<crate::DefinitionUid>,
+    /// A table slicer cache's item options as read; `None` writes the format's defaults.
+    pub table_items: Option<TableSlicerItems>,
+}
+
+/// How a table slicer's cache orders and marks its items (`x15:tableSlicerCache` `sortOrder`,
+/// `customListSort` and `crossFilter`, [MS-XLSX] 2.6.97). GridCraft lists a table slicer's tiles in
+/// first-seen order and doesn't edit these: they are kept from the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableSlicerItems {
+    pub descending: bool,
+    pub custom_list_sort: bool,
+    pub cross_filter: SlicerCrossFilter,
+}
+
+impl PartialEq for SlicerCacheOrigin {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Slicer {
+    /// The column or field the slicer filters.
+    pub fn field(&self) -> &str {
+        match &self.source {
+            SlicerSource::Table { column, .. } => column,
+            SlicerSource::Pivot { field, .. } => field,
+        }
+    }
+}
+
+/// What a slicer filters.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SlicerSource {
+    /// One column of a table: the selection is written as that column's
+    /// `FilterCriterion::Values` in the sheet's [`AutoFilter`] and re-applied.
+    Table {
+        /// Name of the table.
+        table: String,
+        /// Header name of the filtered column within the table.
+        column: String,
+        /// Selected display values. `None` means every value (no filter from this slicer); an
+        /// empty list means nothing is selected (all rows hidden), matching Excel's "clear all
+        /// buttons".
+        selected: Option<Vec<String>>,
+    },
+    /// One field of one or more PivotTables built from the same source. The selection is not
+    /// stored here: it is each PivotTable's [`PivotFilter`] on the field (its hidden items), so the
+    /// slicer and the PivotTables always agree.
+    Pivot {
+        /// The PivotTables it filters.
+        pivots: Vec<SlicerPivot>,
+        /// Source field (column header) name.
+        field: String,
+        /// Tile order: ascending, descending, or data source order (`PivotSort::None`).
+        #[serde(default)]
+        sort: PivotSort,
+        #[serde(default)]
+        cross_filter: SlicerCrossFilter,
+        /// Whether items no longer in the source are shown (Excel's "Show items deleted from the
+        /// data source"; kept for the file).
+        #[serde(default = "default_true")]
+        show_missing: bool,
+    },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// A PivotTable a slicer filters: its sheet and name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlicerPivot {
+    pub sheet: String,
+    pub name: String,
+    /// Native reports have an ID; older and XLSX bindings resolve by sheet and name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
+}
+
+/// How a slicer shows items that have no data under its PivotTables' other filters (Excel's
+/// "Visually indicate items with no data" options).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SlicerCrossFilter {
+    /// Items with no data aren't marked.
+    None,
+    /// Items with data first (the default).
+    #[default]
+    ShowItemsWithDataAtTop,
+    /// Items with no data stay in their place.
+    ShowItemsWithNoData,
 }
 
 /// Work counters for growth tests here and in other crates (`test-support`; never in a shipped
@@ -1420,6 +1976,10 @@ mod series_kind_tests {
             source: None,
             by_rows: false,
             pivot: None,
+            axis_number_formats: Default::default(),
+            pivot_label_formats: Vec::new(),
+            area_style: Default::default(),
+            user_shapes: Vec::new(),
         }
     }
 
@@ -1583,6 +2143,10 @@ mod tests {
             source: None,
             by_rows: false,
             pivot: None,
+            axis_number_formats: Default::default(),
+            pivot_label_formats: Default::default(),
+            area_style: Default::default(),
+            user_shapes: Default::default(),
         };
         let mut json = serde_json::to_value(&chart).expect("serialize chart");
         json.as_object_mut().expect("chart object").remove("hole_size");

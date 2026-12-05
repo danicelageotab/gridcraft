@@ -35,9 +35,15 @@ fn sample() -> Workbook {
         company: "Co".into(),
         keywords: "k".into(),
         description: "d".into(),
+        last_modified_by: "Other".into(),
+        created: "2024-01-15T10:30:00Z".into(),
+        modified: "2024-06-20T14:45:00Z".into(),
     };
     wb.theme.colors[4] = 0x112233;
     wb.theme.minor_font = "Aptos".into();
+    let mut normal = Style::default();
+    normal.font.minor = false;
+    wb.styles = gridcraft_model::StyleTable::with_default(normal);
 
     let bold = wb.styles.derive(StyleId::DEFAULT, |s| {
         s.font.bold = true;
@@ -62,6 +68,7 @@ fn sample() -> Workbook {
         s.num_fmt = NumFmt::new("0.00%");
         s.font = Font {
             name: "Arial".into(),
+            minor: false,
             size: 9.5,
             italic: true,
             underline: Underline::SingleAccounting,
@@ -69,7 +76,7 @@ fn sample() -> Workbook {
             vert: VertAlign::Subscript,
             ..Font::default()
         };
-        s.fill = Fill { pattern: PatternType::LightTrellis, fg: Color::Theme(5, -250), bg: Color::Rgb(0x00FF00) };
+        s.fill = Fill { pattern: PatternType::LightTrellis, fg: Color::Theme(5, -250), bg: Color::Rgb(0x00FF00), gradient: false };
     });
     let red = Style {
         font: Font { color: Color::Rgb(0x9C0006), bold: true, ..Font::default() },
@@ -78,7 +85,9 @@ fn sample() -> Workbook {
     };
 
     let mut s = Sheet::new("Data & Stuff");
-    let set = |s: &mut Sheet, a: &str, v: Value, style: StyleId| s.cells.set(at(a), Cell { value: v, formula: None, style, py: None });
+    let set = |s: &mut Sheet, a: &str, v: Value, style: StyleId| {
+        s.cells.set(at(a), Cell { value: v, formula: None, style, rich: Default::default(), py: None })
+    };
     set(&mut s, "A1", Value::text("Region"), bold);
     set(&mut s, "B1", Value::text("Amount"), bold);
     set(&mut s, "C1", Value::text("  spaced\nline _x0041_ \u{1} "), StyleId::DEFAULT);
@@ -121,7 +130,7 @@ fn sample() -> Workbook {
     s.cols.insert(1, LineInfo { size: Some(100.0), custom: true, ..Default::default() });
     s.cols.insert(3, LineInfo { hidden: true, outline: 1, ..Default::default() });
     s.cols.insert(5, LineInfo { style: Some(money), ..Default::default() });
-    s.rows.insert(0, LineInfo { size: Some(30.0), ..Default::default() });
+    s.rows.insert(0, LineInfo { size: Some(32.0), custom: true, ..Default::default() });
     s.rows.insert(9, LineInfo { hidden: true, outline: 2, collapsed: true, ..Default::default() });
     s.rows.insert(10, LineInfo { style: Some(bold), ..Default::default() });
     s.default_row_height = 24.0;
@@ -324,6 +333,7 @@ fn sample() -> Workbook {
     s.tables.push(Table {
         id: 1,
         name: "Sales Table".into(),
+        xlsx_name: None,
         range: rr("P1:R5"),
         header_row: true,
         totals_row: true,
@@ -368,6 +378,7 @@ fn sample() -> Workbook {
         ],
         table_type: None,
         connection_id: None,
+        uid: Default::default(),
         query_table: None,
     });
     let png = b"\x89PNG\r\n\x1a\n0000IHDRfake".to_vec();
@@ -421,6 +432,7 @@ fn sample() -> Workbook {
             align: Some(ShapeTextAlign::Right),
             anchor: Some(ShapeTextAnchor::Bottom),
             rtl: true,
+            left_indent: 0.0,
         },
         rotation: 0.0,
     });
@@ -442,6 +454,8 @@ fn sample() -> Workbook {
             trendlines: Vec::new(),
             number_format: None,
             innermost_categories: false,
+            label_number_format: None,
+            ..Default::default()
         }],
         legend: LegendPos::Bottom,
         data_labels: true,
@@ -455,6 +469,10 @@ fn sample() -> Workbook {
         source: None,
         by_rows: false,
         pivot: None,
+        axis_number_formats: Default::default(),
+        pivot_label_formats: Vec::new(),
+        area_style: Default::default(),
+        user_shapes: Vec::new(),
     };
     for kind in [
         ChartKind::ColumnClustered,
@@ -517,14 +535,32 @@ fn sample() -> Workbook {
         },
     );
     wb.sheets.push(Arc::new(s3));
-    wb.names.push(DefinedName { name: "Rate".into(), scope: None, formula: "0.07".into(), comment: "c".into(), hidden: false });
-    wb.names.push(DefinedName { name: "Local".into(), scope: Some(1), formula: "Hidden!$A$1".into(), comment: String::new(), hidden: true });
+    wb.names.push(DefinedName {
+        name: "Rate".into(),
+        scope: None,
+        formula: "0.07".into(),
+        comment: "c".into(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
+    wb.names.push(DefinedName {
+        name: "Local".into(),
+        scope: Some(1),
+        formula: "Hidden!$A$1".into(),
+        comment: String::new(),
+        hidden: true,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
     wb.names.push(DefinedName {
         name: "Pick".into(),
         scope: None,
         formula: "XLOOKUP(1,Hidden!A:A,Hidden!A:A)".into(),
         comment: String::new(),
         hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
     });
     wb.cell_styles.push(("Good".into(), red));
     wb
@@ -572,7 +608,7 @@ fn assert_sheet_cells_and_settings(wb: &Workbook, back: &Workbook, a: &Sheet, b:
     for (c, cell) in a.cells.iter() {
         let got = b.cell(c).unwrap_or_else(|| panic!("missing {c}"));
         assert_eq!(got.value, cell.value, "value at {c}");
-        assert_eq!(got.formula.as_ref().map(|f| (&f.text, f.array)), cell.formula.as_ref().map(|f| (&f.text, f.array)), "formula at {c}");
+        assert_eq!(got.formula.as_ref().map(|f| (f.text(), f.array)), cell.formula.as_ref().map(|f| (f.text(), f.array)), "formula at {c}");
         assert_eq!(back.styles.get(got.style), wb.styles.get(cell.style), "style at {c}");
     }
     for (c, _) in b.cells.iter() {
@@ -580,8 +616,13 @@ fn assert_sheet_cells_and_settings(wb: &Workbook, back: &Workbook, a: &Sheet, b:
     }
     // Spilled cells are written as cached values and dropped again on read.
     assert!(b.cell(at("H2")).is_none());
-    assert_eq!(b.cols, a.cols);
-    assert_eq!(b.rows, a.rows);
+    for (saved, expected) in [(&b.cols, &a.cols), (&b.rows, &a.rows)] {
+        assert_eq!(saved.len(), expected.len());
+        for (index, line) in expected {
+            let actual = saved[index];
+            assert_eq!(LineInfo { saved_size: None, saved_col_flags: None, ..actual }, *line, "line {index}");
+        }
+    }
     assert_eq!(b.default_row_height, a.default_row_height);
     assert_eq!(b.default_col_width, a.default_col_width);
     assert_eq!(b.merges, a.merges);
@@ -845,7 +886,7 @@ fn outlined_font_survives_xlsx_roundtrip() {
         s.font.strike = true;
     });
     let sheet = wb.sheet_mut(0).unwrap();
-    sheet.cells.set(at("A1"), Cell { value: Value::text("hollow"), formula: None, style: outlined, py: None });
+    sheet.cells.set(at("A1"), Cell { value: Value::text("hollow"), formula: None, style: outlined, rich: Default::default(), py: None });
     sheet.set_value(at("A2"), Value::text("solid"));
 
     let bytes = write_xlsx(&wb).unwrap();
@@ -860,6 +901,287 @@ fn outlined_font_survives_xlsx_roundtrip() {
     assert!(style_of("A1").font.outline && style_of("A1").font.strike);
     assert!(!style_of("A2").font.outline);
     assert!(!crate::styles::read_font(&crate::xml::parse(br#"<font><outline val="0"/></font>"#).unwrap(), &[]).outline);
+}
+
+#[test]
+fn xlsx_geometry_attributes_survive_layout_conversion() {
+    // W1, W4, H1–H3 and H5 must not rewrite the saved numeric widths and heights.
+    let custom_format = r#"<sheetFormatPr baseColWidth="4" defaultColWidth="13.25123" defaultRowHeight="21.75" customHeight="1"/>"#;
+    for format in ["", custom_format] {
+        let cols = r#"<cols><col min="1" max="1" width="8.30078125" customWidth="1"/></cols>"#;
+        let rows = r#"<sheetData><row r="1" ht="15.51" customHeight="1"/><row r="2" ht="14.1234"/></sheetData>"#;
+        let bytes = super::minimal(&format!("{format}{cols}{rows}"), &[], "", "");
+        let wb = crate::read::read_xlsx(&bytes, crate::ReadOptions::default(), Geometry::mac).unwrap().0;
+        let sheet = &wb.sheets[0];
+        assert_eq!(sheet.rows[&0].saved_size, Some(15.51));
+        assert_eq!(sheet.rows[&1].saved_size, Some(14.1234));
+        assert_eq!(sheet.cols[&0].saved_size, Some(8.30078125));
+        assert_eq!(sheet.row_height(0), 20.0);
+        assert_eq!(sheet.row_height(1), if format.is_empty() { 20.0 } else { 28.0 });
+        let bytes = write_xlsx(&wb).unwrap();
+        let mut pkg = Package::open(&bytes).unwrap();
+        let xml = pkg.read_xml("xl/worksheets/sheet1.xml").unwrap().unwrap();
+        assert_eq!(xml.child("sheetFormatPr").is_some(), !format.is_empty());
+        if let Some(fmt) = xml.child("sheetFormatPr") {
+            assert_eq!(fmt.attr("baseColWidth"), Some("4"));
+            assert_eq!(fmt.attr("defaultColWidth"), Some("13.25123"));
+            assert_eq!(fmt.attr("defaultRowHeight"), Some("21.75"));
+            assert_eq!(fmt.attr("customHeight"), Some("1"));
+        }
+        assert_eq!(xml.child("cols").unwrap().child("col").unwrap().attr("width"), Some("8.30078125"));
+        let mut saved = xml.child("sheetData").unwrap().kids("row");
+        assert_eq!(saved.next().unwrap().attr("ht"), Some("15.51"));
+        assert_eq!(saved.next().unwrap().attr("ht"), Some("14.1234"));
+    }
+}
+
+#[test]
+fn mac_width_font_and_default_cell_font_survive_save_and_reopen() {
+    let styles_rel =
+        r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#;
+    for (first, named, default, digit_pt, row_pt, with_format, without_format) in
+        [(("Arial", 14), ("Arial", 8), ("Calibri", 11), 8, 15., 69., 85.), (("Arial", 8), ("Calibri", 11), ("Arial", 14), 4, 18., 35., 43.)]
+    {
+        let (f0, sz0) = first;
+        let (f1, sz1) = named;
+        let (f2, sz2) = default;
+        let styles = format!(
+            r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <fonts count="3"><font><sz val="{sz0}"/><name val="{f0}"/></font><font><sz val="{sz1}"/><name val="{f1}"/></font><font><sz val="{sz2}"/><name val="{f2}"/></font></fonts>
+          <cellStyleXfs count="1"><xf fontId="1"/></cellStyleXfs><cellXfs count="1"><xf fontId="2" xfId="0" applyFont="1"/></cellXfs>
+          <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#
+        );
+        for (format, col_pt) in [("", without_format), (r#"<sheetFormatPr defaultRowHeight="28.75"/>"#, with_format)] {
+            let body = format!(r#"{format}<sheetData><row r="1"/><row r="3"><c r="A3"><v>1</v></c></row></sheetData>"#);
+            let bytes = super::minimal(&body, &[("xl/styles.xml", &styles)], styles_rel, "");
+            let read = |bytes: &[u8]| crate::read::read_xlsx(bytes, crate::ReadOptions::default(), Geometry::mac).unwrap().0;
+            let wb = read(&bytes);
+            let saved = write_xlsx(&wb).unwrap();
+            let reopened = read(&saved);
+            for book in [&wb, &reopened] {
+                let sh = &book.sheets[0];
+                assert_eq!(sh.geometry, Geometry::Mac { digit_pt });
+                assert_eq!(sh.col_width(0), (col_pt * (4.0 / 3.0)) as f32);
+                for row in [0, 1, 2] {
+                    assert_eq!(sh.row_height(row), row_pt * (4.0 / 3.0));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mac_trailing_column_sets_standard_width() {
+    // Synthetic worksheet based on Excel for Mac 16.115.2, object-model measurement.
+    let read = |bytes: &[u8]| crate::read::read_xlsx(bytes, crate::ReadOptions::default(), Geometry::mac).unwrap().0;
+    let body = r#"<sheetFormatPr defaultColWidth="9" defaultRowHeight="15"/>
+        <cols><col min="1" max="2" width="12"/><col min="3" max="16384" width="9.140625"/></cols><sheetData/>"#;
+    let wb = read(&super::minimal(body, &[], "", ""));
+    let sh = &wb.sheets[0];
+    assert_eq!(sh.default_col_width, 55.0 * (4.0 / 3.0));
+    assert_eq!(sh.col_width(1), 72.0 * (4.0 / 3.0), "explicit column width");
+    assert_eq!(sh.col_width(gridcraft_core::MAX_COLS - 1), sh.default_col_width);
+    let bytes = write_xlsx(&wb).unwrap();
+    let mut pkg = Package::open(&bytes).unwrap();
+    let xml = pkg.read_xml("xl/worksheets/sheet1.xml").unwrap().unwrap();
+    assert_eq!(xml.child("sheetFormatPr").unwrap().attr("defaultColWidth"), Some("9"));
+    let mut cols = xml.child("cols").unwrap().kids("col");
+    assert_eq!(cols.next().unwrap().attr("width"), Some("12"));
+    let last = cols.next().unwrap();
+    assert_eq!(last.attr("max"), Some("16384"));
+    assert_eq!(last.attr("width"), Some("9.140625"));
+    assert!(last.flag("customWidth", false) && last.flag("bestFit", false));
+    let reopened = read(&bytes);
+    assert_eq!(reopened.sheets[0].default_col_width, sh.default_col_width);
+    let saved_again = write_xlsx(&reopened).unwrap();
+    assert_eq!(bytes, saved_again);
+
+    for last in ["16383", "16385"] {
+        let body = body.replace("16384", last);
+        assert_eq!(read(&super::minimal(&body, &[], "", "")).sheets[0].default_col_width, 72.0);
+    }
+}
+
+#[test]
+fn mac_trailing_column_style_sets_automatic_standard_height() {
+    // Synthetic worksheets based on Excel for Mac 16.115.2, object-model measurement.
+    let styles_rel =
+        r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#;
+    let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <fonts count="3"><font><sz val="11"/><name val="Calibri"/></font><font><sz val="8"/><name val="Arial"/></font><font><sz val="10"/><name val="Arial"/></font></fonts>
+        <cellStyleXfs count="1"><xf fontId="0"/></cellStyleXfs>
+        <cellXfs count="3"><xf fontId="0" xfId="0"/><xf fontId="1" xfId="0" applyFont="1"/><xf fontId="2" xfId="0" applyFont="1"/></cellXfs>
+        <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#;
+    let read = |bytes: &[u8]| crate::read::read_xlsx(bytes, crate::ReadOptions::default(), Geometry::mac).unwrap().0;
+    for (style, height, custom, points) in [(1, 11.25, 0, 11.0), (2, 12.5, 0, 13.0), (1, 21.75, 1, 21.0)] {
+        let body = format!(
+            r#"<sheetFormatPr defaultRowHeight="{height}" customHeight="{custom}"/>
+              <cols><col min="6" max="16384" width="9.140625" style="{style}"/></cols>
+              <sheetData><row r="2" ht="25.5" customHeight="1"><c r="F2"/></row></sheetData>"#,
+        );
+        let wb = read(&super::minimal(&body, &[("xl/styles.xml", styles)], styles_rel, ""));
+        let reopened = read(&write_xlsx(&wb).unwrap());
+        for book in [&wb, &reopened] {
+            let sh = &book.sheets[0];
+            assert_eq!(sh.default_row_height, points * (4.0 / 3.0));
+            assert_eq!(sh.default_col_width, 55.0 * (4.0 / 3.0));
+            let blank = sh.cells.get(gridcraft_core::CellRef::new(1, 5)).expect("explicit blank masks the column font");
+            assert_eq!(blank.style, gridcraft_model::StyleId::DEFAULT);
+            assert_eq!(sh.row_height(1), (25.0_f64 * (4.0 / 3.0)) as f32);
+            assert_eq!(sh.saved_geometry.unwrap().default_row_height, Some(height));
+        }
+    }
+}
+
+#[test]
+fn mac_saves_standard_width_instead_of_conflicting_final_column_width() {
+    let styles_rel =
+        r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#;
+    let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><sz val="8"/><name val="Arial"/></font></fonts>
+        <cellXfs count="2"><xf fontId="0"/><xf fontId="1" applyFont="1"/></cellXfs></styleSheet>"#;
+    let body = r#"<sheetFormatPr defaultColWidth="9" defaultRowHeight="15"/>
+        <cols><col min="3" max="16384" width="9.140625" style="1" outlineLevel="1"/></cols><sheetData/>"#;
+    let read = |bytes: &[u8]| crate::read::read_xlsx(bytes, crate::ReadOptions::default(), Geometry::mac).unwrap().0;
+    let last = gridcraft_core::MAX_COLS - 1;
+    for edit_default in [true, false] {
+        let mut wb = read(&super::minimal(body, &[("xl/styles.xml", styles)], styles_rel, ""));
+        let sh = wb.sheet_mut(0).unwrap();
+        if edit_default {
+            sh.default_col_width = 96.0;
+        } else {
+            let col = sh.cols.get_mut(&last).unwrap();
+            col.size = Some(96.0);
+            col.saved_size = None;
+            col.saved_col_flags = None;
+        }
+        let reopened = read(&write_xlsx(&wb).unwrap());
+        let sh = &reopened.sheets[0];
+        assert_eq!(sh.default_col_width, if edit_default { 96.0 } else { 55.0 * (4.0 / 3.0) });
+        assert_eq!(sh.col_width(last), sh.default_col_width);
+        assert_eq!(sh.col_width(2), 55.0 * (4.0 / 3.0));
+        assert_eq!(sh.col_width(last - 1), sh.col_width(2));
+        assert_eq!(sh.cols[&last].size, None);
+        assert_eq!(sh.cols[&last].style, sh.cols[&2].style);
+        assert!(sh.cols[&last].style.is_some());
+        assert_eq!(sh.cols[&last].outline, 1);
+        assert_eq!(sh.default_row_height, 11.0 * (4.0 / 3.0));
+    }
+}
+
+#[test]
+fn mac_import_preserves_column_wider_than_editor_limit() {
+    // Synthetic worksheet based on Excel for Mac 16.115.2, object-model measurement.
+    let body = r#"<cols><col min="3" max="3" width="309.410625" customWidth="1"/></cols><sheetData/>"#;
+    let read = |bytes: &[u8]| crate::read::read_xlsx(bytes, crate::ReadOptions::default(), Geometry::mac).unwrap().0;
+    let wb = read(&super::minimal(body, &[], "", ""));
+    let reopened = read(&write_xlsx(&wb).unwrap());
+    for book in [&wb, &reopened] {
+        let sh = &book.sheets[0];
+        assert_eq!(sh.col_width(2), (1856.0_f64 * (4.0 / 3.0)) as f32);
+        assert_eq!(sh.cols[&2].saved_size, Some(309.410625));
+    }
+}
+
+#[test]
+fn pathological_column_widths_open_visible_at_layout_limit() {
+    let body = r#"<cols><col min="1" max="1" width="1e300"/><col min="2" max="2" width="4.25352933e37"/></cols><sheetData/>"#;
+    let bytes = super::minimal(body, &[], "", "");
+    for (name, profile) in [("Legacy", (|_: &Font| Geometry::Legacy) as fn(&Font) -> Geometry), ("Mac", Geometry::mac)] {
+        let wb = crate::read::read_xlsx(&bytes, crate::ReadOptions::default(), profile).unwrap().0;
+        let sh = &wb.sheets[0];
+        let limit_px = sh.geometry.stored_width_px(65_535.0);
+        for col in 0..2 {
+            assert!(!sh.is_col_hidden(col), "{name} column {col} is hidden");
+            assert_eq!(sh.col_width(col), limit_px, "{name} column {col}");
+        }
+    }
+}
+
+#[test]
+fn bounded_column_widths_round_trip_the_original_values() {
+    let body = r#"<cols><col min="1" max="1" width="1e300"/><col min="2" max="2" width="4.25352933e37"/></cols><sheetData/>"#;
+    let read = |bytes: &[u8]| crate::read::read_xlsx(bytes, crate::ReadOptions::default(), Geometry::mac).unwrap().0;
+    let wb = read(&super::minimal(body, &[], "", ""));
+    let reopened = read(&write_xlsx(&wb).unwrap());
+    let sh = &reopened.sheets[0];
+    for (col, original) in [(0, 1e300), (1, 4.25352933e37)] {
+        assert_eq!(sh.cols[&col].saved_size, Some(original), "saved width of column {col}");
+        assert_eq!(sh.col_width(col), sh.geometry.stored_width_px(65_535.0), "reopened layout width of column {col}");
+    }
+}
+
+#[test]
+fn regenerated_wide_mac_column_widths_reopen_as_saved() {
+    let profile = |_: &Font| Geometry::Mac { digit_pt: 255 };
+    let read = |bytes: &[u8]| crate::read::read_xlsx(bytes, crate::ReadOptions::default(), profile).unwrap().0;
+    let body =
+        r#"<cols><col min="1" max="1" width="256.02" customWidth="1"/><col min="2" max="2" width="1e300" customWidth="1"/></cols><sheetData/>"#;
+    let mut wb = read(&super::minimal(body, &[], "", ""));
+    let sh = wb.sheet_mut(0).unwrap();
+    let widths = [sh.col_width(0), sh.col_width(1)];
+    for col in sh.cols.values_mut() {
+        col.saved_size = None;
+        col.saved_col_flags = None;
+    }
+    let reopened = read(&write_xlsx(&wb).unwrap());
+    for (c, width) in (0..).zip(widths) {
+        assert_eq!(reopened.sheets[0].col_width(c), width, "column {c}");
+    }
+}
+
+#[test]
+fn mac_custom_sheet_height_switch_follows_any_saved_row_height() {
+    // H5 (measured): any `<row ht>` switches, with or without valued cells or `customHeight`, at
+    // any value; `customHeight="0"` or row flags alone do not.
+    for (first, other, switches) in [
+        ("", "", false),
+        (r#" ht="30.75""#, "", true),
+        (r#" customHeight="0""#, "", false),
+        (r#" ht="30.75" customHeight="0""#, "", true),
+        ("", r#"<row r="3" ht="30.75"/>"#, true),
+        ("", r#"<row r="3" ht="21"/>"#, true),
+        ("", r#"<row r="3" ht="15"/>"#, true),
+        ("", r#"<row r="3" ht="30.75" customHeight="1"/>"#, true),
+        ("", r#"<row r="3" thickBot="1"/>"#, false),
+        ("", r#"<row r="3"/>"#, false),
+    ] {
+        let body = format!(
+            r#"<sheetFormatPr defaultRowHeight="21.75" customHeight="1"/>
+          <sheetData><row r="1"{first}><c r="A1"><v>1</v></c></row>{other}</sheetData>"#
+        );
+        let bytes = super::minimal(&body, &[], "", "");
+        let wb = crate::read::read_xlsx(&bytes, crate::ReadOptions::default(), Geometry::mac).unwrap().0;
+        let sheet = &wb.sheets[0];
+        assert_eq!(sheet.saved_geometry.unwrap().fit_automatic_rows, switches, "{first} {other}");
+        assert_eq!(sheet.default_row_height, 28.0, "floor(21.75) pt");
+    }
+}
+
+#[test]
+fn mac_ignores_a_non_positive_custom_sheet_default() {
+    let body = r#"<sheetFormatPr defaultRowHeight="0" customHeight="1"/><sheetData><row r="1" ht="30.75"/></sheetData>"#;
+    let wb = crate::read::read_xlsx(&super::minimal(body, &[], "", ""), crate::ReadOptions::default(), Geometry::mac).unwrap().0;
+    assert_eq!(wb.sheets[0].default_row_height, 20.0, "Calibri 11 Normal row");
+    assert!(!wb.sheets[0].saved_geometry.unwrap().fit_automatic_rows, "no valid custom default to switch");
+}
+
+#[test]
+fn bare_rows_survive_import_and_save() {
+    // Measured (boundary set): a bare `<row r="N"/>` is a row element; Excel counts a trailing
+    // one in UsedRange and fits it on a switched custom-default sheet, so it is kept and saved.
+    let body = r#"<sheetFormatPr defaultRowHeight="21.75" customHeight="1"/>
+          <sheetData><row r="1" ht="30.75"><c r="A1"><v>1</v></c></row><row r="3"/><row r="5"/></sheetData>"#;
+    for geometry in [Geometry::mac as fn(&gridcraft_model::Font) -> Geometry, |_: &gridcraft_model::Font| Geometry::Legacy] {
+        let wb = crate::read::read_xlsx(&super::minimal(body, &[], "", ""), crate::ReadOptions::default(), geometry).unwrap().0;
+        let rows = &wb.sheets[0].rows;
+        assert!(rows.contains_key(&2) && rows.contains_key(&4) && !rows.contains_key(&3), "{rows:?}");
+        let saved = write_xlsx(&wb).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(saved)).unwrap();
+        let mut xml = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name("xl/worksheets/sheet1.xml").unwrap(), &mut xml).unwrap();
+        assert!(xml.contains(r#"<row r="3"/>"#) && xml.contains(r#"<row r="5"/>"#) && !xml.contains(r#"<row r="4""#), "{xml}");
+    }
 }
 
 #[test]
@@ -914,6 +1236,7 @@ fn writing_repairs_invalid_models() {
     s.tables.push(Table {
         id: 1,
         name: "1bad name".into(),
+        xlsx_name: None,
         range: rr("A1:C3"),
         header_row: true,
         totals_row: false,
@@ -946,16 +1269,17 @@ fn writing_repairs_invalid_models() {
         filter: vec![],
         table_type: None,
         connection_id: None,
+        uid: Default::default(),
         query_table: None,
     });
-    s.cells.set(at("B2"), Cell { value: Value::Number(1.0), formula: None, style: StyleId(9999), py: None });
+    s.cells.set(at("B2"), Cell { value: Value::Number(1.0), formula: None, style: StyleId(9999), rich: Default::default(), py: None });
     let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
     let s = back.sheet(0).unwrap();
     assert_eq!(s.visibility, Visibility::Visible, "at least one sheet stays visible");
     let names: Vec<&str> = s.tables[0].columns.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["X", "x2", "Column3"]);
     assert_eq!(s.value(at("A1")), Value::text("X"));
-    assert_eq!(s.tables[0].name, "Table1");
+    assert_eq!(s.tables[0].name, "_bad_name");
     assert_eq!(s.cell(at("B2")).unwrap().style, StyleId::DEFAULT);
 }
 
@@ -1242,7 +1566,7 @@ fn implicit_intersection_is_written_as_legacy_or_single() {
     assert!(metadata);
     let (back, _) = read_xlsx(&bytes).unwrap();
     let sh = back.sheet(0).unwrap();
-    let text = |a: &str| sh.cell(at(a)).and_then(|c| c.formula.as_ref()).map(|f| f.text.clone());
+    let text = |a: &str| sh.cell(at(a)).and_then(|c| c.formula.as_ref()).map(|f| f.text().into_owned());
     assert_eq!(text("D3").as_deref(), Some("@A1:A3*2"));
     assert_eq!(text("D4").as_deref(), Some("A1*2"));
     assert_eq!(text("D5").as_deref(), Some("@(A1:A3*2)"));
@@ -1259,7 +1583,8 @@ fn legacy_and_dynamic_formulas_keep_their_kind() {
       <row r="3"><c r="A3"><v>3</v></c><c r="B3"><f>SUM(A1:A3)</f><v>6</v></c></row>
     </sheetData>"#;
     let (wb, _) = read_xlsx(&super::minimal(body, &[], "", "")).unwrap();
-    let text = |wb: &Workbook, a: &str| wb.sheet(0).unwrap().cell(at(a)).and_then(|c| c.formula.as_ref()).map(|f| (f.text.clone(), f.array)).unwrap();
+    let text =
+        |wb: &Workbook, a: &str| wb.sheet(0).unwrap().cell(at(a)).and_then(|c| c.formula.as_ref()).map(|f| (f.text().into_owned(), f.array)).unwrap();
     assert_eq!(text(&wb, "B2"), ("TANH(@A1:A3)+@A1:A3".to_string(), None));
     let bytes = write_xlsx(&wb).unwrap();
     let (xml, _) = sheet1_xml(&bytes);
@@ -1318,7 +1643,7 @@ fn long_and_deeply_nested_legacy_formulas_never_gain_single() {
     let defs: String = (1..=30).map(|i| format!(r#"<definedName name="Part_{i}">{part}</definedName>"#)).collect();
     let names = format!(r#"<definedNames><definedName name="Big">{big}</definedName>{defs}</definedNames>"#);
     let (wb, _) = read_xlsx(&super::minimal(&body, &[], "", &names)).unwrap();
-    let text = |wb: &Workbook, a: &str| wb.sheet(0).unwrap().cell(at(a)).and_then(|c| c.formula.as_ref()).map(|f| f.text.clone()).unwrap();
+    let text = |wb: &Workbook, a: &str| wb.sheet(0).unwrap().cell(at(a)).and_then(|c| c.formula.as_ref()).map(|f| f.text().into_owned()).unwrap();
     assert_eq!(text(&wb, "D2"), chain);
     assert_eq!(text(&wb, "D3"), format!("@A1:A3+{chain}"));
     assert_eq!(text(&wb, "D4"), nested(64, "@A1:A3"));
@@ -1364,7 +1689,7 @@ fn implicit_intersection_keeps_its_parentheses() {
     let (back, _) = read_xlsx(&bytes).unwrap();
     for (i, f) in formulas.iter().enumerate() {
         let cell = back.sheet(0).unwrap().cell(CellRef::new(4 + i as u32, 4)).and_then(|c| c.formula.as_ref());
-        assert_eq!(cell.map(|c| (c.text.as_str(), c.expr().is_some())), Some((*f, true)), "{f}");
+        assert_eq!(cell.map(|c| (c.text().into_owned(), c.expr().is_some())), Some(((*f).to_string(), true)), "{f}");
     }
 }
 
@@ -1385,7 +1710,7 @@ fn legacy_unions_in_parentheses_and_names_with_if_save_as_read() {
     </sheetData>"#;
     let names = r#"<definedNames><definedName name="Flag">IF(Data!$A$1:$A$3&gt;1,1,0)</definedName></definedNames>"#;
     let (wb, _) = read_xlsx(&super::minimal(body, &[], "", names)).unwrap();
-    let text = |a: &str| wb.sheet(0).unwrap().cell(at(a)).and_then(|c| c.formula.as_ref()).map(|f| f.text.clone()).unwrap();
+    let text = |a: &str| wb.sheet(0).unwrap().cell(at(a)).and_then(|c| c.formula.as_ref()).map(|f| f.text().into_owned()).unwrap();
     let bytes = write_xlsx(&wb).unwrap();
     let cases = [
         ("E1", "SQRT((A1:A2,C1:C2))"),
@@ -1417,7 +1742,7 @@ fn implied_intersection_made_redundant_by_an_edit_saves_legacy() {
     </sheetData>"#;
     let names = r#"<definedNames><definedName name="Rng">Data!$A$1:$A$3</definedName></definedNames>"#;
     let (mut wb, _) = read_xlsx(&super::minimal(body, &[], "", names)).unwrap();
-    let text = |wb: &Workbook, a: &str| wb.sheet(0).unwrap().cell(at(a)).and_then(|c| c.formula.as_ref()).map(|f| f.text.clone()).unwrap();
+    let text = |wb: &Workbook, a: &str| wb.sheet(0).unwrap().cell(at(a)).and_then(|c| c.formula.as_ref()).map(|f| f.text().into_owned()).unwrap();
     assert_eq!(text(&wb, "B5"), "SQRT(@A1:A3)");
     assert_eq!(text(&wb, "C5"), "SQRT(@Rng)");
     // What deleting rows 2:3 leaves.
@@ -1446,7 +1771,7 @@ fn single_in_a_legacy_formula_saves_as_read() {
     </sheetData>"#;
     let names = r#"<definedNames><definedName name="RelativeRow">Data!$H1</definedName></definedNames>"#;
     let (mut wb, _) = read_xlsx(&super::minimal(body, &[], "", names)).unwrap();
-    let text = |wb: &Workbook, a: &str| wb.sheet(0).unwrap().cell(at(a)).and_then(|c| c.formula.as_ref()).map(|f| f.text.clone()).unwrap();
+    let text = |wb: &Workbook, a: &str| wb.sheet(0).unwrap().cell(at(a)).and_then(|c| c.formula.as_ref()).map(|f| f.text().into_owned()).unwrap();
     let shown = [
         ("O6", "@SUM(F5#)"),
         ("J6", "@F5#%"),
@@ -1475,7 +1800,7 @@ fn single_in_a_legacy_formula_saves_as_read() {
         ("G83", "_xlfn.SINGLE(RelativeRow)"),
         ("H83", "_xlfn.SINGLE(H12)"),
         ("F85", "_xlfn.SINGLE(SUM(F25:F26))"),
-        ("F102", "(F25,_xlfn.SINGLE(F26))"),
+        ("F102", "(F25, _xlfn.SINGLE(F26))"),
         ("B1", "_xlfn.SINGLE(SQRT(A1))"),
         ("B2", "_xlfn.MUNIT(3)"),
     ];
@@ -1485,6 +1810,37 @@ fn single_in_a_legacy_formula_saves_as_read() {
     let (back, _) = read_xlsx(&bytes).unwrap();
     for (a, _) in saved {
         assert_eq!(text(&back, a), text(&wb, a), "{a}");
+    }
+}
+
+/// Formulas into linked workbooks, read from a file, save back as Excel wrote them: legacy cells
+/// stay legacy, a deleted reference keeps its link, `[1]!A1` gains no quotes, and `[0]` (this
+/// workbook) reads as the local reference while keeping its original file spelling on save.
+#[test]
+fn formulas_into_linked_workbooks_save_back_as_written() {
+    let cell = |r: &str, f: &str| format!(r#"<c r="{r}"><f>{f}</f><v>0</v></c>"#);
+    let body = format!(
+        "<sheetData><row r=\"1\">{}{}{}{}{}{}</row></sheetData>",
+        cell("A1", "[1]Data!$B:$B"),
+        cell("B1", "[1]Data!$B$2:$B$4*2"),
+        cell("C1", "[1]Data!#REF!+1"),
+        cell("D1", "[1]!A1"),
+        cell("E1", "[0]Data!B2"),
+        cell("F1", "SUM('[1]My Data'!B2:B4)"),
+    );
+    let (wb, _) = read_xlsx(&super::minimal(&body, &[], "", "")).unwrap();
+    let text = |a: &str| wb.sheet(0).unwrap().cell(at(a)).and_then(|c| c.formula.as_ref()).map(|f| f.text().into_owned()).unwrap();
+    assert_eq!(text("E1"), "Data!B2");
+    let (xml, _) = sheet1_xml(&write_xlsx(&wb).unwrap());
+    for (r, f) in [
+        ("A1", "[1]Data!$B:$B"),
+        ("B1", "[1]Data!$B$2:$B$4*2"),
+        ("C1", "[1]Data!#REF!+1"),
+        ("D1", "[1]!A1"),
+        ("E1", "[0]Data!B2"),
+        ("F1", "SUM('[1]My Data'!B2:B4)"),
+    ] {
+        assert!(xml.contains(&format!("<c r=\"{r}\"><f>{f}</f>")) || xml.contains(&format!("<c r=\"{r}\" t=\"e\"><f>{f}</f>")), "{r}: {xml}");
     }
 }
 
@@ -1572,10 +1928,125 @@ fn let_lambda_parameters_drop_xlpm_on_read() {
     assert!(xml.contains("_xlpm.v"), "{xml}");
     let (back, _) = read_xlsx(&bytes).unwrap();
     let sh = back.sheet(0).unwrap();
-    let text = |a: &str| sh.cell(at(a)).and_then(|c| c.formula.as_ref()).map(|f| f.text.clone());
+    let text = |a: &str| sh.cell(at(a)).and_then(|c| c.formula.as_ref()).map(|f| f.text().into_owned());
     assert_eq!(text("A1").as_deref(), Some("LET(x,1,x+1)"));
     assert_eq!(text("A2").as_deref(), Some("LAMBDA(a,a*2)(3)"));
     assert_eq!(text("C1").as_deref(), Some("MAP(B1:B2,LAMBDA(v,v+1))"));
+}
+
+#[test]
+fn builtin_call_spelling_survives_xlsx_import() {
+    let mut wb = Workbook::new();
+    for (name, formula) in [("IsRef", "LAMBDA(x,FALSE)"), ("MyFn", "LAMBDA(x,x+1)")] {
+        wb.names.push(DefinedName {
+            name: name.into(),
+            formula: formula.into(),
+            scope: None,
+            comment: String::new(),
+            hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
+        });
+    }
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.cells.set(at("B1"), Cell::formula(Formula::new("ISREF(A1)")));
+    sh.cells.set(at("C1"), Cell::formula(Formula::new("MYFN(1)")));
+    let bytes = write_xlsx(&wb).unwrap();
+    let (xml, _) = sheet1_xml(&bytes);
+    assert!(xml.contains(">ISREF(A1)</f>"), "{xml}");
+    let (opened, _) = read_xlsx(&bytes).unwrap();
+    let sh = opened.sheet(0).unwrap();
+    assert_eq!(sh.cell(at("C1")).unwrap().formula.as_ref().unwrap().text(), "MyFn(1)");
+    assert_eq!(sh.cell(at("B1")).unwrap().formula.as_ref().unwrap().text(), "ISREF(A1)");
+}
+
+/// Batch 5 `x30-lambda-collisions`: in formula XML an unprefixed call of a newer function that a
+/// workbook LAMBDA shares is the LAMBDA (`_xludf.` in the model and in the saved file), and an
+/// `_xlfn.` call the built-in. Unmeasured, kept: an older function (ISREF) and a name that holds
+/// no LAMBDA (`Sequence`) leave the unprefixed call with the built-in; literals don't change.
+/// These legacy formulas read with Excel's implicit `@` where a built-in can return an array.
+#[test]
+fn future_function_calls_keep_their_binding_through_xlsx() {
+    let names = r#"<definedNames><definedName name="TrimRange">_xlfn.LAMBDA(_xlpm.x,"lam")</definedName><definedName name="VStack">_xlfn.LAMBDA(_xlpm.x,"lam")</definedName><definedName name="IsRef">_xlfn.LAMBDA(_xlpm.x,FALSE)</definedName><definedName name="Sequence">Data!$B$1</definedName></definedNames>"#;
+    let formulas = [
+        ("TRIMRANGE(1)", "@_xludf.TrimRange(1)", "_xludf.TrimRange(1)"),
+        ("_xlfn.TRIMRANGE(1)", "@TRIMRANGE(1)", "_xlfn.TRIMRANGE(1)"),
+        ("IF(TRUE,vstack(1),\"VSTACK(\")", "@IF(TRUE,_xludf.VStack(1),\"VSTACK(\")", "IF(TRUE,_xludf.VStack(1),\"VSTACK(\")"),
+        ("_xlfn.VSTACK(1)", "@VSTACK(1)", "_xlfn.VSTACK(1)"),
+        ("_xludf.VSTACK(1)", "@_xludf.VStack(1)", "_xludf.VStack(1)"),
+        (
+            "_xlfn.LET(_xlpm.vstack,_xlfn.LAMBDA(_xlpm.x,5),_xlpm.vstack(1))",
+            "@LET(vstack,LAMBDA(x,5),VSTACK(1))",
+            "_xlfn.LET(_xlpm.vstack,_xlfn.LAMBDA(_xlpm.x,5),_xlpm.VSTACK(1))",
+        ),
+        ("ISREF(A1)", "ISREF(A1)", "ISREF(A1)"),
+        ("SEQUENCE(2)", "@SEQUENCE(2)", "_xlfn.SEQUENCE(2)"),
+    ];
+    let rows: String = formulas.iter().enumerate().map(|(i, (f, _, _))| format!(r#"<row r="{0}"><c r="A{0}"><f>{f}</f></c></row>"#, i + 1)).collect();
+    let bytes = super::minimal(&format!("<sheetData>{rows}</sheetData>"), &[], "", names);
+    let (wb, _) = read_xlsx(&bytes).unwrap();
+    let text = |wb: &Workbook, row: usize| wb.sheet(0).unwrap().cell(at(&format!("A{row}"))).unwrap().formula.as_ref().unwrap().text().into_owned();
+    let saved = write_xlsx(&wb).unwrap();
+    let (xml, _) = sheet1_xml(&saved);
+    let (reopened, _) = read_xlsx(&saved).unwrap();
+    let written_as = |w: &str| xml.contains(&format!("<f>{}</f>", w.replace('"', "&quot;"))) || xml.contains(&format!("<f>{w}</f>"));
+    let wrong: Vec<_> = formulas
+        .iter()
+        .enumerate()
+        .filter(|(i, (_, model, written))| text(&wb, i + 1) != *model || !written_as(written) || text(&reopened, i + 1) != *model)
+        .map(|(i, (file, _, _))| (*file, text(&wb, i + 1), text(&reopened, i + 1)))
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?}\n{xml}");
+}
+
+#[test]
+fn name_call_binding_marks_only_unprefixed_calls() {
+    let names = ["VSTACK".to_string()].into_iter().collect();
+    let bind = |text: &str| crate::fmla::bind_name_calls(text, &names);
+    assert_eq!(bind("VSTACK(1)+vstack(2)").as_deref(), Some("_xludf.VSTACK(1)+_xludf.vstack(2)"));
+    for unchanged in ["_xlfn.VSTACK(1)", "_xludf.VSTACK(1)", "_xlpm.vstack(1)", "\"VSTACK(\"&VStacks(1)", "VStack+1", "SUM(1)"] {
+        assert_eq!(bind(unchanged), None, "{unchanged}");
+    }
+    assert_eq!(crate::fmla::bind_name_calls("VSTACK(1)", &Default::default()), None);
+}
+
+#[test]
+fn legacy_explicit_lambda_call_preserves_formula_element() {
+    let formula = "<f>_xludf.VStack(1)</f>";
+    let sheet = format!(r#"<sheetData><row r="1"><c r="A1">{formula}</c></row></sheetData>"#);
+    let names = r#"<definedNames><definedName name="VStack">_xlfn.LAMBDA(_xlpm.x,_xlfn.SEQUENCE(2))</definedName></definedNames>"#;
+    let bytes = super::minimal(&sheet, &[], "", names);
+    let (wb, _) = read_xlsx(&bytes).unwrap();
+    let check = |wb: &Workbook| {
+        let f = wb.sheet(0).unwrap().cell(at("A1")).unwrap().formula.as_ref().unwrap();
+        assert_eq!(f.text(), "@_xludf.VStack(1)");
+        assert!(!f.dynamic);
+    };
+    check(&wb);
+    let saved = write_xlsx(&wb).unwrap();
+    let (xml, _) = sheet1_xml(&saved);
+    assert!(xml.as_bytes().windows(formula.len()).any(|w| w == formula.as_bytes()), "{xml}");
+    assert!(!xml.contains(" cm="), "{xml}");
+    check(&read_xlsx(&saved).unwrap().0);
+}
+
+#[test]
+fn non_lambda_local_name_shadows_global_lambda_on_import() {
+    let sheet = r#"<sheetData><row r="1"><c r="A1"><f>VSTACK(1)</f></c><c r="B1"><f>TRIMRANGE(1)</f></c></row></sheetData>"#;
+    let names = r#"<definedNames><definedName name="VStack">_xlfn.LAMBDA(_xlpm.x,3)</definedName><definedName name="vSTACK" localSheetId="0">1</definedName><definedName name="TrimRange" localSheetId="1">_xlfn.LAMBDA(_xlpm.x,4)</definedName></definedNames>"#;
+    let (wb, _) = read_xlsx(&super::minimal(sheet, &[], "", names)).unwrap();
+    let sh = wb.sheet(0).unwrap();
+    assert_eq!(sh.cell(at("A1")).unwrap().formula.as_ref().unwrap().text(), "@VSTACK(1)");
+    assert_eq!(sh.cell(at("B1")).unwrap().formula.as_ref().unwrap().text(), "@TRIMRANGE(1)");
+}
+
+#[test]
+fn malformed_name_with_whitespace_after_equals_does_not_bind_call() {
+    let sheet = r#"<sheetData><row r="1"><c r="A1"><f>VSTACK(1)</f></c></row></sheetData>"#;
+    let names = r#"<definedNames><definedName name="VStack">= LAMBDA(</definedName></definedNames>"#;
+    let (wb, _) = read_xlsx(&super::minimal(sheet, &[], "", names)).unwrap();
+    let f = wb.sheet(0).unwrap().cell(at("A1")).unwrap().formula.as_ref().unwrap();
+    assert_eq!(f.text(), "@VSTACK(1)");
 }
 
 /// A line break in a table column name (and its header cell) survives; a
@@ -1599,6 +2070,7 @@ fn table_newline_column_and_backslash_name_survive() {
     s.tables.push(Table {
         id: 1,
         name: "\\_Prime.1".into(),
+        xlsx_name: None,
         range: rr("A1:B2"),
         header_row: true,
         totals_row: false,
@@ -1612,6 +2084,7 @@ fn table_newline_column_and_backslash_name_survive() {
         filter: vec![],
         table_type: None,
         connection_id: None,
+        uid: Default::default(),
         query_table: None,
     });
     s.cells.set(at("D1"), Cell::formula(Formula::new("COUNTA(\\_Prime.1[Name])")));
@@ -1620,8 +2093,84 @@ fn table_newline_column_and_backslash_name_survive() {
     assert_eq!(s.tables[0].name, "\\_Prime.1");
     assert_eq!(s.tables[0].columns[0].name, "Handle\nBars");
     assert_eq!(s.value(at("A1")), Value::text("Handle\nBars"));
-    assert_eq!(s.cell(at("D1")).and_then(|c| c.formula.as_ref()).map(|f| f.text.as_str()), Some("COUNTA(\\_Prime.1[Name])"));
+    assert_eq!(s.cell(at("D1")).and_then(|c| c.formula.as_ref()).map(|f| f.text()), Some(std::borrow::Cow::Borrowed("COUNTA(\\_Prime.1[Name])")));
     assert!(gridcraft_formula::parse("COUNTA(\\_Prime.1[Name])").is_ok(), "backslash table name parses as a structured reference");
+}
+
+/// Direct-model export repairs collisions without changing the source workbook.
+#[test]
+fn table_save_repairs_the_workbook_namespace() {
+    let mut wb = Workbook::new();
+    wb.names.push(DefinedName {
+        name: "Sales".into(),
+        scope: None,
+        formula: "Sheet1!$H$1".into(),
+        comment: String::new(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
+    wb.sheets.push(Arc::new(Sheet::new("Two")));
+    let col = |n: &str| TableColumn {
+        name: n.into(),
+        totals: TotalsFn::None,
+        totals_label: None,
+        formula: None,
+        unique_name: None,
+        query_field_id: None,
+        xml: None,
+    };
+    let table = |name: &str, r: &str| Table {
+        id: 1,
+        name: name.into(),
+        xlsx_name: None,
+        range: rr(r),
+        header_row: true,
+        totals_row: false,
+        columns: vec![col("V")],
+        style: String::new(),
+        banded_rows: true,
+        banded_cols: false,
+        first_col: false,
+        last_col: false,
+        filter_button: true,
+        filter: vec![],
+        table_type: None,
+        connection_id: None,
+        uid: Default::default(),
+        query_table: None,
+    };
+    let s = wb.sheet_mut(0).unwrap();
+    for (c, v) in [("A1", "V"), ("C1", "V"), ("E1", "V")] {
+        s.set_value(at(c), Value::text(v));
+    }
+    for (c, n) in [("A2", 1.0), ("C2", 2.0), ("E2", 4.0)] {
+        s.set_value(at(c), Value::Number(n));
+    }
+    s.tables.push(table("sales", "A1:A2"));
+    s.tables.push(table("a b", "C1:C2"));
+    s.tables.push(table("Kept", "E1:E2"));
+    s.cells.set(at("G1"), Cell::formula(Formula::new("SUM(sales[V])+SUM(Kept[V])")));
+    let t = wb.sheet_mut(1).unwrap();
+    t.set_value(at("A1"), Value::text("V"));
+    t.set_value(at("A2"), Value::Number(8.0));
+    t.tables.push(table("SALES", "A1:A2"));
+    let (bytes, report) = crate::write_xlsx_named_with(&wb, crate::XlsxKind::Workbook, "book.xlsx", crate::FunctionInfo::default()).unwrap();
+    let (back, _) = read_xlsx(&bytes).unwrap();
+    let names = |si: usize| back.sheet(si).unwrap().tables.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(0), ["sales_2", "a_b", "Kept"]);
+    assert_eq!(names(1), ["SALES_3"]);
+    let g1 = back.sheet(0).unwrap().cell(at("G1")).and_then(|c| c.formula.as_ref()).map(|f| f.text().clone());
+    assert_eq!(g1.as_deref(), Some("SUM(sales_2[V])+SUM(Kept[V])"));
+    assert_eq!(
+        report.warnings,
+        [
+            r#"Table "sales" on sheet "Sheet1" was renamed to "sales_2"."#,
+            r#"Table "a b" on sheet "Sheet1" was renamed to "a_b"."#,
+            r#"Table "SALES" on sheet "Two" was renamed to "SALES_3"."#,
+        ]
+    );
+    assert_eq!(wb.sheet(0).unwrap().tables[0].name, "sales", "the workbook saved is left as it is");
 }
 
 /// #4296: a table whose Total Row is turned off keeps each column's calculation in the file, as
@@ -1642,6 +2191,7 @@ fn hidden_total_row_keeps_its_calculations() {
     s.tables.push(Table {
         id: 1,
         name: "Table1".into(),
+        xlsx_name: None,
         range: rr("A1:C3"),
         header_row: true,
         totals_row: false,
@@ -1659,6 +2209,7 @@ fn hidden_total_row_keeps_its_calculations() {
         filter: vec![],
         table_type: None,
         connection_id: None,
+        uid: Default::default(),
         query_table: None,
     });
     let bytes = write_xlsx(&wb).unwrap();
@@ -1705,6 +2256,7 @@ fn header_and_totals_table_without_data_row_survives() {
     s.tables.push(Table {
         id: 1,
         name: "Table1".into(),
+        xlsx_name: None,
         range: rr("A1:B2"),
         header_row: true,
         totals_row: true,
@@ -1737,6 +2289,7 @@ fn header_and_totals_table_without_data_row_survives() {
         filter: vec![],
         table_type: None,
         connection_id: None,
+        uid: Default::default(),
         query_table: None,
     });
     let (back, report) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
@@ -1947,6 +2500,9 @@ fn doc_props_keep_boundary_whitespace() {
         company: " Co ".into(),
         keywords: " a, b ".into(),
         description: "\n  d\n".into(),
+        last_modified_by: "  Editor  ".into(),
+        created: "2025-01-01T00:00:00Z".into(),
+        modified: "2025-02-02T12:34:56Z".into(),
     };
     let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
     assert_eq!(back.props, wb.props);
@@ -2020,6 +2576,7 @@ fn a_table_filter_criteria_survive_a_round_trip() {
     s.tables.push(Table {
         id: 1,
         name: "Sales".into(),
+        xlsx_name: None,
         range: rr("A1:A4"),
         header_row: true,
         totals_row: false,
@@ -2041,6 +2598,7 @@ fn a_table_filter_criteria_survive_a_round_trip() {
         filter: vec![],
         table_type: None,
         connection_id: None,
+        uid: Default::default(),
         query_table: None,
     });
     // The dropdown of a table's header cell installs the sheet AutoFilter over the table's
@@ -2083,6 +2641,7 @@ fn a_partial_sheet_filter_is_not_folded_into_a_table() {
     s.tables.push(Table {
         id: 1,
         name: "Sales".into(),
+        xlsx_name: None,
         range: rr("A1:B3"),
         header_row: true,
         totals_row: false,
@@ -2096,6 +2655,7 @@ fn a_partial_sheet_filter_is_not_folded_into_a_table() {
         filter: vec![],
         table_type: None,
         connection_id: None,
+        uid: Default::default(),
         query_table: None,
     });
     s.autofilter = Some(AutoFilter {
@@ -2409,8 +2969,8 @@ fn cell_padding_is_dropped_by_xlsx_and_nothing_else_is() {
     });
     let only_padding = wb.styles.derive(StyleId::DEFAULT, |s| s.align.padding = [Some(50); 4]);
     let mut s = Sheet::new("Padded");
-    s.cells.set(at("A1"), Cell { value: Value::text("full"), formula: None, style: full, py: None });
-    s.cells.set(at("B2"), Cell { value: Value::Number(7.0), formula: None, style: only_padding, py: None });
+    s.cells.set(at("A1"), Cell { value: Value::text("full"), formula: None, style: full, rich: Default::default(), py: None });
+    s.cells.set(at("B2"), Cell { value: Value::Number(7.0), formula: None, style: only_padding, rich: Default::default(), py: None });
     wb.sheets = vec![Arc::new(s)];
 
     let bytes = write_xlsx(&wb).unwrap();
@@ -2436,10 +2996,10 @@ fn cell_padding_is_dropped_by_xlsx_and_nothing_else_is() {
 fn issue_778_xlsx_xml_import_save_reopen_roundtrip() {
     let mut wb = Workbook::new();
     let mut s = Sheet::new("Delegated");
-    s.cells.set(at("A1"), Cell { value: Value::text("Item"), formula: None, style: StyleId::DEFAULT, py: None });
-    s.cells.set(at("B1"), Cell { value: Value::text("Amount"), formula: None, style: StyleId::DEFAULT, py: None });
-    s.cells.set(at("A2"), Cell { value: Value::text("Alpha"), formula: None, style: StyleId::DEFAULT, py: None });
-    s.cells.set(at("B2"), Cell { value: Value::Number(42.5), formula: None, style: StyleId::DEFAULT, py: None });
+    s.cells.set(at("A1"), Cell { value: Value::text("Item"), formula: None, style: StyleId::DEFAULT, rich: Default::default(), py: None });
+    s.cells.set(at("B1"), Cell { value: Value::text("Amount"), formula: None, style: StyleId::DEFAULT, rich: Default::default(), py: None });
+    s.cells.set(at("A2"), Cell { value: Value::text("Alpha"), formula: None, style: StyleId::DEFAULT, rich: Default::default(), py: None });
+    s.cells.set(at("B2"), Cell { value: Value::Number(42.5), formula: None, style: StyleId::DEFAULT, rich: Default::default(), py: None });
     let mut f = Cell::formula(Formula::new("=B2*2"));
     f.value = Value::Number(85.0);
     s.cells.set(at("B3"), f);
@@ -2492,6 +3052,10 @@ fn issue_778_xlsx_xml_import_save_reopen_roundtrip() {
         source: None,
         by_rows: false,
         pivot: None,
+        axis_number_formats: Default::default(),
+        pivot_label_formats: Vec::new(),
+        area_style: Default::default(),
+        user_shapes: Vec::new(),
     });
     wb.sheets[0] = Arc::new(s);
 
@@ -2503,7 +3067,7 @@ fn issue_778_xlsx_xml_import_save_reopen_roundtrip() {
     let sh = &again.sheets[0];
     assert_eq!(sh.cells.get(at("A2")).unwrap().value, Value::text("Alpha"));
     assert_eq!(sh.cells.get(at("B3")).unwrap().value, Value::Number(85.0));
-    assert_eq!(sh.cells.get(at("B3")).unwrap().formula.as_ref().map(|f| f.text.as_str()), Some("B2*2"));
+    assert_eq!(sh.cells.get(at("B3")).unwrap().formula.as_ref().map(|f| f.text().into_owned()), Some("B2*2".to_string()));
     assert_eq!(sh.merges, vec![rr("A4:B4")]);
     assert_eq!(sh.hyperlinks.get(&at("A2")).map(|h| h.target.as_str()), Some("https://example.com"));
     assert_eq!(sh.comments.get(&at("B2")).map(|c| c.text.as_str()), Some("Checked"));
@@ -2590,11 +3154,11 @@ fn issue_778_full_workbook_import_save_reopen_roundtrip() {
 
     let sh = &again.sheets[0];
     assert_eq!(sh.cells.get(at("B3")).unwrap().value, Value::Number(85.0));
-    assert_eq!(sh.cells.get(at("B3")).unwrap().formula.as_ref().map(|f| f.text.as_str()), Some("B2*2"));
+    assert_eq!(sh.cells.get(at("B3")).unwrap().formula.as_ref().map(|f| f.text().into_owned()), Some("B2*2".to_string()));
     assert_eq!(sh.cells.get(at("C2")).unwrap().value, Value::Number(10.0));
-    assert_eq!(sh.cells.get(at("C2")).unwrap().formula.as_ref().map(|f| f.text.as_str()), Some("[1]Sheet1!$A$1"));
+    assert_eq!(sh.cells.get(at("C2")).unwrap().formula.as_ref().map(|f| f.text().into_owned()), Some("[1]Sheet1!$A$1".to_string()));
     assert_eq!(sh.cells.get(at("C3")).unwrap().value, Value::Number(60.0));
-    assert_eq!(sh.cells.get(at("C3")).unwrap().formula.as_ref().map(|f| f.text.as_str()), Some("SUM([1]Sheet1!A1:A3)*2"));
+    assert_eq!(sh.cells.get(at("C3")).unwrap().formula.as_ref().map(|f| f.text().into_owned()), Some("SUM([1]Sheet1!A1:A3)*2".to_string()));
 
     assert_eq!(sh.images.len(), 1);
     assert_eq!(sh.images[0].data.as_ref(), png.as_slice());
@@ -2619,4 +3183,309 @@ fn issue_778_full_workbook_import_save_reopen_roundtrip() {
     assert!(out_ext_rels.contains("file:///C:/never/opened/Book2.xlsx") && out_ext_rels.contains("TargetMode=\"External\""), "{out_ext_rels}");
     let out_chart = read_part("xl/charts/chart1.xml");
     assert!(out_chart.contains("<c:numCache>") && out_chart.contains("<c:v>42.5</c:v>"), "{out_chart}");
+}
+
+#[test]
+fn streaming_xlsx_deduplicates_column_formulas_and_emits_shared_runs() {
+    let mut body = String::from("<sheetData>");
+    for r in 1..=100u32 {
+        body.push_str(&format!(
+            r#"<row r="{r}"><c r="A{r}"><v>{r}</v></c><c r="B{r}"><f>{}(A{r}&gt;50,A{r}*2,A{r}+1)</f><v>{}</v></c></row>"#,
+            if r == 1 { "if" } else { "IF" },
+            if r > 50 { r * 2 } else { r + 1 }
+        ));
+    }
+    body.push_str("</sheetData>");
+    let bytes = super::minimal(&body, &[], "", "");
+    let (wb, _) = read_xlsx(&bytes).unwrap();
+    let sh = wb.sheet(0).unwrap();
+    let first_base = sh.cell(at("B1")).unwrap().formula.as_ref().unwrap().expr_shifted().unwrap().0;
+    for r in 1..=100u32 {
+        let f = sh.cell(CellRef::new(r - 1, 1)).unwrap().formula.as_ref().unwrap();
+        let (base, dr, dc) = f.expr_shifted().unwrap();
+        assert!(std::sync::Arc::ptr_eq(base, first_base), "row {r} should share master AST");
+        assert_eq!((dr, dc), ((r - 1) as i32, 0));
+        assert_eq!(f.text(), format!("IF(A{r}>50,A{r}*2,A{r}+1)"));
+    }
+    let saved = write_xlsx(&wb).unwrap();
+    let (xml, _) = sheet1_xml(&saved);
+    assert!(xml.contains(r#"t="shared" ref="B1:B100" si="0""#), "{xml}");
+    assert!(xml.contains(">if(A1&gt;50,A1*2,A1+1)</f>"), "{xml}");
+    assert!(xml.contains(r#"<f t="shared" si="0"/>"#), "{xml}");
+    let (reopened, _) = read_xlsx(&saved).unwrap();
+    for r in 1..=100u32 {
+        let f = reopened.sheet(0).unwrap().cell(CellRef::new(r - 1, 1)).unwrap().formula.as_ref().unwrap();
+        assert_eq!(f.text(), format!("IF(A{r}>50,A{r}*2,A{r}+1)"));
+    }
+}
+
+#[test]
+fn shared_formula_export_skips_members_shifting_off_grid_to_ref() {
+    let mut wb = Workbook::new();
+    let base = std::sync::Arc::new(gridcraft_formula::parse("A2+1").unwrap());
+    {
+        let sh = wb.sheet_mut(0).unwrap();
+        // Row 0 shifts A2 by dr=-2 -> #REF!; rows 1..=70 shift A2 by dr=-1..=68 -> A1..=A70.
+        for r in 0..=70u32 {
+            sh.cells.set(CellRef::new(r, 1), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base), r as i32 - 2, 0)));
+        }
+    }
+    let saved = write_xlsx(&wb).unwrap();
+    let (xml, _) = sheet1_xml(&saved);
+    assert!(xml.contains(r#"<c r="B1"><f>#REF!+1</f></c>"#), "{xml}");
+    assert!(xml.contains(r#"t="shared" ref="B2:B71" si="0">A1+1</f>"#), "{xml}");
+    let (reopened, _) = read_xlsx(&saved).unwrap();
+    let sh = reopened.sheet(0).unwrap();
+    assert_eq!(sh.cell(at("B1")).unwrap().formula.as_ref().unwrap().text(), "#REF!+1");
+    assert_eq!(sh.cell(at("B2")).unwrap().formula.as_ref().unwrap().text(), "A1+1");
+    assert_eq!(sh.cell(at("B71")).unwrap().formula.as_ref().unwrap().text(), "A70+1");
+}
+
+#[test]
+fn shared_formula_export_assigns_monotonic_deterministic_si_and_skips_struct_spill() {
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+    use std::collections::HashSet;
+
+    let mut wb = Workbook::new();
+    let base_b1 = std::sync::Arc::new(gridcraft_formula::parse("A1+1").unwrap());
+    let base_c = std::sync::Arc::new(gridcraft_formula::parse("A1*2").unwrap());
+    let base_d = std::sync::Arc::new(gridcraft_formula::parse("A1+10").unwrap());
+    let base_b2 = std::sync::Arc::new(gridcraft_formula::parse("A1*3").unwrap());
+    let base_struct = std::sync::Arc::new(gridcraft_formula::parse("Table1[Qty]+1").unwrap());
+    let base_spill = std::sync::Arc::new(gridcraft_formula::parse("SUM(A1#)").unwrap());
+    {
+        let sh = wb.sheet_mut(0).unwrap();
+        // Staggered overlapping vertical runs (>= 64 rows each) designed so end-row flush order
+        // (C ends at row 80, D at 100, B1 at 120, B2 at 200) differs from start-row master order
+        // (D starts at row 2, B1 at 5, C at 10, B2 at 130).
+        for r in 5..=120u32 {
+            sh.cells.set(CellRef::new(r, 1), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_b1), r as i32, 0)));
+        }
+        for r in 10..=80u32 {
+            sh.cells.set(CellRef::new(r, 2), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_c), r as i32, 0)));
+        }
+        for r in 2..=100u32 {
+            sh.cells.set(CellRef::new(r, 3), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_d), r as i32, 0)));
+        }
+        for r in 130..=200u32 {
+            sh.cells.set(CellRef::new(r, 1), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_b2), r as i32, 0)));
+        }
+        // Structured table refs and spill `#` refs must never be emitted as `<f t="shared">`.
+        for r in 1..=70u32 {
+            sh.cells.set(CellRef::new(r, 4), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_struct), r as i32, 0)));
+            sh.cells.set(CellRef::new(r, 5), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_spill), r as i32, 0)));
+        }
+    }
+
+    let saved1 = write_xlsx(&wb).unwrap();
+    let saved2 = write_xlsx(&wb).unwrap();
+    let (xml1, _) = sheet1_xml(&saved1);
+    let (xml2, _) = sheet1_xml(&saved2);
+    assert_eq!(xml1, xml2, "repeated write_xlsx must produce deterministic shared-formula XML");
+
+    let mut reader = Reader::from_str(&xml1);
+    let mut masters: Vec<(u32, String)> = Vec::new();
+    let mut seen_masters: HashSet<u32> = HashSet::new();
+    let mut follower_count = 0usize;
+    loop {
+        match reader.read_event().unwrap() {
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == "f" => {
+                let mut shared = false;
+                let mut r = None;
+                let mut si = None;
+                for attr in e.attributes().flatten() {
+                    match attr.key.as_ref() {
+                        "t" => shared = attr.value == "shared",
+                        "ref" => r = Some(attr.value.into_owned()),
+                        "si" => si = Some(attr.value.parse::<u32>().unwrap()),
+                        _ => {}
+                    }
+                }
+                if shared {
+                    let id = si.expect("shared formula must have si");
+                    if let Some(ref_attr) = r {
+                        assert!(seen_masters.insert(id), "duplicate shared master si={id}");
+                        masters.push((id, ref_attr));
+                    } else {
+                        assert!(seen_masters.contains(&id), "follower si={id} appeared before its master in document order");
+                        follower_count += 1;
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        masters,
+        vec![(0, "D3:D101".to_string()), (1, "B6:B121".to_string()), (2, "C11:C81".to_string()), (3, "B131:B201".to_string()),],
+        "shared formula masters must be strictly monotonic si=0..N in <sheetData> row-major order and exclude struct/spill refs"
+    );
+    assert_eq!(follower_count, (120 - 5) + (80 - 10) + (100 - 2) + (200 - 130));
+
+    let (reopened, _) = read_xlsx(&saved1).unwrap();
+    let sh = reopened.sheet(0).unwrap();
+    assert_eq!(sh.cell(at("D3")).unwrap().formula.as_ref().unwrap().text(), "A3+10");
+    assert_eq!(sh.cell(at("D101")).unwrap().formula.as_ref().unwrap().text(), "A101+10");
+    assert_eq!(sh.cell(at("B6")).unwrap().formula.as_ref().unwrap().text(), "A6+1");
+    assert_eq!(sh.cell(at("B121")).unwrap().formula.as_ref().unwrap().text(), "A121+1");
+    assert_eq!(sh.cell(at("C11")).unwrap().formula.as_ref().unwrap().text(), "A11*2");
+    assert_eq!(sh.cell(at("C81")).unwrap().formula.as_ref().unwrap().text(), "A81*2");
+    assert_eq!(sh.cell(at("B131")).unwrap().formula.as_ref().unwrap().text(), "A131*3");
+    assert_eq!(sh.cell(at("B201")).unwrap().formula.as_ref().unwrap().text(), "A201*3");
+}
+
+#[test]
+fn shared_formula_export_skips_cross_sheet_and_disallowed_shared_ptgs() {
+    let mut wb = Workbook::new();
+    wb.sheets.push(std::sync::Arc::new(Sheet::new("Lookup")));
+    let base_local = std::sync::Arc::new(gridcraft_formula::parse("IF(A1>0,A1*2,0)").unwrap());
+    let base_xsheet = std::sync::Arc::new(gridcraft_formula::parse("IF(A1=Lookup!$B$1,A1,0)").unwrap());
+    let base_3d = std::sync::Arc::new(gridcraft_formula::parse("SUM(Sheet1:Lookup!A1)").unwrap());
+    let base_array = std::sync::Arc::new(gridcraft_formula::parse("SUM(A1*{1,2})").unwrap());
+    let base_union = std::sync::Arc::new(gridcraft_formula::parse("SUM((A1,A2))").unwrap());
+    let base_ref_err = std::sync::Arc::new(gridcraft_formula::parse("IFERROR(#REF!+A1,0)").unwrap());
+    let base_ext_name = std::sync::Arc::new(gridcraft_formula::parse("A1*Lookup!Rate").unwrap());
+    let base_rtd = std::sync::Arc::new(gridcraft_formula::parse(r#"RTD("prog","",A1)"#).unwrap());
+    let base_linked_ref_err = std::sync::Arc::new(gridcraft_formula::parse("[1]Lookup!#REF!+A1").unwrap());
+    let base_intersect = std::sync::Arc::new(gridcraft_formula::parse("SUM(A1:B2 B1:C2)").unwrap());
+    let base_range_op = std::sync::Arc::new(gridcraft_formula::parse("SUM(A1:INDEX(A:A,3))").unwrap());
+    let base_lambda_invoke = std::sync::Arc::new(gridcraft_formula::parse("LAMBDA(x,x+1)(A1)").unwrap());
+    {
+        let sh = wb.sheet_mut(0).unwrap();
+        for r in 0..70u32 {
+            let dr = r as i32;
+            sh.cells.set(CellRef::new(r, 1), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_local), dr, 0)));
+            sh.cells.set(CellRef::new(r, 2), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_xsheet), dr, 0)));
+            sh.cells.set(CellRef::new(r, 3), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_3d), dr, 0)));
+            sh.cells.set(CellRef::new(r, 4), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_array), dr, 0)));
+            sh.cells.set(CellRef::new(r, 5), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_union), dr, 0)));
+            sh.cells.set(CellRef::new(r, 6), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_ref_err), dr, 0)));
+            sh.cells.set(CellRef::new(r, 7), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_ext_name), dr, 0)));
+            sh.cells.set(CellRef::new(r, 8), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_rtd), dr, 0)));
+            sh.cells.set(CellRef::new(r, 9), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_linked_ref_err), dr, 0)));
+            sh.cells.set(CellRef::new(r, 10), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_intersect), dr, 0)));
+            sh.cells.set(CellRef::new(r, 11), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_range_op), dr, 0)));
+            sh.cells.set(CellRef::new(r, 12), Cell::formula(Formula::from_shared(std::sync::Arc::clone(&base_lambda_invoke), dr, 0)));
+        }
+    }
+
+    let saved = write_xlsx(&wb).unwrap();
+    let (xml, _) = sheet1_xml(&saved);
+    // Same-sheet column B remains a shared run.
+    assert!(xml.contains(r#"t="shared" ref="B1:B70" si="0""#), "{xml}");
+    assert!(xml.contains(r#"<f t="shared" si="0"/>"#), "{xml}");
+    // Cross-sheet, 3D, array-constant, reference-operator, #REF!, sheet-qualified name, RTD,
+    // linked ref error, intersect, dynamic range, and LAMBDA/invoke runs must never be emitted as
+    // `<f t="shared">` (Excel rejects them per [MS-XLSB] §2.5.98.98 SharedParsedFormula).
+    for col in ["C1:C70", "D1:D70", "E1:E70", "F1:F70", "G1:G70", "H1:H70", "I1:I70", "J1:J70", "K1:K70", "L1:L70", "M1:M70"] {
+        assert!(!xml.contains(col), "unexpected shared ref {col} in {xml}");
+    }
+    assert!(!xml.contains(r#"si="1""#), "only column B should be shared: {xml}");
+
+    let (reopened, _) = read_xlsx(&saved).unwrap();
+    let sh = reopened.sheet(0).unwrap();
+    assert_eq!(sh.cell(at("B70")).unwrap().formula.as_ref().unwrap().text(), "IF(A70>0,A70*2,0)");
+    assert_eq!(sh.cell(at("C1")).unwrap().formula.as_ref().unwrap().text(), "IF(A1=Lookup!$B$1,A1,0)");
+    assert_eq!(sh.cell(at("C70")).unwrap().formula.as_ref().unwrap().text(), "IF(A70=Lookup!$B$1,A70,0)");
+    assert_eq!(sh.cell(at("D70")).unwrap().formula.as_ref().unwrap().text(), "SUM(Sheet1:Lookup!A70)");
+    assert_eq!(sh.cell(at("E70")).unwrap().formula.as_ref().unwrap().text(), "SUM(A70*{1,2})");
+    assert_eq!(sh.cell(at("F70")).unwrap().formula.as_ref().unwrap().text(), "SUM((A70,A71))");
+    assert_eq!(sh.cell(at("G70")).unwrap().formula.as_ref().unwrap().text(), "IFERROR(#REF!+A70,0)");
+    assert_eq!(sh.cell(at("H70")).unwrap().formula.as_ref().unwrap().text(), "A70*Lookup!Rate");
+    assert_eq!(sh.cell(at("I70")).unwrap().formula.as_ref().unwrap().text(), r#"RTD("prog","",A70)"#);
+    assert_eq!(sh.cell(at("J70")).unwrap().formula.as_ref().unwrap().text(), "[1]Lookup!#REF!+A70");
+    assert_eq!(sh.cell(at("K70")).unwrap().formula.as_ref().unwrap().text(), "SUM(A70:B71 B70:C71)");
+    assert_eq!(sh.cell(at("L70")).unwrap().formula.as_ref().unwrap().text(), "SUM(A70:INDEX(A:A,3))");
+    assert_eq!(sh.cell(at("M70")).unwrap().formula.as_ref().unwrap().text(), "LAMBDA(x,x+1)(A70)");
+}
+
+#[test]
+fn shared_formula_export_stays_within_workbook_expansion_budget() {
+    use crate::fmla::to_file_shifted;
+    use crate::sheet_read::{MAX_SHARED_FORMULA_BYTES, shared_master_extra_cost};
+
+    let mut wb = Workbook::new();
+    wb.sheets.push(Arc::new(Sheet::new("More")));
+    // A large parsed AST, with LET parameter and function spelling different on disk.
+    let sum = vec![format!("SUM({}1)", "1,".repeat(199)); 12].join("+");
+    let long = Arc::new(gridcraft_formula::parse(&format!("LET(item,A1,{sum}+item)")).unwrap());
+    let short = Arc::new(gridcraft_formula::parse("A1+1").unwrap());
+    let charge = |dr| shared_master_extra_cost(&to_file_shifted(&long, dr, 0), &long, dr, 0).unwrap();
+    let first_cost = charge(0);
+    let first_rows = (MAX_SHARED_FORMULA_BYTES / first_cost / 2) as u32 + 1;
+    let remaining = MAX_SHARED_FORMULA_BYTES - first_cost * u64::from(first_rows - 1);
+    let second_start = 9;
+    let second_shared_rows = (remaining / charge(second_start as i32)) as u32 + 1;
+    assert!(first_rows >= 64 && second_shared_rows >= 64);
+    let second_rows = second_shared_rows + 3;
+    let late = second_start + second_rows;
+    let runs = [(0, 1, 0, first_rows, &long), (1, 1, second_start, second_rows, &long), (1, 2, late, 64, &long), (1, 3, late, 80, &short)];
+    for (index, col, start, rows, base) in runs {
+        let sheet = wb.sheet_mut(index).unwrap();
+        for row in start..start + rows {
+            sheet.cells.set(CellRef::new(row, col), Cell::formula(Formula::from_shared(Arc::clone(base), row as i32, 0)));
+        }
+    }
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let (xml, _) = sheet1_xml(&bytes);
+    assert!(xml.contains(&format!(r#"t="shared" ref="B1:B{first_rows}" si="0""#)));
+    let mut pkg = Package::open(&bytes).unwrap();
+    let sheet = pkg.read_xml("xl/worksheets/sheet2.xml").unwrap().unwrap();
+    let f = |address: &str| {
+        sheet.child("sheetData").unwrap().kids("row").flat_map(|r| r.kids("c")).find(|c| c.attr("r") == Some(address)).unwrap().child("f").unwrap()
+    };
+    let master = f("B10");
+    assert_eq!(master.attr("si"), Some("0"));
+    assert!(master.text.starts_with("_xlfn.LET(_xlpm.item,A10,"));
+    let shared = rr(master.attr("ref").unwrap());
+    assert_eq!(shared.height(), second_shared_rows, "the second sheet's run is partially admitted");
+    assert_eq!(f(&shared.end.a1()).attr("si"), Some("0"));
+    let after = CellRef::new(shared.end.row + 1, 1);
+    assert_eq!(f(&after.a1()).attr("t"), None, "the suffix is written as ordinary formulas");
+    assert_eq!(f(&format!("C{}", late + 1)).attr("t"), None, "a later run cannot fit the minimum number of dependents");
+    let free = f(&format!("D{}", late + 1));
+    assert_eq!(free.attr("si"), Some("1"));
+    assert_eq!(free.attr("ref").map(rr).map(|range| range.height()), Some(80), "zero-cost runs can still be shared");
+
+    let (back, report) = read_xlsx(&bytes).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    for (index, source) in wb.sheets.iter().enumerate() {
+        let reopened = back.sheet(index).unwrap();
+        for (pos, cell) in source.cells.iter() {
+            let want = cell.formula.as_ref().unwrap();
+            let got = reopened.cell(pos).unwrap().formula.as_ref().unwrap();
+            assert_eq!(got.text(), want.text(), "sheet {index} cell {pos:?}");
+        }
+    }
+}
+
+#[test]
+fn shared_formula_export_requires_reconstructible_masters() {
+    let mut wb = Workbook::new();
+    let sh = wb.sheet_mut(0).unwrap();
+    let limit = gridcraft_formula::MAX_FORMULA_LEN;
+    // Valid model text; Excel's LET spelling and parameter prefixes take it over the reader limit.
+    let long = format!(r#"LET(item,A1,"{}"&item)"#, "x".repeat(limit - 20));
+    let wrapper = r#"IFERROR(__XLUDF.DUMMYFUNCTION("A1+1"),0)"#;
+    for (col, text) in [(1, long.as_str()), (2, "_xlpm.A1"), (3, wrapper)] {
+        let base = Arc::new(gridcraft_formula::parse(text).unwrap());
+        for row in 0..64 {
+            sh.cells.set(CellRef::new(row, col), Cell::formula(Formula::from_shared(Arc::clone(&base), row as i32, 0)));
+        }
+    }
+    let bytes = write_xlsx(&wb).unwrap();
+    let (xml, _) = sheet1_xml(&bytes);
+    assert!(!xml.contains(r#"t="shared""#));
+    assert!(xml.contains(r#"<c r="B64"><f>_xlfn.LET(_xlpm.item,A64,"#));
+    let (back, report) = crate::read_xlsx_with(&bytes, &crate::fmla::test_known_function).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let sh = back.sheet(0).unwrap();
+    let text = |address| sh.cell(at(address)).unwrap().formula.as_ref().unwrap().text();
+    assert!(text("B64").contains("A64"));
+    assert_eq!(text("C64"), "A1", "file normalization introduces a relative reference that must not shift");
+    assert_eq!(text("D64"), "A1+1", "optional unwrapping does not shift the embedded reference");
 }

@@ -17,6 +17,8 @@ path = "src/main.rs"
 gridcraft-sandbox = { workspace = true }
 gridcraft-engine = { workspace = true }
 gridcraft-mcp = { workspace = true }
+gridcraft-ui-egui = { workspace = true }
+serde = { workspace = true }
 # `mcp`: the closed-app choice and starting the desktop app beside the CLI.
 craft-control = { workspace = true, features = ["agents"] }
 serde_json = { workspace = true }
@@ -24,3 +26,8 @@ log = { workspace = true }
 # `check`: validating the packages GridCraft writes (content types, relationships).
 zip = { workspace = true }
 quick-xml = { workspace = true }
+# `check`: what an `.xls` says about its producer (compound-file property streams, BIFF records).
+gridcraft-xlsx = { workspace = true }
+
+[dev-dependencies]
+gridcraft-xlsx = { workspace = true, features = ["test-support"] }

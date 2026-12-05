@@ -490,6 +490,7 @@ fn checklist_identity_survives_format_change_show_formulas_and_xlsx_2943() {
     s.execute("data.filter", json!({"range": "A1:A4"})).unwrap();
 
     let c1 = filter_choices(&s.doc().unwrap().wb, 0, 0);
+    assert!(c1.iter().any(|c| c.identity.as_deref() == Some("d:n:42:42")));
     let only_num: Vec<_> = c1.iter().map(|c| (c, c.label == "42 (number)")).collect();
     s.execute("data.filterBy", filter_choices_params("A", &only_num)).unwrap();
     s.execute("home.numberFormat", json!({"range": "A2", "format": "\" \""})).unwrap();
@@ -510,6 +511,7 @@ fn checklist_identity_survives_format_change_show_formulas_and_xlsx_2943() {
     sf.execute("data.filter", json!({"range": "A1:A5"})).unwrap();
 
     let on_choices = filter_choices(&sf.doc().unwrap().wb, 0, 0);
+    assert!(on_choices.iter().any(|c| c.identity.as_deref() == Some("f:t:card:card:%22%20card%20%22")));
     let only_formula: Vec<_> = on_choices.iter().map(|c| (c, c.label.starts_with("=\" Card \""))).collect();
     sf.execute("data.filterBy", filter_choices_params("A", &only_formula)).unwrap();
 
@@ -612,6 +614,7 @@ fn migration_preserves_manual_hidden_rows_and_sibling_table_filters_2943() {
         sh.tables.push(Table {
             id: 1,
             name: "LeftTable".into(),
+            xlsx_name: None,
             range: RangeRef::parse("A1:A4").unwrap(),
             header_row: true,
             totals_row: false,
@@ -626,10 +629,12 @@ fn migration_preserves_manual_hidden_rows_and_sibling_table_filters_2943() {
             table_type: None,
             connection_id: None,
             query_table: None,
+            uid: Default::default(),
         });
         sh.tables.push(Table {
             id: 2,
             name: "RightTable".into(),
+            xlsx_name: None,
             range: RangeRef::parse("B1:B4").unwrap(),
             header_row: true,
             totals_row: false,
@@ -644,6 +649,7 @@ fn migration_preserves_manual_hidden_rows_and_sibling_table_filters_2943() {
             table_type: None,
             connection_id: None,
             query_table: None,
+            uid: Default::default(),
         });
         sh.rows.entry(1).or_default().hidden = true;
         sh.rows.entry(2).or_default().hidden = true;
@@ -677,7 +683,7 @@ fn slicer_groups_whitespace_variants_into_single_tile_2943() {
 
     let wb = &s.doc().unwrap().wb;
     let sl = wb.active().unwrap().slicers.iter().find(|x| x.id == id).unwrap();
-    let tiles = gridcraft_engine::cmd::slicer::slicer_items(wb, 0, sl);
+    let tiles: Vec<(String, bool)> = gridcraft_engine::cmd::slicer::slicer_items(wb, 0, sl).into_iter().map(|t| (t.label, t.selected)).collect();
     assert_eq!(tiles, vec![("Card".to_string(), true), ("Other".to_string(), true)]);
 
     s.execute("slicer.toggle", json!({"slicer": id, "value": "Card"})).unwrap();
@@ -708,7 +714,7 @@ fn slicer_groups_unicode_case_variants_into_single_tile_2943() {
 
     let wb = &s.doc().unwrap().wb;
     let sl = wb.active().unwrap().slicers.iter().find(|x| x.id == id).unwrap();
-    let tiles = gridcraft_engine::cmd::slicer::slicer_items(wb, 0, sl);
+    let tiles: Vec<(String, bool)> = gridcraft_engine::cmd::slicer::slicer_items(wb, 0, sl).into_iter().map(|t| (t.label, t.selected)).collect();
     // Unicode case variants 'ÉCOLE' and 'école' must share one tile.
     assert_eq!(tiles.len(), 2, "must produce 2 tiles: ÉCOLE and autre, but was {tiles:?}");
     assert!(tiles.iter().any(|(t, on)| (t == "ÉCOLE" || t == "école") && *on));
@@ -721,4 +727,78 @@ fn slicer_groups_unicode_case_variants_into_single_tile_2943() {
     assert!(!sh.is_row_hidden(1), "ÉCOLE row stays visible");
     assert!(!sh.is_row_hidden(2), "école row stays visible");
     assert!(sh.is_row_hidden(3), "autre row hidden");
+}
+
+#[test]
+fn slicer_uses_result_tiles_when_show_formulas_is_on() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Name"], ["=\"Card\""], ["Card"], ["Other"]]})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:A4", "name": "Items"})).unwrap();
+    s.execute("insert.slicer", json!({"table": "Items", "column": "Name"})).unwrap();
+    s.execute("formulas.showFormulas", json!({"on": true})).unwrap();
+    let wb = &s.doc().unwrap().wb;
+    assert_eq!(gridcraft_engine::cmd::slicer::column_values(wb, 0, "Items", "Name"), ["Card", "Other"]);
+    s.execute("slicer.toggle", json!({"value": "Card"})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert!(!sh.is_row_hidden(1) && !sh.is_row_hidden(2) && sh.is_row_hidden(3));
+}
+
+#[test]
+fn slicer_only_matches_the_displayed_tile() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Number"], [42], [42]]})).unwrap();
+    s.execute("home.numberFormat", json!({"range": "A3", "format": "0.00"})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:A3", "name": "Items"})).unwrap();
+    s.execute("insert.slicer", json!({"table": "Items", "column": "Number"})).unwrap();
+    s.execute("slicer.toggle", json!({"value": "42"})).unwrap();
+    let (wb, _) = gridcraft_engine::io::open_bytes("slicer.xlsx", &gridcraft_xlsx::write_xlsx(&s.doc().unwrap().wb).unwrap()).unwrap();
+    s.add_document(gridcraft_engine::DocState::from_saved(wb, None, "Items".into(), gridcraft_engine::Trust::FromFile));
+    s.execute("data.reapply", json!({})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert!(!sh.is_row_hidden(1) && sh.is_row_hidden(2), "42 and 42.00 belong to different tiles");
+}
+
+#[test]
+fn checklist_distinguishes_conditional_number_formats_through_xlsx() {
+    use gridcraft_core::{CellRef, RangeRef};
+    use gridcraft_engine::cmd::data::{filter_by_cell_params, filter_choices, filter_choices_params};
+    use gridcraft_model::{CfRule, CondFormat, NumFmt, Style};
+
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Number"], [42], [42], [42]]})).unwrap();
+    s.execute("home.numberFormat", json!({"range": "A4", "format": "\" \""})).unwrap();
+    s.execute("data.filter", json!({"range": "A1:A4"})).unwrap();
+    let sh = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap();
+    sh.cond_formats.push(CondFormat {
+        ranges: vec![RangeRef::parse("A3").unwrap()],
+        priority: 1,
+        stop_if_true: false,
+        rule: CfRule::Expression { formula: "TRUE".into(), style: Box::new(Style { num_fmt: NumFmt::new("0.00"), ..Style::default() }) },
+    });
+
+    let wb = &s.doc().unwrap().wb;
+    let choices = filter_choices(wb, 0, 0);
+    let mut ids: Vec<_> = choices.iter().filter_map(|c| c.identity.as_deref()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["d:n:42:42", "d:n:42:42.00", "w:n:42:42:%20"]);
+    let selected_cell = filter_by_cell_params(wb, wb.active().unwrap(), CellRef::new(2, 0), "A");
+    assert_eq!(selected_cell["identities"], json!(["d:n:42:42.00"]));
+    let checks: Vec<_> = choices.iter().map(|c| (c, c.identity.as_deref() == Some("d:n:42:42"))).collect();
+    s.execute("data.filterBy", filter_choices_params("A", &checks)).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert!(!sh.is_row_hidden(1) && sh.is_row_hidden(2));
+
+    let bytes = gridcraft_xlsx::write_xlsx(&s.doc().unwrap().wb).unwrap();
+    let (wb, _) = gridcraft_engine::io::open_bytes("conditional-filter.xlsx", &bytes).unwrap();
+    s.active_mut().unwrap().wb = std::sync::Arc::new(wb);
+    s.execute("data.reapply", json!({})).unwrap();
+    let wb = &s.doc().unwrap().wb;
+    let choices = filter_choices(wb, 0, 0);
+    assert!(choices.iter().any(|c| c.identity.as_deref() == Some("d:n:42:42") && c.checked));
+    assert!(choices.iter().any(|c| c.identity.as_deref() == Some("d:n:42:42.00") && !c.checked));
+    let sh = wb.active().unwrap();
+    assert!(!sh.is_row_hidden(1) && sh.is_row_hidden(2));
 }

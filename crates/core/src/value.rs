@@ -96,10 +96,208 @@ impl CellError {
     }
 }
 
+/// The in-workbook place a hyperlink target names: the target without one leading `#` marker,
+/// unless the target is itself an error token (`#REF!`, a broken link's location). So `#Sheet2!A1`
+/// names `Sheet2!A1`, `##NAME?` names `#NAME?`, and `#NAME?` stays the error rather than the name
+/// `NAME?`.
+pub fn link_location(target: &str) -> &str {
+    match target.strip_prefix('#') {
+        Some(rest) if CellError::parse(target).is_none() => rest,
+        _ => target,
+    }
+}
+
+/// Whether a trimmed link target is a network path (`\\host\share`, `//host/share`).
+pub fn is_network_link(target: &str) -> bool {
+    target.starts_with("\\\\") || target.starts_with("//")
+}
+
+/// The URL scheme a trimmed link target starts with (`https` in `https://…`, `mailto`,
+/// `file`, `C` in `C:\…`), or `None` for a reference (`Sheet1!A1:B2`) or text without one.
+/// Following decides by this whether a target leaves the workbook.
+pub fn link_scheme(target: &str) -> Option<&str> {
+    if crate::RangeRef::parse(target).is_some() {
+        return None;
+    }
+    let (scheme, _) = target.split_once(':')?;
+    let scheme_like = scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    scheme_like.then_some(scheme)
+}
+
 impl fmt::Display for CellError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// Maximum total text bytes across keys in a [`TextIndex`] before indexing is declined.
+const MAX_TEXT_INDEX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Case-insensitive exact-text lookup index over an [`Array`]'s elements.
+#[derive(Default, Debug)]
+#[doc(hidden)]
+pub struct TextIndex {
+    by_text: Option<std::collections::HashMap<Arc<str>, Vec<u32>>>,
+    /// True if any text element contains a character whose Unicode `to_lowercase()` expands to
+    /// multiple `char`s (such as U+0130 `İ` -> `"i\u{307}"`), where 1-to-1 char folding used by
+    /// `COUNTIF`/`SUMIF`/`*IFS` differs from multi-char lowercase used by [`compare_text`].
+    has_multichar_lower: bool,
+}
+
+impl TextIndex {
+    /// Builds a case-insensitive text position index from `data`.
+    fn build(data: &[Value]) -> Self {
+        let mut by_text: std::collections::HashMap<Arc<str>, Vec<u32>> = std::collections::HashMap::new();
+        let mut key_bytes = 0usize;
+        let mut has_multichar_lower = false;
+        for (i, v) in data.iter().enumerate() {
+            if let Value::Text(t) = v {
+                if t.is_ascii() && !t.bytes().any(|b| b.is_ascii_uppercase()) {
+                    let entry = by_text.entry(Arc::clone(t)).or_insert_with(|| {
+                        key_bytes = key_bytes.saturating_add(t.len());
+                        Vec::new()
+                    });
+                    entry.push(i as u32);
+                } else {
+                    if !has_multichar_lower && has_multichar_lowercase(t) {
+                        has_multichar_lower = true;
+                    }
+                    let k = lower_text_key(t);
+                    if let Some(vec) = by_text.get_mut(k.as_str()) {
+                        vec.push(i as u32);
+                    } else {
+                        key_bytes = key_bytes.saturating_add(k.len());
+                        by_text.insert(Arc::from(k.into_boxed_str()), vec![i as u32]);
+                    }
+                }
+                if key_bytes > MAX_TEXT_INDEX_BYTES {
+                    return Self { by_text: None, has_multichar_lower };
+                }
+            }
+        }
+        Self { by_text: Some(by_text), has_multichar_lower }
+    }
+
+    /// Returns the 0-based positions whose text matches `pat` case-insensitively, or `None` when
+    /// the array exceeded [`MAX_TEXT_INDEX_BYTES`].
+    fn positions(&self, pat: &str) -> Option<&[u32]> {
+        let by_text = self.by_text.as_ref()?;
+        if pat.is_ascii() {
+            if !pat.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Some(by_text.get(pat).map_or(&[], Vec::as_slice));
+            }
+            if pat.len() <= 128 {
+                let mut buf = [0u8; 128];
+                for (dst, src) in buf[..pat.len()].iter_mut().zip(pat.bytes()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                if let Ok(s) = std::str::from_utf8(&buf[..pat.len()]) {
+                    return Some(by_text.get(s).map_or(&[], Vec::as_slice));
+                }
+            }
+        }
+        let k = lower_text_key(pat);
+        Some(by_text.get(k.as_str()).map_or(&[], Vec::as_slice))
+    }
+}
+
+/// Exact-number lookup index over an [`Array`]'s elements (`0.0` and `-0.0` normalized to `+0.0`).
+#[derive(Default, Debug)]
+#[doc(hidden)]
+pub struct NumberIndex {
+    by_bits: std::collections::HashMap<u64, Vec<u32>>,
+}
+
+/// Canonical IEEE-754 bit pattern for exact numeric lookup (`-0.0` normalized to `+0.0`).
+#[inline]
+fn number_bits(n: f64) -> u64 {
+    if n == 0.0 { 0.0f64.to_bits() } else { n.to_bits() }
+}
+
+/// Rounds `x` to 15 significant digits identically to [`compare_numbers`], with an O(1) fast path
+/// for exact integers below 1e15 (which already have <= 15 significant digits).
+#[inline]
+fn round15_bits(x: f64) -> u64 {
+    if x == 0.0 {
+        return 0.0f64.to_bits();
+    }
+    if !x.is_finite() {
+        return x.to_bits();
+    }
+    if x.fract() == 0.0 && x.abs() < 1e15 {
+        return x.to_bits();
+    }
+    let r: f64 = format!("{x:.14e}").parse().unwrap_or(x);
+    number_bits(r)
+}
+
+impl NumberIndex {
+    /// Builds an exact numeric position index from `data`.
+    fn build(data: &[Value]) -> Self {
+        let mut by_bits: std::collections::HashMap<u64, Vec<u32>> = std::collections::HashMap::new();
+        for (i, v) in data.iter().enumerate() {
+            if let Value::Number(n) = v
+                && !n.is_nan()
+            {
+                by_bits.entry(number_bits(*n)).or_default().push(i as u32);
+            }
+        }
+        Self { by_bits }
+    }
+
+    /// Returns the 0-based positions whose numeric value equals `n` (`0.0 == -0.0`).
+    fn positions(&self, n: f64) -> &[u32] {
+        if n.is_nan() {
+            return &[];
+        }
+        self.by_bits.get(&number_bits(n)).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// 15-significant-digit numeric equality index for `COUNTIF`/`SUMIF`/`*IFS` criteria matching:
+/// indexes both `Value::Number` and numeric-text `Value::Text` cells (matching Excel's criteria
+/// rule that `"1"` equals `1` and 15-sig-digit rounding).
+#[derive(Default, Debug)]
+#[doc(hidden)]
+pub struct CriteriaNumberIndex {
+    by_round15: std::collections::HashMap<u64, Vec<u32>>,
+}
+
+impl CriteriaNumberIndex {
+    fn build(data: &[Value]) -> Self {
+        let mut by_round15: std::collections::HashMap<u64, Vec<u32>> = std::collections::HashMap::new();
+        for (i, v) in data.iter().enumerate() {
+            let n = match v {
+                Value::Number(x) if x.is_finite() => Some(*x),
+                Value::Text(t) => crate::parse::parse_number_text(t).filter(|x| x.is_finite()),
+                _ => None,
+            };
+            if let Some(n) = n {
+                by_round15.entry(round15_bits(n)).or_default().push(i as u32);
+            }
+        }
+        Self { by_round15 }
+    }
+
+    fn positions(&self, n: f64) -> &[u32] {
+        if !n.is_finite() {
+            return &[];
+        }
+        self.by_round15.get(&round15_bits(n)).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Lowercases `s` for case-insensitive text indexing.
+fn lower_text_key(s: &str) -> String {
+    if s.is_ascii() { s.to_ascii_lowercase() } else { s.chars().flat_map(char::to_lowercase).collect() }
+}
+
+/// Whether `s` contains a non-ASCII character whose Unicode `to_lowercase()` expands to >1 `char`
+/// (for example U+0130 `İ` -> `"i\u{307}"`).
+#[inline]
+fn has_multichar_lowercase(s: &str) -> bool {
+    !s.is_ascii() && s.chars().any(|c| !c.is_ascii() && c.to_lowercase().nth(1).is_some())
 }
 
 /// A 2-D array of values (row-major). Always at least 1×1.
@@ -107,38 +305,115 @@ impl fmt::Display for CellError {
 /// Indexing assumes `data` holds `rows × cols` values. Loading doesn't check that (the fields are
 /// public, so a file can say anything): whoever loads values from a file checks them with
 /// [`Value::is_well_formed`] and repairs what fails (#2160).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Array {
     pub rows: usize,
     pub cols: usize,
     pub data: Vec<Value>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub text_index: std::sync::OnceLock<TextIndex>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub text_queries: std::sync::atomic::AtomicU32,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub number_index: std::sync::OnceLock<NumberIndex>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub number_queries: std::sync::atomic::AtomicU32,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub criteria_number_index: std::sync::OnceLock<CriteriaNumberIndex>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub criteria_number_queries: std::sync::atomic::AtomicU32,
+    /// Cached positions where `compare(v, &Value::Empty) == Ordering::Equal` (`Empty`, `0.0`,
+    /// `""`, `FALSE`), built lazily on the second query for arrays of >= 64 elements.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub empty_eq_index: std::sync::OnceLock<Vec<u32>>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub empty_eq_queries: std::sync::atomic::AtomicU32,
+    /// Cached content scan bitflags: 0 = unknown, bit 0 = scanned, bit 1 = has errors,
+    /// bit 2 = has text.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub error_state: std::sync::atomic::AtomicU8,
+}
+
+impl Default for Array {
+    fn default() -> Self {
+        Array::scalar(Value::Empty)
+    }
+}
+
+impl Clone for Array {
+    fn clone(&self) -> Self {
+        Array {
+            rows: self.rows,
+            cols: self.cols,
+            data: self.data.clone(),
+            text_index: std::sync::OnceLock::new(),
+            text_queries: std::sync::atomic::AtomicU32::new(0),
+            number_index: std::sync::OnceLock::new(),
+            number_queries: std::sync::atomic::AtomicU32::new(0),
+            criteria_number_index: std::sync::OnceLock::new(),
+            criteria_number_queries: std::sync::atomic::AtomicU32::new(0),
+            empty_eq_index: std::sync::OnceLock::new(),
+            empty_eq_queries: std::sync::atomic::AtomicU32::new(0),
+            error_state: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+}
+impl PartialEq for Array {
+    fn eq(&self, other: &Self) -> bool {
+        self.rows == other.rows && self.cols == other.cols && self.data == other.data
+    }
 }
 
 impl Array {
+    fn with_data(rows: usize, cols: usize, data: Vec<Value>) -> Array {
+        Array {
+            rows,
+            cols,
+            data,
+            text_index: std::sync::OnceLock::new(),
+            text_queries: std::sync::atomic::AtomicU32::new(0),
+            number_index: std::sync::OnceLock::new(),
+            number_queries: std::sync::atomic::AtomicU32::new(0),
+            criteria_number_index: std::sync::OnceLock::new(),
+            criteria_number_queries: std::sync::atomic::AtomicU32::new(0),
+            empty_eq_index: std::sync::OnceLock::new(),
+            empty_eq_queries: std::sync::atomic::AtomicU32::new(0),
+            error_state: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
     pub fn new(rows: usize, cols: usize, data: Vec<Value>) -> Option<Array> {
         if rows == 0 || cols == 0 || rows.checked_mul(cols)? != data.len() {
             return None;
         }
-        Some(Array { rows, cols, data })
+        Some(Array::with_data(rows, cols, data))
     }
     pub fn filled(rows: usize, cols: usize, v: Value) -> Array {
         let (rows, cols) = (rows.max(1), cols.max(1));
-        Array { rows, cols, data: vec![v; rows.saturating_mul(cols)] }
+        Array::with_data(rows, cols, vec![v; rows.saturating_mul(cols)])
     }
     pub fn scalar(v: Value) -> Array {
-        Array { rows: 1, cols: 1, data: vec![v] }
+        Array::with_data(1, 1, vec![v])
     }
     pub fn column(v: Vec<Value>) -> Array {
         if v.is_empty() {
             return Array::scalar(Value::Error(CellError::Calc));
         }
-        Array { rows: v.len(), cols: 1, data: v }
+        Array::with_data(v.len(), 1, v)
     }
     pub fn row(v: Vec<Value>) -> Array {
         if v.is_empty() {
             return Array::scalar(Value::Error(CellError::Calc));
         }
-        Array { rows: 1, cols: v.len(), data: v }
+        Array::with_data(1, v.len(), v)
     }
     pub fn get(&self, r: usize, c: usize) -> Option<&Value> {
         if r >= self.rows || c >= self.cols {
@@ -160,10 +435,126 @@ impl Array {
                 data.push(self.get(r, c).cloned().unwrap_or(Value::Empty));
             }
         }
-        Array { rows: self.cols, cols: self.rows, data }
+        Array::with_data(self.cols, self.rows, data)
     }
     pub fn iter(&self) -> impl Iterator<Item = &Value> {
         self.data.iter()
+    }
+    /// Positions (0-based into `data`, ascending) whose value is `Value::Text` equal to `pat`
+    /// under [`text_eq`], or `None` when the array is too small to index or only queried once.
+    pub fn text_positions(&self, pat: &str) -> Option<&[u32]> {
+        if self.data.len() < 64 {
+            return None;
+        }
+        if self.text_index.get().is_none() && self.text_queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            return None;
+        }
+        self.text_index.get_or_init(|| TextIndex::build(&self.data)).positions(pat)
+    }
+    /// Positions (0-based into `data`, ascending) whose `Value::Text` equals `pat` under 1-to-1
+    /// character lowercase folding (`COUNTIF`/`SUMIF`/`*IFS`), or `None` when the array is too
+    /// small, queried once, or either the array or `pat` contains a multi-char Unicode lowercase
+    /// expansion such as U+0130 `İ` -> `"i\u{307}"`.
+    pub fn criteria_text_positions(&self, pat: &str) -> Option<&[u32]> {
+        if self.data.len() < 64 || has_multichar_lowercase(pat) {
+            return None;
+        }
+        if self.text_index.get().is_none() && self.text_queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let idx = self.text_index.get_or_init(|| TextIndex::build(&self.data));
+        if idx.has_multichar_lower {
+            return None;
+        }
+        idx.positions(pat)
+    }
+    /// Positions (0-based into `data`, ascending) whose value is `Value::Number` equal to `n`
+    /// (`0.0 == -0.0`), or `None` when the array is too small to index or only queried once.
+    pub fn number_positions(&self, n: f64) -> Option<&[u32]> {
+        if self.data.len() < 64 {
+            return None;
+        }
+        if self.number_index.get().is_none() && self.number_queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            return None;
+        }
+        Some(self.number_index.get_or_init(|| NumberIndex::build(&self.data)).positions(n))
+    }
+    /// Positions (0-based into `data`, ascending) whose value satisfies Excel numeric criteria
+    /// equality (`COUNTIF`/`SUMIF`/`*IFS`: `Value::Number` or numeric `Value::Text` equal under
+    /// 15-significant-digit [`compare_numbers`]), or `None` when too small or only queried once.
+    pub fn criteria_number_positions(&self, n: f64) -> Option<&[u32]> {
+        if self.data.len() < 64 || !n.is_finite() {
+            return None;
+        }
+        if self.criteria_number_index.get().is_none() && self.criteria_number_queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            return None;
+        }
+        Some(self.criteria_number_index.get_or_init(|| CriteriaNumberIndex::build(&self.data)).positions(n))
+    }
+    /// Positions (0-based into `data`, ascending) where `compare(v, &Value::Empty) == Equal`
+    /// (`Value::Empty`, `Value::Number(0.0)`, `Value::Text("")`, `Value::Bool(false)`), or `None`
+    /// when the array is too small to index or only queried once. Exact for `Value::Empty` and a
+    /// tight superset for `""`, `0.0`, and `FALSE`.
+    pub fn empty_eq_positions(&self) -> Option<&[u32]> {
+        if self.data.len() < 64 {
+            return None;
+        }
+        if self.empty_eq_index.get().is_none() && self.empty_eq_queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            return None;
+        }
+        Some(
+            self.empty_eq_index
+                .get_or_init(|| {
+                    self.data
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, v)| {
+                            let is_eq = match v {
+                                Value::Empty | Value::Bool(false) => true,
+                                Value::Number(n) => *n == 0.0,
+                                Value::Text(t) => t.is_empty(),
+                                _ => false,
+                            };
+                            is_eq.then_some(i as u32)
+                        })
+                        .collect()
+                })
+                .as_slice(),
+        )
+    }
+    fn scan_flags(&self) -> u8 {
+        let flags = self.error_state.load(std::sync::atomic::Ordering::Relaxed);
+        if flags != 0 {
+            return flags;
+        }
+        let mut computed = 1u8;
+        for v in &self.data {
+            match v {
+                Value::Error(_) => computed |= 2,
+                Value::Text(_) => computed |= 4,
+                _ => {}
+            }
+            if computed == (1 | 2 | 4) {
+                break;
+            }
+        }
+        self.error_state.store(computed, std::sync::atomic::Ordering::Relaxed);
+        computed
+    }
+    /// Whether any element of `data` is `Value::Error` (cached after first check).
+    pub fn has_errors(&self) -> bool {
+        (self.scan_flags() & 2) != 0
+    }
+    /// Whether any element of `data` is `Value::Text` (cached after first check).
+    pub fn has_text(&self) -> bool {
+        (self.scan_flags() & 4) != 0
+    }
+    /// Whether a text, number, or empty-equality lookup index has been built on this array.
+    pub fn has_lookup_index(&self) -> bool {
+        self.text_index.get().is_some_and(|idx| idx.by_text.is_some())
+            || self.number_index.get().is_some()
+            || self.criteria_number_index.get().is_some()
+            || self.empty_eq_index.get().is_some_and(|v| !v.is_empty())
     }
 }
 
@@ -281,11 +672,16 @@ impl Value {
             Value::Array(a) => a.data.first().map(|v| v.to_number_in(sys)).unwrap_or(Ok(0.0)),
         }
     }
-    /// Coercion to text as `&` does it.
+    /// Coercion to text as `&` does it. A number is written with the decimal separator of the
+    /// locale in effect ([`crate::locale::current`]).
     pub fn to_text(&self) -> Result<String, CellError> {
         match self {
             Value::Empty => Ok(String::new()),
-            Value::Number(n) => Ok(number_to_text(*n)),
+            Value::Number(n) => {
+                let s = number_to_text(*n);
+                let decimal = crate::locale::current().decimal;
+                Ok(if decimal != '.' && s.contains('.') { s.replace('.', decimal.encode_utf8(&mut [0; 4])) } else { s })
+            }
             Value::Bool(b) => Ok(if *b { "TRUE".into() } else { "FALSE".into() }),
             Value::Text(t) => Ok(t.to_string()),
             Value::Error(e) => Err(*e),
@@ -338,8 +734,20 @@ pub fn compare(a: &Value, b: &Value) -> Ordering {
         (Value::Empty, Value::Empty) => Ordering::Equal,
         (Value::Empty, Value::Number(n)) => compare_numbers(0.0, *n),
         (Value::Number(n), Value::Empty) => compare_numbers(*n, 0.0),
-        (Value::Empty, Value::Text(t)) => "".cmp(&t.to_lowercase() as &str),
-        (Value::Text(t), Value::Empty) => (t.to_lowercase() as String).as_str().cmp(""),
+        (Value::Empty, Value::Text(t)) => {
+            if t.is_empty() {
+                Ordering::Equal
+            } else {
+                Ordering::Less
+            }
+        }
+        (Value::Text(t), Value::Empty) => {
+            if t.is_empty() {
+                Ordering::Equal
+            } else {
+                Ordering::Greater
+            }
+        }
         (Value::Empty, Value::Bool(b)) => false.cmp(b),
         (Value::Bool(b), Value::Empty) => b.cmp(&false),
         (Value::Number(x), Value::Number(y)) => compare_numbers(*x, *y),
@@ -367,24 +775,67 @@ pub fn compare_numbers(a: f64, b: f64) -> Ordering {
     round15(a).partial_cmp(&round15(b)).unwrap_or(Ordering::Equal)
 }
 
-/// Case-insensitive text order in three levels, as Excel's collation sorts: first by letters and
-/// digits alone (Arabic marks, tatweel and invisible format characters skipped, Arabic-Indic digits
-/// read as digits); then, letter by letter, by the marks on each letter (none first, then in
-/// Excel's mark order) and the digit script (ASCII, Arabic-Indic, Extended Arabic-Indic); then, to
-/// break a remaining tie, by every character (Unicode lowercase). Only text that is equal at the
-/// last level compares equal.
-pub fn compare_text(a: &str, b: &str) -> Ordering {
-    if !(a.is_ascii() && b.is_ascii()) {
-        let primary = primary_chars(a).cmp(primary_chars(b));
-        if primary != Ordering::Equal {
-            return primary;
-        }
-        let secondary = secondary_weights(a).cmp(secondary_weights(b));
-        if secondary != Ordering::Equal {
-            return secondary;
-        }
+/// Excel's order of the printable ASCII characters, case folded: space, punctuation and symbols,
+/// then digits, then letters. A workbook calculated by Excel 14 shows that a space sorts before a digit:
+/// `VLOOKUP("100_300130…",…,7)` over " West Valley…", " Financial…", "Fiscal Year…", 0, 0,
+/// "100_300130…" bisects to " Financial…". The apostrophe and hyphen come right after the space.
+const ASCII_ORDER: &[u8] = b" '-!\"#$%&()*,./:;?@[\\]^_`{|}~+<=>0123456789abcdefghijklmnopqrstuvwxyz";
+
+/// Collation weight of each ASCII byte (uppercase letters weigh as lowercase); control
+/// characters come first, in code order.
+const ASCII_WEIGHT: [u16; 128] = {
+    let mut w = [0u16; 128];
+    let mut i = 0;
+    while i < 128 {
+        w[i] = i as u16;
+        i += 1;
     }
-    lowercase_chars(a).cmp(lowercase_chars(b))
+    let mut k = 0;
+    while k < ASCII_ORDER.len() {
+        let c = ASCII_ORDER[k] as usize;
+        w[c] = 128 + k as u16;
+        if c >= b'a' as usize && c <= b'z' as usize {
+            w[c - 32] = 128 + k as u16;
+        }
+        k += 1;
+    }
+    w
+};
+
+/// Weight of one (lowercased) character: ASCII by [`ASCII_WEIGHT`], anything else after it by
+/// code point.
+fn char_weight(c: char) -> u32 {
+    match ASCII_WEIGHT.get(c as usize) {
+        Some(&w) => u32::from(w),
+        None => 256 + c as u32,
+    }
+}
+
+/// Case-insensitive text order the way Excel compares text (`<`, `>`, criteria, sorting,
+/// approximate lookups): punctuation and symbols before digits before letters, so `"Spec 1" >
+/// "{}"` (an Excel-calculated workbook counts nine "Spec n" cells for `COUNTIF(B23:B31,">{}")`).
+/// Text that is not all ASCII compares in three levels, as Excel's collation sorts: first by letters
+/// and digits alone (Arabic marks, tatweel and invisible format characters skipped, Arabic-Indic
+/// digits read as digits); then, letter by letter, by the marks on each letter (none first, then in
+/// Excel's mark order) and the digit script (ASCII, Arabic-Indic, Extended Arabic-Indic); then, to
+/// break a remaining tie, by every character. [`char_weight`] supplies the first and last
+/// levels; only text that matches at all three levels compares equal.
+pub fn compare_text(a: &str, b: &str) -> Ordering {
+    if std::ptr::eq(a.as_ptr(), b.as_ptr()) && a.len() == b.len() {
+        return Ordering::Equal;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return a.bytes().map(|c| ASCII_WEIGHT[c as usize]).cmp(b.bytes().map(|c| ASCII_WEIGHT[c as usize]));
+    }
+    let primary = primary_chars(a).map(char_weight).cmp(primary_chars(b).map(char_weight));
+    if primary != Ordering::Equal {
+        return primary;
+    }
+    let secondary = secondary_weights(a).cmp(secondary_weights(b));
+    if secondary != Ordering::Equal {
+        return secondary;
+    }
+    lowercase_chars(a).map(char_weight).cmp(lowercase_chars(b).map(char_weight))
 }
 
 fn lowercase_chars(s: &str) -> impl Iterator<Item = char> + '_ {
@@ -454,6 +905,15 @@ fn secondary_weights(s: &str) -> impl Iterator<Item = u16> + '_ {
         .chain(std::iter::once(0))
 }
 
+/// Case-insensitive text equality (Unicode lowercase).
+#[inline]
+pub fn text_eq(a: &str, b: &str) -> bool {
+    if (std::ptr::eq(a.as_ptr(), b.as_ptr()) && a.len() == b.len()) || a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    (!a.is_ascii() || !b.is_ascii()) && compare_text(a, b) == Ordering::Equal
+}
+
 /// Sorting order used by Sort (ascending): numbers, text, booleans, errors, then blanks last.
 /// Numbers compare exactly, not at the 15 digits of [`compare`]. Observed in Excel 365: SORT,
 /// SORTBY, Data > Sort, the AutoFilter sort and table sort all put 0.3 before `=0.1+0.2`
@@ -482,19 +942,14 @@ pub fn number_to_text(n: f64) -> String {
     }
     // Round to 15 significant digits first, then pick decimal or scientific from the rounded
     // magnitude, so 999999999999999.5 reads `1E+15`, never a 16-digit integer.
-    let a = n.abs();
     let sci = format!("{:.14e}", n);
     let (mant, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
     let mag: i32 = exp.parse().unwrap_or(0);
-    let sig = mant.bytes().filter(u8::is_ascii_digit).count() - mant.bytes().rev().take_while(|&b| b == b'0').count();
+    let digits = mant.bytes().filter(u8::is_ascii_digit).count();
+    let sig = digits.saturating_sub(mant.bytes().rev().take_while(|&b| b == b'0').count());
     // Characters after `0.` for |n| < 1: the leading zeros, then the significant digits.
-    let decimals_below_one = -mag - 1 + sig as i32;
+    let decimals_below_one = i64::from(-mag) - 1 + sig as i64;
     if !(-9..15).contains(&mag) || decimals_below_one > 19 {
-        return sci_text(n, 15);
-    }
-    // A value just below 1e15 can round up to 1e15 at 15 significant digits. Only that narrow
-    // band pays for the exact formatting: it runs for every number literal a formula prints.
-    if a >= 9.999_999_999_999_9e14 && format!("{:.14e}", a).parse::<f64>().is_ok_and(|r| r >= 1e15) {
         return sci_text(n, 15);
     }
     // 15 significant digits, trailing zeros trimmed.
@@ -552,6 +1007,23 @@ pub fn cap_value(v: Value) -> Value {
 mod tests {
     use super::*;
 
+    /// Excel's text order: space and punctuation/symbols, then digits, then letters, case folded.
+    #[test]
+    fn text_collation_follows_excel_order() {
+        use Ordering::{Equal, Greater, Less};
+        assert_eq!(compare_text("Spec 1", "{}"), Greater);
+        assert_eq!(compare_text("_x", "a"), Less);
+        assert_eq!(compare_text("9", "!"), Greater);
+        assert_eq!(compare_text(" West", "100_300"), Less);
+        assert_eq!(compare_text("~", "+"), Less);
+        assert_eq!(compare_text("ABC", "abc"), Equal);
+        assert_eq!(compare_text("abc", "abd"), Less);
+        assert_eq!(compare_text("ab", "abc"), Less);
+        assert_eq!(compare_text("é", "z"), Greater);
+        assert_eq!(compare_text("Éa", "éB"), Less);
+        assert_ne!(compare_text("a-b", "ab"), Equal);
+    }
+
     #[test]
     fn a_loaded_array_is_checked_by_is_well_formed() {
         // #2160: indexing assumes `data.len() == rows * cols`. A file can say otherwise; loading
@@ -592,6 +1064,16 @@ mod tests {
         assert_eq!(number_to_text(1.0 / 3.0), "0.333333333333333");
     }
 
+    #[test]
+    fn number_text_rounds_up_to_scientific_boundary() {
+        assert_eq!(number_to_text(999999999999999.9), "1E+15");
+        assert_eq!(number_to_text(-999999999999999.9), "-1E+15");
+        assert_eq!(number_to_text(999999999999999.0), "999999999999999");
+        assert_eq!(number_to_text(999999999999999.5), "1E+15");
+        assert_eq!(number_to_text(999999999999999.4), "999999999999999");
+        assert_eq!(number_to_text(999999999999989.9), "999999999999990");
+    }
+
     /// Excel switches to scientific when the 15-digit decimal would be longer than 21 characters
     /// (`0.` plus 19 decimals). Excel-verified: IMTAN, IMSECH, IMCSCH and IMEXP results cached by
     /// Excel for Mac in the `formulas` project's test.xlsx (ENGINEERING!S53, R47, S37, V37, V39).
@@ -614,21 +1096,14 @@ mod tests {
         assert_eq!(number_to_text(0.00001), "0.00001");
         assert_eq!(number_to_text(0.000001), "0.000001");
         assert_eq!(number_to_text(1.5e-9), "0.0000000015");
+        // Below 1E-9 `&` is always scientific, however short the decimal (the IM functions format
+        // their parts by the 21-character rule alone, see functions::engineering::complex).
+        assert_eq!(number_to_text(1e-16), "1E-16");
         // Large side: 15 significant digits, scientific from 1E+15.
         assert_eq!(number_to_text(99999999999999.9), "99999999999999.9");
         assert_eq!(number_to_text(999999999999999.4), "999999999999999");
         assert_eq!(number_to_text(9999999999999998.0), "1E+16");
         assert_eq!(number_to_text(9.99999999999999e15), "9.99999999999999E+15");
-    }
-
-    #[test]
-    fn number_text_rounds_up_to_scientific_boundary() {
-        assert_eq!(number_to_text(999999999999999.9), "1E+15");
-        assert_eq!(number_to_text(-999999999999999.9), "-1E+15");
-        assert_eq!(number_to_text(999999999999999.0), "999999999999999");
-        assert_eq!(number_to_text(999999999999999.5), "1E+15");
-        assert_eq!(number_to_text(999999999999999.4), "999999999999999");
-        assert_eq!(number_to_text(999999999999989.9), "999999999999990");
     }
 
     #[test]

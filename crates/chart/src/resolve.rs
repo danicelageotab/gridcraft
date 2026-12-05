@@ -2,11 +2,10 @@
 
 use gridcraft_calc::evaluate;
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, category_levels, number_to_text};
-use gridcraft_model::{Chart, ChartKind, Theme, Workbook, style::apply_tint};
+use gridcraft_model::{Chart, ChartKind, ChartUserShape, Color, ShapeTextAlign, ShapeTextAnchor, Theme, Workbook, style::apply_tint};
 use gridcraft_numfmt::{NumberFormat, format_value};
 
-use crate::{ChartData, Rgba, SeriesData, TrendlineData};
-
+use crate::{ChartData, HAlign, PointStyleData, Rgba, SeriesData, TrendlineData, UserShapeData, VAlign};
 /// Cap on points per series (keeps whole-column references from exploding).
 pub(crate) const MAX_POINTS: usize = 100_000;
 /// Cap on series per chart.
@@ -191,7 +190,7 @@ pub fn has_volatile_series(wb: &Workbook, sheet: usize, ch: &Chart) -> bool {
             .into_iter()
             .flatten()
             .any(|f| formula_volatile(wb, sheet, f, 0, &mut seen))
-    })
+    }) || ch.user_shapes.iter().filter_map(|u| u.text_link.as_deref()).any(|f| formula_volatile(wb, sheet, f, 0, &mut seen))
 }
 
 /// Names followed inside names before a formula counts as volatile.
@@ -316,7 +315,7 @@ fn nums(wb: &Workbook, sheet: usize, formula: &str, limit: usize) -> Vec<Option<
 /// Number format code of the first cell of a reference ("General" when not a reference).
 fn ref_format(wb: &Workbook, sheet: usize, formula: &str) -> String {
     parse_ref(wb, sheet, formula)
-        .and_then(|(sh, r)| wb.sheet(sh).map(|s| wb.styles.get(s.style_id(r.start)).num_fmt.0.to_string()))
+        .and_then(|(sh, r)| wb.sheet(sh).map(|s| wb.styles.get(s.style_id(r.start)).num_fmt.display_code(wb.region).to_owned()))
         .unwrap_or_else(|| "General".into())
 }
 
@@ -361,7 +360,7 @@ fn category_label(wb: &Workbook, src: Option<(&gridcraft_model::Sheet, RangeRef)
         let w = r.width().max(1) as usize;
         let at = r.start.offset((i / w) as i64, (i % w) as i64);
         if let Some(c) = at {
-            let code = &wb.styles.get(s.style_id(c)).num_fmt.0;
+            let code = wb.styles.get(s.style_id(c)).num_fmt.display_code(wb.region);
             if !code.eq_ignore_ascii_case("general") {
                 return clip_label(&format_value(v, &NumberFormat::parse_cached(code), wb.date_system).text, room);
             }
@@ -466,7 +465,7 @@ fn is_defined_name(wb: &Workbook, sheet: usize, t: &str) -> bool {
 
 /// A series name: a reference/formula or a defined name (`[0]!Title` in a file) is evaluated,
 /// a quoted or other bare literal is used as is.
-fn series_name(wb: &Workbook, sheet: usize, name: &str) -> String {
+pub fn series_name(wb: &Workbook, sheet: usize, name: &str) -> String {
     let t = name.trim();
     if let Some(q) = t.strip_prefix('"').and_then(|q| q.strip_suffix('"')) {
         return q.replace("\"\"", "\"");
@@ -479,6 +478,76 @@ fn series_name(wb: &Workbook, sheet: usize, name: &str) -> String {
     t.to_string()
 }
 
+fn resolve_rgba(c: Option<&Color>, theme: &Theme) -> Option<Rgba> {
+    c.and_then(|c| c.resolve(theme)).map(|[r, g, b]| [r, g, b, 0xFF])
+}
+
+fn resolve_stroke(c: Option<&Color>, width: Option<f32>, no_line: bool, theme: &Theme) -> Option<(Rgba, f32)> {
+    if no_line {
+        return None;
+    }
+    let rgba = resolve_rgba(c, theme)?;
+    let w = width.filter(|w| w.is_finite() && *w > 0.0).unwrap_or(0.75);
+    Some((rgba, w))
+}
+
+/// Evaluates a formula-linked text box (`textlink` / `f`) against the workbook, formatting
+/// numbers with the referenced cell's number format when it points at a cell.
+fn resolve_linked_text(wb: &Workbook, sheet: usize, f: &str) -> Option<String> {
+    let f = f.trim();
+    if f.is_empty() {
+        return None;
+    }
+    let val = evaluate(wb, sheet, CellRef::default(), f);
+    if matches!(val, Value::Empty | Value::Error(_)) {
+        return None;
+    }
+    if let Value::Number(_) = val
+        && let Some((sh, r)) = parse_ref(wb, sheet, f)
+        && let Some(s) = wb.sheet(sh)
+    {
+        let code = wb.styles.get(s.style_id(r.start)).num_fmt.display_code(wb.region);
+        if !code.eq_ignore_ascii_case("general") {
+            return Some(format_value(&val, &NumberFormat::parse_cached(code), wb.date_system).text);
+        }
+    }
+    let text = value_text(&val);
+    (!text.is_empty()).then_some(text)
+}
+
+pub(crate) fn resolve_user_shape(wb: Option<(&Workbook, usize)>, theme: &Theme, u: &ChartUserShape) -> UserShapeData {
+    let text = u.text_link.as_deref().and_then(|f| wb.and_then(|(w, s)| resolve_linked_text(w, s, f))).unwrap_or_else(|| u.text.clone());
+    let fill = if u.no_fill { None } else { resolve_rgba(u.fill.as_ref(), theme) };
+    let stroke = resolve_stroke(u.line_color.as_ref(), u.line_width, u.no_line, theme);
+    let text_color = resolve_rgba(u.text_color.as_ref(), theme).unwrap_or([0x26, 0x26, 0x26, 0xFF]);
+    let font_size = u.font_size.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(11.0);
+    let align = match u.align.unwrap_or(ShapeTextAlign::Center) {
+        ShapeTextAlign::Left => HAlign::Left,
+        ShapeTextAlign::Center => HAlign::Center,
+        ShapeTextAlign::Right => HAlign::Right,
+    };
+    let valign = match u.anchor.unwrap_or(ShapeTextAnchor::Middle) {
+        ShapeTextAnchor::Top => VAlign::Top,
+        ShapeTextAnchor::Middle => VAlign::Middle,
+        ShapeTextAnchor::Bottom => VAlign::Bottom,
+    };
+    UserShapeData {
+        x: u.x,
+        y: u.y,
+        w: u.w,
+        h: u.h,
+        abs_width: u.abs_width,
+        abs_height: u.abs_height,
+        text,
+        fill,
+        stroke,
+        text_color,
+        font_size,
+        bold: u.bold,
+        align,
+        valign,
+    }
+}
 /// Evaluates a chart's series formulas: names, values, categories (default "1", "2", …), X
 /// values (scatter/bubble), bubble sizes, number formats and colours (explicit, else the
 /// default palette derived from the workbook theme accents).
@@ -527,6 +596,46 @@ pub fn resolve(wb: &Workbook, sheet: usize, chart: &Chart) -> ChartData {
             })
             .collect::<Vec<_>>();
         trend_left = trend_left.saturating_sub(trendlines.len());
+        let line = resolve_stroke(s.line_color.as_ref(), s.line_width, s.no_line, &wb.theme);
+        let mut points: Vec<PointStyleData> = s
+            .points
+            .iter()
+            .take(4096)
+            .map(|p| PointStyleData {
+                idx: p.idx,
+                fill: if p.no_fill { None } else { resolve_rgba(p.fill.as_ref(), &wb.theme) },
+                no_fill: p.no_fill,
+                stroke: resolve_stroke(p.line_color.as_ref(), p.line_width, p.no_line, &wb.theme),
+                no_line: p.no_line,
+            })
+            .collect();
+        // Keep sorted and deduplicated (last wins on duplicate idx) for O(log N) lookup in `point_style`.
+        points.sort_by_key(|p| p.idx);
+        if !points.is_empty() {
+            let mut deduped: Vec<PointStyleData> = Vec::with_capacity(points.len());
+            for p in points {
+                if let Some(last) = deduped.last_mut().filter(|l| l.idx == p.idx) {
+                    *last = p;
+                } else {
+                    deduped.push(p);
+                }
+            }
+            points = deduped;
+        }
+        let data_labels = s.data_labels.clone().map(|mut dl| {
+            dl.points.truncate(4096);
+            dl.points.sort_by_key(|p| p.idx);
+            let mut deduped = Vec::with_capacity(dl.points.len());
+            for p in dl.points {
+                if let Some(last) = deduped.last_mut().filter(|l: &&mut gridcraft_model::DataLabelOverride| l.idx == p.idx) {
+                    *last = p;
+                } else {
+                    deduped.push(p);
+                }
+            }
+            dl.points = deduped;
+            dl
+        });
         series.push(SeriesData {
             name,
             values,
@@ -541,6 +650,11 @@ pub fn resolve(wb: &Workbook, sheet: usize, chart: &Chart) -> ChartData {
                 Some(code) if s.values.trim_start().starts_with('{') => code.clone(),
                 _ => ref_format(wb, sheet, &s.values),
             },
+            label_number_format: s.label_number_format.clone(),
+            line,
+            no_line: s.no_line,
+            points,
+            data_labels,
         });
     }
     let n = series.iter().map(|s| s.values.len()).max().unwrap_or(0);
@@ -550,7 +664,10 @@ pub fn resolve(wb: &Workbook, sheet: usize, chart: &Chart) -> ChartData {
     } else {
         default_palette(&wb.theme, n.min(PALETTE_CYCLE))
     };
-    ChartData { categories, category_levels, series, palette }
+    let area_fill = if chart.area_style.no_fill { None } else { resolve_rgba(chart.area_style.fill.as_ref(), &wb.theme) };
+    let area_stroke = resolve_stroke(chart.area_style.line_color.as_ref(), chart.area_style.line_width, chart.area_style.no_line, &wb.theme);
+    let user_shapes = chart.user_shapes.iter().take(256).map(|u| resolve_user_shape(Some((wb, sheet)), &wb.theme, u)).collect();
+    ChartData { categories, category_levels, series, palette, area_fill, area_stroke, user_shapes }
 }
 
 #[cfg(test)]

@@ -287,6 +287,27 @@ impl Dialog {
         }
     }
 
+    fn pivot_form(app: &SheetApp, change_source: bool) -> Option<Self> {
+        let pivot = crate::ribbon::selected_pivot(app)?;
+        Some(if change_source {
+            Self::form(
+                "pivotChangeSource",
+                "Change Data Source",
+                "pivot.changeSource",
+                vec![Field::Ref { key: "source", label: "Table or range:" }],
+                json!({"pivot": pivot.id, "source": pivot.source}),
+            )
+        } else {
+            Self::form(
+                "pivotOptions",
+                "PivotTable Options",
+                "pivot.options",
+                vec![Field::Check { key: "enableShowDetails", label: "Enable show details" }],
+                json!({"pivot": pivot.id, "enableShowDetails": pivot.enable_show_details}),
+            )
+        })
+    }
+
     /// Opens the named dialog with defaults from the active workbook, including a cell's stored hyperlink.
     /// The save the Save Workbook question holds back.
     pub(crate) fn pending_save(&self) -> Option<crate::state::PendingSave> {
@@ -365,7 +386,7 @@ impl Dialog {
                 "Column Width",
                 "home.columnWidth",
                 vec![Number { key: "chars", label: "Column width (characters):" }],
-                json!({"chars": app.session.active().and_then(|d| d.wb.active().map(|s| gridcraft_engine::cmd::format::points_to_chars(s.col_width(d.selection.active.col) as f64))).unwrap_or(8.43)}),
+                json!({"chars": app.session.active().and_then(|d| d.wb.active().map(|s| s.geometry.width_chars(s.col_width(d.selection.active.col) as f64))).unwrap_or(8.43)}),
             ),
             "defaultWidth" => Dialog::form(
                 "defaultWidth",
@@ -1020,6 +1041,7 @@ impl Dialog {
                 vec![Text { key: "name", label: "Name:" }, Text { key: "formula", label: "Formula:" }],
                 json!({"pivot": p("pivot"), "name": p("name"), "formula": p("formula")}),
             ),
+            "pivotOptions" | "pivotChangeSource" => Self::pivot_form(app, name == "pivotChangeSource")?,
             "goToSpecial" => Dialog::form(
                 "goToSpecial",
                 "Go To Special",

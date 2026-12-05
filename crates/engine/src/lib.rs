@@ -147,8 +147,23 @@ pub struct Clipboard {
     /// A multi-area copy: the areas as selected (for the marquee). `wb` then holds them slid
     /// together into one block at `range`. Empty for a single-range copy.
     pub areas: Vec<RangeRef>,
+    /// Copy encountered rows hidden by an applied filter, even if only one visible run remained.
+    pub(crate) filtered: bool,
     /// Trust of the source document: pasting content from a file someone else made carries it.
     pub trust: Trust,
+}
+
+impl Clipboard {
+    /// A cut moves its cells out of the source sheet as it is now, found by index. Inserting,
+    /// deleting or moving sheets can leave that index on another sheet or none, so the cut is
+    /// refused rather than taken from whatever sheet is there.
+    pub(crate) fn check_cut_source(&self, wb: &Workbook) -> Result<()> {
+        let uid = |wb: &Workbook| wb.sheets.get(self.sheet).map(|sh| sh.uid.get());
+        match uid(wb) {
+            Some(live) if Some(live) == uid(&self.wb) => Ok(()),
+            _ => Err(EngineError::Other("The source sheet for this cut has moved or been deleted. Cut it again to paste.".into())),
+        }
+    }
 }
 
 /// Whether a document's active content (macros) may run without asking the person first. There
@@ -314,6 +329,31 @@ fn trim_to_budget(history: &mut Vec<HistoryEntry>, byte_budget: usize) {
     }
 }
 
+fn refresh_empty_pivots(wb: &mut Workbook) -> Vec<(usize, RangeRef)> {
+    // Some Google Sheets exports carry refreshOnLoad pivots with an empty location. The XLSX
+    // reader marks those reports with no last range; populate them before the document is shown.
+    let mut refreshed = Vec::new();
+    for si in 0..wb.sheets.len() {
+        let count = wb.sheet(si).map(|s| s.pivots.len()).unwrap_or(0);
+        for idx in 0..count {
+            let needs_refresh = wb
+                .sheet(si)
+                .and_then(|s| {
+                    let pt = s.pivots.get(idx)?;
+                    Some(match pt.last_range {
+                        None => true,
+                        Some(r) => !s.cells.iter_range(r).any(|(_, c)| c.has_content()),
+                    })
+                })
+                .unwrap_or(false);
+            if needs_refresh && let Ok(range) = crate::pivot::refresh(wb, si, idx, false) {
+                refreshed.push((si, range));
+            }
+        }
+    }
+    refreshed
+}
+
 /// A writer that only counts the bytes written to it.
 struct ByteCounter(usize);
 
@@ -335,14 +375,27 @@ impl DocState {
         let _ = gridcraft_model::PIVOT_INDEXER.set(pivot::index_cells);
         let mut calc = Calc::new();
         calc.recalc_all(&mut wb);
+        if !refresh_empty_pivots(&mut wb).is_empty() {
+            calc.recalc_all(&mut wb);
+        }
         Self::with_calc(wb, calc, path, title, trust)
     }
-    /// A workbook as its file saved it: the dependency graph is built but nothing is
-    /// evaluated, so every value is the one the file holds until an edit reaches it. `trust`
-    /// is as for [`DocState::new`].
-    pub fn from_saved(wb: Workbook, path: Option<String>, title: String, trust: Trust) -> DocState {
+    /// A workbook as its file saved it: the dependency graph is built and stored cell values are
+    /// kept as-is, except that any PivotTable whose worksheet target area is blank (`last_range`
+    /// is `None` or contains no content, as in `refreshOnLoad` exports with an unpopulated placeholder
+    /// location) is refreshed from its source and recalculates only formulas that depend on the
+    /// refreshed cells. `trust` is as for [`DocState::new`].
+    pub fn from_saved(mut wb: Workbook, path: Option<String>, title: String, trust: Trust) -> DocState {
         let mut calc = Calc::new();
         calc.rebuild(&wb);
+        let refreshed = refresh_empty_pivots(&mut wb);
+        if !refreshed.is_empty() {
+            let changed: Vec<(usize, CellRef)> = refreshed.iter().flat_map(|(si, r)| r.iter().map(move |c| (*si, c))).collect();
+            let prev_mode = wb.calc.mode;
+            wb.calc.mode = gridcraft_model::CalcMode::Automatic;
+            calc.cells_changed(&mut wb, &changed);
+            wb.calc.mode = prev_mode;
+        }
         Self::with_calc(wb, calc, path, title, trust)
     }
     fn with_calc(mut wb: Workbook, calc: Calc, path: Option<String>, title: String, trust: Trust) -> DocState {
@@ -506,6 +559,10 @@ pub type TextWidth = Arc<dyn Fn(&str, &model::Font, bool) -> f32 + Send + Sync>;
 #[derive(Default)]
 pub struct Session {
     docs: Vec<DocState>,
+    /// Startup region selected by the front end, never discovered by the engine.
+    region: Option<&'static gridcraft_core::Region>,
+    /// Explicit headless export region; interactive sessions default data exports to en-US.
+    export_region: Option<&'static gridcraft_core::Region>,
     /// Index in `docs` of the active window's workbook.
     active: usize,
     /// Windows on the open workbooks ([`windows`]); every workbook has at least one.
@@ -583,6 +640,27 @@ impl Session {
     pub fn new() -> Session {
         Session::default()
     }
+
+    /// Starts a host-independent session with one explicit display and data export region.
+    pub fn with_region(region: &'static gridcraft_core::Region) -> Self {
+        Self { region: Some(region), export_region: Some(region), ..Self::default() }
+    }
+
+    /// Starts an interactive session where only screen and print use the host's region.
+    pub fn with_display_region(region: &'static gridcraft_core::Region) -> Self {
+        Self { region: Some(region), ..Self::default() }
+    }
+
+    fn export_region(&self) -> &'static gridcraft_core::Region {
+        self.export_region.unwrap_or_else(gridcraft_core::region::default_region)
+    }
+
+    fn apply_region(&self, wb: &mut Workbook) {
+        if let Some(region) = self.region {
+            wb.region = region;
+        }
+    }
+
     pub fn documents(&self) -> &[DocState] {
         &self.docs
     }
@@ -628,7 +706,18 @@ impl Session {
         cmd::locked_cell_error(sh, at, &d.unlocked_ranges)
     }
     /// Opens a workbook in a new window, which becomes the active one.
-    pub fn add_document(&mut self, d: DocState) -> usize {
+    pub fn add_document(&mut self, mut d: DocState) -> usize {
+        // The region is how the session shows the workbook, not an edit: it leaves a clean
+        // workbook clean and a modified one modified.
+        if let Some(region) = self.region.filter(|&region| region != d.wb.region) {
+            let clean = !d.is_dirty();
+            Arc::make_mut(&mut d.wb).region = region;
+            if clean {
+                d.saved = d.wb.clone();
+            } else {
+                Arc::make_mut(&mut d.saved).region = region;
+            }
+        }
         let uid = d.uid;
         self.docs.push(d);
         let w = self.push_window(uid);
@@ -656,6 +745,7 @@ impl Session {
     pub fn new_workbook(&mut self) -> usize {
         let n = (1..).find(|n| !self.docs.iter().any(|d| d.title == format!("Book{n}") && d.path.is_none())).unwrap_or(1);
         let mut wb = Workbook::new();
+        self.apply_region(&mut wb);
         wb.props.author = self.prefs.user_name.clone();
         for _ in 1..self.prefs.sheets_in_new_workbook.clamp(1, 255) {
             let name = wb.next_sheet_name();

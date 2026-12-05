@@ -359,10 +359,15 @@ fn shift(c: CellRef, dr: i64, dc: i64, t: &str) -> R<CellRef> {
 fn header_col(env: &Env, place: Place, row: u32, h: &str) -> Option<i64> {
     let sh = env.wb.sheet(place.sheet)?;
     let r = place.range;
+    let mut cf = crate::cf::CfCache::new();
     (r.start.col..=r.end.col)
         // The header's value, however the sheet shows it: with Show Formulas on, the cell's
         // display text is its formula.
-        .position(|c| crate::display::value_text(env.wb, sh, CellRef::new(row, c)).trim().eq_ignore_ascii_case(h.trim()))
+        .position(|c| {
+            crate::display::value_text_with_cf(env.wb, place.sheet, sh, CellRef::new(row, c), &mut cf, env.wb.region)
+                .trim()
+                .eq_ignore_ascii_case(h.trim())
+        })
         .map(|i| i as i64 + 1)
 }
 
@@ -585,6 +590,8 @@ mod tests {
             formula: "Sheet1!$F$20".into(),
             comment: String::new(),
             hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
         });
         wb.names.push(gridcraft_model::DefinedName {
             name: "Rates".into(),
@@ -592,6 +599,8 @@ mod tests {
             formula: "'My Data'!$A$1:$A$5".into(),
             comment: String::new(),
             hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
         });
         wb
     }
@@ -616,7 +625,13 @@ mod tests {
         let formula = Some(std::sync::Arc::new(gridcraft_model::Formula::new("\"Amo\"&\"unt\"")));
         sh.set_cell(
             CellRef::new(1, 2),
-            gridcraft_model::Cell { value: gridcraft_core::Value::text("Amount"), formula, style: Default::default(), py: None },
+            gridcraft_model::Cell {
+                value: gridcraft_core::Value::text("Amount"),
+                formula,
+                style: Default::default(),
+                rich: Default::default(),
+                py: None,
+            },
         );
         sh.show_formulas = true;
         let inputs = vec![("Input".to_string(), place("B2:D11"), true)];
@@ -803,6 +818,8 @@ mod tests {
                 formula: formula.into(),
                 comment: String::new(),
                 hidden: false,
+                uid: Default::default(),
+                legacy_grid: false,
             });
         }
         let env = Env { wb: &wb, active_sheet: 0, inputs: &[], output: None, item: None };
@@ -891,6 +908,7 @@ mod tests {
         sh.tables.push(gridcraft_model::Table {
             id: 1,
             name: "Empty".into(),
+            xlsx_name: None,
             range: RangeRef::parse("H1:J1").unwrap(),
             header_row: true,
             totals_row: false,
@@ -905,6 +923,7 @@ mod tests {
             table_type: None,
             connection_id: None,
             query_table: None,
+            uid: Default::default(),
         });
         let inputs = vec![("Input".to_string(), place("B2:D2"), true), ("Plain".to_string(), place("B2:D2"), false)];
         let env = Env { wb: &wb, active_sheet: 0, inputs: &inputs, output: None, item: None };
@@ -951,6 +970,8 @@ mod tests {
             formula: "'US$'!$F$20".into(),
             comment: String::new(),
             hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
         });
         let env = Env { wb: &wb, active_sheet: 0, inputs: &[], output: None, item: None };
         check(&env, "Name:Dollars", "'US$'!F20");

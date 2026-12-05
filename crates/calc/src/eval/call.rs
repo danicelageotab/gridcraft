@@ -1,8 +1,16 @@
 use super::array::{Acc, Agg, zip2, zip3};
 use super::format::same_kind;
-use super::special::{ev_shape, resized_sum_range, resizes_sum_range};
-use super::{Area, Arg, Array, CellError, Ev, Evaluator, Expr, FnCtx, Lambda, Pipe, Value, compare, err};
+use super::special::{ev_shape, linked_parts, resized_sum_range, resizes_sum_range, takes_reference};
+use super::{Area, Arg, Array, CellError, Ev, Evaluator, Expr, FnCtx, Lambda, OneCellReading, Pipe, Value, compare, err};
 use std::sync::Arc;
+
+/// A LET/LAMBDA variable can shadow a newer function, but not its qualified file spelling.
+pub(super) fn bound_future_lambda<'a>(env: &'a [(String, Ev)], name: &str) -> Option<&'a Arc<Lambda>> {
+    match env.iter().rev().find(|(key, _)| gridcraft_formula::same_name(key, name)) {
+        Some((_, Ev::L(l))) if gridcraft_formula::file_prefix(name).is_some() => Some(l),
+        _ => None,
+    }
+}
 
 impl<'h> Evaluator<'h> {
     /// `IF` with an array condition: element-wise.
@@ -17,6 +25,30 @@ impl<'h> Evaluator<'h> {
     }
 
     pub(super) fn call(&mut self, name: &str, args: &[Expr]) -> Ev {
+        // An explicitly qualified call (`_xlfn.VSTACK`, which the parser keeps only under a LET
+        // or LAMBDA variable of that name) is the built-in: Excel gives 1 for
+        // `LET(vstack,LAMBDA(x,5),_xlfn.VSTACK(1))` (Excel for Mac 16.115.2, object-model
+        // measurement of a synthetic workbook).
+        let qualified = gridcraft_formula::qualified_builtin(name);
+        if qualified.is_some_and(|bare| !gridcraft_functions::is_known_function(bare)) {
+            return err(CellError::Name);
+        }
+        let name = qualified.unwrap_or(name);
+        // The parser normally uppercases calls. An already-stored AST can carry old casing.
+        let name = if name.bytes().any(|b| b.is_ascii_lowercase()) {
+            gridcraft_functions::canonical_function_name(name).filter(|canonical| canonical.eq_ignore_ascii_case(name)).unwrap_or(name)
+        } else {
+            name
+        };
+        // A LET or LAMBDA variable holding a LAMBDA comes before a newer (`_xlfn.`) function of
+        // its name: Excel gives 5 for `LET(vstack,LAMBDA(x,5),vstack(1))` (Batch 5,
+        // `x30-lambda-collisions` A6). Older functions keep the built-in (unmeasured).
+        if qualified.is_none()
+            && let Some(l) = bound_future_lambda(&self.env, name)
+        {
+            let l = Arc::clone(l);
+            return self.apply_lambda(&l, args);
+        }
         match name {
             "IF" => self.if_call(args),
             "IFS" => {
@@ -64,14 +96,14 @@ impl<'h> Evaluator<'h> {
                 let Some(Ev::R(a)) = args.first().map(|a| self.eval(a)) else { return err(CellError::NA) };
                 let Some(a) = a.first() else { return err(CellError::NA) };
                 let wb = self.host.workbook();
-                let f = wb.sheet(a.sheet).and_then(|s| s.cell(a.range.start)).and_then(|c| c.formula.clone());
+                let f = wb.sheet(a.sheet).and_then(|s| s.cell(a.range.start)).and_then(|c| c.formula.as_deref());
                 // A formula formatted Hidden on a protected sheet stays hidden from FORMULATEXT too.
                 let hidden = wb.sheet(a.sheet).is_some_and(|s| s.is_protected() && wb.styles.get(s.style_id(a.range.start)).protection.hidden);
                 if name == "ISFORMULA" {
                     Ev::V(Value::Bool(f.is_some()))
                 } else {
                     match f {
-                        Some(f) if !hidden => Ev::V(Value::text(format!("={}", f.text))),
+                        Some(f) if !hidden => Ev::V(Value::text(format!("={}", f.bar_body()))),
                         _ => err(CellError::NA),
                     }
                 }
@@ -80,7 +112,11 @@ impl<'h> Evaluator<'h> {
             "OFFSET" => self.offset(args),
             "INDIRECT" => self.indirect(args),
             "INDEX" => self.index(args),
+            "FILTER" => self.filter_call(args),
+            "SUMPRODUCT" => self.sumproduct_call(args),
             "XLOOKUP" => self.xlookup(args),
+            "VLOOKUP" | "HLOOKUP" => self.vh_lookup(name == "VLOOKUP", args),
+            "LOOKUP" => self.lookup_call(args),
             "CELL" => self.cell_info(args),
             "TRIMRANGE" => self.trimrange(args),
             "GETPIVOTDATA" => self.getpivotdata(args),
@@ -120,7 +156,7 @@ impl<'h> Evaluator<'h> {
                     }
                 }
                 let Some(body) = args.last() else { return err(CellError::Value) };
-                Ev::L(Arc::new(Lambda { params, body: body.clone(), env: self.env.clone() }))
+                Ev::L(Arc::new(Lambda { params, body: body.clone(), env: self.env.clone(), shift: self.shift }))
             }
             "ISOMITTED" => {
                 let r = matches!(args.first(), Some(Expr::Name(n)) if self.env.iter().rev().find(|(k, _)| gridcraft_formula::same_name(k, n)).is_some_and(|(_, v)| matches!(v, Ev::V(Value::Empty))));
@@ -157,9 +193,10 @@ impl<'h> Evaluator<'h> {
         if let Value::Array(array) = &condition {
             let when_true = self.arg_val(args, 1).unwrap_or(Value::Bool(true));
             let when_false = if args.len() > 2 { self.arg_val(args, 2).unwrap_or(Value::Bool(false)) } else { Value::Bool(false) };
+            let deref_empty = |v: &Value| if matches!(v, Value::Empty) { Value::Number(0.0) } else { v.clone() };
             return Ev::V(zip3(array, &when_true, &when_false, |condition, when_true, when_false| match condition.to_bool() {
-                Ok(true) => when_true.clone(),
-                Ok(false) => when_false.clone(),
+                Ok(true) => deref_empty(when_true),
+                Ok(false) => deref_empty(when_false),
                 Err(error) => Value::Error(error),
             }));
         }
@@ -286,7 +323,12 @@ impl<'h> Evaluator<'h> {
             return Ev::V(Value::number(count as f64));
         }
         match self.eval(&args[0]) {
-            Ev::R(areas) if is_sheet => areas.first().map_or(err(CellError::Ref), |area| Ev::V(Value::number(area.sheet as f64 + 1.0))),
+            Ev::R(areas) if is_sheet => match areas.first() {
+                // A sheet of a linked workbook has no number in this one.
+                Some(area) if linked_parts(area.sheet).is_some() => err(CellError::NA),
+                Some(area) => Ev::V(Value::number(area.sheet as f64 + 1.0)),
+                None => err(CellError::Ref),
+            },
             Ev::R(areas) => {
                 let mut sheets: Vec<usize> = areas.iter().map(|area| area.sheet).collect();
                 sheets.dedup();
@@ -300,9 +342,22 @@ impl<'h> Evaluator<'h> {
     }
 
     pub(super) fn builtin(&mut self, name: &str, args: &[Expr]) -> Ev {
+        self.builtin_with_pre(name, args, Vec::new())
+    }
+
+    /// Resolves a call with no built-in implementation. `_xludf.` only names workbook names.
+    pub(super) fn non_builtin_callee(&mut self, name: &str) -> Ev {
+        match gridcraft_formula::user_defined_name(name) {
+            Some(defined) => self.defined_name(defined),
+            // Future built-ins without an implementation cannot call defined names.
+            None if gridcraft_formula::file_prefix(name).is_some() => self.local_name(name).unwrap_or_else(|| err(CellError::Name)),
+            None => self.name(name),
+        }
+    }
+
+    pub(super) fn builtin_with_pre(&mut self, name: &str, args: &[Expr], mut pre: Vec<(usize, Ev)>) -> Ev {
         let Some(spec) = gridcraft_functions::lookup(name) else {
-            // A defined name holding a LAMBDA, or a LET-bound lambda.
-            return match self.name(name) {
+            return match self.non_builtin_callee(name) {
                 Ev::L(l) => self.apply_lambda(&l, args),
                 Ev::V(Value::Error(x)) => err(x),
                 _ => err(CellError::Name),
@@ -327,7 +382,10 @@ impl<'h> Evaluator<'h> {
             _ => None,
         };
         for (i, a) in args.iter().enumerate() {
-            let mut ev = self.eval(a);
+            let mut ev = match pre.iter().position(|(idx, _)| *idx == i) {
+                Some(p) => pre.swap_remove(p).1,
+                None => self.eval(a),
+            };
             if lambda_at == Some(i)
                 && let Ev::L(l) = &ev
             {
@@ -341,6 +399,18 @@ impl<'h> Evaluator<'h> {
             {
                 criteria = Some(*area);
             }
+            // The *IF(S) range parameters reject links to closed workbooks. Propagate argument
+            // errors, including deleted or off-grid references and computed errors such as
+            // COUNTIF(INDIRECT("bad"), …), rather than counting them as range contents.
+            let linked = matches!(&ev, Ev::R(areas) if areas.iter().any(|x| linked_parts(x.sheet).is_some()));
+            if takes_reference(spec.name, i)
+                && (linked || matches!(ev, Ev::V(Value::Error(_))) || matches!(a, Expr::Error(_) | Expr::LinkedRefError(_)))
+            {
+                return err(match self.deref(ev) {
+                    Value::Error(e) => e,
+                    _ => CellError::Value,
+                });
+            }
             if resizes_sum_range(name, args.len()) {
                 if i == 0 {
                     criteria_shape = ev_shape(&ev);
@@ -352,8 +422,18 @@ impl<'h> Evaluator<'h> {
                 }
             }
             let from_ref = matches!(ev, Ev::R(_));
+            let written_shape = match &ev {
+                Ev::R(areas) => match areas.as_slice() {
+                    [area] => Some((area.range.height() as usize, area.range.width() as usize)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            // A legacy lookup's multi-area index is an invalid reference, not a vector of
+            // indexes. Keep it reference-sourced so a miss still beats the index error.
+            let legacy_lookup_index = self.legacy_array && i == 2 && matches!(spec.name, "VLOOKUP" | "HLOOKUP");
             let value = match ev {
-                Ev::R(areas) if areas.len() > 1 => {
+                Ev::R(areas) if areas.len() > 1 && !legacy_lookup_index => {
                     // Multi-area references (unions): flatten into one row for aggregates.
                     let mut vals = Vec::new();
                     for ar in &areas {
@@ -366,9 +446,16 @@ impl<'h> Evaluator<'h> {
                 }
                 ev => self.deref(ev),
             };
+            // A large reference is read inside the used range only (`A:A`): its full shape goes
+            // with it, for functions that count the blanks past it (COUNTIF, COUNTBLANK).
+            let full_shape = match (&value, written_shape) {
+                (Value::Array(a), Some(shape)) if (a.rows, a.cols) != shape => Some(shape),
+                _ => None,
+            };
             // Only an argument left out (`f(a,,b)`) is omitted; one that computes a blank is given.
             let blank_value = !from_ref && value == Value::Empty && lambda_at != Some(i) && !matches!(a, Expr::Missing);
-            evaluated.push(Arg { value, from_ref, blank_value });
+            let value = one_cell_reference_as_array(self.host.one_cell_reading(), spec.name, from_ref, value);
+            evaluated.push(Arg { value, from_ref, blank_value, full_shape });
         }
         // The function may go through every value it is given (a SUM inside each call of a
         // LAMBDA over a large array): the values count against the cell's work.
@@ -393,11 +480,28 @@ impl<'h> Evaluator<'h> {
     /// Only `SUM`, `COUNT` and `AVG` are supported currently.
     fn aggregate(&mut self, kind: Agg, args: &[Expr]) -> Ev {
         let mut acc = Acc::default();
+        let mut direct_error = None;
         let mut first_error = None;
         for a in args {
-            let ev = self.eval(a);
+            let mut ev = self.eval(a);
+            // A literal text argument contributes zero on transition sheets.
+            if self.transition && kind == Agg::Average && matches!(ev, Ev::V(Value::Text(_))) {
+                let mut literal = a;
+                while let Expr::Paren(inner) = literal {
+                    literal = inner;
+                }
+                if matches!(literal, Expr::Text(_)) {
+                    ev = Ev::V(Value::Number(0.0));
+                }
+            }
             let steps = match ev {
                 Ev::R(areas) => areas.iter().map(|area| self.aggregate_area(kind, area, &mut acc)).collect(),
+                Ev::V(Value::Error(e)) => {
+                    if kind != Agg::Count && direct_error.is_none() {
+                        direct_error = Some(e);
+                    }
+                    vec![self.aggregate_value(kind, Value::Error(e), false, &mut acc)]
+                }
                 ev => {
                     let value = self.deref(ev);
                     vec![self.aggregate_value(kind, value, false, &mut acc)]
@@ -407,17 +511,16 @@ impl<'h> Evaluator<'h> {
                 first_error = steps.into_iter().find_map(Result::err);
             }
         }
-        first_error.unwrap_or_else(|| Ev::V(acc.finish(kind)))
+        direct_error.map(err).or(first_error).unwrap_or_else(|| Ev::V(acc.finish(kind)))
     }
 
     /// Adds one area to `acc`; `Err` is the result the function ends with.
     fn aggregate_area(&mut self, kind: Agg, a: &Area, acc: &mut Acc) -> Result<(), Ev> {
-        if !a.range.is_single() {
-            // COUNT never reads the sum, so it may reuse every block's remembered count.
-            // SUM and AVERAGE must walk so SUM can snap only its last addition (the remembered
-            // block sum does not keep that last add).
+        if !a.range.is_single() && linked_parts(a.sheet).is_none() {
+            // Only COUNT reuses a remembered block count. SUM walks to retain its last
+            // addend for snapping; AVERAGE walks to keep the unsnapped addition order.
             if kind == Agg::Count
-                && let Some((_sum, count)) = self.host.range_sum(a.sheet, a.range)
+                && let Some((_, count)) = self.host.range_sum(a.sheet, a.range)
             {
                 acc.add_range_sum(0.0, count);
                 return Ok(());
@@ -454,7 +557,7 @@ impl<'h> Evaluator<'h> {
         let Some(count) = gridcraft_functions::lookup("COUNT") else {
             return Err(err(CellError::Name));
         };
-        let args = [Arg { value, from_ref, blank_value: false }];
+        let args = [Arg { value, from_ref, blank_value: false, full_shape: None }];
         if kind != Agg::Count {
             match gridcraft_functions::numbers(&args) {
                 Ok(ns) => ns.into_iter().for_each(|n| acc.add(n)),
@@ -480,5 +583,18 @@ impl<'h> Evaluator<'h> {
         }
         let u = n.to_ascii_uppercase();
         gridcraft_functions::lookup(&u).map(|_| u)
+    }
+}
+
+/// SUMPRODUCT reads a reference as an array even when it is one cell, so text there counts as 0,
+/// whether it is written with two corners or one: Excel 16.114 calculates `SUMPRODUCT(A1,B1)`
+/// and `SUMPRODUCT(A1:A1,B1:B1)` over the text "4" (typed or a formula's) and 2 as 0. A value
+/// written in the formula is left as it is. Excel 2013 and earlier ([`OneCellReading::Scalar`])
+/// read a reference to one cell as the value in it, text included.
+fn one_cell_reference_as_array(reading: OneCellReading, function: &str, from_ref: bool, value: Value) -> Value {
+    if reading == OneCellReading::Array && function == "SUMPRODUCT" && from_ref && !matches!(value, Value::Array(_)) {
+        Value::from(Array::scalar(value))
+    } else {
+        value
     }
 }

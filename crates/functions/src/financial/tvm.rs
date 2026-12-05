@@ -1,4 +1,4 @@
-use super::{Arg, CellError, Ctx, R, Value, array_numbers, as_array, flatten, num, num_val, numbers, opt_num, type_arg};
+use super::{Arg, CellError, Ctx, DateSystem, R, Value, array_numbers, as_array, flatten, num, num_val, numbers, opt_num, type_arg};
 
 // ---------------------------------------------------------------------------------------------
 // Time value of money
@@ -248,57 +248,105 @@ pub(super) fn npv(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     num_val(sum)
 }
 
-/// Values and dates for XNPV/XIRR: both must be numeric and of equal length. XNPV rejects a
-/// date before the first; XIRR (`lenient`) takes it, as Excel does.
-///
-/// Blank cells follow what Excel returns (observed on synthetic workbooks). With `lenient` (XIRR)
-/// a blank value counts as 0 and a blank date is ignored when its value is blank or 0; a nonzero
-/// value without a date is `#NUM!`, except in the first row, where the date is read as day 0.
-/// XNPV is strict: a blank (or text) value or a blank date is `#NUM!`, except in the first row,
-/// where it is `#VALUE!`.
-fn dated_flows(values: &Value, dates: &Value, lenient: bool) -> R<(Vec<f64>, Vec<f64>)> {
+/// Values and dates for XNPV: every element must be a number (no blanks, text, or booleans).
+/// Excel returns `#VALUE!` if the first value or first date is non-numeric, `#NUM!` if any
+/// subsequent element is non-numeric, lengths differ, or any date precedes `dates[0]` or `0`.
+fn xnpv_flows(values: &Value, dates: &Value) -> R<(Vec<f64>, Vec<f64>)> {
     let va = as_array(values);
     let da = as_array(dates);
-    if va.data.len() != da.data.len() {
+    if va.data.len() != da.data.len() || va.data.is_empty() {
         return Err(CellError::Num);
     }
     let mut v = Vec::with_capacity(va.data.len());
     let mut d = Vec::with_capacity(da.data.len());
     for (i, (x, y)) in va.data.iter().zip(da.data.iter()).enumerate() {
-        // Excel (XNPV): a blank or text value or a blank date is #NUM!, except in the first row,
-        // where it is #VALUE!.
-        let strict_err = if i == 0 { CellError::Value } else { CellError::Num };
-        let value = match x {
-            Value::Number(n) => *n,
-            Value::Empty if lenient => 0.0,
-            Value::Empty => return Err(strict_err),
-            Value::Error(e) => return Err(*e),
-            _ if lenient => return Err(CellError::Value),
-            _ => return Err(strict_err),
-        };
-        match y {
-            Value::Number(n) => d.push(n.trunc()),
-            Value::Error(e) => return Err(*e),
-            Value::Text(_) => d.push(y.to_number()?.trunc()),
-            Value::Empty if !lenient => return Err(strict_err),
-            // XIRR skips a blank date next to a 0 flow and reads one in the first row as day 0.
-            Value::Empty if value == 0.0 => continue,
-            Value::Empty if i == 0 => d.push(0.0),
-            Value::Empty => return Err(CellError::Num),
-            _ => return Err(CellError::Value),
+        if let Value::Error(e) = x {
+            return Err(*e);
         }
-        v.push(value);
+        if let Value::Error(e) = y {
+            return Err(*e);
+        }
+        let non_num = if i == 0 { CellError::Value } else { CellError::Num };
+        let xv = match x {
+            Value::Number(n) => *n,
+            _ => return Err(non_num),
+        };
+        let dv = match y {
+            Value::Number(n) => n.trunc(),
+            _ => return Err(non_num),
+        };
+        v.push(xv);
+        d.push(dv);
     }
     let d0 = *d.first().ok_or(CellError::Num)?;
-    if d.iter().any(|&x| (x < d0 && !lenient) || x < 0.0) {
+    if d.iter().any(|&x| x < d0 || x < 0.0) {
         return Err(CellError::Num);
+    }
+    Ok((v, d))
+}
+
+/// Coerces one cell in an XIRR `values` or `dates` argument: blanks become `0.0`, numeric/date
+/// text parses in `sys`, errors propagate, and non-numeric text or booleans return `#VALUE!`.
+fn xirr_num(v: &Value, sys: DateSystem) -> R<f64> {
+    match v {
+        Value::Number(n) => Ok(*n),
+        Value::Empty => Ok(0.0),
+        Value::Text(_) => v.to_number_in(sys),
+        Value::Error(e) => Err(*e),
+        _ => Err(CellError::Value),
+    }
+}
+
+/// Values and dates for XIRR: blanks coerce to `0.0` (with a blank date in row 0 read as day 0,
+/// a blank date next to a 0 or blank flow skipped, and a blank date next to a nonzero flow
+/// returning `#NUM!`), numeric and date text coerce via `xirr_num`, booleans and non-numeric text
+/// return `#VALUE!`, and negative dates return `#NUM!`. Unlike XNPV, Excel allows dates earlier
+/// than `dates[0]`.
+fn xirr_flows(values: &Value, dates: &Value, sys: DateSystem) -> R<(Vec<f64>, Vec<f64>)> {
+    let va = as_array(values);
+    let da = as_array(dates);
+    if va.data.len() != da.data.len() || va.data.is_empty() {
+        return Err(CellError::Num);
+    }
+    let mut v = Vec::with_capacity(va.data.len());
+    let mut d = Vec::with_capacity(da.data.len());
+    for (i, (x, y)) in va.data.iter().zip(da.data.iter()).enumerate() {
+        if let Value::Error(e) = x {
+            return Err(*e);
+        }
+        if let Value::Error(e) = y {
+            return Err(*e);
+        }
+        let xv = xirr_num(x, sys)?;
+        match y {
+            Value::Number(n) => {
+                let dv = n.trunc();
+                if dv < 0.0 {
+                    return Err(CellError::Num);
+                }
+                d.push(dv);
+            }
+            Value::Text(_) => {
+                let dv = y.to_number_in(sys)?.trunc();
+                if dv < 0.0 {
+                    return Err(CellError::Num);
+                }
+                d.push(dv);
+            }
+            Value::Empty if i == 0 => d.push(0.0),
+            Value::Empty if xv == 0.0 => continue,
+            Value::Empty => return Err(CellError::Num),
+            Value::Error(e) => return Err(*e),
+            _ => return Err(CellError::Value),
+        }
+        v.push(xv);
     }
     Ok((v, d))
 }
 
 fn xnpv_calc(rate: f64, v: &[f64], d: &[f64]) -> f64 {
     let d0 = d.first().copied().unwrap_or(0.0);
-    v.iter().zip(d).map(|(x, t)| x / (1.0 + rate).powf((t - d0) / 365.0)).sum()
+    v.iter().zip(d).map(|(&x, &t)| if x == 0.0 { 0.0 } else { x / (1.0 + rate).powf((t - d0) / 365.0) }).sum()
 }
 
 pub(super) fn xnpv(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
@@ -306,7 +354,7 @@ pub(super) fn xnpv(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     if rate <= -1.0 {
         return Err(CellError::Num);
     }
-    let (v, d) = dated_flows(&a.get(1).ok_or(CellError::Value)?.value, &a.get(2).ok_or(CellError::Value)?.value, false)?;
+    let (v, d) = xnpv_flows(&a.get(1).ok_or(CellError::Value)?.value, &a.get(2).ok_or(CellError::Value)?.value)?;
     num_val(xnpv_calc(rate, &v, &d))
 }
 
@@ -359,7 +407,9 @@ impl XirrSolver<'_> {
         }
         let mut sum = 0.0;
         for (x, t) in self.values.iter().zip(&self.years) {
-            sum += x / base.powf(*t);
+            if *x != 0.0 {
+                sum += x / base.powf(*t);
+            }
         }
         if sum.is_finite() { Ok(sum) } else { Err(CellError::Num) }
     }
@@ -449,8 +499,8 @@ impl XirrSolver<'_> {
     }
 }
 
-pub(super) fn xirr(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let (v, d) = dated_flows(&a.first().ok_or(CellError::Value)?.value, &a.get(1).ok_or(CellError::Value)?.value, true)?;
+pub(super) fn xirr(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
+    let (v, d) = xirr_flows(&a.first().ok_or(CellError::Value)?.value, &a.get(1).ok_or(CellError::Value)?.value, c.date_system())?;
     // A Boolean guess is #VALUE!: Excel does not read TRUE/FALSE as 1/0 here, while `opt_num`
     // would. Every other coercion (a numeric guess, numeric text, an empty literal) stays.
     let guess = match a.get(2).map(|g| g.value.scalar()) {

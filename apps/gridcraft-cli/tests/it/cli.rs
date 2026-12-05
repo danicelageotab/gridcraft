@@ -23,6 +23,63 @@ fn tmpdir(name: &str) -> PathBuf {
 }
 
 #[test]
+fn displayed_builtin_dates_use_only_the_requested_region() {
+    use gridcraft_engine::core::{CellRef, Value};
+    use gridcraft_engine::model::{NumFmt, StyleId, Workbook};
+
+    let dir = tmpdir("regional-dates");
+    let input = dir.join("dates.xlsx");
+    let mut wb = Workbook::new();
+    let date = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::from_builtin_id(14).unwrap());
+    let datetime = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::from_builtin_id(22).unwrap());
+    let literal = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new("m/d/yyyy"));
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.default_col_width = 180.0;
+    for (col, serial, style) in [(0, 36932.0, date), (1, 37292.62013888889, datetime), (2, 36932.0, literal)] {
+        let at = CellRef::new(0, col);
+        sh.set_value(at, Value::Number(serial));
+        sh.set_style(at, style);
+    }
+    std::fs::write(&input, gridcraft_xlsx::write_xlsx(&wb).unwrap()).unwrap();
+    let path = input.to_str().unwrap();
+    let display = |host: &str, region: Option<&str>| {
+        let mut cmd = bin();
+        cmd.env_remove("LC_ALL").env("LC_TIME", host).args(["display", path, "--json"]);
+        if let Some(region) = region {
+            cmd.args(["--region", region]);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    let us = display("en_CA.UTF-8", None);
+    let ca = display("en_US.UTF-8", Some("en-CA"));
+    assert_eq!(us, display("en_US.UTF-8", None));
+    assert_eq!(us, display("en_CA.UTF-8", Some("en-US")));
+    assert_eq!(ca, display("en_CA.UTF-8", Some("en-CA")));
+    let text = |dump: &[u8]| {
+        let v: serde_json::Value = serde_json::from_slice(dump).unwrap();
+        v["sheets"][0]["cells"].as_array().unwrap().iter().map(|c| c["text"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(text(&us), ["2/10/2001", "2/5/2002 14:53", "2/10/2001"]);
+    assert_eq!(text(&ca), ["2001-02-10", "2002-02-05 14:53", "2/10/2001"]);
+
+    let csv = dir.join("dates.csv");
+    ok(&["convert", path, csv.to_str().unwrap(), "--region=en-CA"]);
+    assert_eq!(std::fs::read_to_string(csv).unwrap().trim_end(), "2001-02-10,2002-02-05 14:53,2/10/2001");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn region_option_lists_supported_tags_on_rejection() {
+    let out = run(&["eval", "=1", "--region", "en-CA-u-ca-gregory"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8(out.stderr).unwrap();
+    let (_, tags) = err.split_once("accepted tags: ").unwrap();
+    assert!(tags.trim().split(", ").any(|tag| tag == "en-CA"));
+}
+
+#[test]
 fn version_and_usage() {
     assert_eq!(ok(&["--version"]).trim(), format!("gridcraft-cli {}", env!("CARGO_PKG_VERSION")));
     assert_eq!(ok(&["version"]).trim(), format!("gridcraft-cli {}", env!("CARGO_PKG_VERSION")));
@@ -31,6 +88,41 @@ fn version_and_usage() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("unknown subcommand"));
     let o = run(&[]);
     assert!(!o.status.success());
+}
+
+#[test]
+fn display_reads_xlsx_without_modifying_it() {
+    use gridcraft_engine::core::{CellRef, Value};
+    use gridcraft_engine::model::{Cell, Sheet, Workbook};
+    use std::sync::Arc;
+
+    let mut wb = Workbook::new();
+    let mut selected = Sheet::new("Selected");
+    selected.set_cell(CellRef::new(0, 0), Cell::value(Value::text("outside range")));
+    selected.set_cell(CellRef::new(2, 1), Cell::value(Value::text("chosen")));
+    wb.sheets.push(Arc::new(selected));
+    let file = tmpdir("display").join("book.xlsx");
+    let bytes = gridcraft_xlsx::write_xlsx(&wb).unwrap();
+    std::fs::write(&file, &bytes).unwrap();
+    let path = file.to_str().unwrap();
+    let args = ["display", path, "--json", "--sheet", "Selected", "--range", "B3"];
+    let printed = ok(&args);
+    assert_eq!(printed, ok(&args));
+    let result: serde_json::Value = serde_json::from_str(&printed).unwrap();
+    let sheets = result["sheets"].as_array().unwrap();
+    assert_eq!(sheets.len(), 1);
+    assert_eq!(sheets[0]["name"], "Selected");
+    let cells = sheets[0]["cells"].as_array().unwrap();
+    assert_eq!(cells.len(), 1);
+    assert_eq!(cells[0]["a1"], "B3");
+    assert_eq!(cells[0]["text"], "chosen");
+    for flags in [["--sheet", "Missing"], ["--range", "XFE1"]] {
+        let result = run(&["display", path, "--json", flags[0], flags[1]]);
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    std::fs::remove_file(file).unwrap();
 }
 
 #[test]
@@ -173,7 +265,7 @@ fn check_exit_codes_and_json() {
     assert_eq!(o.status.code(), Some(0), "{out}");
     assert!(out.contains("1 checked: 1 matched, 0 mismatched"), "{out}");
     let v: serde_json::Value = serde_json::from_str(&ok(&["check", book_s, "--json"])).unwrap();
-    assert_eq!(v["schema"], "gridcraft-check/1");
+    assert_eq!(v["schema"], "gridcraft-check/2");
     assert_eq!(v["totals"]["matched"], 1);
     // A file that can't be opened is reported, not fatal, and fails the check.
     let o = run(&["check", book_s, "/no/such/file.xlsx"]);

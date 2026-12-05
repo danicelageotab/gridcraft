@@ -142,6 +142,28 @@ fn shift_sheet_features(sh: &mut Sheet, axis: Axis, at: u32, count: u32, insert:
     // Floating objects: snapshot their bottom-right corners against the pre-shift geometry, so a
     // re-fit after the shift measures against the grid the object actually lands on.
     let obj_corners: Vec<(u32, u32, f32, f32)> = sh.object_anchors().map(|a| anchor_corner(sh, a)).collect();
+    let mut drawing_files = std::mem::take(&mut sh.drawing_files);
+    drawing_files.retain(|&r, file| {
+        let rows = axis == Axis::Rows;
+        sh.drawing_file_span(r, file, rows).is_some_and(|span| file.placement.shift_lines(rows, at, count, insert, file.anchor.mode, span))
+    });
+    let groups_to_refresh: std::collections::HashSet<_> = drawing_files
+        .keys()
+        .filter_map(|r| {
+            let gridcraft_model::DrawingRef::Group(id) = *r else { return None };
+            Some(
+                std::iter::once(r.to_owned()).chain(sh.group_contents(id).into_iter().filter(|r| matches!(r, gridcraft_model::DrawingRef::Group(_)))),
+            )
+        })
+        .flatten()
+        .collect();
+    for g in &mut sh.groups {
+        if let Some(file) = &mut g.file
+            && !groups_to_refresh.contains(&gridcraft_model::DrawingRef::Group(g.id))
+        {
+            file.edited = true;
+        }
+    }
     // Line info.
     let lines = if axis == Axis::Rows { &mut sh.rows } else { &mut sh.cols };
     let old = std::mem::take(lines);
@@ -200,6 +222,24 @@ fn shift_sheet_features(sh: &mut Sheet, axis: Axis, at: u32, count: u32, insert:
     for (a, n) in sh.object_anchors_mut().zip(new_anchors) {
         *a = n;
     }
+    drawing_files.retain(|&r, file| {
+        let Some(anchor) = sh.raw_drawing_anchor(r) else { return false };
+        file.anchor = anchor;
+        true
+    });
+    sh.drawing_files = drawing_files;
+    for reference in groups_to_refresh {
+        let gridcraft_model::DrawingRef::Group(id) = reference else { continue };
+        let Some(i) = sh.groups.iter().position(|g| g.id == id) else { continue };
+        let Some(mut file) = sh.groups[i].file.take() else { continue };
+        file.anchor = sh.groups[i].anchor;
+        for member in &mut file.members {
+            if let Some(anchor) = sh.raw_drawing_anchor(member.reference) {
+                member.anchor = anchor;
+            }
+        }
+        sh.groups[i].file = Some(file);
+    }
     sh.sparklines.retain_mut(|sp| match map_cell(sp.cell) {
         Some(c) => {
             sp.cell = c;
@@ -210,6 +250,13 @@ fn shift_sheet_features(sh: &mut Sheet, axis: Axis, at: u32, count: u32, insert:
     if let Some(pa) = sh.print.print_area {
         sh.print.print_area = map_range(pa);
     }
+    // Dynamic-array caches are cell-positioned state too. Move them before recalculation clears
+    // the old layout, so a linked formula whose new position cannot be evaluated keeps its spill.
+    sh.spill = std::mem::take(&mut sh.spill).into_iter().filter_map(|(c, value)| map_cell(c).map(|c| (c, value))).collect();
+    sh.spill_ranges = std::mem::take(&mut sh.spill_ranges)
+        .into_iter()
+        .filter_map(|(anchor, range)| map_cell(anchor).and_then(|anchor| map_range(range).map(|range| (anchor, range))))
+        .collect();
     // PivotTables follow their report cells. A deleted anchor line collapses onto the line that
     // takes its place; a report deleted entirely has no last area until the next refresh.
     for pt in sh.pivots.iter_mut() {
@@ -243,6 +290,243 @@ fn shift_sheet_features(sh: &mut Sheet, axis: Axis, at: u32, count: u32, insert:
             }
         }
     }
+    sh.unimported_pivots = std::mem::take(&mut sh.unimported_pivots).into_iter().filter_map(map_range).collect();
+}
+
+/// Sorted changed line indices, coalesced into inclusive runs. The maps have a cheap equal
+/// path; when they differ, merge their keys rather than doing two tree lookups per key.
+pub(super) fn changed_lines(
+    before: &std::collections::BTreeMap<u32, gridcraft_model::LineInfo>,
+    after: &std::collections::BTreeMap<u32, gridcraft_model::LineInfo>,
+    (default_before, default_after): (f32, f32),
+    limit: u32,
+) -> Vec<(u32, u32)> {
+    if default_before == default_after && before == after {
+        return Vec::new();
+    }
+    let mut a = before.iter().peekable();
+    let mut b = after.iter().peekable();
+    let size = |info: Option<&gridcraft_model::LineInfo>, default| info.map_or(default, |i| if i.hidden { 0.0 } else { i.size.unwrap_or(default) });
+    let mut runs = Vec::<(u32, u32)>::new();
+    let mut push = |lo, hi| match runs.last_mut() {
+        Some(last) if last.1 + 1 == lo => last.1 = hi,
+        _ => runs.push((lo, hi)),
+    };
+    let mut next = 0;
+    while let Some(k) = a.peek().map(|&(k, _)| *k).into_iter().chain(b.peek().map(|&(k, _)| *k)).min().filter(|&k| k < limit) {
+        if next < k && default_before != default_after {
+            push(next, k - 1);
+        }
+        let x = a.next_if(|&(i, _)| *i == k).map(|(_, v)| v);
+        let y = b.next_if(|&(i, _)| *i == k).map(|(_, v)| v);
+        if size(x, default_before) != size(y, default_after) {
+            push(k, k);
+        }
+        next = k + 1;
+    }
+    if next < limit && default_before != default_after {
+        push(next, limit - 1);
+    }
+    runs
+}
+
+pub(super) fn drawing_placement_hits(
+    sh: &Sheet,
+    r: gridcraft_model::DrawingRef,
+    file: &gridcraft_model::DrawingFile,
+    rows: bool,
+    changed: &[(u32, u32)],
+) -> bool {
+    if changed.is_empty() {
+        return false;
+    }
+    let (near, far) = drawing_line_dependency(sh, r, file, rows);
+    changed.get(changed.partition_point(|&(_, hi)| hi < near)).is_some_and(|&(lo, _)| lo <= far)
+}
+
+fn drawing_line_dependency(sh: &Sheet, r: gridcraft_model::DrawingRef, file: &gridcraft_model::DrawingFile, rows: bool) -> (u32, u32) {
+    sh.drawing_file_span(r, file, rows).map_or((0, u32::MAX), |(near, far)| (if file.is_fixed() { 0 } else { near }, far))
+}
+
+fn discard_placements(sh: &mut Sheet, stale: impl IntoIterator<Item = gridcraft_model::DrawingRef>) {
+    use gridcraft_model::DrawingRef;
+    let mut nested = std::collections::HashSet::new();
+    for r in stale {
+        sh.invalidate_drawing_file(r);
+        if let DrawingRef::Group(id) = r {
+            nested.extend(sh.group_contents(id).into_iter().filter(|r| matches!(r, DrawingRef::Group(_))));
+        }
+    }
+    if !nested.is_empty() {
+        for g in sh.groups.iter_mut().filter(|g| nested.contains(&DrawingRef::Group(g.id))) {
+            if let Some(file) = &mut g.file {
+                file.edited = true;
+            }
+        }
+    }
+}
+
+/// Auto-fit runs after structural marker remapping. Measure the retained placements against
+/// the remapped grid before fitting, then check only the rows whose drawn height changed.
+#[derive(Default)]
+pub(super) struct ShiftedDrawingFit {
+    spans: Vec<(gridcraft_model::DrawingRef, (u32, u32))>,
+    rows: Vec<u32>,
+}
+
+impl ShiftedDrawingFit {
+    pub(super) fn new(sh: &Sheet) -> Self {
+        let spans = sh.drawing_files.iter().map(|(&r, file)| (r, drawing_line_dependency(sh, r, file, true))).collect();
+        Self { spans, rows: Vec::new() }
+    }
+
+    pub(super) fn note(&mut self, row: u32, before: f32, after: f32) {
+        if before != after {
+            self.rows.push(row);
+        }
+    }
+
+    pub(super) fn finish(self, wb: &mut gridcraft_model::Workbook, si: usize) {
+        if !self.rows.is_empty()
+            && let Some(sh) = wb.sheet_mut(si)
+        {
+            discard_placements(
+                sh,
+                self.spans
+                    .into_iter()
+                    .filter_map(|(r, (near, far))| self.rows.get(self.rows.partition_point(|&row| row < near)).filter(|&&row| row <= far).map(|_| r)),
+            );
+        }
+    }
+}
+
+/// Row heights and column widths an edit changed without shifting lines (sizes, sorted row
+/// heights) move what sits on them. Each object not in `placed` (the ones the edit placed
+/// itself, by sheet uid) follows by its anchor mode: "move and size with cells" keeps both
+/// corners on their cells, "move but don't size" keeps its size and "don't move or size" its
+/// place (ECMA-376 Part 1, 20.5.3.2 `ST_EditAs`). Restructured sheets re-placed theirs when the
+/// lines shifted. Runs before the edit's row fit, which `commit` follows for every object.
+pub(crate) fn follow_line_changes(
+    old: &gridcraft_model::Workbook,
+    wb: &mut gridcraft_model::Workbook,
+    restructured: &[u64],
+    placed: &[(u64, gridcraft_model::ObjRef)],
+) {
+    for si in 0..wb.sheets.len() {
+        let Some(after) = wb.sheets.get(si).filter(|sh| sh.object_anchors().next().is_some()) else { continue };
+        let uid = after.uid.get();
+        if restructured.contains(&uid) {
+            continue;
+        }
+        let Some(before) = old.sheets.get(si).filter(|sh| sh.uid.get() == uid).or_else(|| old.sheets.iter().find(|sh| sh.uid.get() == uid)) else {
+            continue;
+        };
+        if Arc::ptr_eq(before, after) || !after.lines_differ(before) {
+            continue;
+        }
+        let before = Arc::clone(before);
+        let Some(sh) = wb.sheet_mut(si) else { continue };
+        let mine: std::collections::HashSet<gridcraft_model::ObjRef> = placed.iter().filter(|(s, _)| *s == uid).map(|&(_, o)| o).collect();
+        sh.follow_line_sizes(&before, &|o| mine.contains(&o));
+    }
+}
+
+/// Row heights, column widths and line visibility that change without a structural shift
+/// (sizes, hide/unhide, filters, outlines, sorted row heights, automatic row fits) move or
+/// resize what the user sees ([`follow_line_changes`] re-measures the anchors). A stored source
+/// placement over a changed line, or a fixed one after an earlier changed line, no longer
+/// describes that object's file markers, so it is dropped with its group transforms and
+/// regenerated from the editable geometry.
+/// Structurally shifted sheets have already remapped their markers, and their subsequent
+/// auto-fit is checked separately against the remapped grid. A fixed object there keeps its
+/// model cell while lines of another size move in above it, so its placement is dropped when the
+/// box the user sees has moved.
+pub(crate) fn discard_placement_after_line_changes(old: &gridcraft_model::Workbook, wb: &mut gridcraft_model::Workbook, shifted: &[u64]) {
+    for si in 0..wb.sheets.len() {
+        let Some(after) = wb.sheets.get(si).filter(|sh| !sh.drawing_files.is_empty()) else { continue };
+        let uid = after.uid.get();
+        let Some(before) = old.sheets.get(si).filter(|sh| sh.uid.get() == uid).or_else(|| old.sheets.iter().find(|sh| sh.uid.get() == uid)) else {
+            continue;
+        };
+        if Arc::ptr_eq(before, after) {
+            continue;
+        }
+        if shifted.contains(&uid) {
+            let stale: Vec<_> =
+                after.drawing_files.iter().filter(|(r, file)| file.is_fixed() && drawn_box_moved(before, after, **r)).map(|(&r, _)| r).collect();
+            if !stale.is_empty()
+                && let Some(sh) = wb.sheet_mut(si)
+            {
+                discard_placements(sh, stale);
+            }
+            continue;
+        }
+        let rows = changed_lines(&before.rows, &after.rows, (before.default_row_height, after.default_row_height), MAX_ROWS);
+        let cols = changed_lines(&before.cols, &after.cols, (before.default_col_width, after.default_col_width), MAX_COLS);
+        if rows.is_empty() && cols.is_empty() {
+            continue;
+        }
+        let stale: Vec<_> = after
+            .drawing_files
+            .iter()
+            .filter(|&(&r, file)| {
+                [(true, &rows), (false, &cols)].into_iter().any(|(axis, changed)| drawing_placement_hits(before, r, file, axis, changed))
+            })
+            .map(|(&r, _)| r)
+            .collect();
+        if stale.is_empty() {
+            continue;
+        }
+        let Some(sh) = wb.sheet_mut(si) else { continue };
+        discard_placements(sh, stale);
+    }
+}
+
+/// Whether `r`, or any object grouped under it, is drawn at a different box on `after`.
+fn drawn_box_moved(before: &Sheet, after: &Sheet, r: gridcraft_model::DrawingRef) -> bool {
+    let rect = |sh: &Sheet, m| sh.raw_drawing_anchor(m).map(|a| sh.anchor_rect(&a));
+    let members = match r {
+        gridcraft_model::DrawingRef::Group(id) => after.group_contents(id),
+        _ => Vec::new(),
+    };
+    // Summing the same line sizes in a different order can perturb row_top/col_left.
+    // Compare at the drawing writer's whole-EMU precision, not raw pixel precision.
+    let differs = |a: f64, b: f64| a != b && (!a.is_finite() || !b.is_finite() || (a * 9525.0).round() != (b * 9525.0).round());
+    std::iter::once(r).chain(members).any(|m| match (rect(before, m), rect(after, m)) {
+        (Some(a), Some(b)) => differs(a.x, b.x) || differs(a.y, b.y) || differs(a.w, b.w) || differs(a.h, b.h),
+        (a, b) => a.is_some() != b.is_some(),
+    })
+}
+
+/// Whether a formula's 3-D references cover a different set of sheets after a structural edit.
+fn spans_changed(e: &gridcraft_formula::Expr, before: &[String], after: &[String]) -> bool {
+    let members = |order: &[String], a: &str, b: &str| {
+        let (Some(i), Some(j)) = (order.iter().position(|x| x.eq_ignore_ascii_case(a)), order.iter().position(|x| x.eq_ignore_ascii_case(b))) else {
+            return Vec::new();
+        };
+        order[i.min(j)..=i.max(j)].iter().map(|x| x.to_ascii_lowercase()).collect::<Vec<_>>()
+    };
+    let mut changed = false;
+    e.walk(&mut |x| {
+        if let gridcraft_formula::Expr::Ref(r) = x
+            && let gridcraft_formula::SheetSel::Span(a, b) = &r.sheet
+        {
+            changed |= members(before, a, b) != members(after, a, b);
+        }
+    });
+    changed
+}
+
+/// Names containing a 3-D reference can keep the same text while their member sheets change.
+/// Mark them as changed so formulas that read the name give up a linked workbook's saved value.
+fn mark_changed_name_spans(cx: &mut Ctx, before: &[String], after: &[String]) {
+    let names: Vec<String> = cx
+        .wb
+        .names
+        .iter()
+        .filter_map(|n| gridcraft_formula::parse_name(&n.formula).ok().filter(|e| spans_changed(e, before, after)).map(|_| n.name.to_lowercase()))
+        .collect();
+    cx.changed_names.extend(names);
 }
 
 /// Rewrites every reference the workbook holds for a structural edit on `target`.
@@ -253,7 +537,21 @@ pub(super) fn rewrite(cx: &mut Ctx, target: &str, e: &Edit) -> Result<()> {
 /// [`rewrite`] for several edits applied in order, parsing each reference once.
 fn rewrite_many(cx: &mut Ctx, target: &str, edits: &[Edit]) -> Result<()> {
     cx.edits.extend(edits.iter().map(|e| (target.to_string(), e.clone())));
-    super::edit::rewrite_all_formulas_many(&mut cx.wb, target, edits)
+    // A single command can apply several edits (multi-area delete, column move). Keep formulas
+    // forgotten by an earlier step at their final positions so their readers are seeded there.
+    let old = std::mem::take(&mut cx.changed);
+    cx.changed = old
+        .into_iter()
+        .filter_map(|(si, c)| {
+            let host = cx.wb.sheet(si).map(|s| s.name.as_str())?;
+            if host.eq_ignore_ascii_case(target) { edits.iter().try_fold(RangeRef::cell(c), map_range).map(|r| (si, r.start)) } else { Some((si, c)) }
+        })
+        .collect();
+    let (forgotten, moved, changed) = super::edit::rewrite_all_formulas_many(&mut cx.wb, target, edits)?;
+    cx.changed.extend(forgotten);
+    cx.moved_names.extend(moved);
+    cx.changed_names.extend(changed);
+    Ok(())
 }
 
 /// Inserting or deleting cells moves the copied block away from the stored source range, so, like
@@ -301,6 +599,7 @@ fn insert_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
+        cx.pivot_write_allowed = true;
         {
             let sh = cx.sheet_mut(sheet)?;
             match axis {
@@ -361,6 +660,7 @@ fn delete_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
+        cx.pivot_write_allowed = true;
         {
             let sh = cx.sheet_mut(sheet)?;
             // Cells move once, past every deleted area above or left of them.
@@ -397,6 +697,12 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
         return Ok(json!({"cols": RangeRef::cols(from, end.saturating_sub(1)).a1()}));
     }
     let sheet = target_sheet(s, p)?;
+    let block = RangeRef::cols(from, end - 1);
+    if let Some(sh) = s.doc()?.wb.sheet(sheet) {
+        // Moving part of a report or inserting columns between its cells would split it. Reports
+        // outside the moved block follow the whole-column shifts of their cells and metadata.
+        super::edit::check_pivot_footprint(sh, |r| r.intersects(&block) || (r.start.col < before && before <= r.end.col))?;
+    }
     if let Some(u) = s.doc()?.wb.sheet(sheet).and_then(|sh| sh.used_range())
         && u.end.col >= before
         && u.end.col as u64 + count as u64 >= MAX_COLS as u64
@@ -420,6 +726,7 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|sh| sh.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
+        cx.pivot_write_allowed = true;
         // The moved columns' rules go with them as a cut's do, so a rule wider than them stays on
         // its other cells and checks what it did. Their parts are taken from the sheet before the
         // columns are made room for: a rule's formulas are written for its top-left cell, and
@@ -428,7 +735,6 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
         let insert = Edit::Insert { axis: Axis::Cols, at: before, count };
         let original = cx.wb.sheets.get(sheet).cloned().ok_or_else(|| bad("sheet.moveColumns", "no such sheet"))?;
         let at = CellRef::new(0, destination);
-        let block = RangeRef::cols(from, end - 1);
         let mut cfs: Vec<gridcraft_model::CondFormat> = crate::cmd::data::moved_rule_parts(&original.cond_formats, block, at);
         let mut dvs: Vec<gridcraft_model::Validation> = crate::cmd::data::moved_rule_parts(&original.validations, block, at);
         // Each part's formulas, written for the moved cells where they stood, follow the insert
@@ -466,11 +772,13 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
                 .map(|o| &mut o.anchor)
                 .chain(sh.images.iter_mut().map(|o| &mut o.anchor))
                 .chain(sh.shapes.iter_mut().map(|o| &mut o.anchor))
+                .chain(sh.groups.iter_mut().map(|g| &mut g.anchor))
             {
                 if object.mode != AnchorMode::Absolute && (moved_from..moved_from + count).contains(&object.cell.col) {
                     object.cell.col = destination + (object.cell.col - moved_from);
                 }
             }
+            sh.discard_changed_drawing_files();
             for (cell, value) in cells {
                 let dest = CellRef::new(cell.row, destination + (cell.col - moved_from));
                 sh.cells.set(dest, value);
@@ -507,6 +815,12 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
     Ok(out)
 }
 
+fn check_pivot_shift(sh: &Sheet, r: RangeRef, horizontal: bool) -> Result<()> {
+    // Partial row/column shifts do not relocate PivotTable metadata, unlike whole-line edits.
+    let end = if horizontal { CellRef::new(r.end.row, MAX_COLS - 1) } else { CellRef::new(MAX_ROWS - 1, r.end.col) };
+    super::edit::check_pivot_writes(Some(sh), [RangeRef::new(r.start, end)])
+}
+
 fn insert_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let shift = str_param(p, "shift").unwrap_or("down");
     let r = target_range(s, p)?;
@@ -518,6 +832,7 @@ fn insert_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let e = Edit::InsertCells { axis: if shift == "right" { Axis::Cols } else { Axis::Rows }, range: r };
     let sheet = target_sheet(s, p)?;
     if let Some(sh) = s.doc()?.wb.sheet(sheet) {
+        check_pivot_shift(sh, r, shift == "right")?;
         check_table_shift(sh, &e)?;
         // Refuse to push data off the sheet: cells in the last `width`/`height` positions would be dropped.
         let doomed = if shift == "right" {
@@ -558,6 +873,7 @@ fn delete_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let e = Edit::DeleteCells { axis: if shift == "left" { Axis::Cols } else { Axis::Rows }, range: r };
     let sheet = target_sheet(s, p)?;
     if let Some(sh) = s.doc()?.wb.sheet(sheet) {
+        check_pivot_shift(sh, r, shift == "left")?;
         check_table_shift(sh, &e)?;
     }
     let left = shift == "left";
@@ -604,6 +920,10 @@ fn insert_copied_cells(s: &mut Session, p: &Json) -> Result<Json> {
     if cut && !rows && !cols {
         return Err(EngineError::Other("Insert Cut Cells works on whole rows or columns; cut whole rows or columns, or use Paste.".into()));
     }
+    // Checked before any step: the steps refresh the clip from the live workbook.
+    if cut {
+        clip.check_cut_source(&d.wb)?;
+    }
     // A moved block can't be inserted inside itself.
     if cut && clip.sheet == sheet {
         let inside = if rows { at.row > sel.start.row && at.row <= sel.end.row } else { at.col > sel.start.col && at.col <= sel.end.col };
@@ -611,29 +931,17 @@ fn insert_copied_cells(s: &mut Session, p: &Json) -> Result<Json> {
             return Err(EngineError::Other("The cut rows or columns can't be inserted inside themselves.".into()));
         }
     }
-    let revision = d.revision;
-    let before = (d.wb.clone(), d.selection.clone());
-    // Inside an undo group the nested steps add no undo entries of their own.
-    let nested_entries = !s.in_group(d.uid);
-    let result = insert_copied_steps(s, &clip, sheet, at, shift, cut);
-    let d = s.doc_mut()?;
-    // The nested steps collapse into this command's single undo step.
-    if nested_entries {
-        for _ in 0..d.revision.saturating_sub(revision) {
-            d.undo.pop();
-        }
-    }
-    match result {
+    // Paste All can refuse line formatting after the insertion step has shifted the sheet.
+    // Group the two so a refusal also preserves the existing undo and redo history.
+    match s.grouped("Insert Copied Cells", |s| insert_copied_steps(s, &clip, sheet, at, shift, cut)) {
         Ok((final_range, out)) => {
+            let d = s.doc_mut()?;
             d.selection = crate::Selection { active: final_range.start, anchor: final_range.start, ranges: vec![final_range] };
             // Like inserting cells, this ends copy mode (the copied block may have moved).
             cancel_copy_mode(s);
             Ok(out)
         }
         Err(e) => {
-            d.wb = before.0;
-            d.selection = before.1;
-            d.calc.rebuild(&d.wb);
             s.clipboard = Some(clip);
             Err(e)
         }
@@ -935,6 +1243,11 @@ pub(super) fn shift_cell_features(sh: &mut Sheet, e: &Edit) {
     if let Some(pa) = sh.print.print_area {
         sh.print.print_area = map_range(pa, e);
     }
+    sh.spill = std::mem::take(&mut sh.spill).into_iter().filter_map(|(c, value)| map_cell(c).map(|c| (c, value))).collect();
+    sh.spill_ranges = std::mem::take(&mut sh.spill_ranges)
+        .into_iter()
+        .filter_map(|(anchor, range)| map_cell(anchor).and_then(|anchor| map_range(range, e).map(|range| (anchor, range))))
+        .collect();
 }
 
 /// Columns inserted inside a table become new table columns (with names no other column has);

@@ -3,17 +3,35 @@
 //! formats, tables, comments, filters, sparklines, floating charts/pictures/shapes and the
 //! in-cell editor.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 use egui::{Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use gridcraft_engine::cf::{CfCache, CfLook};
 use gridcraft_engine::core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, col_to_letters};
 use gridcraft_engine::model::{BorderLine, BorderStyle, Color, HAlign, LineIndex, PatternType, Sheet, Style, Underline, VAlign, Workbook};
+use gridcraft_engine::pivot::SlicerTile;
 use serde_json::json;
 
 use crate::SheetApp;
 use crate::editor::EditState;
 use crate::theme::{self, Tokens};
+
+/// A filter-header popup belongs to the document and sheet hit when it opened, and to the filter
+/// whose header button opened it: the table's identity or the worksheet's exact filter range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilterMenu {
+    pub header: CellRef,
+    pub at: Pos2,
+    home: (u64, u64),
+    owner: FilterMenuOwner,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FilterMenuOwner {
+    Table(u64),
+    Worksheet(RangeRef),
+}
 
 /// A painted pane: its row span, column span and screen rectangle.
 pub(crate) type PaneQuad = ((u32, u32), (u32, u32), Rect);
@@ -23,6 +41,8 @@ type PagesCache = ((u64, u64, usize), Vec<(RangeRef, u32)>);
 type PageBreaksCache = ((u64, u64, usize), Vec<(u32, u32)>, Vec<(u32, u32)>);
 /// Cached Show Details cells, keyed by (doc uid, revision, sheet, pivot).
 type DetailsCache = ((u64, u64, usize, usize), Option<std::collections::HashSet<(u32, u32)>>);
+/// Cached slicer tiles by (sheet, slicer id), with the workbook version they were computed from.
+type SlicerTilesCache = (Option<Weak<Workbook>>, HashMap<(usize, u32), Vec<SlicerTile>>);
 /// Cached fill-menu trend entries (label, mode), keyed by (doc uid, revision, sheet, source, dragged range).
 pub type FillTrendsCache = ((u64, u64, usize, RangeRef, RangeRef), Vec<(&'static str, &'static str)>);
 
@@ -30,11 +50,13 @@ mod active_row;
 pub use active_row::active_row_band;
 mod cell_paint;
 mod cursor;
+pub mod display;
 pub(crate) mod editor;
 mod geo;
 mod interact;
 mod keyboard;
 mod menus;
+pub(crate) mod pivot_buttons;
 mod quadrant;
 mod selection;
 mod show;
@@ -44,19 +66,21 @@ pub(crate) use cell_paint::paint_border;
 #[cfg(test)]
 pub(crate) use cell_paint::{cell_text_y, rotated_text_pos, wrapped_cell_text_y};
 #[cfg(test)]
-use cell_paint::{center_across_end, display_text, look, numfmt_color, painted_halign};
+use cell_paint::{center_across_end, look, numfmt_color, painted_halign};
+pub(crate) use editor::popup_dismissed;
 pub use editor::validation_arrow;
 #[cfg(test)]
 use editor::{editor_slack, editor_width, list_picker_height};
 pub use geo::Geo;
 pub use interact::{follow_link, freeze_handles, point_move};
+pub(crate) use menus::open_filter_menu;
 pub(crate) use quadrant::{QuadrantPaint, paint_quadrant};
 pub use selection::selection_fill;
 pub(crate) use selection::{SelectionPaintInput, paint_selection};
 pub(crate) use show::horizontal_scrollbar;
 pub use show::show;
 #[cfg(test)]
-use tables::filter_table_range;
+use tables::filter_table;
 pub use tables::{TableHeading, filter_button_rect, heading_table, table_headings};
 
 pub const COL_HEADER_H: f32 = 21.0;
@@ -327,12 +351,12 @@ pub struct GridState {
     pub drag_select: bool,
     pub rect: Option<Rect>,
     pub cells_rect: Option<Rect>,
-    /// Column and row of the clicked header cell, and where to open the menu.
-    pub filter_menu: Option<(u32, u32, Pos2)>,
+    pub filter_menu: Option<FilterMenu>,
     /// Pending popup edits travel with this window and are dropped when its menu or window closes.
     pub filter_checks: Option<Vec<gridcraft_engine::cmd::data::FilterChoice>>,
     pub filter_search: String,
     pub filter_buttons: Vec<egui::Id>,
+    pub(crate) pivot_filter: Option<crate::pivot_filter::Picker>,
     pub context_menu: Option<Pos2>,
     /// The frame a right-click opened `context_menu` in: that click's own press doesn't close it.
     pub context_menu_frame: u64,
@@ -365,6 +389,9 @@ pub struct GridState {
     pub pane: Option<String>,
     /// Ink stroke being drawn (sheet points).
     pub ink: Vec<[f32; 2]>,
+    /// Slicer tiles by (sheet, slicer id), with the workbook version they were computed from
+    /// (`None` without a document). Any other version, undoable or not, replaces them.
+    pub slicer_tiles: Option<SlicerTilesCache>,
     /// Page ranges for Page Break Preview, cached per (doc uid, revision, sheet).
     pub pages: Option<PagesCache>,
     /// The PivotTable Fields pane's `pivot.fields` answer, cached per (doc uid, revision, pivot):
@@ -394,6 +421,8 @@ pub struct GridState {
     pub control: Option<crate::form_controls::Gesture>,
     /// The form control that takes the arrow keys (the one last worked).
     pub focused_control: Option<u32>,
+    /// The drop-down whose list is open.
+    pub drop_open: Option<u32>,
     /// Insert › Controls: the kind a click or drag on the grid places, and where the drag began
     /// (logical position).
     pub placing: Option<gridcraft_engine::model::ControlKind>,

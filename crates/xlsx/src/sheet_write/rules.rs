@@ -211,7 +211,7 @@ fn sheet_refs(f: &str, own: &str) -> (bool, bool) {
 /// formula rule that refers to another sheet; `None` for rules that belong in the main section.
 /// MS-XLSX 2.6.27 (CT_CfRule) forbids 3-D spans (`sheet-range-reference`) in `xm:f`, so a rule
 /// with one stays in the main section.
-pub(super) fn x14_cf_rule_xml(cf: &CondFormat, own: &str, priority: u32, out: &mut Out) -> Option<String> {
+pub(super) fn x14_cf_rule_xml(cf: &CondFormat, own: &str, priority: u32, theme: &gridcraft_model::Theme, out: &mut Out) -> Option<String> {
     let (ty, extra, formulas, style): (&str, String, Vec<&str>, &Style) = match &cf.rule {
         CfRule::CellIs { op, a, b, style } => {
             ("cellIs", format!(" operator=\"{}\"", cf_op_name(*op)), std::iter::once(a.as_str()).chain(b.as_deref()).collect(), style)
@@ -232,7 +232,7 @@ pub(super) fn x14_cf_rule_xml(cf: &CondFormat, own: &str, priority: u32, out: &m
     for f in formulas {
         let _ = write!(s, "<xm:f>{}</xm:f>", esc(&text_to_file(f)));
     }
-    s.push_str(&dxf_xml("x14:dxf", style, &mut out.num_fmts));
+    s.push_str(&dxf_xml("x14:dxf", style, &mut out.num_fmts, theme));
     s.push_str("</x14:cfRule>");
     Some(s)
 }

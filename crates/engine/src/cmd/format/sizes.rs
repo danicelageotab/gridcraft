@@ -70,11 +70,13 @@ pub(super) fn row_height(s: &mut Session, p: &Json) -> Result<Json> {
     let (si, lines) = line_targets(s, p, true)?;
     edit(s, |cx| {
         let sh = cx.sheet_mut(si)?;
+        let effective = if sh.geometry == gridcraft_model::Geometry::Legacy { h as f32 } else { sh.geometry.custom_height_px(h * 0.75) };
         for (a, b) in lines {
             for r in a..=b.min(a.saturating_add(1_048_575)) {
                 let e = sh.rows.entry(r).or_default();
-                e.size = Some(h as f32);
-                e.hidden = h == 0.0;
+                e.size = Some(effective);
+                e.saved_size = (sh.geometry != gridcraft_model::Geometry::Legacy).then_some(h * 0.75);
+                e.hidden = effective == 0.0;
                 e.custom = true;
             }
         }
@@ -84,6 +86,8 @@ pub(super) fn row_height(s: &mut Session, p: &Json) -> Result<Json> {
 }
 
 pub(super) fn col_width(s: &mut Session, p: &Json) -> Result<Json> {
+    let (si, lines) = line_targets(s, p, false)?;
+    let geometry = s.active().and_then(|doc| doc.wb.sheet(si)).map_or(gridcraft_model::Geometry::Legacy, |sh| sh.geometry);
     let w = match (f64_param(p, "width"), f64_param(p, "chars")) {
         (Some(w), _) => {
             if !(0.0..=1800.0).contains(&w) {
@@ -95,17 +99,21 @@ pub(super) fn col_width(s: &mut Session, p: &Json) -> Result<Json> {
             if !(0.0..=255.0).contains(&c) {
                 return Err(EngineError::Other("Column width must be between 0 and 255 characters.".into()));
             }
-            chars_to_points(c)
+            match geometry {
+                gridcraft_model::Geometry::Legacy => chars_to_points(c),
+                gridcraft_model::Geometry::Mac { digit_pt } => gridcraft_model::Geometry::mac_chars_px(digit_pt, c),
+            }
         }
         _ => return Err(bad("home.columnWidth", "missing `width` (pixels) or `chars`")),
     };
-    let (si, lines) = line_targets(s, p, false)?;
     edit(s, |cx| {
         let sh = cx.sheet_mut(si)?;
         for (a, b) in lines {
             for c in a..=b {
                 let e = sh.cols.entry(c).or_default();
                 e.size = Some(w as f32);
+                e.saved_size = None;
+                e.saved_col_flags = None;
                 e.hidden = w == 0.0;
                 e.custom = true;
             }
@@ -125,23 +133,60 @@ pub fn chars_to_points(c: f64) -> f64 {
     }
 }
 
-/// Approximate text width in points for autofit (no font metrics in the engine: average glyph
-/// widths for the default font; a front end with fonts measures instead, see `Session::text_width`).
+/// Average-glyph width estimate in pixels for autofit; a front end with fonts can measure instead
+/// (see `Session::text_width`).
 pub fn approx_text_width(text: &str, size: f32, bold: bool) -> f32 {
-    let mut w = 0.0;
+    let mut em = 0.0;
     for c in text.chars() {
-        w += match c {
-            'i' | 'l' | 'j' | '\'' | '.' | ',' | ':' | ';' | '!' | '|' => 0.28,
-            'f' | 't' | 'r' | 'I' | ' ' | '(' | ')' | '-' => 0.38,
-            'm' | 'w' | 'M' | 'W' => 0.85,
-            c if c.is_ascii_uppercase() => 0.65,
-            c if c.is_ascii_digit() => 0.56,
-            c if c.is_ascii() => 0.52,
-            c if is_zero_width(c) => 0.0,
-            c => arabic_em(c).unwrap_or(1.0),
-        };
+        em += approx_em(c);
     }
-    w * size * if bold { 1.07 } else { 1.0 } * 96.0 / 72.0
+    em * size * if bold { 1.07 } else { 1.0 } * 96.0 / 72.0
+}
+
+#[cfg(test)]
+#[test]
+fn empty_autofit_width_stays_positive_zero() {
+    assert_eq!(approx_text_width("", 11.0, false).to_bits(), 0);
+}
+
+/// [`approx_text_width`]'s average advance of `c`, in em.
+fn approx_em(c: char) -> f32 {
+    match c {
+        'i' | 'l' | 'j' | '\'' | '.' | ',' | ':' | ';' | '!' | '|' => 0.28,
+        'f' | 't' | 'r' | 'I' | ' ' | '(' | ')' | '-' => 0.38,
+        'm' | 'w' | 'M' | 'W' => 0.85,
+        c if c.is_ascii_uppercase() => 0.65,
+        c if c.is_ascii_digit() => 0.56,
+        c if c.is_ascii() => 0.52,
+        c if is_zero_width(c) => 0.0,
+        c => arabic_em(c).unwrap_or(1.0),
+    }
+}
+
+/// [inference] Excel for Mac 16.115.2, object-model measurement: for wrapped regular Calibri
+/// 11 pt text, pay a 3 pt column inset and scale the sum of whole-point advances by 1.04.
+/// The same model outside that calibration set is an extrapolation.
+pub(crate) const MAC_WRAP_INSET_PT: f32 = 3.0;
+const MAC_WRAP_SCALE: f32 = 1.04;
+
+/// Substitute face used to estimate wrapping. Aptos uses Carlito and italic uses upright
+/// advances [inference]; neither substitution was calibrated.
+pub(crate) fn mac_wrap_face(font: &gridcraft_model::Font) -> Option<gridcraft_fontmetrics::Face> {
+    gridcraft_fontmetrics::Face::worksheet_substitute(&font.name, font.bold)
+}
+
+/// Rounded and scaled wrap width in points. A missing glyph uses the average-glyph em estimate
+/// before rounding and scaling.
+pub(crate) fn mac_wrap_width(text: &str, face: gridcraft_fontmetrics::Face, size: f32) -> f32 {
+    let per_unit = f64::from(size) / f64::from(face.units_per_em());
+    let points: f64 = text
+        .chars()
+        .map(|c| match face.advance(c) {
+            Some(units) => (f64::from(units) * per_unit).round(),
+            None => (f64::from(approx_em(c)) * f64::from(size)).round(),
+        })
+        .sum();
+    points as f32 * MAC_WRAP_SCALE
 }
 
 /// Arabic vowel and Quranic marks, which sit on the previous letter, and invisible format
@@ -219,6 +264,7 @@ pub(super) fn autofit_cols(s: &mut Session, p: &Json) -> Result<Json> {
             {
                 runs = vec![(first, last)];
             }
+            let mut cf = crate::cf::CfCache::new();
             for (first, last) in runs {
                 let span = RangeRef::new(CellRef::new(u.start.row, first), CellRef::new(u.end.row, last));
                 for (cell, _) in sh.cells.iter_range(span) {
@@ -234,7 +280,7 @@ pub(super) fn autofit_cols(s: &mut Session, p: &Json) -> Result<Json> {
                     // header row), not only the cell's own.
                     let table_font = sh.table_at(cell).map(|t| crate::tables::table_cell_style(&cx.wb, si, t, cell).font);
                     let font = table_font.as_ref().unwrap_or(&st.font);
-                    let text = crate::display::cell_text(&cx.wb, sh, cell);
+                    let text = crate::display::cell_text_with_cf(&cx.wb, si, sh, cell, &mut cf);
                     for line in text.lines() {
                         let w = match &measure {
                             Some(m) => {
@@ -263,6 +309,8 @@ pub(super) fn autofit_cols(s: &mut Session, p: &Json) -> Result<Json> {
         for (c, w) in widths {
             let e = sh.cols.entry(c).or_default();
             e.size = Some(w.ceil());
+            e.saved_size = None;
+            e.saved_col_flags = None;
             e.hidden = false;
             e.custom = false; // AutoFit makes a width set by hand automatic again (Excel).
         }
@@ -279,6 +327,7 @@ pub(super) fn autofit_rows(s: &mut Session, p: &Json) -> Result<Json> {
                 for r in a..=b {
                     if let Some(e) = sh.rows.get_mut(&r) {
                         e.custom = false;
+                        e.saved_size = None;
                         e.hidden = false;
                     }
                 }
@@ -293,8 +342,11 @@ pub(super) fn autofit_rows(s: &mut Session, p: &Json) -> Result<Json> {
 pub(super) fn default_width(s: &mut Session, p: &Json) -> Result<Json> {
     let w = f64_param(p, "width").ok_or_else(|| bad("home.defaultWidth", "missing `width`"))?;
     let si = target_sheet(s, p)?;
+    crate::cmd::refuse_unless_allowed(s, si, "Formatting columns", |p| p.format_columns)?;
     edit(s, |cx| {
-        cx.sheet_mut(si)?.default_col_width = w.clamp(0.0, 1800.0) as f32;
+        let sheet = cx.sheet_mut(si)?;
+        sheet.default_col_width = w.clamp(0.0, 1800.0) as f32;
+        sheet.xlsx_base_col_width = None;
         Ok(Json::Null)
     })
 }
@@ -315,6 +367,8 @@ pub(super) fn hide(s: &mut Session, p: &Json, rows: bool, on: bool) -> Result<Js
                     e.hidden = false;
                     if e.size == Some(0.0) {
                         e.size = None;
+                        e.saved_size = None;
+                        e.saved_col_flags = None;
                     }
                 }
             }

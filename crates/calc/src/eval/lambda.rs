@@ -1,6 +1,6 @@
 use super::MAX_LAMBDA_CALLS;
 use super::array::{broadcast_len, single};
-use super::special::is_special;
+use super::call::bound_future_lambda;
 use super::{Array, BinOp, CellError, Ev, Evaluator, Expr, Lambda, MAX_CELLS, MAX_TAIL_CALLS, Tail, Value, err};
 use std::sync::Arc;
 
@@ -53,11 +53,20 @@ impl<'h> Evaluator<'h> {
                     Err(x) => Tail::Done(err(x)),
                 }
             }
-            Expr::Call(name, args) if gridcraft_functions::lookup(name).is_none() && !is_special(name) => match self.name(name) {
-                Ev::L(l) => self.tail_call(l, args),
-                Ev::V(Value::Error(x)) => Tail::Done(err(x)),
-                _ => Tail::Done(err(CellError::Name)),
-            },
+            Expr::Call(name, args) => {
+                if let Some(l) = bound_future_lambda(&self.env, name) {
+                    let l = Arc::clone(l);
+                    self.tail_call(l, args)
+                } else if !gridcraft_functions::is_known_function(name) && gridcraft_formula::qualified_builtin(name).is_none() {
+                    match self.non_builtin_callee(name) {
+                        Ev::L(l) => self.tail_call(l, args),
+                        Ev::V(Value::Error(x)) => Tail::Done(err(x)),
+                        _ => Tail::Done(err(CellError::Name)),
+                    }
+                } else {
+                    Tail::Done(self.eval(e))
+                }
+            }
             Expr::Invoke(callee, args) => match self.eval(callee) {
                 Ev::L(l) => self.tail_call(l, args),
                 Ev::V(Value::Error(x)) => Tail::Done(err(x)),
@@ -95,6 +104,7 @@ impl<'h> Evaluator<'h> {
         };
         self.calls += 1;
         let saved = std::mem::replace(&mut self.env, l.env.clone());
+        let saved_shift = std::mem::replace(&mut self.shift, l.shift);
         self.env.extend(bound);
         // A LAMBDA body is a formula of its own, so Excel snaps it by the root rule in every context
         // (named, inline, LET-bound, MAP, REDUCE, SCAN, MAKEARRAY, BYROW, BYCOL; LAMBDA probe, observed
@@ -119,11 +129,13 @@ impl<'h> Evaluator<'h> {
                     self.env.clear();
                     self.env.extend(next.env.iter().cloned());
                     self.env.extend(bound);
+                    self.shift = next.shift;
                     step = if snap_root(&next.body) { Tail::Done(Ev::V(self.value_root(&next.body))) } else { self.tail_step(&next.body) };
                 }
             }
         };
         self.env = saved;
+        self.shift = saved_shift;
         self.calls -= 1;
         r
     }
@@ -151,15 +163,16 @@ impl<'h> Evaluator<'h> {
 
     /// The function argument of a LAMBDA helper; a function given by name takes `arity`
     /// arguments.
-    fn lambda_arg(&mut self, e: Option<&Expr>, arity: usize) -> Option<Arc<Lambda>> {
+    fn lambda_arg(&mut self, e: Option<&Expr>, arity: usize) -> Result<Arc<Lambda>, CellError> {
         if let Some(f) = e.and_then(|x| self.function_by_name(x)) {
             let params: Vec<String> = (0..arity).map(|i| format!("_xleta.{i}")).collect();
             let body = Expr::Call(f, params.iter().map(|p| Expr::Name(p.clone())).collect());
-            return Some(Arc::new(Lambda { params, body, env: Vec::new() }));
+            return Ok(Arc::new(Lambda { params, body, env: Vec::new(), shift: (0, 0) }));
         }
         match e.map(|x| self.eval(x)) {
-            Some(Ev::L(l)) => Some(l),
-            _ => None,
+            Some(Ev::L(l)) => Ok(l),
+            Some(Ev::V(Value::Error(e))) => Err(e),
+            _ => Err(CellError::Value),
         }
     }
 
@@ -175,7 +188,10 @@ impl<'h> Evaluator<'h> {
                 if args.len() < 2 {
                     return err(CellError::Value);
                 }
-                let Some(l) = self.lambda_arg(args.last(), args.len() - 1) else { return err(CellError::Value) };
+                let l = match self.lambda_arg(args.last(), args.len() - 1) {
+                    Ok(l) => l,
+                    Err(e) => return err(e),
+                };
                 let arrays: Vec<Arc<Array>> = args[..args.len() - 1].iter().map(|a| as_array(self.value(a))).collect();
                 let rows = arrays.iter().map(|a| a.rows).max().unwrap_or(1);
                 let cols = arrays.iter().map(|a| a.cols).max().unwrap_or(1);
@@ -201,7 +217,10 @@ impl<'h> Evaluator<'h> {
                 }
                 let mut acc = self.value(&args[0]);
                 let arr = as_array(self.value(&args[1]));
-                let Some(l) = self.lambda_arg(args.get(2), 2) else { return err(CellError::Value) };
+                let l = match self.lambda_arg(args.get(2), 2) {
+                    Ok(l) => l,
+                    Err(e) => return err(e),
+                };
                 if l.params.len() != 2 {
                     return err(CellError::Value);
                 }
@@ -226,7 +245,10 @@ impl<'h> Evaluator<'h> {
                     return err(CellError::Value);
                 }
                 let arr = as_array(self.value(&args[0]));
-                let Some(l) = self.lambda_arg(args.get(1), 1) else { return err(CellError::Value) };
+                let l = match self.lambda_arg(args.get(1), 1) {
+                    Ok(l) => l,
+                    Err(e) => return err(e),
+                };
                 let Some(p) = l.params.first().cloned() else { return err(CellError::Value) };
                 if l.params.len() != 1 {
                     return err(CellError::Value);
@@ -259,7 +281,10 @@ impl<'h> Evaluator<'h> {
                 if rows < 1.0 || cols < 1.0 || rows * cols > MAX_CELLS as f64 {
                     return err(CellError::Value);
                 }
-                let Some(l) = self.lambda_arg(args.get(2), 2) else { return err(CellError::Value) };
+                let l = match self.lambda_arg(args.get(2), 2) {
+                    Ok(l) => l,
+                    Err(e) => return err(e),
+                };
                 if l.params.len() != 2 {
                     return err(CellError::Value);
                 }

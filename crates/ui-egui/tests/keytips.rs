@@ -176,7 +176,7 @@ fn legacy_paste_special_keeps_formulas_when_requested() {
     assert_eq!(value(&h, "D4"), Value::Empty);
     key(&mut h, Key::Enter);
     let sh = h.state().session.active().unwrap().wb.active().unwrap();
-    assert_eq!(sh.cell(CellRef::parse("D4").unwrap()).unwrap().formula.as_ref().unwrap().text, "20+22");
+    assert_eq!(sh.cell(CellRef::parse("D4").unwrap()).unwrap().formula.as_ref().unwrap().text(), "20+22");
     assert_eq!(value(&h, "D4"), Value::Number(42.0));
     assert_eq!(value(&h, "E4"), Value::Number(99.0));
     assert!(h.state().editor.is_none());
@@ -862,4 +862,11 @@ fn get_data_key_tips_open_its_menu_and_arrows_move_through_it() {
     sequence(&mut h, &[Key::A, Key::P, Key::N, Key::C], false);
     let message = format!("{:?}", h.state().message);
     assert!(message.contains("can't read the clipboard"), "{message}");
+}
+
+#[test]
+fn slicer_keytip_reports_when_selection_has_no_source() {
+    let mut h = harness(blank());
+    sequence(&mut h, &[Key::N, Key::S, Key::F], false);
+    assert_eq!(h.state().message.as_ref().map(|(_, text)| text.as_str()), Some("Select a cell inside a Table or PivotTable to insert a slicer."));
 }

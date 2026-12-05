@@ -1,30 +1,93 @@
 //! Cells.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use gridcraft_core::{RangeRef, Value};
 use gridcraft_formula::Expr;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::python::PyCode;
+use crate::rich::RichId;
 use crate::style::StyleId;
 
-/// A parsed formula. `text` is the canonical formula text without the leading `=`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Shared formula template: a master [`Expr`] shifted by `(dr, dc)` without cloning the AST
+/// or eagerly printing the formula text.
+#[derive(Clone, Debug)]
+struct SharedFormula {
+    base: Arc<Expr>,
+    dr: i32,
+    dc: i32,
+}
+
+#[derive(Clone, Debug)]
+enum FormulaRepr {
+    Owned { text: String, expr: Option<Arc<Expr>> },
+    Shared(SharedFormula),
+}
+
+/// Keep the common representation inline. Only formulas with imported spelling need a box.
+#[derive(Clone, Debug)]
+enum FormulaStorage {
+    Plain(FormulaRepr),
+    Presented(Box<PresentedFormula>),
+}
+
+#[derive(Clone, Debug)]
+struct PresentedFormula {
+    repr: FormulaRepr,
+    text: String,
+}
+
+/// A parsed formula. Its text is the canonical formula text without the leading `=`.
+#[derive(Clone, Debug, Deserialize)]
 #[serde(from = "SavedFormula")]
 pub struct Formula {
-    pub text: String,
-    #[serde(skip)]
-    pub expr: Option<Arc<Expr>>,
+    storage: FormulaStorage,
     /// Legacy array formula (Ctrl+Shift+Enter) covering this range; the formula lives in the
     /// top-left cell.
     pub array: Option<RangeRef>,
+    /// Read from a file as a legacy formula (an XLSX `<f>` without dynamic-array metadata), which
+    /// Excel reads with implicit intersection. Saving keeps a range into a linked workbook in it
+    /// from turning it into a dynamic array. Kept when the formula is moved, copied or adjusted.
+    pub legacy: bool,
     /// Read from a file that marks this formula as a dynamic-array formula (cell metadata `cm`).
     /// The writer keeps the mark, so a formula Excel evaluates as an array is never saved as a
     /// legacy formula (which Excel evaluates with implicit intersection). Formulas entered or
     /// rewritten in GridCraft start without it, and the writer decides from their shape.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dynamic: bool,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Formula>() <= 56);
+
+impl PartialEq for Formula {
+    fn eq(&self, other: &Self) -> bool {
+        if self.array != other.array || self.legacy != other.legacy || self.dynamic != other.dynamic || self.display_text() != other.display_text() {
+            return false;
+        }
+        match (self.repr(), other.repr()) {
+            (FormulaRepr::Owned { text: a, expr: ea }, FormulaRepr::Owned { text: b, expr: eb }) => a == b && ea == eb,
+            (FormulaRepr::Shared(a), FormulaRepr::Shared(b)) if Arc::ptr_eq(&a.base, &b.base) && a.dr == b.dr && a.dc == b.dc => true,
+            _ => self.has_cached_expr() == other.has_cached_expr() && self.text() == other.text(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct BorrowedSavedFormula<'a> {
+    text: Cow<'a, str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_text: Option<&'a str>,
+    array: Option<RangeRef>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    dynamic: bool,
+}
+
+impl Serialize for Formula {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        BorrowedSavedFormula { text: self.text(), display_text: self.display_text(), array: self.array, dynamic: self.dynamic }.serialize(serializer)
+    }
 }
 
 impl Formula {
@@ -33,29 +96,177 @@ impl Formula {
     pub fn new(text: &str) -> Formula {
         let body = text.strip_prefix('=').unwrap_or(text);
         match gridcraft_formula::parse(body) {
-            Ok(e) => Formula { text: gridcraft_formula::print(&e), expr: Some(Arc::new(e)), array: None, dynamic: false },
-            Err(_) => Formula { text: body.to_string(), expr: None, array: None, dynamic: false },
+            Ok(e) => Formula::from_expr(e),
+            Err(_) => Formula::unparsed(body),
         }
     }
     pub fn from_expr(e: Expr) -> Formula {
-        Formula { text: gridcraft_formula::print(&e), expr: Some(Arc::new(e)), array: None, dynamic: false }
+        Self::plain(FormulaRepr::Owned { text: gridcraft_formula::print(&e), expr: Some(Arc::new(e)) })
+    }
+    /// A formula sharing a parsed master expression `base` shifted by `(dr, dc)` without cloning
+    /// the AST or allocating formula text.
+    pub fn from_shared(base: Arc<Expr>, dr: i32, dc: i32) -> Formula {
+        Self::plain(FormulaRepr::Shared(SharedFormula { base, dr, dc }))
+    }
+    /// A formula keeping raw `text` verbatim with no cached AST (used for unparsed/raw-text tests).
+    pub fn unparsed(text: impl Into<String>) -> Formula {
+        Self::plain(FormulaRepr::Owned { text: text.into(), expr: None })
+    }
+
+    fn plain(repr: FormulaRepr) -> Formula {
+        Formula { storage: FormulaStorage::Plain(repr), array: None, legacy: false, dynamic: false }
+    }
+
+    fn repr(&self) -> &FormulaRepr {
+        match &self.storage {
+            FormulaStorage::Plain(repr) => repr,
+            FormulaStorage::Presented(p) => &p.repr,
+        }
+    }
+
+    /// The imported formula-bar spelling, when it differs from canonical text.
+    pub fn display_text(&self) -> Option<&str> {
+        match &self.storage {
+            FormulaStorage::Plain(_) => None,
+            FormulaStorage::Presented(p) => Some(&p.text),
+        }
+    }
+
+    /// Stores imported formula-bar spelling without changing the expression or canonical text.
+    pub fn set_display_text(&mut self, text: String) {
+        match &mut self.storage {
+            FormulaStorage::Presented(p) => p.text = text,
+            FormulaStorage::Plain(repr) => {
+                let repr = std::mem::replace(repr, FormulaRepr::Owned { text: String::new(), expr: None });
+                self.storage = FormulaStorage::Presented(Box::new(PresentedFormula { repr, text }));
+            }
+        }
+    }
+
+    /// Replaces the shared master expression while keeping `(dr, dc)` and all flags.
+    pub fn with_shared_base(&self, base: Arc<Expr>) -> Option<Formula> {
+        match self.repr() {
+            FormulaRepr::Shared(s) => Some(Formula {
+                storage: FormulaStorage::Plain(FormulaRepr::Shared(SharedFormula { base, dr: s.dr, dc: s.dc })),
+                array: self.array,
+                legacy: self.legacy,
+                dynamic: self.dynamic,
+            }),
+            FormulaRepr::Owned { .. } => None,
+        }
+    }
+    /// The formula's canonical text (without leading `=`). Zero-copy for owned formulas; formatted
+    /// on demand for shared formulas.
+    pub fn text(&self) -> Cow<'_, str> {
+        match self.repr() {
+            FormulaRepr::Owned { text, .. } => Cow::Borrowed(text.as_str()),
+            FormulaRepr::Shared(s) => Cow::Owned(gridcraft_formula::print_shifted(&s.base, i64::from(s.dr), i64::from(s.dc))),
+        }
+    }
+    /// The imported formula-bar spelling when available, otherwise the canonical text.
+    pub fn bar_body(&self) -> Cow<'_, str> {
+        self.display_text().map_or_else(|| self.text(), Cow::Borrowed)
+    }
+    /// Heap bytes occupied by formula text, including the boxed representation when present.
+    pub fn owned_text_len(&self) -> usize {
+        let canonical = match self.repr() {
+            FormulaRepr::Owned { text, .. } => text.len(),
+            FormulaRepr::Shared(_) => 0,
+        };
+        match &self.storage {
+            FormulaStorage::Plain(_) => canonical,
+            FormulaStorage::Presented(p) => canonical.saturating_add(std::mem::size_of::<PresentedFormula>()).saturating_add(p.text.capacity()),
+        }
+    }
+    /// Whether this formula holds a shared template `(base, dr, dc)`.
+    pub fn is_shared(&self) -> bool {
+        matches!(self.repr(), FormulaRepr::Shared(_))
+    }
+    /// Returns `(&base, dr, dc)` without cloning or allocating, for both owned parsed formulas
+    /// (`dr = 0, dc = 0`) and shared formulas. `None` when unparsed.
+    pub fn expr_shifted(&self) -> Option<(&Arc<Expr>, i32, i32)> {
+        match self.repr() {
+            FormulaRepr::Owned { expr: Some(e), .. } => Some((e, 0, 0)),
+            FormulaRepr::Owned { expr: None, .. } => None,
+            FormulaRepr::Shared(s) => Some((&s.base, s.dr, s.dc)),
+        }
+    }
+    /// Whether a parsed AST (owned or shared) is cached on this formula.
+    pub fn has_cached_expr(&self) -> bool {
+        matches!(self.repr(), FormulaRepr::Owned { expr: Some(_), .. } | FormulaRepr::Shared(_))
+    }
+    /// Drops the cached AST (materializing text first if shared). Used by tests that verify
+    /// re-parsing fallback behavior.
+    pub fn drop_cached_expr(&mut self) {
+        let repr = match &mut self.storage {
+            FormulaStorage::Plain(repr) => repr,
+            FormulaStorage::Presented(p) => &mut p.repr,
+        };
+        match repr {
+            FormulaRepr::Owned { expr, .. } => *expr = None,
+            FormulaRepr::Shared(s) => {
+                let text = gridcraft_formula::print_shifted(&s.base, i64::from(s.dr), i64::from(s.dc));
+                *repr = FormulaRepr::Owned { text, expr: None };
+            }
+        }
+    }
+    /// Returns a copy with `array` set.
+    pub fn with_array(mut self, array: Option<RangeRef>) -> Formula {
+        self.array = array;
+        self
+    }
+    /// Returns a copy with `legacy` set.
+    pub fn with_legacy(mut self, legacy: bool) -> Formula {
+        self.legacy = legacy;
+        self
+    }
+    /// Returns a copy with `dynamic` set.
+    pub fn with_dynamic(mut self, dynamic: bool) -> Formula {
+        self.dynamic = dynamic;
+        self
+    }
+    /// This formula with `e` as its expression (moved, copied or adjusted). It stays legacy/dynamic if it was; `array` is the caller's to set.
+    pub fn rewritten(&self, e: Expr) -> Formula {
+        let display = self.display_text().filter(|_| self.with_expr(|old| old == &e) == Some(true));
+        let mut rewritten = Self::from_expr(e).with_legacy(self.legacy).with_dynamic(self.dynamic);
+        if let Some(text) = display {
+            rewritten.set_display_text(text.to_owned());
+        }
+        rewritten
     }
     /// The parsed expression, re-parsing when no tree is cached.
     pub fn expr(&self) -> Option<Expr> {
-        self.expr.as_deref().cloned().or_else(|| gridcraft_formula::parse(&self.text).ok())
+        match self.repr() {
+            FormulaRepr::Owned { text, expr } => expr.as_deref().cloned().or_else(|| gridcraft_formula::parse(text).ok()),
+            FormulaRepr::Shared(s) => Some(if s.dr == 0 && s.dc == 0 {
+                s.base.as_ref().clone()
+            } else {
+                gridcraft_formula::adjust::shift_relative(s.base.as_ref().clone(), i64::from(s.dr), i64::from(s.dc))
+            }),
+        }
     }
-    /// The parsed expression without copying it (re-parses when no tree is cached).
+    /// The parsed expression without copying it for owned formulas (materializes a shifted tree
+    /// for shared formulas; re-parses when no tree is cached).
     pub fn expr_arc(&self) -> Option<Arc<Expr>> {
-        self.expr.clone().or_else(|| gridcraft_formula::parse(&self.text).ok().map(Arc::new))
+        match self.repr() {
+            FormulaRepr::Owned { text, expr } => expr.clone().or_else(|| gridcraft_formula::parse(text).ok().map(Arc::new)),
+            FormulaRepr::Shared(s) if s.dr == 0 && s.dc == 0 => Some(Arc::clone(&s.base)),
+            FormulaRepr::Shared(s) => {
+                Some(Arc::new(gridcraft_formula::adjust::shift_relative(s.base.as_ref().clone(), i64::from(s.dr), i64::from(s.dc))))
+            }
+        }
     }
     /// Runs `f` on the parsed expression, borrowing the cached tree or, when none is cached,
-    /// a freshly parsed one that is dropped afterwards. Unlike [`expr`](Self::expr) it never copies
-    /// the tree, and unlike [`expr_arc`](Self::expr_arc) it needs no reference count or `Arc`
-    /// allocation. `None` when the text does not parse.
+    /// a freshly parsed/shifted one that is dropped afterwards.
     pub fn with_expr<R>(&self, f: impl FnOnce(&Expr) -> R) -> Option<R> {
-        match &self.expr {
-            Some(e) => Some(f(e)),
-            None => gridcraft_formula::parse(&self.text).ok().map(|e| f(&e)),
+        match self.repr() {
+            FormulaRepr::Owned { expr: Some(e), .. } => Some(f(e)),
+            FormulaRepr::Owned { text, expr: None } => gridcraft_formula::parse(text).ok().map(|e| f(&e)),
+            FormulaRepr::Shared(s) if s.dr == 0 && s.dc == 0 => Some(f(&s.base)),
+            FormulaRepr::Shared(s) => {
+                let shifted = gridcraft_formula::adjust::shift_relative(s.base.as_ref().clone(), i64::from(s.dr), i64::from(s.dc));
+                Some(f(&shifted))
+            }
         }
     }
 }
@@ -67,7 +278,11 @@ impl Formula {
 #[derive(Deserialize)]
 struct SavedFormula {
     text: String,
+    #[serde(default)]
+    display_text: Option<String>,
     array: Option<RangeRef>,
+    #[serde(default)]
+    legacy: bool,
     #[serde(default)]
     dynamic: bool,
 }
@@ -75,10 +290,14 @@ struct SavedFormula {
 impl From<SavedFormula> for Formula {
     fn from(f: SavedFormula) -> Formula {
         let expr = gridcraft_formula::parse(&f.text).ok().map(Arc::new);
-        Formula { text: f.text, expr, array: f.array, dynamic: f.dynamic }
+        let repr = FormulaRepr::Owned { text: f.text, expr };
+        let storage = match f.display_text {
+            Some(text) => FormulaStorage::Presented(Box::new(PresentedFormula { repr, text })),
+            None => FormulaStorage::Plain(repr),
+        };
+        Formula { storage, array: f.array, legacy: f.legacy, dynamic: f.dynamic }
     }
 }
-
 /// A static picture stored as cell content, independent of floating drawing anchors.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CellPicture {
@@ -95,33 +314,46 @@ pub struct Cell {
     pub value: Value,
     pub formula: Option<Arc<Formula>>,
     pub style: StyleId,
+    /// The formatted runs of a text value ([`crate::Workbook::rich_texts`]), or none. They apply
+    /// only while the value is the runs' text ([`crate::Workbook::cell_runs`]).
+    #[serde(default, skip_serializing_if = "RichId::is_none")]
+    pub rich: RichId,
     /// Python code, for a Python cell (which has no formula).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub py: Option<Arc<PyCode>>,
 }
 
+// Rich text costs plain cells nothing: its id sits in the padding after `style`.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Cell>() <= 48);
+
 impl Cell {
     pub fn value(v: Value) -> Cell {
-        Cell { value: v, formula: None, style: StyleId::DEFAULT, py: None }
+        Cell { value: v, ..Cell::default() }
     }
     pub fn formula(f: Formula) -> Cell {
-        Cell { value: Value::Empty, formula: Some(Arc::new(f)), style: StyleId::DEFAULT, py: None }
+        Cell { formula: Some(Arc::new(f)), ..Cell::default() }
     }
     /// A value cell with this style.
     pub fn styled(v: Value, style: StyleId) -> Cell {
-        Cell { value: v, formula: None, style, py: None }
+        Cell { value: v, style, ..Cell::default() }
     }
-    /// No value, no formula, no Python code and the default style: storing it is pointless.
+    /// An empty Normal cell. This does not say whether it overrides a line style.
     pub fn is_blank(&self) -> bool {
-        self.value.is_empty() && self.formula.is_none() && self.style == StyleId::DEFAULT && self.py.is_none()
+        self.is_redundant(StyleId::DEFAULT)
+    }
+    /// Whether dropping this record leaves both content and effective style unchanged.
+    pub fn is_redundant(&self, inherited_style: StyleId) -> bool {
+        !self.has_content() && self.style == inherited_style
     }
     /// Whether the cell holds content (a value, a formula or Python code), formats aside.
     pub fn has_content(&self) -> bool {
         !self.value.is_empty() || self.formula.is_some() || self.py.is_some()
     }
-    /// Removes the content (value, formula and Python code), keeping the style.
+    /// Removes the content (value, its runs, formula and Python code), keeping the style.
     pub fn clear_content(&mut self) {
         self.value = Value::Empty;
+        self.rich = RichId::NONE;
         self.formula = None;
         self.py = None;
     }
@@ -131,7 +363,7 @@ impl Cell {
             return py.code.clone();
         }
         if let Some(f) = &self.formula {
-            return format!("={}", f.text);
+            return format!("={}", f.text());
         }
         match &self.value {
             Value::Text(t) => {
@@ -146,7 +378,8 @@ impl Cell {
     /// legacy array formula in braces (`{=A1:A2*2}`).
     pub fn bar_text(&self) -> String {
         match &self.formula {
-            Some(f) if f.array.is_some() => format!("{{={}}}", f.text),
+            Some(f) if f.array.is_some() => format!("{{={}}}", f.bar_body()),
+            Some(f) => format!("={}", f.bar_body()),
             _ => self.input_text(),
         }
     }
@@ -158,27 +391,61 @@ mod tests {
     use gridcraft_core::CellRef;
 
     #[test]
+    fn imported_formula_bar_text_is_optional_in_json() -> Result<(), serde_json::Error> {
+        let mut f = Formula::new("A1+2");
+        assert!(serde_json::to_value(&f)?.get("display_text").is_none());
+        f.set_display_text("A1 + 2".into());
+        let restored: Formula = serde_json::from_value(serde_json::to_value(&f)?)?;
+        assert_eq!(restored, f);
+        let old: Formula = serde_json::from_str(r#"{"text":"A1+2","array":null}"#)?;
+        assert_eq!(old.display_text(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn presented_shared_formula_keeps_its_template_and_spelling() -> Result<(), Box<dyn std::error::Error>> {
+        let base = Arc::new(gridcraft_formula::parse("A1+2")?);
+        let mut formula = Formula::from_shared(Arc::clone(&base), 1, 0);
+        formula.set_display_text("A2 + 2".into());
+        let (cached, dr, dc) = formula.expr_shifted().ok_or("missing shared template")?;
+        assert!(Arc::ptr_eq(cached, &base));
+        assert_eq!((dr, dc), (1, 0));
+        assert_eq!(formula.text(), "A2+2");
+        assert_eq!(formula.bar_body(), "A2 + 2");
+
+        let restored: Formula = serde_json::from_str(&serde_json::to_string(&formula)?)?;
+        assert_eq!(restored, formula);
+        assert_eq!(restored.expr(), formula.expr());
+
+        formula.drop_cached_expr();
+        assert!(!formula.has_cached_expr());
+        assert_eq!(formula.expr(), restored.expr());
+        assert_eq!(formula.bar_body(), "A2 + 2");
+        Ok(())
+    }
+
+    #[test]
     fn formulas_read_from_json_keep_their_text_and_cache_the_tree() -> Result<(), serde_json::Error> {
         let mut array = Formula::new("=A1:B2*2");
         array.array = Some(RangeRef::new(CellRef::new(0, 2), CellRef::new(1, 3)));
         array.dynamic = true;
         for f in [Formula::new("=SUM(A1:A3)+'My Sheet'!B2"), Formula::new("=LET(x,A1*2,x+1)"), array] {
             let back: Formula = serde_json::from_str(&serde_json::to_string(&f)?)?;
-            assert!(back.expr.is_some(), "{}: the tree is cached after reading", f.text);
+            assert!(back.has_cached_expr(), "{}: the tree is cached after reading", f.text());
             assert_eq!(back, f);
         }
         // Saved text is kept as written, even when the canonical print differs, and its tree is
         // the one the text parses to.
         let back: Formula = serde_json::from_str(r#"{"text": "sum( a1 , 2 )", "array": null}"#)?;
-        assert_eq!(back.text, "sum( a1 , 2 )");
+        assert_eq!(back.text(), "sum( a1 , 2 )");
         assert!(!back.dynamic);
-        assert_eq!(back.expr.as_deref(), gridcraft_formula::parse("sum( a1 , 2 )").ok().as_ref());
-        assert!(back.expr.is_some());
+        assert_eq!(back.expr(), gridcraft_formula::parse("sum( a1 , 2 )").ok());
+        assert!(back.has_cached_expr());
         // Text that doesn't parse caches nothing, as `Formula::new` does.
         let bad = Formula::new("=SUM(");
         let back: Formula = serde_json::from_str(&serde_json::to_string(&bad)?)?;
         assert_eq!(back, bad);
-        assert!(back.expr.is_none());
+        assert!(!back.has_cached_expr());
         Ok(())
     }
 
@@ -200,10 +467,33 @@ mod tests {
         for (c, cell) in before.cells.iter() {
             let (Some(f), Some(read)) = (&cell.formula, after.cell(c).and_then(|cell| cell.formula.as_ref())) else { continue };
             assert_eq!(read, f, "{c:?}: text, tree and flags as saved");
-            assert_eq!(read.expr.is_some(), gridcraft_formula::parse(&f.text).is_ok(), "{c:?}: every formula that parses has its tree");
+            assert_eq!(read.has_cached_expr(), gridcraft_formula::parse(&f.text()).is_ok(), "{c:?}: every formula that parses has its tree");
             formulas += 1;
         }
         assert_eq!(formulas, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_formula_shares_ast_and_roundtrips_json_and_equality() -> Result<(), Box<dyn std::error::Error>> {
+        let base = Arc::new(gridcraft_formula::parse("IF(A1>0,B1*$C$1,0)")?);
+        let mut formulas = Vec::with_capacity(500);
+        for dr in 0..500 {
+            formulas.push(Formula::from_shared(Arc::clone(&base), dr, 0));
+        }
+        assert_eq!(Arc::strong_count(&base), 501, "all 500 formulas share one master AST");
+        for (dr, f) in formulas.iter().enumerate() {
+            let expected = Formula::new(&format!("=IF(A{r}>0,B{r}*$C$1,0)", r = dr + 1));
+            assert_eq!(f.text(), expected.text());
+            assert_eq!(*f, expected);
+            assert_eq!(f.owned_text_len(), 0);
+        }
+        let oob = Formula::from_shared(Arc::clone(&base), -1, 0);
+        assert_eq!(oob.text(), "IF(#REF!>0,#REF!*$C$1,0)");
+        let json = serde_json::to_string(&formulas[10])?;
+        let back: Formula = serde_json::from_str(&json)?;
+        assert_eq!(back, formulas[10]);
+        assert_eq!(back.text(), "IF(A11>0,B11*$C$1,0)");
         Ok(())
     }
 }

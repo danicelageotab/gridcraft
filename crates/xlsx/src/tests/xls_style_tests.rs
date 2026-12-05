@@ -214,11 +214,13 @@ fn reads_primary_style(wb: &Workbook) {
     // The Normal style's font is the workbook default.
     let normal = wb.styles.get(StyleId::DEFAULT);
     assert_eq!((normal.font.name.as_str(), normal.font.size, normal.font.bold), ("Arial", 10.0, false));
+    assert!(!normal.font.minor && !normal.font.major);
     assert_eq!(normal.font.color, Color::Auto);
 
     let s = style_at(wb, "A1");
     let f = &s.font;
     assert_eq!((f.name.as_str(), f.size), ("Courier New", 14.0));
+    assert!(!f.minor && !f.major);
     assert!(f.bold && f.italic && f.strike);
     assert_eq!((f.underline, f.vert, f.color), (Underline::Double, VertAlign::Superscript, Color::Rgb(0xFF0000)));
     assert_eq!(s.num_fmt.as_str(), "0.0%");
@@ -242,7 +244,7 @@ fn reads_fallback_styles(wb: &Workbook) {
     let normal = wb.styles.get(StyleId::DEFAULT);
     let s = style_at(wb, "A2");
     assert_eq!(s.font, normal.font, "font index 4 falls back to the default font");
-    assert_eq!(s.fill, Fill { pattern: PatternType::Gray125, fg: Color::Rgb(0xFF0000), bg: Color::Rgb(0xFFFF00) });
+    assert_eq!(s.fill, Fill { pattern: PatternType::Gray125, fg: Color::Rgb(0xFF0000), bg: Color::Rgb(0xFFFF00), gradient: false });
     assert_eq!((s.align.h, s.align.v, s.align.rotation), (HAlign::Distributed, VAlign::Distributed, 255));
 
     let s = style_at(wb, "A3");

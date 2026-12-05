@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gridcraft_core::CellRef;
-use gridcraft_formula::{BinOp, Expr, RefKind, SheetSel, StructItem, UnOp};
+use gridcraft_formula::{BinOp, Expr, RefKind, Reference, SheetSel, StructItem, UnOp, ast::split_external_name};
 use gridcraft_model::{Formula, Workbook};
 
 use crate::FunctionInfo;
@@ -84,18 +84,106 @@ pub(crate) enum Export {
     Unchanged,
     /// As this expression (the formula without its implicit `@`), without dynamic-array metadata.
     Legacy(Expr),
+    /// As this shared base expression (shifted by the cell's `(dr, dc)`), without dynamic-array metadata.
+    LegacyShared(Arc<Expr>),
     /// With dynamic-array metadata: legacy evaluation would differ.
     Dynamic,
 }
 
+#[derive(Clone)]
+enum SharedExportEntry {
+    Unchanged,
+    Legacy(Arc<Expr>),
+    Dynamic,
+    PerCell,
+}
+
+/// Whether shifting `e` by `(dr, dc)` pushes any relative reference off the worksheet grid (`#REF!`).
+fn shift_hits_oob(e: &Expr, dr: i32, dc: i32) -> bool {
+    if dr == 0 && dc == 0 {
+        return false;
+    }
+    let (dr, dc) = (i64::from(dr), i64::from(dc));
+    let mut oob = false;
+    e.walk(&mut |x| {
+        if !oob
+            && let Expr::Ref(r) = x
+            && gridcraft_formula::adjust::shift_ref_kind(&r.kind, dr, dc).is_none()
+        {
+            oob = true;
+        }
+    });
+    oob
+}
+
+/// A shared base's range dimensions are stable only when both ends translate together.
+/// Legacy analysis uses these dimensions for scalar references and for calls such as
+/// INDEX and XLOOKUP. Computed reference operators do not inspect their result's geometry.
+fn shift_changes_shape(e: &Expr) -> bool {
+    let mut varies = false;
+    e.walk(&mut |e| {
+        if let Expr::Ref(r) = e {
+            varies |= match r.kind {
+                RefKind::Range(a, b) => a.row_abs != b.row_abs || a.col_abs != b.col_abs,
+                RefKind::Rows(_, a, _, b) | RefKind::Cols(_, a, _, b) => a != b,
+                RefKind::Cell(_) => false,
+            };
+        }
+    });
+    varies
+}
+
 pub(crate) fn export(wb: &Workbook, sheet: usize, at: CellRef, formula: &Formula, functions: FunctionInfo, names: &mut NameCache) -> Export {
-    let Some(expr) = formula.expr_arc() else { return Export::Unchanged };
+    if crate::external::saved_as_read(formula) {
+        return Export::Unchanged;
+    }
+    let export_cell = |names: &mut NameCache| formula.with_expr(|e| export_expr(wb, sheet, at, e, functions, names).0).unwrap_or(Export::Unchanged);
+    if formula.is_shared()
+        && let Some((base, dr, dc)) = formula.expr_shifted()
+        && !shift_hits_oob(base, dr, dc)
+    {
+        let key = (sheet, Arc::as_ptr(base) as usize);
+        if let Some(cached) = names.shared_export.get(&key) {
+            return match cached {
+                SharedExportEntry::Unchanged => Export::Unchanged,
+                SharedExportEntry::Legacy(b) => Export::LegacyShared(Arc::clone(b)),
+                SharedExportEntry::Dynamic => Export::Dynamic,
+                SharedExportEntry::PerCell => export_cell(names),
+            };
+        }
+        let (res, per_cell) = if shift_changes_shape(base) {
+            (export_cell(names), true)
+        } else {
+            let (res, position_dependent) = export_expr(wb, sheet, at, base, functions, names);
+            let res = if position_dependent && (dr != 0 || dc != 0) { export_cell(names) } else { res };
+            (res, position_dependent)
+        };
+        let out = match res {
+            Export::Legacy(e) if !per_cell => Export::LegacyShared(Arc::new(e)),
+            other => other,
+        };
+        if names.shared_export.len() < MAX_CACHED_NAMES {
+            let entry = match &out {
+                _ if per_cell => SharedExportEntry::PerCell,
+                Export::Unchanged => SharedExportEntry::Unchanged,
+                Export::Dynamic => SharedExportEntry::Dynamic,
+                Export::LegacyShared(b) => SharedExportEntry::Legacy(Arc::clone(b)),
+                Export::Legacy(_) => SharedExportEntry::PerCell,
+            };
+            names.shared_export.insert(key, entry);
+        }
+        return out;
+    }
+    export_cell(names)
+}
+
+fn export_expr(wb: &Workbook, sheet: usize, at: CellRef, expr: &Expr, functions: FunctionInfo, names: &mut NameCache) -> (Export, bool) {
     let mut explicit = false;
     expr.walk(&mut |e| explicit |= matches!(e, Expr::Unary(UnOp::At, _)));
     let mut legacy = Legacy::new(wb, at, functions, names);
     if !explicit {
-        legacy.formula(expr.as_ref().clone(), sheet);
-        return if !legacy.certain {
+        legacy.formula(expr.clone(), sheet);
+        let res = if !legacy.certain {
             Export::Dynamic
         } else if !legacy.complete || legacy.inserted == 0 {
             // A formula that does not spill and needs no `@`. One the analysis cannot finish
@@ -104,29 +192,32 @@ pub(crate) fn export(wb: &Workbook, sheet: usize, at: CellRef, formula: &Formula
         } else {
             Export::Dynamic
         };
+        return (res, legacy.position_dependent);
     }
     // The legacy text of the formula: each `@` legacy evaluation implies at its position is
     // dropped (the reader puts it back), and so is one of a range an edit made one cell; any other
     // `@` of a single value stays, written as `_xlfn.SINGLE` in the legacy formula as Excel does.
     legacy.explicit = true;
-    let out = legacy.formula(expr.as_ref().clone(), sheet);
+    let out = legacy.formula(expr.clone(), sheet);
+    let pos_dep = legacy.position_dependent;
     if !legacy.complete || !legacy.certain {
         // A formula this analysis cannot finish or whose semantics it does not know, but that is
         // the reader's reading of some text: saved as that text. The reader adds a whole-formula
         // `@` over such formulas, or `@` where it intersects.
-        let mut candidates = vec![remove_at(expr.as_ref().clone())];
-        if let Expr::Unary(UnOp::At, x) = expr.as_ref() {
+        let mut candidates = vec![remove_at(expr.clone())];
+        if let Expr::Unary(UnOp::At, x) = expr {
             candidates.insert(0, unwrap_at(x.as_ref().clone()));
         }
         for text in candidates {
             let read = self::legacy(wb, sheet, at, &Formula::from_expr(text.clone()), functions, names);
-            if read.map_or(text == *expr, |f| f.expr_arc().is_some_and(|e| *e == *expr)) {
-                return reads_back(text).map_or(Export::Dynamic, Export::Legacy);
+            if read.map_or(text == *expr, |f| f.with_expr(|e| e == expr).unwrap_or(false)) {
+                return (reads_back(text).map_or(Export::Dynamic, Export::Legacy), pos_dep);
             }
         }
-        return Export::Dynamic;
+        return (Export::Dynamic, pos_dep);
     }
-    if !legacy.foreign && legacy.inserted == 0 { reads_back(out).map_or(Export::Dynamic, Export::Legacy) } else { Export::Dynamic }
+    let res = if !legacy.foreign && legacy.inserted == 0 { reads_back(out).map_or(Export::Dynamic, Export::Legacy) } else { Export::Dynamic };
+    (res, pos_dep)
 }
 
 /// `e` without any `@` and the parentheses [`at`] adds with one.
@@ -137,16 +228,57 @@ fn remove_at(e: Expr) -> Expr {
     })
 }
 
+#[derive(Clone)]
+enum SharedLegacyEntry {
+    Unchanged,
+    Replace(Arc<Expr>),
+    PerCell,
+}
+
 /// Rewrites the legacy cell formulas at `cells` (model sheet index, positions) to their
 /// dynamic-array reading, with `@` where Excel intersects. Runs once names and tables are loaded.
 pub(crate) fn apply_legacy(wb: &mut Workbook, cells: Vec<(usize, Vec<CellRef>)>, functions: FunctionInfo) {
     // Defined names do not change during the pass: each is analysed once for all the cells.
     let mut names = NameCache::default();
+    let mut shared_cache: HashMap<(usize, usize), SharedLegacyEntry> = HashMap::new();
     for (si, positions) in cells {
         let Some(sheet) = wb.sheet(si) else { continue };
         let mut changed = Vec::new();
         for at in positions {
             let Some(formula) = sheet.cell(at).and_then(|c| c.formula.as_deref()) else { continue };
+            if formula.is_shared()
+                && formula.array.is_none()
+                && !crate::external::saved_as_read(formula)
+                && let Some((base, dr, dc)) = formula.expr_shifted()
+                && !shift_hits_oob(base, dr, dc)
+            {
+                let key = (si, Arc::as_ptr(base) as usize);
+                let entry = shared_cache.entry(key).or_insert_with(|| {
+                    if shift_changes_shape(base) {
+                        return SharedLegacyEntry::PerCell;
+                    }
+                    let (rewritten, pos_dep) = legacy_expr(wb, si, at, base, functions, &mut names);
+                    if pos_dep {
+                        SharedLegacyEntry::PerCell
+                    } else {
+                        match rewritten {
+                            Some(e) => SharedLegacyEntry::Replace(Arc::new(e)),
+                            None => SharedLegacyEntry::Unchanged,
+                        }
+                    }
+                });
+                match entry {
+                    SharedLegacyEntry::Unchanged => continue,
+                    SharedLegacyEntry::Replace(new_base) => {
+                        // Keep the shared shift while replacing the template and clearing the import flags.
+                        if let Some(f) = formula.with_shared_base(Arc::clone(new_base)) {
+                            changed.push((at, f.with_legacy(false).with_dynamic(false)));
+                        }
+                        continue;
+                    }
+                    SharedLegacyEntry::PerCell => {}
+                }
+            }
             if let Some(f) = legacy(wb, si, at, formula, functions, &mut names) {
                 changed.push((at, f));
             }
@@ -163,21 +295,27 @@ pub(crate) fn apply_legacy(wb: &mut Workbook, cells: Vec<(usize, Vec<CellRef>)>,
     }
 }
 
-/// The dynamic-array reading of a legacy formula, when it differs.
+/// The dynamic-array reading of a legacy formula, when it differs. A formula over a linked
+/// workbook is read like any other: Excel intersects a linked range where one value is expected
+/// (`='[1]Totals'!$B$1:$P$1` in column C shows `'[1]Totals'!C1`).
 fn legacy(wb: &Workbook, sheet: usize, at: CellRef, formula: &Formula, functions: FunctionInfo, names: &mut NameCache) -> Option<Formula> {
     if formula.array.is_some() {
         return None;
     }
-    let expr = formula.expr_arc()?;
+    formula.with_expr(|expr| legacy_expr(wb, sheet, at, expr, functions, names).0).flatten().map(Formula::from_expr)
+}
+
+fn legacy_expr(wb: &Workbook, sheet: usize, at: CellRef, expr: &Expr, functions: FunctionInfo, names: &mut NameCache) -> (Option<Expr>, bool) {
     let mut legacy = Legacy::new(wb, at, functions, names);
-    let out = legacy.formula(expr.as_ref().clone(), sheet);
+    let out = legacy.formula(expr.clone(), sheet);
+    let pos_dep = legacy.position_dependent;
     if legacy.certain && legacy.complete {
         if legacy.inserted == 0 {
-            return None;
+            return (None, pos_dep);
         }
         // Text round trip: the stored expression is exactly what the text parses to.
         if let Some(out) = reads_back(out) {
-            return Some(Formula::new(&gridcraft_formula::print(&out)));
+            return (Some(out), pos_dep);
         }
         // The reading's `@` take it past the parser's nesting limit: handled as unfinished.
     }
@@ -186,16 +324,25 @@ fn legacy(wb: &Workbook, sheet: usize, at: CellRef, formula: &Formula, functions
     // the whole-formula `@` when the result may be several values: legacy Excel shows one value,
     // so the formula must not spill. When that text does not parse either, the formula stays as
     // it was read.
-    let whole = matches!(expr.as_ref(), Expr::Unary(UnOp::At, _));
+    let whole = matches!(expr, Expr::Unary(UnOp::At, _));
     let multi = legacy.top != Kind::Scalar || (legacy.certain && legacy.complete);
-    (multi && !whole).then(|| self::at(expr.as_ref().clone())).and_then(reads_back).map(|e| Formula::new(&gridcraft_formula::print(&e)))
+    let res = (multi && !whole).then(|| self::at(expr.clone())).and_then(reads_back);
+    (res, pos_dep)
 }
-
 /// `e` when its text (the printer writes only the parentheses the expression has) reads back as
 /// the same expression, so a dropped `@` never takes parentheses the text needs with it. An `@`
 /// of a bare union has no such text, so its formula is saved as a dynamic one.
 fn reads_back(e: Expr) -> Option<Expr> {
-    gridcraft_formula::parse(&gridcraft_formula::print(&e)).is_ok_and(|p| p == e).then_some(e)
+    let p = gridcraft_formula::parse(&gridcraft_formula::print(&e)).ok()?;
+    if p == e {
+        return Some(e);
+    }
+    // The parser uppercases function names, but imported UDF calls spell the bound name.
+    let normalized = e.clone().map(&mut |x| match x {
+        Expr::Call(n, args) if gridcraft_formula::user_defined_name(&n).is_some() => Expr::Call(gridcraft_formula::normalize_function_name(&n), args),
+        other => other,
+    });
+    (p == normalized).then_some(e)
 }
 
 /// The operand of an `@` without the parentheses [`at`] adds.
@@ -260,8 +407,19 @@ type NameKey = (String, usize, bool);
 #[derive(Default)]
 pub(crate) struct NameCache {
     map: HashMap<NameKey, NameInfo>,
+    /// A linked definition's syntax is independent of the workbook and scope it resolves in.
+    external_refs: HashMap<String, Option<Reference>>,
+    /// Shared-formula export decisions keyed by `(sheet, Arc::as_ptr(base))`.
+    shared_export: HashMap<(usize, usize), SharedExportEntry>,
     /// How many names were analysed (not found in the cache).
     pub(crate) analyses: usize,
+}
+
+#[cfg(test)]
+impl NameCache {
+    pub(crate) fn with_full_shared_export_cache() -> Self {
+        Self { shared_export: (0..MAX_CACHED_NAMES).map(|i| ((usize::MAX, i), SharedExportEntry::Unchanged)).collect(), ..Self::default() }
+    }
 }
 
 /// Names kept at most: the cache is bounded even when a workbook defines a great many.
@@ -508,6 +666,9 @@ impl<'a> Legacy<'a> {
         if let Some((_, kind)) = self.locals.iter().rev().find(|(key, _)| key.eq_ignore_ascii_case(n)) {
             return *kind;
         }
+        if let Some((book, scope, name)) = split_external_name(n) {
+            return self.external_name(book, scope, name);
+        }
         let (scope, bare) = match n.rsplit_once('!') {
             Some((s, name)) => (self.wb.sheet_index(&gridcraft_core::unquote_sheet(s)).unwrap_or(sheet), name),
             None => (sheet, n),
@@ -589,15 +750,56 @@ impl<'a> Legacy<'a> {
         if self.wb.table(bare).is_some() { Kind::Ref } else { Kind::Scalar }
     }
 
-    fn call(&mut self, name: String, args: Vec<Expr>, sheet: usize, ctx: Ctx, depth: usize) -> (Expr, Kind) {
-        if name == "LET" && args.len() >= 3 {
-            return self.let_(args, sheet, ctx, depth);
+    fn external_name(&mut self, book: usize, scope: &str, name: &str) -> Kind {
+        let Some(book) = book.checked_sub(1).and_then(|i| self.wb.external_books.get(i)) else { return Kind::Scalar };
+        if book.opaque {
+            // A bare-book DDE item can be an array value, not a reference. An opaque link
+            // never falls through to the host workbook's names.
+            return if scope.is_empty() && matches!(book.item(name), Some(gridcraft_core::Value::Array(_))) { Kind::Array } else { Kind::Scalar };
         }
-        let lambda_name = !(self.functions.is_builtin)(&name) && !host_function(&name) && self.wb.name(&name, sheet).is_some();
-        if args.len() > 255
-            || lambda_name
-            || matches!(name.as_str(), "LAMBDA" | "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY" | "ISOMITTED")
-        {
+        let Some(def) = book.name(name, (!scope.is_empty()).then_some(scope)) else { return Kind::Scalar };
+        let parse_ref = || match gridcraft_formula::parse(&def.refers_to) {
+            Ok(Expr::Ref(r)) => Some(r),
+            _ => None,
+        };
+        let fresh;
+        let reference = if let Some(cached) = self.shared.external_refs.get(&def.refers_to) {
+            cached.as_ref()
+        } else if self.shared.external_refs.len() < MAX_CACHED_NAMES {
+            self.shared.external_refs.entry(def.refers_to.clone()).or_insert_with(parse_ref).as_ref()
+        } else {
+            fresh = parse_ref();
+            fresh.as_ref()
+        };
+        let Some(r) = reference else { return Kind::Scalar };
+        // MS-OI29500 restricts refersTo to references in the linked book. An unavailable
+        // definition keeps the formula's existing saved-value behavior.
+        let sheet = match &r.sheet {
+            SheetSel::Named(s) => book.sheet(s),
+            SheetSel::Current => def.sheet.and_then(|i| book.sheets.get(i)),
+            SheetSel::Span(..) => None,
+        };
+        if sheet.is_none_or(|s| s.missing) {
+            return Kind::Scalar;
+        }
+        let single = r.range().is_single();
+        let one_cell_range = single && matches!(r.kind, RefKind::Range(..));
+        self.one_cell_range |= one_cell_range;
+        if !single || (self.collapsed && one_cell_range) { Kind::Ref } else { Kind::Scalar }
+    }
+
+    fn call(&mut self, name: String, args: Vec<Expr>, sheet: usize, ctx: Ctx, depth: usize) -> (Expr, Kind) {
+        // A built-in qualified against a LET variable (`_xlfn.VSTACK`) has the built-in's shape.
+        let key = gridcraft_formula::builtin_identity(&name);
+        if key == "LET" && args.len() >= 3 {
+            return self.let_(name, args, sheet, ctx, depth);
+        }
+        let lambda_name = if let Some(bare) = gridcraft_formula::user_defined_name(&name) {
+            self.wb.name(bare, sheet).is_some_and(|n| gridcraft_model::workbook::starts_with_lambda(n.formula.trim_start_matches('=').trim_start()))
+        } else {
+            user_function(key, self.functions) && gridcraft_formula::file_prefix(key).is_none() && self.wb.name(key, sheet).is_some()
+        };
+        if args.len() > 255 || lambda_name || matches!(key, "LAMBDA" | "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY" | "ISOMITTED") {
             self.certain = false;
             return (Expr::Call(name, args), Kind::Array);
         }
@@ -605,7 +807,7 @@ impl<'a> Legacy<'a> {
         let mut kinds = Vec::with_capacity(args.len());
         let mut out = Vec::with_capacity(args.len());
         for (i, arg) in args.into_iter().enumerate() {
-            let param = param(&name, i, self.functions);
+            let param = param(key, i, self.functions);
             let arg_ctx = match param {
                 Param::Value | Param::Single => Ctx::Value,
                 Param::Ref | Param::First => Ctx::Ref,
@@ -634,7 +836,7 @@ impl<'a> Legacy<'a> {
             out.push(arg);
         }
         let first = kinds.first().copied().unwrap_or(Kind::Scalar);
-        let kind = match name.as_str() {
+        let kind = match key {
             "IF" | "CHOOSE" if !lifted => kinds.iter().skip(1).fold(Kind::Scalar, |k, x| k.join(*x)),
             "ROW" | "COLUMN" => {
                 if first == Kind::Scalar {
@@ -769,7 +971,7 @@ impl Legacy<'_> {
         (acc, kind)
     }
 
-    fn let_(&mut self, args: Vec<Expr>, sheet: usize, ctx: Ctx, depth: usize) -> (Expr, Kind) {
+    fn let_(&mut self, name: String, args: Vec<Expr>, sheet: usize, ctx: Ctx, depth: usize) -> (Expr, Kind) {
         let saved = self.locals.len();
         let count = args.len();
         let mut out = Vec::with_capacity(count);
@@ -796,7 +998,7 @@ impl Legacy<'_> {
             }
         }
         self.locals.truncate(saved);
-        (Expr::Call("LET".into(), out), kind)
+        (Expr::Call(name, out), kind)
     }
 }
 
@@ -805,7 +1007,9 @@ fn positive(e: &Expr) -> bool {
 }
 fn positive_index(e: &Expr, kind: Option<Kind>) -> bool {
     // MATCH returns a one-based position or an error, never INDEX's zero whole-row selector.
-    positive(e) || (matches!(e, Expr::Call(name, _) if matches!(name.as_str(), "MATCH" | "XMATCH")) && kind.is_some_and(|k| k != Kind::Ref))
+    positive(e)
+        || (matches!(e, Expr::Call(name, _) if matches!(gridcraft_formula::builtin_identity(name), "MATCH" | "XMATCH"))
+            && kind.is_some_and(|k| k != Kind::Ref))
 }
 
 fn one(e: &Expr) -> bool {
@@ -920,5 +1124,31 @@ fn scalar_arg(name: &str, i: usize) -> bool {
         "FORECAST.ETS" | "FORECAST.ETS.CONFINT" => i != 1 && i != 2,
         "FORECAST.ETS.SEASONALITY" | "FORECAST.ETS.STAT" => i > 1,
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_cell_shared_export_respects_cache_cap() {
+        let wb = Workbook::new();
+        let f = Formula::from_shared(Arc::new(gridcraft_formula::parse("A$1:A1").unwrap()), 1, 0);
+        let mut names = NameCache::with_full_shared_export_cache();
+        let result = export(&wb, 0, CellRef::new(1, 1), &f, FunctionInfo::default(), &mut names);
+        assert!(matches!(result, Export::Dynamic));
+        assert_eq!(names.shared_export.len(), MAX_CACHED_NAMES);
+    }
+
+    #[test]
+    fn qualified_binders_and_indices_keep_the_builtin_shape() {
+        let wb = Workbook::new();
+        let mut names = NameCache::default();
+        let mut analyzer = Legacy::new(&wb, CellRef::parse("B1").unwrap(), FunctionInfo::default(), &mut names);
+        let text = "LET(let,0,xmatch,0,_xlfn.LET(local,INDEX(A1:A3,_xlfn.XMATCH(1,A1:A3)),local+1))";
+        let expr = analyzer.formula(gridcraft_formula::parse(text).unwrap(), 0);
+        assert_eq!(gridcraft_formula::print(&expr), text);
+        assert_eq!(analyzer.top, Kind::Scalar);
     }
 }

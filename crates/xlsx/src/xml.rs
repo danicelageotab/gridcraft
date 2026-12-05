@@ -209,24 +209,52 @@ fn local(name: &str) -> String {
     name.rsplit(':').next().unwrap_or(name).to_string()
 }
 
-fn start_el(e: &BytesStart<'_>) -> El {
+pub(crate) fn start_el(e: &BytesStart<'_>) -> El {
+    start_el_ns(e, None)
+}
+
+/// [`start_el`] that also recognises the namespaced pivot cache names `namespaces` resolves.
+fn start_el_ns(e: &BytesStart<'_>, namespaces: Option<&quick_xml::name::NamespaceResolver>) -> El {
+    use quick_xml::name::ResolveResult::Bound;
+
     let mut el = El { name: local(e.name().as_ref()), ..Default::default() };
+    if namespaces.is_some_and(|ns| crate::pivot::is_x14_cache_definition(ns, e)) {
+        el.name = "x14:pivotCacheDefinition".into();
+    }
     for a in e.attributes().with_checks(false).flatten() {
         let key = a.key.as_ref();
         // Namespace declarations carry no data for us.
         if key == "xmlns" || key.starts_with("xmlns:") {
             continue;
         }
+        let name = match el.name.as_str() {
+            "worksheetSource" => match key {
+                "name" | "sheet" | "ref" => local(key),
+                _ if namespaces.is_some_and(|ns| {
+                    let (resolved, local) = ns.resolve_attribute(a.key);
+                    local.as_ref() == "id"
+                        && matches!(resolved, Bound(uri) if matches!(uri.as_ref(),
+                        "http://schemas.openxmlformats.org/officeDocument/2006/relationships" |
+                        "http://purl.oclc.org/ooxml/officeDocument/relationships"))
+                }) =>
+                {
+                    "r:id".into()
+                }
+                _ => continue,
+            },
+            "x14:pivotCacheDefinition" if key.contains(':') => continue,
+            _ => local(key),
+        };
         let v = match a.normalized_value(XmlVersion::Explicit1_0) {
             Ok(v) => v.into_owned(),
             Err(_) => a.value.to_string(),
         };
-        el.attrs.push((local(key), v));
+        el.attrs.push((name, v));
     }
     el
 }
 
-fn named_entity(name: &str) -> Option<char> {
+pub(crate) fn named_entity(name: &str) -> Option<char> {
     Some(match name {
         "amp" => '&',
         "lt" => '<',
@@ -428,6 +456,9 @@ fn stream(xml: &[u8], how: Streaming<'_>, cb: &mut dyn FnMut(El) -> Result<(), I
     }
     let mut stack: Vec<El> = Vec::new();
     let mut root: Option<El> = None;
+    // Only pivot cache parts use expanded names in this tree. Other readers retain their
+    // existing tolerant local-name handling.
+    let mut namespaces: Option<quick_xml::name::NamespaceResolver> = None;
     let mut buf = Vec::new();
     // Attach a finished element to its parent (or emit it / make it the root).
     fn finish(
@@ -584,17 +615,32 @@ fn stream(xml: &[u8], how: Streaming<'_>, cb: &mut dyn FnMut(El) -> Result<(), I
                 if stack.len() >= MAX_DEPTH {
                     return Err(IoError::Xml("XML nested too deeply".into()));
                 }
-                let el = start_el(&e);
+                if stack.is_empty() && e.local_name().as_ref() == "pivotCacheDefinition" {
+                    namespaces = Some(Default::default());
+                }
+                if let Some(ns) = &mut namespaces {
+                    ns.push(&e).map_err(|e| IoError::Xml(e.to_string()))?;
+                }
+                let el = start_el_ns(&e, namespaces.as_ref());
                 let streamed = is_streamed(how, stack.len(), &el.name).then_some(false);
                 stack.push(el);
                 tally.kept_at_start.push((tally.kept, streamed));
             }
             Event::Empty(e) => {
-                let el = start_el(&e);
+                if let Some(ns) = &mut namespaces {
+                    ns.push(&e).map_err(|e| IoError::Xml(e.to_string()))?;
+                }
+                let el = start_el_ns(&e, namespaces.as_ref());
+                if let Some(ns) = &mut namespaces {
+                    ns.pop();
+                }
                 finish(&mut stack, &mut root, el, how, cb, tally, None)?;
             }
             Event::End(_) => {
                 if let Some(el) = stack.pop() {
+                    if let Some(ns) = &mut namespaces {
+                        ns.pop();
+                    }
                     let opened = tally.kept_at_start.pop();
                     if let Some((_, Some(true))) = opened {
                         tally.close_streamed();
@@ -604,8 +650,7 @@ fn stream(xml: &[u8], how: Streaming<'_>, cb: &mut dyn FnMut(El) -> Result<(), I
             }
             Event::Text(t) => {
                 if let Some(top) = stack.last_mut() {
-                    let s = t.xml_content(XmlVersion::Explicit1_0);
-                    top.text.push_str(&s);
+                    top.text.push_str(&t.xml_content(XmlVersion::Explicit1_0));
                 }
             }
             Event::CData(t) => {
@@ -617,17 +662,14 @@ fn stream(xml: &[u8], how: Streaming<'_>, cb: &mut dyn FnMut(El) -> Result<(), I
                 if let Some(top) = stack.last_mut() {
                     match r.resolve_char_ref() {
                         Ok(Some(c)) => top.text.push(c),
-                        _ => {
-                            let name = r.to_string();
-                            match named_entity(&name) {
-                                Some(c) => top.text.push(c),
-                                None => {
-                                    top.text.push('&');
-                                    top.text.push_str(&name);
-                                    top.text.push(';');
-                                }
+                        _ => match named_entity(&r) {
+                            Some(c) => top.text.push(c),
+                            None => {
+                                top.text.push('&');
+                                top.text.push_str(&r);
+                                top.text.push(';');
                             }
-                        }
+                        },
                     }
                 }
             }
@@ -650,10 +692,9 @@ fn stream(xml: &[u8], how: Streaming<'_>, cb: &mut dyn FnMut(El) -> Result<(), I
 // ---------------------------------------------------------------- writing helpers
 
 // XML escaping and SpreadsheetML strings are shared; phonetic/model mapping stays here.
-pub use craft_xml::{esc, esc_attr};
 #[cfg(test)]
-use craft_xml::{is_xml_char, push_esc};
-
+use craft_xml::is_xml_char;
+pub use craft_xml::{esc, esc_attr, push_esc};
 /// Appends `n` in decimal.
 pub fn push_u64(o: &mut String, mut n: u64) {
     let mut buf = [0u8; 20];
@@ -674,8 +715,7 @@ pub fn push_u64(o: &mut String, mut n: u64) {
 }
 
 /// Appends the `A1`-style text of `c` ([`gridcraft_core::CellRef::a1`]).
-#[cfg(test)]
-fn push_a1(o: &mut String, c: gridcraft_core::CellRef) {
+pub fn push_a1(o: &mut String, c: gridcraft_core::CellRef) {
     let mut letters = [0u8; 8];
     let mut i = letters.len();
     let mut n = u64::from(c.col) + 1;
@@ -705,16 +745,24 @@ pub fn t_el(s: &str) -> String {
     }
 }
 
-/// The contents of a shared string item (`<si>`): the base text, then — when the string has
-/// phonetic (furigana) data — its `<rPh sb="…" eb="…"><t>…</t></rPh>` runs in document order and
-/// its `<phoneticPr …/>`. Behaviour reference: ISO/IEC 29500-1 §18.4.8 `si` with §18.4.6 `rPh` and
-/// §18.4.7 `phoneticPr`. A string without phonetic data gives exactly [`t_el`]'s output.
+/// The contents of a shared string item (`<si>`): the base text — as its formatted runs (`<r>`,
+/// §18.4.4) when it has them — then, when the string has phonetic (furigana) data, its
+/// `<rPh sb="…" eb="…"><t>…</t></rPh>` runs in document order and its `<phoneticPr …/>`.
+/// Behaviour reference: ISO/IEC 29500-1 §18.4.8 `si` with §18.4.6 `rPh` and §18.4.7
+/// `phoneticPr`. A plain string without phonetic data gives exactly [`t_el`]'s output.
 ///
 /// The runs and the properties are independent: `<phoneticPr>` is a valid child of `<si>` on its
 /// own (§18.4.8's `CT_SharedStringItem` allows it without any `rPh`), so a string whose runs were
 /// all dropped still keeps its settings.
-pub fn si_body(text: &str, phonetic: Option<&PhoneticString>) -> String {
-    let mut s = t_el(text);
+pub fn si_body(text: &str, rich: Option<&gridcraft_model::RichText>, phonetic: Option<&PhoneticString>) -> String {
+    let mut s = match rich {
+        Some(rich) => {
+            let mut s = String::new();
+            crate::rich_text::push_runs(&mut s, rich);
+            s
+        }
+        None => t_el(text),
+    };
     let Some(p) = phonetic else { return s };
     // The model is public and restored from GridCraft JSON too, so the reader's checks are not the
     // only way data gets here: validate again and write only what the schema allows (§18.4.6: an
@@ -835,7 +883,7 @@ mod tests {
     #[test]
     fn si_without_phonetics_is_written_exactly_as_before() {
         for s in ["plain", " leading ", "a & <b>", "line\nbreak", "日本語", "x_x0041_"] {
-            assert_eq!(si_body(s, None), t_el(s));
+            assert_eq!(si_body(s, None, None), t_el(s));
         }
     }
 
@@ -1008,6 +1056,43 @@ mod tests {
     }
 
     #[test]
+    fn streamed_elements_release_their_descendants_from_the_node_limit() {
+        let row = format!("<row>{}</row>", "<c><v>1</v></c>".repeat(500));
+        let rows = 1001; // 1001 * 1000 = 1,001,000 child elements across streamed <row>s
+        let mut xml = String::with_capacity(row.len() * rows + 64);
+        xml.push_str("<worksheet><cols><col min=\"1\" max=\"1\" width=\"12\"/></cols><sheetData>");
+        for _ in 0..rows {
+            xml.push_str(&row);
+        }
+        xml.push_str("</sheetData></worksheet>");
+        let mut seen = 0usize;
+        let how = Streaming { split: &["row"], children: &[("c", usize::MAX)] };
+        let streamed = parse_streaming(xml.as_bytes(), how, &mut |r| {
+            assert_eq!(r.children.len(), 500);
+            seen += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, rows);
+        assert!(streamed.root.child("cols").is_some());
+
+        // A single oversized streamed element keeps only children that fit without losing the
+        // root's earlier metadata.
+        let huge_row = format!(
+            "<worksheet><cols><col min=\"1\" max=\"1\" width=\"12\"/></cols><sheetData><row>{}</row></sheetData></worksheet>",
+            "<c/>".repeat(MAX_XML_NODES + 1)
+        );
+        let partial = parse_streaming(huge_row.as_bytes(), how, &mut |row| {
+            assert!(row.lost(how.children, "c"));
+            assert_eq!(row.children.len(), MAX_XML_NODES - 2);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(partial.dropped, 3);
+        assert!(partial.root.child("cols").is_some());
+    }
+
+    #[test]
     fn elements_past_the_cap_after_a_streamed_element_are_refused() {
         // A streamed element's count list closes at its end tag, so elements past the cap outside
         // any streamed element are refused, as in a part that streams nothing, not dropped.
@@ -1110,22 +1195,25 @@ mod tests {
             ],
             props: Some(PhoneticProps { font_id: 7, kind: Some("bogus".into()), alignment: Some("center".into()) }),
         };
-        let s = si_body(text, Some(&damaged));
+        let s = si_body(text, None, Some(&damaged));
         assert_eq!(s, "<t>課きく</t><rPh sb=\"1\" eb=\"3\"><t>く</t></rPh><phoneticPr fontId=\"7\" alignment=\"center\"/>");
         // With no run left, valid properties are still written: `<phoneticPr>` is a legal child of
         // `<si>` on its own, and Excel keeps the settings when the last reading is removed.
         let empty = PhoneticString { text: text.into(), runs: vec![], props: damaged.props.clone() };
-        assert_eq!(si_body(text, Some(&empty)), "<t>課きく</t><phoneticPr fontId=\"7\" alignment=\"center\"/>");
+        assert_eq!(si_body(text, None, Some(&empty)), "<t>課きく</t><phoneticPr fontId=\"7\" alignment=\"center\"/>");
         // With neither runs nor properties there is nothing to write.
         let none = PhoneticString { text: text.into(), runs: vec![], props: None };
-        assert_eq!(si_body(text, Some(&none)), t_el(text));
+        assert_eq!(si_body(text, None, Some(&none)), t_el(text));
         // A known kind is written; the schema default ("none") is not invented for a missing one.
         let known = PhoneticString {
             text: text.into(),
             runs: vec![PhoneticRun { start: 0, end: 1, text: "カ".into() }],
             props: Some(PhoneticProps { font_id: 1, kind: Some("Hiragana".into()), alignment: None }),
         };
-        assert_eq!(si_body(text, Some(&known)), "<t>課きく</t><rPh sb=\"0\" eb=\"1\"><t>カ</t></rPh><phoneticPr fontId=\"1\" type=\"Hiragana\"/>");
+        assert_eq!(
+            si_body(text, None, Some(&known)),
+            "<t>課きく</t><rPh sb=\"0\" eb=\"1\"><t>カ</t></rPh><phoneticPr fontId=\"1\" type=\"Hiragana\"/>"
+        );
     }
 
     #[test]

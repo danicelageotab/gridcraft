@@ -270,6 +270,23 @@ pub struct LineInfo {
     /// without it widen when a number format makes their numbers wider (`home.increaseDecimal`…).
     #[serde(default)]
     pub custom: bool,
+    /// Original file width in characters or height in points. Auto-fit changes only `size`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_size: Option<f64>,
+    /// Original column's `customWidth` and `bestFit` flags, including when width is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_col_flags: Option<(bool, bool)>,
+    /// Row boundary flags are independent of a cell's border style.
+    #[serde(default, skip_serializing_if = "no_thick_edges")]
+    pub thick_edges: (bool, bool),
+    /// A saved `<row>` carrying no other metadata. Retained for XLSX writeback and automatic
+    /// fitting on switched custom-default sheets; it does not extend UsedRange on its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub saved_element: bool,
+}
+
+fn no_thick_edges(edges: &(bool, bool)) -> bool {
+    *edges == (false, false)
 }
 
 #[cfg(test)]

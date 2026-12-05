@@ -59,14 +59,22 @@ impl SheetLines {
     }
 }
 
+fn sheet_zoom(sh: &Sheet) -> f32 {
+    (sh.zoom as f32 / 100.0).clamp(0.1, 4.0)
+}
+
+pub(super) fn sheet_scale(sh: &Sheet) -> f32 {
+    sheet_zoom(sh) * DISPLAY_SCALE
+}
+
 impl Geo {
     pub fn new(sh: &Sheet, rect: Rect, scroll: egui::Vec2) -> Geo {
         Geo::with_lines(sh, rect, scroll, &SheetLines::of(sh))
     }
     /// [`Geo::new`] with the sheet's `lines` already built (`SheetLines::of(sh)`).
     pub fn with_lines(sh: &Sheet, rect: Rect, scroll: egui::Vec2, lines: &SheetLines) -> Geo {
-        let zoom = (sh.zoom as f32 / 100.0).clamp(0.1, 4.0);
-        let z = zoom * DISPLAY_SCALE;
+        let zoom = sheet_zoom(sh);
+        let z = sheet_scale(sh);
         let header_h = if sh.show_headings { (COL_HEADER_H * zoom.max(0.75)).round() } else { 0.0 };
         let ri = lines.ri.clone();
         let ci = lines.ci.clone();
@@ -195,6 +203,13 @@ impl Geo {
             self.cells.top() + self.frozen_h + (self.ri.start(row) as f32 - self.ri.start(self.fr) as f32 - self.scroll.y) * self.z
         }
     }
+    /// Effective row height in sheet/layout units (uses `PageGrid`'s auto-fitted height in Page Layout view).
+    pub fn row_height(&self, sh: &Sheet, row: u32) -> f32 {
+        match &self.paper {
+            Some(pg) => pg.row_height(row),
+            None => sh.row_height(row),
+        }
+    }
     /// Screen x of `col`'s right edge. Not `x(col + 1)`: across the freeze line (and between
     /// pages) the next column is laid out elsewhere (#2544).
     pub fn x_end(&self, sh: &Sheet, col: u32) -> f32 {
@@ -202,7 +217,7 @@ impl Geo {
     }
     /// Screen y of `row`'s bottom edge (see `x_end`).
     pub fn y_end(&self, sh: &Sheet, row: u32) -> f32 {
-        self.y(sh, row) + sh.row_height(row) * self.z
+        self.y(sh, row) + self.row_height(sh, row) * self.z
     }
     /// Columns `a` and `b` are on the same side of the freeze line, so they scroll together.
     pub fn same_col_pane(&self, a: u32, b: u32) -> bool {
@@ -290,5 +305,34 @@ impl Geo {
         let r = self.cell_rect(sh, c);
         (self.fc > 0 && c.col >= self.fc && r.right() <= self.cells.left() + self.frozen_w)
             || (self.fr > 0 && c.row >= self.fr && r.bottom() <= self.cells.top() + self.frozen_h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::vec2;
+    use gridcraft_engine::model::{Geometry, LineInfo};
+
+    #[test]
+    fn pathological_column_widths_keep_full_grid_coordinates_finite() {
+        let geometry = Geometry::Mac { digit_pt: 6 };
+        let mut sh = Sheet::new("Sheet1");
+        sh.geometry = geometry;
+        sh.zoom = 400;
+        let width = geometry.stored_width_px(4.25352933e37);
+        sh.cols.extend((0..MAX_COLS).map(|col| (col, LineInfo { size: Some(width), ..Default::default() })));
+        let last = MAX_COLS - 1;
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+        let geo = Geo::new(&sh, rect, vec2(0.0, 0.0));
+        let content = geo.scroll_left_of(&sh, last);
+        let visible = ((geo.cells.width() - geo.frozen_w) / geo.z).max(0.0);
+        let extent = (content - visible).max(geo.scroll.x).max(0.0);
+        assert!(geo.x(&sh, last).is_finite(), "last column x: {}", geo.x(&sh, last));
+        assert!(content.is_finite() && content > 0.0, "scroll position: {content}");
+        assert!(extent.is_finite() && extent > 0.0, "scrollbar extent: {extent}");
+        let scrolled = Geo::new(&sh, rect, vec2(content, 0.0));
+        assert_eq!(scrolled.x(&sh, last), scrolled.cells.left());
+        assert!(scrolled.x(&sh, MAX_COLS).is_finite());
     }
 }

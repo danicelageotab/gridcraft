@@ -9,19 +9,27 @@ use std::sync::Arc;
 use gridcraft_core::{Array, CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, compare};
 use gridcraft_formula::{BinOp, Expr, Reference, SheetSel, StructItem, StructRef, UnOp};
 use gridcraft_functions::{Arg, Ctx};
-use gridcraft_model::Workbook;
+use gridcraft_model::{ExternalBook, ExternalName, ExternalSheet, Workbook};
 
 mod array;
 mod call;
 mod format;
 mod lambda;
+mod pivot_fn;
 mod reference_fns;
 mod special;
+mod sumproduct;
 
 use array::{binary_scalar_snapped, map_unary};
 pub use array::{binary_values, zip2};
 pub use format::r1c1_to_a1;
-pub use special::{SPECIAL_FUNCTIONS, is_known_function, precedents, resized_sum_range};
+pub use gridcraft_functions::{SPECIAL_FUNCTIONS, is_known_function};
+pub(crate) use special::used_range_of;
+pub use special::{
+    DynamicReads, PrecedentTemplate, dynamic_reads, linked_parts, linked_value, precedents, precedents_at, precedents_at_shifted, resized_sum_range,
+    takes_reference,
+};
+use special::{external_name, external_sheet, linked_definition_readable, linked_sheet_number};
 
 /// Largest array a reference may expand to.
 pub const MAX_CELLS: u64 = 16_000_000;
@@ -34,6 +42,14 @@ const FULL_SIZE_CELLS: u64 = 16_384;
 /// range, so that formulas over them stay fast.
 const FULL_SIZE_BOUNDED_CELLS: u64 = 1_048_576;
 const MAX_DEPTH: usize = 400;
+/// Areas in a linked workbook (`[2]Prices!A:A`) have sheet numbers from here up, so that they stay
+/// references (`@`, INDEX, ROWS and the like see their position and size) while their cells are
+/// read from the values saved with the link: see [`linked_sheet_number`]. 2^30 + 2^30 - 1 still
+/// fits a 32-bit `usize` (wasm).
+const LINKED_SHEETS: usize = 1 << 30;
+/// Bits of a linked area's sheet number for the sheet within its workbook, and for the workbook.
+const LINKED_SHEET_BITS: u32 = 16;
+const LINKED_BOOK_BITS: u32 = 30 - LINKED_SHEET_BITS;
 /// Lambda invocations one cell may make. A semantically bounded formula in Excel can invoke
 /// its lambda at most once per cell of an array (capped here by `MAX_CELLS`), so this covers
 /// every legitimate call; hostile work that grows past one dimension (a LAMBDA that recurses
@@ -60,6 +76,8 @@ pub struct Lambda {
     pub params: Vec<String>,
     pub body: Expr,
     pub env: Vec<(String, Ev)>,
+    /// Relative reference shift captured from a shared formula (0, 0 for owned formulas/names).
+    pub shift: (i32, i32),
 }
 
 /// What the tail of a LAMBDA body came to.
@@ -124,6 +142,36 @@ pub(crate) fn stack_position() -> usize {
     std::hint::black_box(&marker) as *const u8 as usize
 }
 
+/// How SUMPRODUCT reads a reference that holds one cell (`A1`, `A1:A1`, `INDEX(…)`,
+/// `INDEX(…):INDEX(…)`, a name): Excel 2016 changed it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OneCellReading {
+    /// As an array, so text there counts as 0, as the text in a larger range does: Excel 2016 and
+    /// later. Excel 16.114 calculates `SUMPRODUCT(A1,B1)`, `SUMPRODUCT(A1:A1,B1:B1)` and
+    /// `SUMPRODUCT(INDEX(…):INDEX(…),B1)` over the text "4" (or an empty text) and 2 as 0.
+    #[default]
+    Array,
+    /// As the value in the cell, so text there is `#VALUE!`: Excel 2013 and earlier, whose caches
+    /// say so (poi FormulaEvalTestData_Copy.xlsx, Excel 15.0300, caches `#VALUE!` for
+    /// `SUMPRODUCT(G1330:G1330,I1330:I1330)` over the text "4" and 2; two workbooks saved by
+    /// Excel 15.0300 cache
+    /// `#VALUE!` for `SUMPRODUCT(INDEX(…):INDEX(…),INDEX(…):INDEX(…))/SQRT(…)` over a cell holding
+    /// `""`). Only for reading such a cache again ([`crate::recalc::evaluate_expr_as`]): GridCraft
+    /// calculates as the Excel it models does.
+    Scalar,
+}
+
+/// Outcome of lazily ensuring a PivotTable's `GETPIVOTDATA` index during evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PivotIndexState {
+    /// `PivotTable::data_index` holds cells and is ready for hash lookup.
+    Ready,
+    /// The stored report no longer matches its source (`#REF!` until refresh).
+    Stale,
+    /// No indexer is registered or building failed for another reason (use sheet-scan fallback).
+    Fallback,
+}
+
 /// What the evaluator needs from its surroundings.
 pub trait Host {
     fn workbook(&self) -> &Workbook;
@@ -133,6 +181,12 @@ pub trait Host {
     fn random(&mut self) -> f64;
     /// Called when a volatile or dynamic-reference function is used.
     fn note_volatile(&mut self) {}
+    /// Called when a formula uses a linked workbook's name whose definition can't be calculated
+    /// from the values saved with the link (no definition, `#REF!`, or sheets, names or tables
+    /// the link didn't save), or reads as a value a cell the link didn't save from a sheet whose
+    /// last update failed. Excel keeps showing the value it saved for such a formula, since
+    /// linked values only change when the link is updated; hosts that hold that value use it.
+    fn note_unknown_link(&mut self) {}
     /// The spill range of the dynamic array anchored at `anchor` (`None`: it doesn't spill).
     fn spill_range(&mut self, sheet: usize, anchor: CellRef) -> Option<RangeRef> {
         self.workbook().sheet(sheet)?.spill_ranges.get(&anchor).copied()
@@ -141,15 +195,21 @@ pub trait Host {
     fn range_values(&mut self, sheet: usize, range: RangeRef) -> Vec<Value> {
         range.iter().map(|c| self.cell_value(sheet, c)).collect()
     }
+    /// Values of a block as an [`Array`]. Hosts can cache immutable evaluated ranges.
+    fn range_array(&mut self, sheet: usize, range: RangeRef) -> Option<Arc<Array>> {
+        let (h, w) = (range.height() as usize, range.width() as usize);
+        let data = self.range_values(sheet, range);
+        Array::new(h, w, data).map(Arc::new)
+    }
     /// Finds the smallest rectangle covering the non-empty cells of a block without reading its
     /// full grid. The outer `None` leaves the read to `range_values`. `Some(None)` means all blank.
     fn range_nonempty_bounds(&mut self, _sheet: usize, _range: RangeRef) -> Option<Option<RangeRef>> {
         None
     }
-    /// The sheet's used range (`Sheet::used_range`, which walks every stored row). Hosts that
-    /// keep the workbook unchanged while evaluating can remember it.
+    /// The sheet's used range ([`used_range_of`]). Hosts that keep the workbook unchanged while
+    /// evaluating can remember it.
     fn used_range(&mut self, sheet: usize) -> Option<RangeRef> {
-        self.workbook().sheet(sheet).and_then(|s| s.used_range())
+        used_range_of(self.workbook(), sheet)
     }
     /// Calls `f` on each stored value of a block, row-major (formula cells evaluated first),
     /// until `f` returns false. `false` when this host can't (callers use `range_values`).
@@ -169,15 +229,44 @@ pub trait Host {
     }
     /// Called when a formula's evaluation runs past the stack budget.
     fn stack_exhausted(&mut self) {}
+    /// Whether `(sheet, c)` is non-empty for table boundary probing, without evaluating
+    /// uncomputed formulas that could depend on the active cell.
+    fn is_cell_occupied(&self, sheet: usize, c: CellRef) -> bool {
+        self.workbook()
+            .sheet(sheet)
+            .is_some_and(|s| s.cell(c).is_some_and(|cell| cell.formula.is_some() || cell.py.is_some()) || !s.value(c).is_empty())
+    }
+    /// Whether `(sheet, c)` is currently being evaluated or waiting on a precedent in this pass.
+    fn is_cell_active(&self, _sheet: usize, _c: CellRef) -> bool {
+        false
+    }
+    /// How SUMPRODUCT reads a reference that holds one cell ([`OneCellReading`]). Only reading an
+    /// older Excel's cache again asks for another reading than the current Excel's.
+    fn one_cell_reading(&self) -> OneCellReading {
+        OneCellReading::Array
+    }
+    /// Ensures the PivotTable at `(sheet, pivot_idx)` has its `data_index` populated if possible.
+    /// Hosts whose workbook is immutable during a pass can memoize failures per
+    /// `(sheet, pivot_idx)` without mutating the shared `PivotLookup`.
+    fn ensure_pivot_index(&mut self, sheet: usize, pivot_idx: usize) -> PivotIndexState {
+        crate::pivotdata::build_pivot_index(self.workbook(), sheet, pivot_idx)
+    }
 }
 
 pub struct Evaluator<'h> {
     pub host: &'h mut dyn Host,
     pub sheet: usize,
     pub at: CellRef,
+    /// The formula's own worksheet has transition formula evaluation on. Fixed at construction:
+    /// `sheet` moves to a defined name's scope while the name is evaluated, but the setting
+    /// belongs to the sheet that holds the formula.
+    transition: bool,
+    /// The calling cell has a fixed legacy array extent, not a dynamic spill.
+    legacy_array: bool,
+    /// Relative reference shift applied on the fly to `Expr::Ref` (for shared formulas).
+    pub shift: (i32, i32),
     env: Vec<(String, Ev)>,
     depth: usize,
-    /// LAMBDA calls in progress.
     calls: usize,
     /// `stack_position()` at the outermost `eval`.
     stack_top: usize,
@@ -216,6 +305,9 @@ impl Ctx for FnCtx<'_, '_> {
     fn random(&mut self) -> f64 {
         self.ev.host.random()
     }
+    fn transition_evaluation(&self) -> bool {
+        self.ev.transition
+    }
     /// Excel's "formula as criteria": the formula is written for the first record, so its relative
     /// references move down to `record`'s row, and the database's labels name its fields.
     /// Known gap: the shifted references are not dependencies of the calling cell. One that lands
@@ -228,7 +320,9 @@ impl Ctx for FnCtx<'_, '_> {
         if self.ev.active_criteria.contains(&(area.sheet, at)) {
             return Some(false);
         }
-        let expr = self.ev.host.workbook().sheet(area.sheet)?.cell(at)?.formula.as_ref()?.expr_arc()?;
+        let formula = self.ev.host.workbook().sheet(area.sheet)?.cell(at)?.formula.as_ref()?;
+        let legacy_array = formula.array.is_some();
+        let expr = formula.expr_arc()?;
         let shifted = gridcraft_formula::adjust::shift_relative((*expr).clone(), record as i64 - 1, 0);
         let env = (0..db.cols)
             .filter_map(|c| match db.get(0, c) {
@@ -238,10 +332,14 @@ impl Ctx for FnCtx<'_, '_> {
                 _ => None,
             })
             .collect();
+        let transition = self.ev.host.workbook().sheet(area.sheet).is_some_and(|s| s.transition_evaluation);
         let mut ev = Evaluator {
             host: &mut *self.ev.host,
             sheet: area.sheet,
             at,
+            transition,
+            legacy_array,
+            shift: (0, 0),
             env,
             depth: self.ev.depth,
             calls: self.ev.calls,
@@ -282,10 +380,18 @@ impl Ctx for FnCtx<'_, '_> {
 
 impl<'h> Evaluator<'h> {
     pub fn new(host: &'h mut dyn Host, sheet: usize, at: CellRef) -> Self {
+        Self::with_shift(host, sheet, at, (0, 0))
+    }
+
+    pub fn with_shift(host: &'h mut dyn Host, sheet: usize, at: CellRef, shift: (i32, i32)) -> Self {
+        let transition = host.workbook().sheet(sheet).is_some_and(|s| s.transition_evaluation);
         Evaluator {
             host,
             sheet,
             at,
+            transition,
+            legacy_array: false,
+            shift,
             env: Vec::new(),
             depth: 0,
             calls: 0,
@@ -295,6 +401,11 @@ impl<'h> Evaluator<'h> {
             exhausted: false,
             active_criteria: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_legacy_array(mut self, legacy_array: bool) -> Self {
+        self.legacy_array = legacy_array;
+        self
     }
 
     /// Gives this evaluation `work` units instead of [`EVAL_WORK`] (never more than that).
@@ -348,11 +459,11 @@ impl<'h> Evaluator<'h> {
                 if let Err(x) = self.enter() {
                     return Value::Error(x);
                 }
-                let x = self.value(a);
-                let y = self.value(b);
+                let x = self.binary_operand(*op, a);
+                let y = self.binary_operand(*op, b);
                 self.depth -= 1;
                 let sys = self.host.workbook().date_system;
-                zip2(&x, &y, |l, r| binary_scalar_snapped(*op, l, r, sys))
+                zip2(&x, &y, |l, r| binary_scalar_snapped(*op, l, r, sys, self.transition))
             }
             _ => self.value(e),
         }
@@ -370,18 +481,144 @@ impl<'h> Evaluator<'h> {
         }
     }
 
+    fn shifted_range(&self, r: &Reference) -> Result<RangeRef, CellError> {
+        if self.shift == (0, 0) {
+            Ok(r.range())
+        } else {
+            gridcraft_formula::adjust::shift_ref_kind(&r.kind, i64::from(self.shift.0), i64::from(self.shift.1))
+                .map(|kind| Reference { sheet: SheetSel::Current, kind }.range())
+                .ok_or(CellError::Ref)
+        }
+    }
+
     pub fn reference_areas(&self, r: &Reference) -> Result<Vec<Area>, CellError> {
-        let range = r.range();
-        Ok(self.resolve_sheet(&r.sheet)?.into_iter().map(|sheet| Area { sheet, range }).collect())
+        let range = self.shifted_range(r)?;
+        self.reference_areas_raw(&r.sheet, range)
+    }
+
+    fn reference_areas_raw(&self, sheet_sel: &SheetSel, range: RangeRef) -> Result<Vec<Area>, CellError> {
+        Ok(self.resolve_sheet(sheet_sel)?.into_iter().map(|sheet| Area { sheet, range }).collect())
+    }
+
+    /// A reference into a linked workbook (`'[2]Prices'!B2`, `[2]Prices!A:A`): an area that keeps
+    /// the position and size written, read from the values saved with the link, as Excel
+    /// calculates while the source is closed (see [`LINKED_SHEETS`]). `None` = not a reference
+    /// into a linked workbook; `#REF!` = the link didn't save that workbook or sheet, noted to the
+    /// host when the link has no saved values to look in: a link that isn't to a workbook, or a
+    /// sheet with no `sheetData` entry (see [`Host::note_unknown_link`]).
+    fn linked_area_raw(&mut self, sheet_sel: &SheetSel, range: RangeRef) -> Option<Result<Area, CellError>> {
+        let SheetSel::Named(name) = sheet_sel else { return None };
+        let (book, sheet) = external_sheet(name)?;
+        let wb = self.host.workbook();
+        let linked = book.checked_sub(1).and_then(|b| Some((b, wb.external_books.get(b)?)));
+        let found = linked.and_then(|(b, l)| Some((b, l.sheet_index(sheet)?)));
+        let missing = found.and_then(|(b, s)| wb.external_books.get(b)?.sheets.get(s)).is_some_and(|s| s.missing);
+        if missing || linked.is_some_and(|(_, l)| l.opaque) {
+            self.host.note_unknown_link();
+            return Some(Err(CellError::Ref));
+        }
+        Some(found.and_then(|(b, s)| linked_sheet_number(b, s)).map(|sheet| Area { sheet, range }).ok_or(CellError::Ref))
+    }
+
+    /// The saved sheet of a linked workbook that an area's sheet number stands for.
+    fn linked_sheet(&self, sheet: usize) -> Option<&ExternalSheet> {
+        let (book, s) = linked_parts(sheet)?;
+        self.host.workbook().external_books.get(book)?.sheets.get(s)
+    }
+
+    /// The value of a cell, in this workbook or in a linked one's saved values. A cell that a
+    /// linked sheet whose last update failed (`refreshError`) didn't save is `#REF!`; when the
+    /// sheet saved other cells, it is also noted to the host, since what Excel showed for it isn't
+    /// known (see [`linked_value`]). Excel's caches show `#REF!` throughout for a failed sheet
+    /// that saved no cells.
+    pub(super) fn cell(&mut self, sheet: usize, c: CellRef) -> Value {
+        if linked_parts(sheet).is_none() {
+            return self.host.cell_value(sheet, c);
+        }
+        let Some(s) = self.linked_sheet(sheet) else { return Value::Error(CellError::Ref) };
+        let saved = s.cached_value(c);
+        let unknown = saved.is_none() && s.refresh_error && !s.cells.is_empty();
+        let v = linked_value(s, saved);
+        if unknown {
+            self.host.note_unknown_link();
+        }
+        v
+    }
+
+    /// Values of a block, row-major, in this workbook or in a linked one's saved values.
+    pub(crate) fn block_values(&mut self, sheet: usize, range: RangeRef) -> Vec<Value> {
+        if linked_parts(sheet).is_none() {
+            return self.host.range_values(sheet, range);
+        }
+        let Some(s) = self.linked_sheet(sheet) else { return vec![Value::Error(CellError::Ref); range.count() as usize] };
+        let w = range.width() as usize;
+        let mut out = vec![linked_value(s, None); range.height() as usize * w];
+        for (c, v) in s.cells_in(range) {
+            let i = (c.row - range.start.row) as usize * w + (c.col - range.start.col) as usize;
+            if let Some(slot) = out.get_mut(i) {
+                *slot = v.clone();
+            }
+        }
+        out
+    }
+
+    /// A defined name of a linked workbook (`[1]!Rates`, `[1]Prices!Rates`): what it refers to in
+    /// that workbook, read from the values saved with the link. A name the link doesn't define is
+    /// `#REF!`; one it defines but whose definition can't be read from the saved values is `#REF!`
+    /// noted to the host (see [`Host::note_unknown_link`]). Through a link that isn't to a
+    /// workbook (DDE, OLE) only a DDE item saved with its value is known (`[1]!Price`); anything
+    /// else is noted the same way.
+    fn external_name(&mut self, book: usize, sheet: &str, name: &str) -> Ev {
+        let wb = self.host.workbook();
+        let Some(b) = book.checked_sub(1).and_then(|i| wb.external_books.get(i)) else { return err(CellError::Ref) };
+        if b.opaque {
+            if sheet.is_empty()
+                && let Some(v) = b.item(name)
+            {
+                return Ev::V(v.clone());
+            }
+            self.host.note_unknown_link();
+            return err(CellError::Ref);
+        }
+        let Some(def) = b.name(name, (!sheet.is_empty()).then_some(sheet)) else { return err(CellError::Ref) };
+        let scope = def.sheet.and_then(|i| b.sheets.get(i)).map(|s| format!("[{book}]{}", s.name));
+        let parsed = gridcraft_formula::parse(&def.refers_to).ok().filter(|e| linked_definition_readable(b, def, e));
+        let Some(expr) = parsed else {
+            self.host.note_unknown_link();
+            return err(CellError::Ref);
+        };
+        // Everything it names is in the linked workbook: its sheets and names (checked above).
+        let expr = expr.map(&mut |e| match e {
+            Expr::Ref(mut r) => {
+                r.sheet = match r.sheet {
+                    SheetSel::Named(s) => SheetSel::Named(format!("[{book}]{s}")),
+                    SheetSel::Current => match &scope {
+                        Some(s) => SheetSel::Named(s.clone()),
+                        None => return Expr::Error(CellError::Ref),
+                    },
+                    SheetSel::Span(..) => return Expr::Error(CellError::Ref),
+                };
+                Expr::Ref(r)
+            }
+            Expr::Name(n) => Expr::Name(match (n.split_once('!'), &scope) {
+                (Some(_), _) => format!("[{book}]{n}"),
+                (None, Some(s)) => format!("{s}!{n}"),
+                (None, None) => format!("[{book}]!{n}"),
+            }),
+            Expr::Struct(_) => Expr::Error(CellError::Ref),
+            e => e,
+        });
+        let saved_shift = std::mem::take(&mut self.shift);
+        let r = self.eval(&expr);
+        self.shift = saved_shift;
+        r
     }
 
     /// Dereferences: one cell → its value; a block → an array; several areas → `#VALUE!`.
     ///
-    /// A block keeps its full shape (blanks included) when it holds at most `FULL_SIZE_CELLS`
-    /// cells, or when it holds at most `FULL_SIZE_BOUNDED_CELLS` cells (one full column's worth)
-    /// and does not run to the sheet's last row or column. Every other block (larger, or a
-    /// bigger one that runs to the sheet's edge, such as `A:A` or `1:1`) is trimmed to the
-    /// sheet's used range before its values are read. An array over `MAX_CELLS` is `#NUM!`.
+    /// Blocks up to `FULL_SIZE_CELLS` keep their full shape, as do those up to
+    /// `FULL_SIZE_BOUNDED_CELLS` that don't reach the last row or column. Other blocks are trimmed
+    /// to the used range before they're read. An array over `MAX_CELLS` returns `#NUM!`.
     pub fn deref(&mut self, ev: Ev) -> Value {
         match ev {
             Ev::V(v) => v,
@@ -395,7 +632,7 @@ impl<'h> Evaluator<'h> {
 
     pub fn area_value(&mut self, a: &Area) -> Value {
         if a.range.is_single() {
-            return self.host.cell_value(a.sheet, a.range.start);
+            return self.cell(a.sheet, a.range.start);
         }
         // A reference keeps its size, so the array has its shape and its blanks count
         // (`=A1:A10`, `SUMPRODUCT(--(A1:A10=""))`).
@@ -407,7 +644,10 @@ impl<'h> Evaluator<'h> {
         if !self.spend((h as u64) * (w as u64)) {
             return Value::Error(CellError::Calc);
         }
-        let data = self.host.range_values(a.sheet, range);
+        if linked_parts(a.sheet).is_none() {
+            return self.host.range_array(a.sheet, range).map(Value::Array).unwrap_or(Value::Error(CellError::Value));
+        }
+        let data = self.block_values(a.sheet, range);
         Array::new(h, w, data).map(Value::from).unwrap_or(Value::Error(CellError::Value))
     }
 
@@ -425,15 +665,19 @@ impl<'h> Evaluator<'h> {
     /// Trims the bottom/right of an area to the sheet's used range (keeps the top-left so
     /// positions stay right).
     pub fn trim(&mut self, a: &Area) -> RangeRef {
-        if self.host.workbook().sheet(a.sheet).is_none() {
+        if linked_parts(a.sheet).is_none() && self.host.workbook().sheet(a.sheet).is_none() {
             return a.range;
         }
+        // Past the cells a refresh-error sheet saved, everything is `#REF!`, not blank: keep one
+        // row and column past them, so `[1]Data!A:A` reads an uncached cell and agrees with
+        // `[1]Data!A1:A2`.
+        let past = u32::from(self.linked_sheet(a.sheet).is_some_and(|s| s.refresh_error));
         let used = self.host.used_range(a.sheet);
         let (mut r1, mut c1) = (a.range.end.row, a.range.end.col);
         match used {
             Some(u) => {
-                r1 = r1.min(u.end.row.max(a.range.start.row));
-                c1 = c1.min(u.end.col.max(a.range.start.col));
+                r1 = r1.min(u.end.row.saturating_add(past).max(a.range.start.row));
+                c1 = c1.min(u.end.col.saturating_add(past).max(a.range.start.col));
             }
             None => {
                 r1 = a.range.start.row;
@@ -480,6 +724,7 @@ impl<'h> Evaluator<'h> {
             Expr::Text(t) => Ev::V(Value::Text(t.clone())),
             Expr::Bool(b) => Ev::V(Value::Bool(*b)),
             Expr::Error(x) => err(*x),
+            Expr::LinkedRefError(_) => err(CellError::Ref),
             Expr::Missing => Ev::V(Value::Empty),
             Expr::Paren(x) => self.eval(x),
             Expr::Array(rows) => {
@@ -499,10 +744,20 @@ impl<'h> Evaluator<'h> {
                 }
                 Ev::V(Array::new(h, w, data).map(Value::from).unwrap_or(Value::Error(CellError::Value)))
             }
-            Expr::Ref(r) => match self.reference_areas(r) {
-                Ok(a) => Ev::R(a),
-                Err(x) => err(x),
-            },
+            Expr::Ref(r) => {
+                let range = match self.shifted_range(r) {
+                    Ok(range) => range,
+                    Err(e) => return err(e),
+                };
+                match self.reference_areas_raw(&r.sheet, range) {
+                    Ok(a) => Ev::R(a),
+                    Err(x) => match self.linked_area_raw(&r.sheet, range) {
+                        Some(Ok(a)) => Ev::R(vec![a]),
+                        Some(Err(e)) => err(e),
+                        None => err(x),
+                    },
+                }
+            }
             Expr::Name(n) => self.name(n),
             Expr::Struct(s) => self.structured(s),
             Expr::Unary(op, x) => self.unary(*op, x),
@@ -520,8 +775,17 @@ impl<'h> Evaluator<'h> {
     }
 
     fn name(&mut self, n: &str) -> Ev {
-        if let Some((_, v)) = self.env.iter().rev().find(|(k, _)| gridcraft_formula::same_name(k, n)) {
-            return v.clone();
+        self.local_name(n).unwrap_or_else(|| self.defined_name(n))
+    }
+
+    fn local_name(&self, n: &str) -> Option<Ev> {
+        self.env.iter().rev().find(|(k, _)| gridcraft_formula::same_name(k, n)).map(|(_, v)| v.clone())
+    }
+
+    /// A workbook name, an external one, or a table, past any LET or LAMBDA variable.
+    fn defined_name(&mut self, n: &str) -> Ev {
+        if let Some((book, sheet, bare)) = external_name(n) {
+            return self.external_name(book, sheet, bare);
         }
         let wb = self.host.workbook();
         // Sheet-qualified `Sheet1!Name`. The parser stores the sheet unquoted, so it is used as
@@ -536,6 +800,13 @@ impl<'h> Evaluator<'h> {
         if let Some(def) = wb.name(bare, scope_sheet) {
             let text = def.formula.clone();
             let scope = def.scope.unwrap_or(self.sheet);
+            // An `.xls` name stays on Compatibility Mode's 65,536 × 256 grid ([MS-XLS]
+            // RgceLocRel): its relative parts wrap there, from any caller.
+            let grid = if def.legacy_grid {
+                (gridcraft_formula::adjust::BIFF8_ROWS, gridcraft_formula::adjust::BIFF8_COLS)
+            } else {
+                (gridcraft_core::MAX_ROWS, gridcraft_core::MAX_COLS)
+            };
             // Each use parses and evaluates the definition again: names that each use the one
             // before twice double the work per name, so it is charged.
             if !self.spend(text.len() as u64) {
@@ -546,13 +817,15 @@ impl<'h> Evaluator<'h> {
                     // Relative references in a name are relative to A1: used here, they move by
                     // this cell's offset from it.
                     let expr = if gridcraft_formula::adjust::has_relative_refs(&expr) {
-                        gridcraft_formula::adjust::shift_relative_wrapping(expr, self.at.row as i64, self.at.col as i64)
+                        gridcraft_formula::adjust::shift_relative_wrapping_on(expr, self.at.row as i64, self.at.col as i64, grid)
                     } else {
                         expr
                     };
-                    let saved = self.sheet;
-                    // Unqualified references in a name refer to the scope sheet.
+                    let saved_sheet = self.sheet;
+                    let saved_shift = self.shift;
+                    // Unqualified references in a name refer to the scope sheet with no shared-formula shift.
                     self.sheet = scope;
+                    self.shift = (0, 0);
                     // A name's body is a formula of its own, so Excel snaps it by the root rule wherever
                     // the name is used (name probe, observed on Windows Excel 16.0.20430). Only a
                     // value-producing add or subtract needs it; any other body, a range included, stays as it is.
@@ -560,7 +833,8 @@ impl<'h> Evaluator<'h> {
                         Expr::Binary(BinOp::Add | BinOp::Sub, ..) => Ev::V(self.value_root(&expr)),
                         _ => self.eval(&expr),
                     };
-                    self.sheet = saved;
+                    self.sheet = saved_sheet;
+                    self.shift = saved_shift;
                     r
                 }
                 Err(_) => err(CellError::Name),
@@ -577,124 +851,47 @@ impl<'h> Evaluator<'h> {
     }
 
     fn structured(&mut self, s: &StructRef) -> Ev {
-        let wb = self.host.workbook();
-        let found = if s.table.is_empty() {
-            wb.sheet(self.sheet).and_then(|sh| sh.tables.iter().position(|t| t.range.contains(self.at)).map(|ti| (self.sheet, ti)))
-        } else {
-            wb.table(&s.table)
-        };
-        let Some((si, ti)) = found else { return err(CellError::Ref) };
-        let Some(t) = wb.sheet(si).and_then(|sh| sh.tables.get(ti)) else { return err(CellError::Ref) };
-        let mut r0 = t.range.start.row;
-        let mut r1 = t.range.end.row;
-        let data = t.data_range();
-        let items = &s.specifiers;
-        if items.is_empty() || items == &[StructItem::Data] {
-            match data {
-                Some(d) => {
-                    r0 = d.start.row;
-                    r1 = d.end.row;
-                }
-                None => return err(CellError::Ref),
-            }
-        } else if items.contains(&StructItem::ThisRow) {
-            if self.at.row < t.range.start.row || self.at.row > t.range.end.row {
-                return err(CellError::Value);
-            }
-            r0 = self.at.row;
-            r1 = self.at.row;
-        } else if !items.contains(&StructItem::All) {
-            let has = |i: StructItem| items.contains(&i);
-            let hdr = t.header_row.then_some(t.range.start.row);
-            let tot = t.totals_row.then_some(t.range.end.row);
-            let mut lo = u32::MAX;
-            let mut hi = 0;
-            let mut add = |a: u32, b: u32| {
-                lo = lo.min(a);
-                hi = hi.max(b);
-            };
-            if has(StructItem::Headers) {
-                match hdr {
-                    Some(h) => add(h, h),
-                    None => return err(CellError::Ref),
-                }
-            }
-            if has(StructItem::Data)
-                && let Some(d) = data
-            {
-                add(d.start.row, d.end.row);
-            }
-            if has(StructItem::Totals) {
-                match tot {
-                    Some(h) => add(h, h),
-                    None => return err(CellError::Ref),
-                }
-            }
-            if lo > hi {
-                return err(CellError::Ref);
-            }
-            r0 = lo;
-            r1 = hi;
+        match resolve_structured(self.host.workbook(), self.sheet, self.at, s) {
+            Ok(area) => Ev::R(vec![area]),
+            Err(e) => err(e),
         }
-        let (mut c0, mut c1) = (t.range.start.col, t.range.end.col);
-        if let Some(a) = &s.col_start {
-            let Some(i) = t.column_index(a) else { return err(CellError::Ref) };
-            c0 = t.range.start.col + i as u32;
-            c1 = c0;
-            if let Some(b) = &s.col_end {
-                let Some(j) = t.column_index(b) else { return err(CellError::Ref) };
-                let cj = t.range.start.col + j as u32;
-                c0 = c0.min(cj);
-                c1 = c1.max(cj);
-            }
-        }
-        Ev::R(vec![Area { sheet: si, range: RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1)) }])
     }
 
     fn unary(&mut self, op: UnOp, x: &Expr) -> Ev {
-        if let UnOp::Trim(mode) = op {
-            return self.trim_ref(mode, x);
-        }
-        if op == UnOp::Spill {
-            return match self.eval(x) {
-                Ev::R(areas) => match areas.as_slice() {
-                    [a] if a.range.is_single() => match self.host.spill_range(a.sheet, a.range.start) {
-                        Some(range) => Ev::R(vec![Area { sheet: a.sheet, range }]),
-                        None => err(CellError::Ref),
+        let numeric: fn(f64) -> Value = match op {
+            UnOp::Trim(mode) => return self.trim_ref(mode, x),
+            UnOp::Plus => return Ev::V(self.value(x)),
+            UnOp::Neg => |n| Value::number(-n),
+            UnOp::Percent => |n| Value::number(n / 100.0),
+            UnOp::Spill => {
+                return match self.eval(x) {
+                    Ev::R(areas) => match areas.as_slice() {
+                        [a] if a.range.is_single() => match self.host.spill_range(a.sheet, a.range.start) {
+                            Some(range) => Ev::R(vec![Area { sheet: a.sheet, range }]),
+                            None => err(CellError::Ref),
+                        },
+                        _ => err(CellError::Ref),
                     },
+                    Ev::V(Value::Error(e)) => err(e),
                     _ => err(CellError::Ref),
-                },
-                Ev::V(Value::Error(e)) => err(e),
-                _ => err(CellError::Ref),
-            };
-        }
-        if op == UnOp::At {
-            let ev = self.eval(x);
-            return match ev {
-                Ev::R(areas) => match areas.as_slice() {
-                    [a] => match self.implicit_intersect(a) {
-                        Some(c) => Ev::V(self.host.cell_value(a.sheet, c)),
-                        None => err(CellError::Value),
+                };
+            }
+            UnOp::At => {
+                return match self.eval(x) {
+                    Ev::R(areas) => match areas.as_slice() {
+                        [a] => match self.implicit_intersect(a) {
+                            Some(c) => Ev::V(self.cell(a.sheet, c)),
+                            None => err(CellError::Value),
+                        },
+                        _ => err(CellError::Value),
                     },
-                    _ => err(CellError::Value),
-                },
-                Ev::V(v) => Ev::V(v.scalar()),
-                l => l,
-            };
-        }
+                    Ev::V(v) => Ev::V(v.scalar()),
+                    l => l,
+                };
+            }
+        };
         let v = self.value(x);
-        let sys = self.host.workbook().date_system;
-        Ev::V(map_unary(
-            &v,
-            &|n| match op {
-                UnOp::Neg => Value::number(-n),
-                UnOp::Plus => Value::number(n),
-                UnOp::Percent => Value::number(n / 100.0),
-                UnOp::At | UnOp::Spill | UnOp::Trim(_) => Value::number(n),
-            },
-            op == UnOp::Plus,
-            sys,
-        ))
+        Ev::V(map_unary(&v, &numeric, self.host.workbook().date_system, self.transition))
     }
 
     fn implicit_intersect(&self, a: &Area) -> Option<CellRef> {
@@ -791,14 +988,35 @@ impl<'h> Evaluator<'h> {
                     rest.push((*o, r.as_ref()));
                     left = l.as_ref();
                 }
-                let mut acc = self.value(left);
+                let sys = self.host.workbook().date_system;
+                let transition = self.transition;
+                let mut acc = self.binary_operand(rest.last().map_or(op, |&(o, _)| o), left);
                 while let Some((o, r)) = rest.pop() {
-                    let y = self.value(r);
-                    acc = binary_values(o, &acc, &y, self.host.workbook().date_system);
+                    let y = self.binary_operand(o, r);
+                    acc = array::binary_values_in(o, &acc, &y, sys, transition);
                 }
                 Ev::V(acc)
             }
         }
+    }
+
+    fn binary_operand(&mut self, op: BinOp, expr: &Expr) -> Value {
+        let ev = self.eval(expr);
+        if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Pow)
+            && (matches!(&ev, Ev::R(areas) if areas.len() > 1) || matches!(ev, Ev::V(Value::Error(CellError::Value))))
+        {
+            let mut operand = expr;
+            // Legacy workbook import wraps scalar-context references in implicit intersection.
+            while let Expr::Paren(inner) | Expr::Unary(UnOp::At, inner) = operand {
+                operand = inner;
+            }
+            // A written 3-D span is not a single arithmetic operand. Keep reference unions
+            // and consumers that take references (such as SUM) on their existing paths.
+            if matches!(operand, Expr::Ref(r) if matches!(&r.sheet, SheetSel::Span(a, b) if !a.eq_ignore_ascii_case(b))) {
+                return Value::Error(CellError::Ref);
+            }
+        }
+        self.deref(ev)
     }
 
     // ------------------------------------------------------------------ calls
@@ -818,6 +1036,86 @@ impl<'h> Evaluator<'h> {
             }
         }
     }
+}
+
+/// Resolves a structured table reference (`Table1[Col]`, `[@Col]`, `Table1[]`, `Table1[#All]`)
+/// against `wb` from a formula at `(sheet, at)`.
+pub fn resolve_structured(wb: &Workbook, sheet: usize, at: CellRef, s: &StructRef) -> Result<Area, CellError> {
+    let found = if s.table.is_empty() {
+        wb.sheet(sheet).and_then(|sh| sh.tables.iter().position(|t| t.range.contains(at)).map(|ti| (sheet, ti)))
+    } else {
+        wb.table(&s.table)
+    };
+    let Some((si, ti)) = found else { return Err(CellError::Ref) };
+    let Some(t) = wb.sheet(si).and_then(|sh| sh.tables.get(ti)) else { return Err(CellError::Ref) };
+    let mut r0 = t.range.start.row;
+    let mut r1 = t.range.end.row;
+    let data = t.data_range();
+    let items = &s.specifiers;
+    if items.is_empty() || items == &[StructItem::Data] {
+        match data {
+            Some(d) => {
+                r0 = d.start.row;
+                r1 = d.end.row;
+            }
+            None => return Err(CellError::Ref),
+        }
+    } else if items.contains(&StructItem::ThisRow) {
+        let Some(d) = data else { return Err(CellError::Value) };
+        if at.row < d.start.row || at.row > d.end.row {
+            return Err(CellError::Value);
+        }
+        r0 = at.row;
+        r1 = at.row;
+    } else if !items.contains(&StructItem::All) {
+        let has = |i: StructItem| items.contains(&i);
+        if has(StructItem::Headers) && has(StructItem::Totals) && !has(StructItem::Data) {
+            return Err(CellError::Ref);
+        }
+        let hdr = t.header_row.then_some(t.range.start.row);
+        let tot = t.totals_row.then_some(t.range.end.row);
+        let mut lo = u32::MAX;
+        let mut hi = 0;
+        let mut add = |a: u32, b: u32| {
+            lo = lo.min(a);
+            hi = hi.max(b);
+        };
+        if has(StructItem::Headers) {
+            match hdr {
+                Some(h) => add(h, h),
+                None => return Err(CellError::Ref),
+            }
+        }
+        if has(StructItem::Data)
+            && let Some(d) = data
+        {
+            add(d.start.row, d.end.row);
+        }
+        if has(StructItem::Totals) {
+            match tot {
+                Some(h) => add(h, h),
+                None => return Err(CellError::Ref),
+            }
+        }
+        if lo > hi {
+            return Err(CellError::Ref);
+        }
+        r0 = lo;
+        r1 = hi;
+    }
+    let (mut c0, mut c1) = (t.range.start.col, t.range.end.col);
+    if let Some(a) = &s.col_start {
+        let Some(i) = t.column_index(a) else { return Err(CellError::Ref) };
+        c0 = t.range.start.col + i as u32;
+        c1 = c0;
+        if let Some(b) = &s.col_end {
+            let Some(j) = t.column_index(b) else { return Err(CellError::Ref) };
+            let cj = t.range.start.col + j as u32;
+            c0 = c0.min(cj);
+            c1 = c1.max(cj);
+        }
+    }
+    Ok(Area { sheet: si, range: RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1)) })
 }
 
 trait Pipe: Sized {
@@ -895,7 +1193,15 @@ mod fuel_tests {
     fn a_computed_criterion_out_of_work_makes_the_database_function_calc() {
         use gridcraft_model::{Cell, Formula};
         let mut wb = Workbook::new();
-        let name = |name: String, formula: String| gridcraft_model::DefinedName { name, scope: None, formula, comment: String::new(), hidden: false };
+        let name = |name: String, formula: String| gridcraft_model::DefinedName {
+            name,
+            scope: None,
+            formula,
+            comment: String::new(),
+            hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
+        };
         wb.names.push(name("Step0".into(), "1".into()));
         for i in 1..=60 {
             wb.names.push(name(format!("Step{i}"), format!("Step{}+Step{}", i - 1, i - 1)));
@@ -930,7 +1236,15 @@ mod fuel_tests {
     fn names_that_double_at_each_step_run_out_of_work() {
         // Step1 = Step0+Step0, Step2 = Step1+Step1, ...: Step60 would evaluate Step0 2^60 times.
         let mut wb = Workbook::default();
-        let name = |name: String, formula: String| gridcraft_model::DefinedName { name, scope: None, formula, comment: String::new(), hidden: false };
+        let name = |name: String, formula: String| gridcraft_model::DefinedName {
+            name,
+            scope: None,
+            formula,
+            comment: String::new(),
+            hidden: false,
+            uid: Default::default(),
+            legacy_grid: false,
+        };
         wb.names.push(name("Step0".into(), "1".into()));
         for i in 1..=60 {
             wb.names.push(name(format!("Step{i}"), format!("Step{}+Step{}", i - 1, i - 1)));

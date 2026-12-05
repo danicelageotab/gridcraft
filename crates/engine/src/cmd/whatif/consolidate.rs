@@ -134,7 +134,8 @@ pub(super) fn consolidate(s: &mut Session, p: &Json) -> Result<Json> {
         if r0 > r.end.row || c0 > r.end.col {
             continue;
         }
-        let label = |c: CellRef| crate::display::cell_text(&d.wb, sh, c).trim().to_string();
+        let mut cf = crate::cf::CfCache::new();
+        let mut label = |c: CellRef| crate::display::cell_text_with_cf(&d.wb, si, sh, c, &mut cf).trim().to_string();
         // Column keys of this source.
         let mut cols: Vec<(u32, usize)> = Vec::new();
         for col in c0..=r.end.col {
@@ -206,7 +207,7 @@ pub(super) fn consolidate(s: &mut Session, p: &Json) -> Result<Json> {
             if v.is_empty() && style == StyleId::DEFAULT {
                 sh.remove_cell(c);
             } else {
-                sh.set_cell(c, Cell { value: v, formula: None, style, py: None });
+                sh.set_cell(c, Cell { value: v, formula: None, style, rich: Default::default(), py: None });
             }
             cx.touch(dsi, c);
         }

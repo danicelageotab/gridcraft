@@ -91,11 +91,14 @@ fn region_by_product_sum_of_sales() {
     assert_eq!(sum, TOTAL);
     let rows: f64 = ["E5", "E6", "E7"].iter().map(|a| val(&s, a).as_f64().unwrap()).sum();
     assert_eq!(rows, TOTAL);
-    // Styles: header bold, grand total bold with a top border.
+    // Styles: resolved dynamically via pivot_cell_style (refresh does not bake fills/bold into cell xf).
     let d = s.doc().unwrap();
     let sh = d.wb.active().unwrap();
-    assert!(d.wb.styles.get(sh.style_id(CellRef::parse("A4").unwrap())).font.bold);
-    let g = d.wb.styles.get(sh.style_id(CellRef::parse("B8").unwrap()));
+    let p = &sh.pivots[0];
+    let a4 = CellRef::parse("A4").unwrap();
+    assert!(!d.wb.styles.get(sh.style_id(a4)).font.bold);
+    assert!(crate::pivot::pivot_cell_style(&d.wb, sh, p, a4).font.bold);
+    let g = crate::pivot::pivot_cell_style(&d.wb, sh, p, CellRef::parse("B8").unwrap());
     assert!(g.font.bold && !g.borders.top.is_none());
     // Listing.
     let l = s.execute("pivot.list", json!({})).unwrap();
@@ -145,6 +148,34 @@ fn date_grouping_by_quarter_and_month() {
 }
 
 #[test]
+fn move_field_keeps_the_date_grouping() {
+    use gridcraft_model::PivotDateGroup;
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Date"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.group", json!({"field": "Date", "by": "months"})).unwrap();
+    // Columns → Filters: the report filter keeps the months.
+    s.execute("pivot.moveField", json!({"field": "Date", "from": "columns", "to": "filters"})).unwrap();
+    let p = pt(&s);
+    assert!(p.columns.is_empty());
+    let f = p.filters.iter().find(|f| f.source_col == "Date").unwrap();
+    assert_eq!(p.filter_group(f), PivotDateGroup::Months);
+    // Filters → Rows: Date on rows grouped by the filter's grouping.
+    s.execute("pivot.moveField", json!({"field": "Date", "from": "filters", "to": "rows"})).unwrap();
+    let p = pt(&s);
+    assert_eq!(p.rows.iter().find(|f| f.source_col == "Date").map(|f| f.date_group), Some(PivotDateGroup::Months));
+    assert!(p.filters.is_empty());
+    assert!(find_row(&s, "Jan").is_some());
+    // Undo brings back the report filter with its months.
+    s.execute("edit.undo", json!({})).unwrap();
+    let p = pt(&s);
+    assert!(p.rows.iter().all(|f| f.source_col != "Date"));
+    assert_eq!(p.filters.first().map(|f| p.filter_group(f)), Some(PivotDateGroup::Months));
+    // Rows → Values takes the field off Rows.
+    s.execute("pivot.moveField", json!({"field": "Region", "from": "rows", "to": "values"})).unwrap();
+    assert!(pt(&s).rows.is_empty());
+}
+
+#[test]
 fn filters_and_report_filter_rows() {
     let mut s = sales();
     s.execute("insert.pivotTable", json!({"rows": ["Product"], "values": ["Sales"], "filters": ["Region"]})).unwrap();
@@ -167,6 +198,46 @@ fn filters_and_report_filter_rows() {
     assert_eq!(text(&s, "A5"), "Grand Total");
     assert_eq!(val(&s, "B5"), Value::Number(420.0));
     assert!(s.execute("pivot.filter", json!({"field": "Product", "selected": []})).is_err());
+}
+
+#[test]
+fn unicode_filters_match_interned_labels_and_survive_xlsx_refresh() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let records = json!([
+        ["Bucket", "Item", "Amount"],
+        ["North", "Éclair", 1],
+        ["North", "éclair", 2],
+        ["North", "Café", 4],
+        ["North", "CAFÉ", 8],
+        ["North", "ΑΘΗΝΑΣ", 16],
+        ["North", "αθηνας", 32],
+        ["North", "МОСКВА", 64],
+        ["North", "москва", 128],
+        ["North", "東京", 256],
+        ["North", "東京", 512],
+        ["North", "东京", 1024]
+    ]);
+    s.execute("range.setValues", json!({"range": "A1", "values": records})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A1:C12", "rows": ["Bucket"], "filters": ["Item"], "values": ["Amount"]})).unwrap();
+
+    for (label, total) in [("éCLAIR", 3.0), ("CAFé", 12.0), ("αθηνας", 48.0), ("москва", 192.0), ("東京", 768.0), ("东京", 1024.0)]
+    {
+        s.execute("pivot.filter", json!({"field": "Item", "selected": [label]})).unwrap();
+        assert_eq!(text(&s, "B1"), label);
+        assert_eq!(shown(&s, "Grand Total"), Value::Number(total), "{label}");
+    }
+
+    // The XLSX row field stores the complement as hidden items, by cache index.
+    s.execute("pivot.moveField", json!({"field": "Item", "from": "filters", "to": "rows"})).unwrap();
+    s.execute("pivot.filter", json!({"field": "Item", "selected": ["éCLAIR", "CAFé"]})).unwrap();
+    reopen(&mut s);
+    s.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(shown(&s, "Éclair"), Value::Number(3.0));
+    assert_eq!(shown(&s, "Café"), Value::Number(12.0));
+    assert_eq!(shown(&s, "Grand Total"), Value::Number(15.0));
+    s.execute("pivot.filter", json!({"field": "Item", "selected": null})).unwrap();
+    assert_eq!(shown(&s, "Grand Total"), Value::Number(2047.0));
 }
 
 /// A selection of the most labels allowed (100,000) is looked up once per record, not scanned: the
@@ -260,7 +331,7 @@ fn compact_vs_tabular_shapes() {
     let d = s.doc().unwrap();
     let sh = d.wb.active().unwrap();
     assert_eq!(d.wb.styles.get(sh.style_id(CellRef::parse("A5").unwrap())).align.indent, 1);
-    assert!(d.wb.styles.get(sh.style_id(CellRef::parse("A4").unwrap())).font.bold);
+    assert!(crate::pivot::pivot_cell_style(&d.wb, sh, &sh.pivots[0], CellRef::parse("A4").unwrap()).font.bold);
     // Outline: one column per field.
     s.execute("pivot.layout", json!({"layout": "outline"})).unwrap();
     let r = pt(&s).last_range.unwrap();
@@ -391,6 +462,28 @@ fn collapsed_item_puts_values_in_the_values_column() {
 }
 
 #[test]
+fn unicode_case_variants_collapse_and_expand_the_same_item() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let records = json!([["Item", "Detail", "Amount"], ["Éclair", "First", 1], ["éclair", "Second", 2], ["Café", "Third", 8]]);
+    s.execute("range.setValues", json!({"range": "A1", "values": records})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A1:C4", "rows": ["Item", "Detail"], "values": ["Amount"]})).unwrap();
+
+    let out = s.execute("pivot.collapse", json!({"field": "Item", "items": ["éclair", "ÉCLAIR"]})).unwrap();
+    assert_eq!(out["collapsed"], json!(["éclair"]));
+    assert!(find_row(&s, "First").is_none());
+    assert!(find_row(&s, "Second").is_none());
+    assert_eq!(shown(&s, "Éclair"), Value::Number(3.0));
+    assert_eq!(shown(&s, "Third"), Value::Number(8.0));
+    assert_eq!(shown(&s, "Grand Total"), Value::Number(11.0));
+
+    s.execute("pivot.collapse", json!({"field": "Item", "items": ["ÉCLAIR"], "collapse": false})).unwrap();
+    assert_eq!(shown(&s, "First"), Value::Number(1.0));
+    assert_eq!(shown(&s, "Second"), Value::Number(2.0));
+    assert_eq!(shown(&s, "Grand Total"), Value::Number(11.0));
+}
+
+#[test]
 fn values_stay_last_in_columns() {
     let mut s = sales();
     s.execute("insert.pivotTable", json!({"rows": ["Product"], "columns": ["Region"], "values": ["Sales", "Units"]})).unwrap();
@@ -418,6 +511,47 @@ fn change_source_keeps_values_ahead_of_its_field() {
     assert_eq!(p.values_position, Some(0));
     assert_eq!(text(&s, "A4"), "Sum of Sales");
     assert_eq!(text(&s, "A5"), "Apples");
+}
+
+#[test]
+fn change_source_recovers_after_deleting_the_source_sheet() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    s.execute("home.insertSheet", json!({"name": "Replacement"})).unwrap();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Sales"], ["East", 12], ["West", 8]]})).unwrap();
+    s.execute("sheet.activate", json!({"sheet": "Sheet2"})).unwrap();
+    s.execute("home.deleteSheet", json!({"sheet": "Sheet1"})).unwrap();
+
+    let broken = pt(&s).source;
+    assert!(s.execute("pivot.refresh", json!({})).is_err());
+    assert!(s.execute("pivot.changeSource", json!({"source": "Replacement!A2:C3"})).is_err());
+    assert_eq!(pt(&s).source, broken);
+    assert_eq!(shown(&s, "Grand Total"), Value::Number(TOTAL));
+
+    s.execute("pivot.changeSource", json!({"source": "Replacement!A1:B3"})).unwrap();
+    assert_eq!(shown(&s, "East"), Value::Number(12.0));
+    assert_eq!(shown(&s, "West"), Value::Number(8.0));
+    assert_eq!(shown(&s, "Grand Total"), Value::Number(20.0));
+
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(pt(&s).source, broken);
+    assert_eq!(shown(&s, "Grand Total"), Value::Number(TOTAL));
+}
+
+#[test]
+fn change_source_recalculates_calculated_values_and_prunes_missing_columns() {
+    let mut s = sales();
+    s.execute("range.setValues", json!({"range": "G1", "values": [["Region", "Units", "Sales"], ["East", 2, 10], ["East", 3, 30], ["West", 3, 12]]}))
+        .unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A1:E13", "rows": ["Region"], "values": ["Sales", "Date"]})).unwrap();
+    s.execute("pivot.calculatedField", json!({"name": "Price", "formula": "Sales / Units"})).unwrap();
+
+    let out = s.execute("pivot.changeSource", json!({"source": "Sheet1!G1:I4"})).unwrap();
+    assert_eq!(out["dropped"], json!(["Date"]));
+    assert_eq!(text(&s, "C3"), "Sum of Price");
+    assert_eq!(shown(&s, "East"), Value::Number(8.0));
+    assert_eq!(shown(&s, "West"), Value::Number(4.0));
+    assert_eq!(shown(&s, "Grand Total"), Value::Number(6.5));
 }
 
 fn assert_values_between_compact_rows(s: &Session) {
@@ -734,6 +868,51 @@ fn dates_sort_after_logicals_and_errors() {
 fn pivot_chart(s: &Session) -> gridcraft_model::Chart {
     s.doc().unwrap().wb.active().unwrap().charts.last().unwrap().clone()
 }
+/// The PivotChart's series names as Excel writes them: each series' column from `skip` rows
+/// below the report's top row (Excel starts at the top row, the "Column Labels" caption) down
+/// to the row above the data.
+fn header_refs(s: &Session, skip: u32) -> Vec<String> {
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    let top = sh.pivots[0].anchor.row + skip + 1;
+    let q = crate::pivot::quote_sheet(&sh.name);
+    pivot_chart(s)
+        .series
+        .iter()
+        .map(|x| {
+            // The series' column and first data row, from its values reference: `Sheet!$C$7:$C$9`.
+            let rest = x.values.split_once("!$").unwrap().1;
+            let col: String = rest.chars().take_while(char::is_ascii_alphabetic).collect();
+            let row: u32 = rest[col.len() + 1..].chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap();
+            format!("{q}!${col}${top}:${col}${}", row - 1)
+        })
+        .collect()
+}
+/// Names the PivotChart's series by `refs` (as a PivotChart read from a file is) and types
+/// `formats` on their data labels.
+fn name_series(s: &mut Session, refs: &[String], formats: &[Option<String>]) {
+    let d = s.doc_mut().unwrap();
+    let si = d.wb.active_sheet();
+    let ch = std::sync::Arc::make_mut(&mut d.wb).sheet_mut(si).unwrap().charts.last_mut().unwrap();
+    assert_eq!(ch.series.len(), refs.len());
+    for ((x, r), f) in ch.series.iter_mut().zip(refs).zip(formats) {
+        x.name = Some(r.clone());
+        x.label_number_format.clone_from(f);
+    }
+}
+fn chart_labels(s: &Session) -> Vec<Option<String>> {
+    pivot_chart(s).series.iter().map(|x| x.label_number_format.clone()).collect()
+}
+fn set_text(s: &mut Session, cells: &[(&str, &str)]) {
+    let d = s.doc_mut().unwrap();
+    let si = d.wb.active_sheet();
+    let sh = std::sync::Arc::make_mut(&mut d.wb).sheet_mut(si).unwrap();
+    for (a, t) in cells {
+        let c = CellRef::parse(a).unwrap();
+        let mut cell = sh.cells.get(c).cloned().unwrap_or_default();
+        cell.value = Value::text(*t);
+        sh.set_cell(c, cell);
+    }
+}
 fn plotted(s: &Session) -> Vec<Vec<Option<f64>>> {
     let d = s.doc().unwrap();
     let data = gridcraft_chart::resolve(&d.wb, d.wb.active_sheet(), &pivot_chart(s));
@@ -779,6 +958,236 @@ fn pivot_chart_follows_the_report() {
     // Deleting the PivotTable leaves an ordinary chart.
     s.execute("pivot.delete", json!({})).unwrap();
     assert_eq!(pivot_chart(&s).pivot, None);
+}
+
+#[test]
+fn pivot_chart_label_formats_follow_their_items() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Product"], "values": ["Sales"]})).unwrap();
+    s.execute("insert.pivotChart", json!({"pivot": "B5"})).unwrap();
+    let labels = |s: &Session| pivot_chart(s).series.iter().map(|x| x.label_number_format.clone()).collect::<Vec<_>>();
+    let typed = ["0;;;", "0.0", "#,##0"].map(|f| Some(f.to_string()));
+    {
+        let d = s.doc_mut().unwrap();
+        let si = d.wb.active_sheet();
+        let ch = std::sync::Arc::make_mut(&mut d.wb).sheet_mut(si).unwrap().charts.last_mut().unwrap();
+        for (x, f) in ch.series.iter_mut().zip(&typed) {
+            x.label_number_format.clone_from(f);
+        }
+    }
+    assert_eq!(labels(&s), typed);
+    // Filtering to one product drops the other two series; clearing the filter restores
+    // them with the formats they had.
+    s.execute("pivot.filter", json!({"field": "Product", "selected": ["Apples"]})).unwrap();
+    assert_eq!(labels(&s), typed[..1]);
+    s.execute("pivot.filter", json!({"field": "Product", "selected": null})).unwrap();
+    assert_eq!(labels(&s), typed);
+    // Hiding the leading item leaves each remaining series its own format, not the one of
+    // the series before it.
+    s.execute("pivot.filter", json!({"field": "Product", "selected": ["Pears", "Plums"]})).unwrap();
+    let names: Vec<_> = pivot_chart(&s).series.iter().map(|x| x.name.clone()).collect();
+    assert_eq!(names, [Some("\"Pears\"".to_string()), Some("\"Plums\"".to_string())]);
+    assert_eq!(labels(&s), typed[1..]);
+    s.execute("pivot.filter", json!({"field": "Product", "selected": null})).unwrap();
+    assert_eq!(labels(&s), typed);
+    // A PivotChart read from a file names its series by the report's header cells, from
+    // the report's top row as Excel writes them (`$C$3:$C$4`: the "Column Labels" caption,
+    // then the product); those are read before the refresh moves the headers.
+    assert_eq!(header_refs(&s, 0), ["Sheet2!$B$3:$B$4", "Sheet2!$C$3:$C$4", "Sheet2!$D$3:$D$4"]);
+    assert_eq!(text(&s, "B3"), "Column Labels");
+    let refs = header_refs(&s, 0);
+    name_series(&mut s, &refs, &typed);
+    s.execute("pivot.filter", json!({"field": "Product", "selected": ["Pears", "Plums"]})).unwrap();
+    assert_eq!(labels(&s), typed[1..]);
+    // With two value fields each series has two items, product and value, so a series read
+    // from a file names its header cells in three rows: caption, product, value. Excel
+    // writes the product only above the first of its two columns.
+    s.execute("pivot.filter", json!({"field": "Product", "selected": null})).unwrap();
+    s.execute("pivot.addField", json!({"field": "Units", "area": "values"})).unwrap();
+    let typed: Vec<Option<String>> = (0..6).map(|i| Some(format!("0.{}", "0".repeat(i)))).collect();
+    let refs = header_refs(&s, 0);
+    assert_eq!(refs[1], "Sheet2!$C$3:$C$5");
+    assert_eq!((text(&s, "C4"), text(&s, "C5")), (String::new(), "Sum of Units".to_string()));
+    name_series(&mut s, &refs, &typed);
+    s.execute("pivot.filter", json!({"field": "Product", "selected": ["Pears", "Plums"]})).unwrap();
+    assert_eq!(labels(&s), typed[2..]);
+}
+
+#[test]
+fn pivot_chart_label_formats_read_collapsed_excel_headers() {
+    // The shape of an Excel PivotChart over collapsed column fields (forum-mso-de-104083.xlsx
+    // in LibreOffice's test files): each series is named `$B$3:$B$6`, the colHeaderCaption
+    // ("Datum"), the outer item, then blank rows for the collapsed inner fields; the last
+    // header row has the rowHeaderCaption ("KW") in the label column.
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Date"], "columns": ["Product", "Region"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.collapse", json!({"field": "Product", "items": ["Apples", "Pears", "Plums"]})).unwrap();
+    s.execute("insert.pivotChart", json!({"pivot": "PivotTable1"})).unwrap();
+    let names: Vec<_> = pivot_chart(&s).series.iter().map(|x| x.name.clone().unwrap()).collect();
+    assert_eq!(names, ["\"Apples\"", "\"Pears\"", "\"Plums\""]);
+    let refs = header_refs(&s, 0);
+    assert_eq!(refs, ["Sheet2!$B$3:$B$5", "Sheet2!$C$3:$C$5", "Sheet2!$D$3:$D$5"]);
+    set_text(&mut s, &[("B3", "Datum"), ("A5", "KW")]);
+    assert_eq!([text(&s, "B4"), text(&s, "B5"), text(&s, "C5")], ["Apples", "", ""]);
+    let fmt = vec![Some("#,##0.0".to_string()); 3];
+    name_series(&mut s, &refs, &fmt);
+    s.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(chart_labels(&s), fmt);
+}
+
+#[test]
+fn pivot_chart_label_formats_keep_column_items_in_order() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let rows = json!([["Name", "Plan", "Done", "Hours"], ["A", "No", "No", 1], ["B", "No", "Yes", 2], ["C", "Yes", "No", 3], ["D", "Yes", "Yes", 4]]);
+    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Name"], "columns": ["Plan", "Done"], "values": ["Hours"]})).unwrap();
+    s.execute("insert.pivotChart", json!({"pivot": "PivotTable1"})).unwrap();
+    let names: Vec<_> = pivot_chart(&s).series.iter().map(|x| x.name.clone().unwrap()).collect();
+    assert_eq!(names, ["\"No - No\"", "\"No - Yes\"", "\"Yes - No\"", "\"Yes - Yes\""]);
+    // "No - Yes" and "Yes - No" are different series with the same labels; only the first
+    // has a format. Named by the item rows, then by Excel's caption-row form.
+    let pct = Some("0.0%".to_string());
+    let typed = [None, pct.clone(), None, None];
+    for skip in [1, 0] {
+        let refs = header_refs(&s, skip);
+        name_series(&mut s, &refs, &typed);
+        s.execute("pivot.refresh", json!({})).unwrap();
+        assert_eq!(chart_labels(&s), typed, "names from {skip} rows below the top");
+    }
+    // A filter that drops "No - Yes" remembers its format; "Yes - No" doesn't take it.
+    let refs = header_refs(&s, 1);
+    name_series(&mut s, &refs, &typed);
+    s.execute("pivot.filter", json!({"field": "Plan", "selected": ["Yes"]})).unwrap();
+    assert_eq!(chart_labels(&s), [None, None]);
+    s.execute("pivot.filter", json!({"field": "Plan", "selected": null})).unwrap();
+    assert_eq!(chart_labels(&s), typed);
+}
+
+#[test]
+fn pivot_chart_label_formats_match_values_above_column_items() {
+    // Excel can show Σ Values above the column items; its series then name [value, product]
+    // where GridCraft has [product, value].
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Product"], "values": ["Sales", "Units"]})).unwrap();
+    s.execute("insert.pivotChart", json!({"pivot": "PivotTable1"})).unwrap();
+    let refs = header_refs(&s, 0);
+    assert_eq!(refs.len(), 6);
+    let mut cells = Vec::new();
+    for (i, col) in ["B", "C", "D", "E", "F", "G"].iter().enumerate() {
+        cells.push((format!("{col}4"), ["Sum of Sales", "Sum of Units"][i % 2]));
+        cells.push((format!("{col}5"), ["Apples", "Pears", "Plums"][i / 2]));
+    }
+    set_text(&mut s, &cells.iter().map(|(a, t)| (a.as_str(), *t)).collect::<Vec<_>>());
+    let typed: Vec<Option<String>> = (0..6).map(|i| Some(format!("0.{}", "0".repeat(i)))).collect();
+    name_series(&mut s, &refs, &typed);
+    s.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(chart_labels(&s), typed);
+}
+
+#[test]
+fn pivot_chart_label_formats_fall_back_to_position_for_unknown_names() {
+    // Header cells whose captions aren't GridCraft's item labels (items renamed in the file):
+    // no series' items match, so a refresh that keeps the series count keeps the formats by
+    // position; one that changes the series drops them rather than shift them.
+    let typed = ["0;;;", "0.0", "#,##0"].map(|f| Some(f.to_string()));
+    let opened = || {
+        let mut s = sales();
+        s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Product"], "values": ["Sales"]})).unwrap();
+        s.execute("insert.pivotChart", json!({"pivot": "PivotTable1"})).unwrap();
+        let refs = header_refs(&s, 0);
+        set_text(&mut s, &[("B4", "Äpfel"), ("C4", "Birnen"), ("D4", "Pflaumen")]);
+        name_series(&mut s, &refs, &typed);
+        s
+    };
+    let mut s = opened();
+    s.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(chart_labels(&s), typed);
+    // Remembered under the rebuilt items from then on.
+    s.execute("pivot.filter", json!({"field": "Product", "selected": ["Pears", "Plums"]})).unwrap();
+    assert_eq!(chart_labels(&s), typed[1..]);
+    let mut s = opened();
+    s.execute("pivot.filter", json!({"field": "Product", "selected": ["Pears", "Plums"]})).unwrap();
+    assert_eq!(chart_labels(&s), [None, None]);
+}
+
+#[test]
+fn pivot_chart_label_formats_follow_items_a_filter_swaps() {
+    // A filter that shows other items keeps the series count; names that show the pivot's
+    // own items (hidden ones included) are still matched by item, not by position, and a
+    // hidden item gets its format back when it returns.
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Product"], "values": ["Sales"]})).unwrap();
+    s.execute("insert.pivotChart", json!({"pivot": "PivotTable1"})).unwrap();
+    s.execute("pivot.filter", json!({"field": "Product", "selected": ["Apples"]})).unwrap();
+    let refs = header_refs(&s, 0);
+    assert_eq!(refs, ["Sheet2!$B$3:$B$4"]);
+    let fmt = Some("0.0".to_string());
+    name_series(&mut s, &refs, std::slice::from_ref(&fmt));
+    s.execute("pivot.filter", json!({"field": "Product", "selected": ["Pears"]})).unwrap();
+    assert_eq!(chart_labels(&s), [None]);
+    s.execute("pivot.filter", json!({"field": "Product", "selected": null})).unwrap();
+    assert_eq!(chart_labels(&s), [fmt, None, None]);
+    // East and West shown, then North and West: North takes neither format.
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Product"], "columns": ["Region"], "values": ["Sales"]})).unwrap();
+    s.execute("insert.pivotChart", json!({"pivot": "PivotTable1"})).unwrap();
+    s.execute("pivot.filter", json!({"field": "Region", "selected": ["East", "West"]})).unwrap();
+    let refs = header_refs(&s, 0);
+    let typed = ["0.0", "0.00"].map(|f| Some(f.to_string()));
+    name_series(&mut s, &refs, &typed);
+    s.execute("pivot.filter", json!({"field": "Region", "selected": ["North", "West"]})).unwrap();
+    assert_eq!(chart_labels(&s), [None, typed[1].clone()]);
+    s.execute("pivot.filter", json!({"field": "Region", "selected": null})).unwrap();
+    assert_eq!(chart_labels(&s), [typed[0].clone(), None, typed[1].clone()]);
+}
+
+#[test]
+fn pivot_chart_label_formats_fall_back_to_position_with_two_value_fields() {
+    // With two value fields every Excel name ends in a value field's name; renamed product
+    // captions still show no pivot item, so the formats are kept by position.
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Product"], "values": ["Sales", "Units"]})).unwrap();
+    s.execute("insert.pivotChart", json!({"pivot": "PivotTable1"})).unwrap();
+    let refs = header_refs(&s, 0);
+    assert_eq!(refs[0], "Sheet2!$B$3:$B$5");
+    set_text(&mut s, &[("B4", "Äpfel"), ("D4", "Birnen"), ("F4", "Pflaumen")]);
+    let typed: Vec<Option<String>> = (0..6).map(|i| Some(format!("0.{}", "0".repeat(i)))).collect();
+    name_series(&mut s, &refs, &typed);
+    s.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(chart_labels(&s), typed);
+}
+
+#[test]
+fn pivot_chart_label_formats_forget_captions_after_a_fallback() {
+    // Formats kept by position are remembered under the rebuilt items, not under the file's
+    // captions: a source item that later reads like a caption doesn't take its format.
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Product"], "values": ["Sales"]})).unwrap();
+    s.execute("insert.pivotChart", json!({"pivot": "PivotTable1"})).unwrap();
+    let refs = header_refs(&s, 0);
+    set_text(&mut s, &[("B4", "Kiwis"), ("C4", "Birnen"), ("D4", "Pflaumen")]);
+    let typed = ["0;;;", "0.0", "#,##0"].map(|f| Some(f.to_string()));
+    name_series(&mut s, &refs, &typed);
+    s.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(chart_labels(&s), typed);
+    // The last record's product (one of several Pears) becomes Kiwis.
+    {
+        let d = s.doc_mut().unwrap();
+        let wb = std::sync::Arc::make_mut(&mut d.wb);
+        let si = wb.sheet_index("Sheet1").unwrap();
+        let sh = wb.sheet_mut(si).unwrap();
+        let c = CellRef::parse("B13").unwrap();
+        assert_eq!(sh.cells.get(c).unwrap().value, Value::text("Pears"));
+        let mut cell = sh.cells.get(c).cloned().unwrap();
+        cell.value = Value::text("Kiwis");
+        sh.set_cell(c, cell);
+    }
+    s.execute("pivot.refresh", json!({})).unwrap();
+    let names: Vec<_> = pivot_chart(&s).series.iter().map(|x| x.name.clone().unwrap()).collect();
+    assert_eq!(names, ["\"Apples\"", "\"Kiwis\"", "\"Pears\"", "\"Plums\""]);
+    assert_eq!(chart_labels(&s), [typed[0].clone(), None, typed[1].clone(), typed[2].clone()]);
 }
 
 #[test]
@@ -1181,6 +1590,35 @@ fn getpivotdata_matches_numeric_items_by_value_before_label() {
     s.execute("cell.set", json!({"cell": "K2", "input": r#"=GETPIVOTDATA("Sales",A3,"Day",45000)"#})).unwrap();
     assert_eq!(val(&s, "K1"), Value::Number(20.0));
     assert_eq!(val(&s, "K2"), Value::Number(10.0));
+    // Near-equal numeric item (`0.9999999999995`) preceding exact `1` (both formatted as `"1"`):
+    // querying `1` returns `1`'s total, while querying `1 + 6e-13` matches `1` via tolerance.
+    let mut s = two_column_pivot(["Key", "Sales"], json!([[0.999_999_999_999_5, 10], [1, 20]]), Some("0"));
+    s.execute("cell.set", json!({"cell": "K1", "input": r#"=GETPIVOTDATA("Sales",A3,"Key",1)"#})).unwrap();
+    s.execute("cell.set", json!({"cell": "K2", "input": r#"=GETPIVOTDATA("Sales",A3,"Key",0.9999999999995)"#})).unwrap();
+    s.execute("cell.set", json!({"cell": "K3", "input": r#"=GETPIVOTDATA("Sales",A3,"Key",1+6E-13)"#})).unwrap();
+    assert_eq!(val(&s, "K1"), Value::Number(20.0));
+    assert_eq!(val(&s, "K2"), Value::Number(10.0));
+    assert_eq!(val(&s, "K3"), Value::Number(20.0));
+}
+
+#[test]
+fn getpivotdata_separates_literal_blank_text_and_empty_cells() {
+    let mut s = two_column_pivot(["Group", "Sales"], json!([["(blank)", 100], [null, 7]]), None);
+    s.execute("cell.set", json!({"cell": "K1", "input": r#"=GETPIVOTDATA("Sales",A3,"Group","")"#})).unwrap();
+    s.execute("cell.set", json!({"cell": "K2", "input": r#"=GETPIVOTDATA("Sales",A3,"Group",)"#})).unwrap();
+    s.execute("cell.set", json!({"cell": "K3", "input": r#"=GETPIVOTDATA("Sales",A3,"Group","(blank)")"#})).unwrap();
+    assert_eq!(val(&s, "K1"), Value::Number(7.0));
+    assert_eq!(val(&s, "K2"), Value::Number(7.0));
+    assert_eq!(val(&s, "K3"), Value::Number(100.0));
+
+    // Only literal `"(blank)"` text present: blank queries return `#REF!`, literal query returns 100.
+    let mut s = two_column_pivot(["Group", "Sales"], json!([["(blank)", 100]]), None);
+    s.execute("cell.set", json!({"cell": "K1", "input": r#"=GETPIVOTDATA("Sales",A3,"Group","")"#})).unwrap();
+    s.execute("cell.set", json!({"cell": "K2", "input": r#"=GETPIVOTDATA("Sales",A3,"Group",)"#})).unwrap();
+    s.execute("cell.set", json!({"cell": "K3", "input": r#"=GETPIVOTDATA("Sales",A3,"Group","(blank)")"#})).unwrap();
+    assert_eq!(val(&s, "K1"), Value::Error(CellError::Ref));
+    assert_eq!(val(&s, "K2"), Value::Error(CellError::Ref));
+    assert_eq!(val(&s, "K3"), Value::Number(100.0));
 }
 
 #[test]
@@ -1374,15 +1812,329 @@ fn collapsed_column_items_count_as_one_column_group() {
     let mut s = Session::new();
     s.new_workbook();
     let mut records: Vec<Json> = vec![json!(["Grp", "Sub", "V"])];
-    records.extend((0..64).map(|c| json!(["g", format!("s{c}"), 1.0])));
+    records.extend((0..64).map(|c| json!(["Café", format!("s{c}"), 1.0])));
     s.execute("range.setValues", json!({"range": "A1", "values": records})).unwrap();
     let values: Vec<Json> = (0..256).map(|_| json!({"field": "V"})).collect();
     s.execute("insert.pivotTable", json!({"source": "A1:C65", "columns": ["Grp"], "values": values})).unwrap();
-    s.execute("pivot.collapse", json!({"field": "Grp"})).unwrap();
-    // 64 Sub items under the collapsed "g" show as one column group: (1 + grand total) x 256 columns fit.
+    s.execute("pivot.collapse", json!({"field": "Grp", "items": ["CAFÉ"]})).unwrap();
+    // 64 Sub items under the collapsed "Café" show as one column group: (1 + grand total) x 256 columns fit.
     s.execute("pivot.addField", json!({"field": "Sub", "area": "columns"})).unwrap();
 }
 
+/// A slicer on `field` of the PivotTables `pivots` (names on the active sheet).
+fn add_pivot_slicer(s: &mut Session, id: u32, field: &str, pivots: &[&str]) {
+    use gridcraft_model::{Anchor, PivotSort, Slicer, SlicerCrossFilter, SlicerPivot, SlicerSource};
+    let d = s.doc_mut().unwrap();
+    let si = d.wb.active_sheet();
+    let sheet = d.wb.sheets[si].name.clone();
+    let sh = std::sync::Arc::make_mut(&mut d.wb).sheet_mut(si).unwrap();
+    sh.slicers.push(Slicer {
+        id,
+        source: SlicerSource::Pivot {
+            pivots: pivots.iter().map(|n| SlicerPivot { sheet: sheet.clone(), name: n.to_string(), id: None }).collect(),
+            field: field.into(),
+            sort: PivotSort::Asc,
+            cross_filter: SlicerCrossFilter::default(),
+            show_missing: true,
+        },
+        caption: field.into(),
+        anchor: Anchor { width: 150.0, height: 200.0, ..Anchor::default() },
+        columns: 1,
+        name: String::new(),
+        style: String::new(),
+        row_height: None,
+        imported_cache: Default::default(),
+    });
+}
+
+/// The slicer's tiles as (label, selected).
+fn slicer_tiles(s: &Session, id: u32) -> Vec<(String, bool)> {
+    let d = s.doc().unwrap();
+    let sl = d.wb.active().unwrap().slicers.iter().find(|x| x.id == id).unwrap();
+    crate::cmd::slicer::slicer_items(&d.wb, d.wb.active_sheet(), sl).into_iter().map(|t| (t.label, t.selected)).collect()
+}
+
+#[test]
+fn pivot_slicer_selects_items_of_its_pivot_tables() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({})).unwrap();
+    s.execute("pivot.addField", json!({"field": "Region", "area": "rows"})).unwrap();
+    s.execute("pivot.addField", json!({"field": "Sales", "area": "values"})).unwrap();
+    add_pivot_slicer(&mut s, 1, "Region", &["PivotTable1"]);
+    add_pivot_slicer(&mut s, 2, "Product", &["PivotTable1"]);
+    // A slicer whose PivotTable is gone shows no tiles and ignores clicks.
+    add_pivot_slicer(&mut s, 3, "Region", &["Missing"]);
+    let tiles = slicer_tiles;
+    assert_eq!(tiles(&s, 1), vec![("East".into(), true), ("North".into(), true), ("West".into(), true)]);
+    assert!(tiles(&s, 3).is_empty());
+    assert!(s.execute("slicer.toggle", json!({"slicer": 3, "value": "East"})).is_err());
+
+    // A field on Rows: clicking a tile selects that item of the field and refreshes the table.
+    s.execute("slicer.toggle", json!({"slicer": 1, "value": "East"})).unwrap();
+    assert_eq!(tiles(&s, 1), vec![("East".into(), true), ("North".into(), false), ("West".into(), false)]);
+    let f = pt(&s).filters.into_iter().find(|f| f.source_col == "Region").unwrap();
+    assert_eq!((f.selected, f.hidden), (Some(vec!["East".to_string()]), false));
+    assert!(find_row(&s, "East").is_some());
+    assert!(find_row(&s, "North").is_none() && find_row(&s, "West").is_none());
+    s.execute("slicer.clear", json!({"slicer": 1})).unwrap();
+    assert!(pt(&s).filters.is_empty());
+    assert!(find_row(&s, "North").is_some());
+
+    // A field the table doesn't show: a hidden filter, with no report filter cell.
+    let anchor = pt(&s).anchor;
+    assert!(s.execute("slicer.toggle", json!({"slicer": 2, "value": " Apples "})).is_err(), "PivotTable item keys must not be trimmed");
+    s.execute("slicer.toggle", json!({"slicer": 2, "value": "Apples"})).unwrap();
+    let f = pt(&s).filters.into_iter().find(|f| f.source_col == "Product").unwrap();
+    assert_eq!((f.selected, f.hidden), (Some(vec!["Apples".to_string()]), true));
+    assert_eq!(pt(&s).anchor, anchor, "a hidden filter adds no filter rows");
+    let total = find_row(&s, "Grand Total").map(|r| val(&s, &CellRef::new(r, anchor.col + 1).a1()).as_f64().unwrap()).unwrap();
+    assert!(total > 0.0 && total < TOTAL, "{total}");
+    s.execute("slicer.toggle", json!({"slicer": 2, "value": "Pears", "multi": true})).unwrap();
+    assert_eq!(tiles(&s, 2), vec![("Apples".into(), true), ("Pears".into(), true), ("Plums".into(), false)]);
+    s.execute("slicer.selectAll", json!({"slicer": 2})).unwrap();
+    assert!(pt(&s).filters.is_empty());
+}
+
+#[test]
+fn move_field_rejects_hidden_slicer_filter_as_filters_area() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    add_pivot_slicer(&mut s, 1, "Product", &["PivotTable1"]);
+    s.execute("slicer.toggle", json!({"slicer": 1, "value": "Apples"})).unwrap();
+    assert!(s.execute("pivot.moveField", json!({"field": "Product", "from": "filters", "to": "filters"})).is_err());
+    let p = pt(&s);
+    let f = p.filters.iter().find(|f| f.source_col == "Product").unwrap();
+    assert!(f.hidden);
+}
+
+#[test]
+fn move_axis_to_values_keeps_slicer_selection_and_grouping() {
+    use gridcraft_model::PivotDateGroup;
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Date"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.group", json!({"field": "Date", "by": "months"})).unwrap();
+    add_pivot_slicer(&mut s, 1, "Date", &["PivotTable1"]);
+    s.execute("slicer.toggle", json!({"slicer": 1, "value": "Jan"})).unwrap();
+    let d = s.doc().unwrap();
+    assert!(super::has_connected_slicer(&d.wb, d.wb.active_sheet(), &pt(&s), "Date"));
+    let before = pt(&s);
+    let bf = before.filters.iter().find(|f| f.source_col == "Date").unwrap();
+    assert_eq!(before.filter_group(bf), PivotDateGroup::Months);
+    s.execute("pivot.moveField", json!({"field": "Date", "from": "columns", "to": "values"})).unwrap();
+    let p = pt(&s);
+    let f = p.filters.iter().find(|f| f.source_col == "Date").unwrap();
+    assert_eq!(f.selected, Some(vec!["Jan".to_string()]));
+    assert!(f.hidden);
+    assert_eq!(p.filter_group(f), PivotDateGroup::Months);
+    assert_eq!(slicer_tiles(&s, 1), months_on(&["Jan"]));
+    let mut removed = sales();
+    removed.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Date"], "values": ["Sales"]})).unwrap();
+    removed.execute("pivot.group", json!({"field": "Date", "by": "months"})).unwrap();
+    add_pivot_slicer(&mut removed, 1, "Date", &["PivotTable1"]);
+    removed.execute("slicer.toggle", json!({"slicer": 1, "value": "Jan"})).unwrap();
+    removed.execute("pivot.removeField", json!({"field": "Date", "area": "columns"})).unwrap();
+    let rp = pt(&removed);
+    let rf = rp.filters.iter().find(|f| f.source_col == "Date").unwrap();
+    assert_eq!(rf.selected, Some(vec!["Jan".to_string()]));
+    assert!(rf.hidden);
+    assert_eq!(rp.filter_group(rf), PivotDateGroup::Months);
+}
+
+#[test]
+fn move_axis_to_values_drops_manual_axis_filter() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.filter", json!({"field": "Region", "selected": ["East"]})).unwrap();
+    s.execute("pivot.moveField", json!({"field": "Region", "from": "rows", "to": "values"})).unwrap();
+    assert!(pt(&s).filters.iter().all(|f| f.source_col != "Region"));
+}
+#[test]
+fn pivot_slicer_on_grouped_dates_shows_the_groups() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({})).unwrap();
+    s.execute("pivot.addField", json!({"field": "Date", "area": "rows"})).unwrap();
+    s.execute("pivot.addField", json!({"field": "Sales", "area": "values"})).unwrap();
+    s.execute("pivot.group", json!({"field": "Date", "by": "quarters"})).unwrap();
+    add_pivot_slicer(&mut s, 1, "Date", &["PivotTable1"]);
+    let quarters = |on: [bool; 4]| ["Qtr1", "Qtr2", "Qtr3", "Qtr4"].into_iter().zip(on).map(|(q, o)| (q.to_string(), o)).collect::<Vec<_>>();
+    assert_eq!(slicer_tiles(&s, 1), quarters([true; 4]));
+    // The PivotTable's filter selects groups, and the tiles show it.
+    s.execute("pivot.filter", json!({"field": "Date", "selected": ["Qtr1"]})).unwrap();
+    assert_eq!(slicer_tiles(&s, 1), quarters([true, false, false, false]));
+    // Clicking a tile filters the PivotTable to that group.
+    s.execute("slicer.toggle", json!({"slicer": 1, "value": "Qtr3"})).unwrap();
+    assert_eq!(slicer_tiles(&s, 1), quarters([false, false, true, false]));
+    assert_eq!(text(&s, "A4"), "Qtr3");
+    assert_eq!(val(&s, "B4"), Value::Number(195.0));
+    assert_eq!(text(&s, "A5"), "Grand Total");
+}
+
+#[test]
+fn pivot_slicer_keeps_one_item_selected() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({})).unwrap();
+    s.execute("pivot.addField", json!({"field": "Region", "area": "rows"})).unwrap();
+    s.execute("pivot.addField", json!({"field": "Sales", "area": "values"})).unwrap();
+    add_pivot_slicer(&mut s, 1, "Region", &["PivotTable1"]);
+    for r in ["East", "North", "West"] {
+        s.execute("slicer.toggle", json!({"slicer": 1, "value": r, "multi": true})).unwrap();
+    }
+    // Ctrl-clicking the last selected item leaves it selected, as in Excel.
+    assert_eq!(slicer_tiles(&s, 1), vec![("East".into(), false), ("North".into(), false), ("West".into(), true)]);
+    let f = pt(&s).filters.into_iter().find(|f| f.source_col == "Region").unwrap();
+    assert_eq!(f.selected, Some(vec!["West".to_string()]));
+    assert!(find_row(&s, "West").is_some());
+}
+
+/// The package `bytes` with part `name` replaced by `edit` of it.
+fn edit_part(bytes: &[u8], name: &str, edit: impl Fn(&str) -> String) -> Vec<u8> {
+    use std::io::{Read, Write};
+    let mut zin = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut zout = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..zin.len() {
+        let mut f = zin.by_index(i).unwrap();
+        let mut data = Vec::new();
+        f.read_to_end(&mut data).unwrap();
+        let part = f.name().unwrap().into_owned();
+        if part == name {
+            data = edit(&String::from_utf8(data).unwrap()).into_bytes();
+        }
+        zout.start_file(part, zip::write::SimpleFileOptions::default()).unwrap();
+        zout.write_all(&data).unwrap();
+    }
+    zout.finish().unwrap().into_inner()
+}
+fn save(s: &Session) -> Vec<u8> {
+    gridcraft_xlsx::write_xlsx(&s.doc().unwrap().wb).unwrap()
+}
+/// Opens `bytes` on the PivotTable's sheet and refreshes.
+fn reopen_bytes(s: &mut Session, bytes: &[u8]) {
+    s.execute("file.open", json!({"name": "x.xlsx", "base64": crate::io::base64_encode(bytes)})).unwrap();
+    s.execute("sheet.activate", json!({"sheet": "Sheet2"})).unwrap();
+    s.execute("data.refreshAll", json!({})).unwrap();
+}
+/// A copied sheet's slicers get caches of their own: the original keeps its imported cache name.
+#[test]
+fn a_copied_slicer_does_not_take_the_original_cache_name() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({})).unwrap();
+    s.execute("pivot.addField", json!({"field": "Region", "area": "rows"})).unwrap();
+    s.execute("pivot.addField", json!({"field": "Sales", "area": "values"})).unwrap();
+    add_pivot_slicer(&mut s, 1, "Region", &["PivotTable1"]);
+    let mut bytes = save(&s);
+    for part in ["xl/workbook.xml", "xl/slicerCaches/slicerCache1.xml", "xl/slicers/slicer1.xml"] {
+        bytes = edit_part(&bytes, part, |x| x.replace("Slicer_Region", "Slicer_Custom"));
+    }
+    reopen_bytes(&mut s, &bytes);
+    let original = s.doc().unwrap().wb.active_sheet();
+    assert_eq!(s.doc().unwrap().wb.sheets[original].slicers[0].imported_cache.name, "Slicer_Custom");
+    s.execute("sheet.move", json!({"sheet": original, "to": 0, "copy": true})).unwrap();
+    let bytes = save(&s);
+    reopen_bytes(&mut s, &bytes);
+    let wb = &s.doc().unwrap().wb;
+    let at = wb.sheet_index("Sheet2").unwrap();
+    assert_eq!(wb.sheets[at].slicers[0].imported_cache.name, "Slicer_Custom");
+    assert_eq!(wb.sheets[0].slicers.len(), 1);
+    assert_ne!(wb.sheets[0].slicers[0].imported_cache.name, "Slicer_Custom");
+}
+
+/// The active sheet's first slicer.
+fn first_slicer(s: &Session) -> u32 {
+    s.doc().unwrap().wb.active().unwrap().slicers[0].id
+}
+/// The value next to row label `label` in the PivotTable.
+fn sum_of(s: &Session, label: &str) -> Option<Value> {
+    let col = pt(s).last_range.unwrap().start.col + 1;
+    find_row(s, label).map(|r| val(s, &CellRef::new(r, col).a1()))
+}
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+fn months_on(on: &[&str]) -> Vec<(String, bool)> {
+    MONTHS.iter().map(|m| (m.to_string(), on.contains(m))).collect()
+}
+
+/// Excel's usual dashboard: a slicer on Date grouped by months, and a PivotTable by Region
+/// with Date in no area. The grouping belongs to the cache field, so the PivotTable filters
+/// by month, the tiles are months, and both survive a save.
+#[test]
+fn pivot_slicer_on_grouped_date_in_no_area_keeps_the_grouping() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({})).unwrap();
+    s.execute("pivot.addField", json!({"field": "Region", "area": "rows"})).unwrap();
+    s.execute("pivot.addField", json!({"field": "Date", "area": "columns"})).unwrap();
+    s.execute("pivot.addField", json!({"field": "Sales", "area": "values"})).unwrap();
+    s.execute("pivot.group", json!({"field": "Date", "by": "months"})).unwrap();
+    add_pivot_slicer(&mut s, 1, "Date", &["PivotTable1"]);
+    s.execute("slicer.toggle", json!({"slicer": 1, "value": "Jan"})).unwrap();
+    s.execute("slicer.toggle", json!({"slicer": 1, "value": "Feb", "multi": true})).unwrap();
+    // Take Date out of the PivotTable's areas in the file, keeping the cache's grouping.
+    let bytes = edit_part(&save(&s), "xl/pivotTables/pivotTable1.xml", |x| {
+        let (a, b) = (x.find("<colFields").unwrap(), x.find("</colFields>").unwrap() + "</colFields>".len());
+        format!("{}{}", &x[..a], &x[b..]).replace(" axis=\"axisCol\"", "")
+    });
+    reopen_bytes(&mut s, &bytes);
+    assert!(pt(&s).columns.is_empty());
+    assert_eq!(slicer_tiles(&s, first_slicer(&s)), months_on(&["Jan", "Feb"]));
+    assert_eq!(sum_of(&s, "East"), Some(Value::Number(100.0)));
+    assert_eq!(sum_of(&s, "West"), Some(Value::Number(50.0)));
+    assert_eq!(sum_of(&s, "North"), None);
+    assert_eq!(sum_of(&s, "Grand Total"), Some(Value::Number(150.0)));
+
+    // A click filters by month, and the selection survives a save.
+    s.execute("slicer.toggle", json!({"slicer": first_slicer(&s), "value": "Mar", "multi": true})).unwrap();
+    assert_eq!(sum_of(&s, "East"), Some(Value::Number(220.0)));
+    let bytes = save(&s);
+    reopen_bytes(&mut s, &bytes);
+    assert_eq!(slicer_tiles(&s, first_slicer(&s)), months_on(&["Jan", "Feb", "Mar"]));
+    assert_eq!(sum_of(&s, "Grand Total"), Some(Value::Number(270.0)));
+    // Selecting everything keeps the months.
+    s.execute("slicer.selectAll", json!({"slicer": first_slicer(&s)})).unwrap();
+    assert_eq!(slicer_tiles(&s, first_slicer(&s)), months_on(&MONTHS));
+    assert_eq!(sum_of(&s, "Grand Total"), Some(Value::Number(TOTAL)));
+    let bytes = save(&s);
+    reopen_bytes(&mut s, &bytes);
+    assert_eq!(slicer_tiles(&s, first_slicer(&s)), months_on(&MONTHS));
+}
+
+/// With Date on Rows by quarters then months, the slicer lists the base cache field's months
+/// (as Excel's does), a click filters by month, and it's saved the same way in the slicer
+/// cache and the PivotTable.
+#[test]
+fn pivot_slicer_on_multi_level_dates_lists_the_base_level() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({})).unwrap();
+    s.execute("pivot.addField", json!({"field": "Date", "area": "rows"})).unwrap();
+    s.execute("pivot.addField", json!({"field": "Sales", "area": "values"})).unwrap();
+    s.execute("pivot.group", json!({"field": "Date", "by": "quarters"})).unwrap();
+    {
+        let d = s.doc_mut().unwrap();
+        let si = d.wb.active_sheet();
+        let p = std::sync::Arc::make_mut(&mut d.wb).sheet_mut(si).unwrap().pivots.last_mut().unwrap();
+        p.rows.push(gridcraft_model::PivotField {
+            source_col: "Date".into(),
+            date_group: gridcraft_model::PivotDateGroup::Months,
+            ..Default::default()
+        });
+    }
+    s.execute("pivot.refresh", json!({})).unwrap();
+    add_pivot_slicer(&mut s, 1, "Date", &["PivotTable1"]);
+    assert_eq!(slicer_tiles(&s, 1), months_on(&MONTHS));
+    s.execute("slicer.toggle", json!({"slicer": 1, "value": "Mar"})).unwrap();
+    assert_eq!(slicer_tiles(&s, 1), months_on(&["Mar"]));
+    assert_eq!(sum_of(&s, "Qtr1"), Some(Value::Number(120.0)));
+    assert_eq!(sum_of(&s, "Mar"), Some(Value::Number(120.0)));
+    assert_eq!(sum_of(&s, "Qtr2"), None);
+    assert_eq!(sum_of(&s, "Grand Total"), Some(Value::Number(120.0)));
+
+    // The slicer cache selects the base field's Mar item (after `<1/1/2026` and Jan, Feb).
+    let bytes = save(&s);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    let mut cache = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("xl/slicerCaches/slicerCache1.xml").unwrap(), &mut cache).unwrap();
+    assert!(cache.contains("<i x=\"3\" s=\"1\"/>") && cache.matches("s=\"1\"").count() == 1, "{cache}");
+    reopen_bytes(&mut s, &bytes);
+    assert_eq!(slicer_tiles(&s, first_slicer(&s)), months_on(&["Mar"]));
+    assert_eq!(sum_of(&s, "Grand Total"), Some(Value::Number(120.0)));
+}
 #[test]
 fn design_subtotals_replace_field_settings() {
     let mut s = sales();
@@ -1953,6 +2705,42 @@ fn legacy_count_numbers_caption_follows_the_function() {
 }
 
 #[test]
+fn changing_pivot_style_clears_imported_custom_style() {
+    use gridcraft_model::{PivotCustomStyle, PivotStyleElement};
+
+    let mut s = Session::new();
+    s.new_workbook();
+    let rows = json!([["Region", "Sales"], ["North", 10], ["South", 20]]);
+    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "Sheet1!$A$1:$B$3", "destination": "Sheet1!D3", "rows": ["Region"], "values": ["Sales"]}))
+        .unwrap();
+
+    {
+        let sh = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap();
+        let pt = &mut sh.pivots[0];
+        pt.style = "ImportedCustom1".into();
+        pt.custom_style = PivotCustomStyle(Some(std::sync::Arc::new(vec![PivotStyleElement {
+            kind: "headerRow".into(),
+            size: 1,
+            style: gridcraft_model::Style::default(),
+        }])));
+    }
+    assert!(!s.doc().unwrap().wb.sheet(0).unwrap().pivots[0].custom_style.is_none());
+
+    // Re-sending the current custom style name must keep custom_style intact.
+    s.execute("pivot.style", json!({"style": "ImportedCustom1"})).unwrap();
+    let pt_same = &s.doc().unwrap().wb.sheet(0).unwrap().pivots[0];
+    assert_eq!(pt_same.style, "ImportedCustom1");
+    assert!(!pt_same.custom_style.is_none(), "re-sending the current custom style name must preserve custom_style");
+
+    // Switching to a different style name must clear imported custom_style.
+    s.execute("pivot.style", json!({"style": "PivotStyleMedium9"})).unwrap();
+    let pt = &s.doc().unwrap().wb.sheet(0).unwrap().pivots[0];
+    assert_eq!(pt.style, "PivotStyleMedium9");
+    assert!(pt.custom_style.is_none(), "switching pivot style must clear imported custom_style");
+}
+
+#[test]
 fn distinct_count_counts_each_different_value_once_per_cell_and_in_the_totals() {
     // #3336: Alice, Bob, Alice, Charlie is 3 distinct customers, where Count says 4. Case does not
     // make a name different, and an empty cell is not a value.
@@ -2062,7 +2850,7 @@ fn a_table_rename_moves_a_pivot_source_a_defined_name_shadows() {
     s.execute("selection.set", json!({"range": "B2"})).unwrap();
     s.execute("table.summarizePivot", json!({"rows": ["Product"], "values": ["Units"]})).unwrap();
     assert_eq!(pt(&s).source, "Table1");
-    s.execute("formulas.defineName", json!({"name": "Table1", "refersTo": "=Sheet1!$A$1:$B$3"})).unwrap();
+    crate::tests::seed_name(&mut s, "Table1", None, "Sheet1!$A$1:$B$3");
     s.execute("table.rename", json!({"table": "Table1", "name": "Data"})).unwrap();
     assert_eq!(pt(&s).source, "Data");
     s.execute("pivot.refresh", json!({})).unwrap();
@@ -2077,7 +2865,7 @@ fn a_table_rename_moves_a_pivot_source_a_defined_name_shadows() {
 fn renaming_a_defined_name_leaves_a_table_source_on_its_table() {
     let mut s = sales();
     s.execute("insert.table", json!({"range": "A1:E13", "name": "Data"})).unwrap();
-    s.execute("formulas.defineName", json!({"name": "Data", "refersTo": "=Sheet1!$A$1:$E$3"})).unwrap();
+    crate::tests::seed_name(&mut s, "Data", None, "Sheet1!$A$1:$E$3");
     s.execute("selection.set", json!({"range": "B2"})).unwrap();
     s.execute("table.summarizePivot", json!({"rows": ["Product"], "values": ["Units"]})).unwrap();
     assert_eq!(pt(&s).source, "Data");
@@ -2086,4 +2874,476 @@ fn renaming_a_defined_name_leaves_a_table_source_on_its_table() {
     s.execute("pivot.refresh", json!({})).unwrap();
     let gt = find_row(&s, "Grand Total").unwrap();
     assert_eq!(val(&s, &CellRef::new(gt, 1).a1()), Value::Number(72.0));
+}
+
+#[test]
+fn getpivotdata_renamed_axis_field_works_with_source_and_caption_before_and_after_refresh() {
+    use std::io::Read;
+
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    edit_pt(&mut s, |p| p.rows[0].caption = Some("Area".into()));
+    let raw = gridcraft_xlsx::write_xlsx(&s.doc().unwrap().wb).unwrap();
+
+    // Patch OOXML `<rowItems>`/`<colItems>` into pivotTable1.xml as Excel writes them,
+    // keeping `<pivotField name="Area">` on cache field `"Region"`.
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(&raw)).unwrap();
+    let mut parts: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).unwrap();
+        let mut b = Vec::new();
+        f.read_to_end(&mut b).unwrap();
+        parts.insert(f.name().unwrap().into_owned(), b);
+    }
+    let pt_xml = String::from_utf8(parts["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+    assert!(pt_xml.contains(r#"name="Area""#), "pivotField caption written: {pt_xml}");
+    let injected = r#"<rowItems count="4"><i><x v="0"/></i><i><x v="1"/></i><i><x v="2"/></i><i t="grand"><x/></i></rowItems><colItems count="1"><i><x/></i></colItems>"#;
+    let patched_pt = pt_xml.replace("<dataFields", &format!("{injected}<dataFields"));
+    parts.insert("xl/pivotTables/pivotTable1.xml".into(), patched_pt.into_bytes());
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in &parts {
+            zw.start_file(name, opts).unwrap();
+            std::io::Write::write_all(&mut zw, data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    let mut reopened = Session::new();
+    reopened.execute("file.open", json!({"name": "x.xlsx", "base64": crate::io::base64_encode(buf.get_ref())})).unwrap();
+    reopened.execute("sheet.activate", json!({"sheet": "Sheet2"})).unwrap();
+    let eval_gp = |s: &mut Session, cell: &str, f: &str| {
+        s.execute("cell.set", json!({"cell": cell, "input": f})).unwrap();
+        val(s, cell)
+    };
+    // Freshly opened from XML (before refresh): BOTH source name ("Region") and caption ("Area") work.
+    assert!(pt(&reopened).data_index.cells().is_some(), "OOXML data_index populated on open");
+    assert_eq!(eval_gp(&mut reopened, "G1", r#"=GETPIVOTDATA("Sales",$A$3,"Region","East")"#), Value::Number(415.0));
+    assert_eq!(eval_gp(&mut reopened, "G2", r#"=GETPIVOTDATA("Sales",$A$3,"Area","East")"#), Value::Number(415.0));
+    // After pivot.refresh: BOTH continue to work identically.
+    reopened.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(eval_gp(&mut reopened, "G3", r#"=GETPIVOTDATA("Sales",$A$3,"Region","East")"#), Value::Number(415.0));
+    assert_eq!(eval_gp(&mut reopened, "G4", r#"=GETPIVOTDATA("Sales",$A$3,"Area","East")"#), Value::Number(415.0));
+}
+
+#[test]
+fn getpivotdata_renamed_item_and_numeric_date_parity_before_and_after_refresh() {
+    use std::io::Read;
+
+    type ZipParts = std::collections::HashMap<String, Vec<u8>>;
+    let repack = |raw: &[u8], patch: &dyn Fn(&mut ZipParts)| -> Vec<u8> {
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(raw)).unwrap();
+        let mut parts: ZipParts = ZipParts::new();
+        for i in 0..z.len() {
+            let mut f = z.by_index(i).unwrap();
+            let mut b = Vec::new();
+            f.read_to_end(&mut b).unwrap();
+            parts.insert(f.name().unwrap().into_owned(), b);
+        }
+        patch(&mut parts);
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            for (name, data) in &parts {
+                zw.start_file(name, opts).unwrap();
+                std::io::Write::write_all(&mut zw, data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        buf.into_inner()
+    };
+    let eval_gp = |s: &mut Session, cell: &str, f: &str| {
+        s.execute("cell.set", json!({"cell": cell, "input": f})).unwrap();
+        val(s, cell)
+    };
+
+    // 1. Renamed item `<item n="Eastern" x="0"/>`: `"East"` must work identically before and after `pivot.refresh`.
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    edit_pt(&mut s, |p| p.rows[0].item_captions = vec![("East".into(), "Eastern".into())]);
+    let raw = gridcraft_xlsx::write_xlsx(&s.doc().unwrap().wb).unwrap();
+    let patched = repack(&raw, &|parts| {
+        let pt_xml = String::from_utf8(parts["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+        assert!(pt_xml.contains(r#"n="Eastern""#), "item caption written: {pt_xml}");
+        let injected = r#"<rowItems count="4"><i><x v="0"/></i><i><x v="1"/></i><i><x v="2"/></i><i t="grand"><x/></i></rowItems><colItems count="1"><i><x/></i></colItems>"#;
+        parts.insert("xl/pivotTables/pivotTable1.xml".into(), pt_xml.replace("<dataFields", &format!("{injected}<dataFields")).into_bytes());
+    });
+    let mut reopened = Session::new();
+    reopened.execute("file.open", json!({"name": "x.xlsx", "base64": crate::io::base64_encode(&patched)})).unwrap();
+    reopened.execute("sheet.activate", json!({"sheet": "Sheet2"})).unwrap();
+    assert!(pt(&reopened).data_index.cells().is_some(), "OOXML data_index populated on open");
+    assert_eq!(eval_gp(&mut reopened, "G1", r#"=GETPIVOTDATA("Sales",$A$3,"Region","East")"#), Value::Number(415.0));
+    assert_eq!(eval_gp(&mut reopened, "G2", r#"=GETPIVOTDATA("Sales",$A$3,"Region","Eastern")"#), Value::Error(CellError::Ref));
+    reopened.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(eval_gp(&mut reopened, "G3", r#"=GETPIVOTDATA("Sales",$A$3,"Region","East")"#), Value::Number(415.0));
+    assert_eq!(eval_gp(&mut reopened, "G4", r#"=GETPIVOTDATA("Sales",$A$3,"Region","Eastern")"#), Value::Error(CellError::Ref));
+
+    // 2. Formatted numeric and date items: numeric serial and raw numeric text match identically before and after refresh.
+    let s = two_column_pivot(["Day", "Sales"], json!([[45000, 10], [45001, 25]]), Some("m/d/yyyy"));
+    let raw = gridcraft_xlsx::write_xlsx(&s.doc().unwrap().wb).unwrap();
+    let patched = repack(&raw, &|parts| {
+        let pt_xml = String::from_utf8(parts["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+        let injected =
+            r#"<rowItems count="3"><i><x v="0"/></i><i><x v="1"/></i><i t="grand"><x/></i></rowItems><colItems count="1"><i><x/></i></colItems>"#;
+        parts.insert("xl/pivotTables/pivotTable1.xml".into(), pt_xml.replace("<dataFields", &format!("{injected}<dataFields")).into_bytes());
+    });
+    let mut reopened = Session::new();
+    reopened.execute("file.open", json!({"name": "d.xlsx", "base64": crate::io::base64_encode(&patched)})).unwrap();
+    reopened.execute("sheet.activate", json!({"sheet": "Sheet2"})).unwrap();
+    assert!(pt(&reopened).data_index.cells().is_some());
+    assert_eq!(eval_gp(&mut reopened, "G1", r#"=GETPIVOTDATA("Sales",$A$3,"Day",45000)"#), Value::Number(10.0));
+    assert_eq!(eval_gp(&mut reopened, "G2", r#"=GETPIVOTDATA("Sales",$A$3,"Day","45000")"#), Value::Number(10.0));
+    reopened.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(eval_gp(&mut reopened, "G3", r#"=GETPIVOTDATA("Sales",$A$3,"Day",45000)"#), Value::Number(10.0));
+    assert_eq!(eval_gp(&mut reopened, "G4", r#"=GETPIVOTDATA("Sales",$A$3,"Day","45000")"#), Value::Number(10.0));
+}
+
+#[test]
+fn getpivotdata_range_pr_group_without_grand_total_returns_ref() {
+    use std::io::Read;
+
+    let mut s = two_column_pivot(["Amount", "Sales"], json!([[5, 100], [15, 250]]), None);
+    edit_pt(&mut s, |p| {
+        p.grand_totals_rows = false;
+        p.grand_totals_cols = false;
+    });
+    let raw = gridcraft_xlsx::write_xlsx(&s.doc().unwrap().wb).unwrap();
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(&raw)).unwrap();
+    let mut parts: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).unwrap();
+        let mut b = Vec::new();
+        f.read_to_end(&mut b).unwrap();
+        parts.insert(f.name().unwrap().into_owned(), b);
+    }
+    let cache_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" refreshOnLoad="0" recordCount="2">
+  <cacheSource type="worksheet"><worksheetSource ref="A1:B3" sheet="Sheet1"/></cacheSource>
+  <cacheFields count="2">
+    <cacheField name="Amount" numFmtId="0">
+      <sharedItems containsNumber="1" count="2"><n v="5"/><n v="15"/></sharedItems>
+      <fieldGroup base="0">
+        <rangePr startNum="0" endNum="20" groupInterval="10"/>
+        <groupItems count="2"><s v="0-10"/><s v="10-20"/></groupItems>
+      </fieldGroup>
+    </cacheField>
+    <cacheField name="Sales" numFmtId="0"><sharedItems containsNumber="1" count="0"/></cacheField>
+  </cacheFields>
+</pivotCacheDefinition>"#;
+    let pt_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="PivotTable1" cacheId="1" colGrandTotals="0" rowGrandTotals="0" dataCaption="Values">
+  <location ref="A3:B5" firstHeaderRow="1" firstDataRow="1" firstDataCol="1" rowPageCount="0" colPageCount="0"/>
+  <pivotFields count="2">
+    <pivotField axis="axisRow" showAll="0"><items count="2"><item x="0"/><item x="1"/></items></pivotField>
+    <pivotField dataField="1" showAll="0"/>
+  </pivotFields>
+  <rowFields count="1"><field x="0"/></rowFields>
+  <rowItems count="2"><i><x v="0"/></i><i><x v="1"/></i></rowItems>
+  <colItems count="1"><i><x/></i></colItems>
+  <dataFields count="1"><dataField name="Sum of Sales" fld="1"/></dataFields>
+</pivotTableDefinition>"#;
+    parts.insert("xl/pivotCache/pivotCacheDefinition1.xml".into(), cache_xml.as_bytes().to_vec());
+    parts.insert("xl/pivotTables/pivotTable1.xml".into(), pt_xml.as_bytes().to_vec());
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in &parts {
+            zw.start_file(name, opts).unwrap();
+            std::io::Write::write_all(&mut zw, data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    let mut reopened = Session::new();
+    reopened.execute("file.open", json!({"name": "r.xlsx", "base64": crate::io::base64_encode(buf.get_ref())})).unwrap();
+    reopened.execute("sheet.activate", json!({"sheet": "Sheet2"})).unwrap();
+    assert!(pt(&reopened).data_index.cells().is_some());
+    reopened.execute("cell.set", json!({"cell": "G1", "input": r#"=GETPIVOTDATA("Sum of Sales",$A$3)"#})).unwrap();
+    reopened.execute("cell.set", json!({"cell": "G2", "input": r#"=GETPIVOTDATA("Sum of Sales",$A$3,"Amount","0-10")"#})).unwrap();
+    assert_eq!(val(&reopened, "G1"), Value::Error(CellError::Ref), "grand totals off must return #REF!, not first bucket");
+    assert_eq!(val(&reopened, "G2"), Value::Number(100.0));
+}
+
+#[test]
+fn getpivotdata_displayed_date_and_number_labels_before_and_after_refresh() {
+    use std::io::Read;
+
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["Day", "Amount", "Rate", "Sales"],
+                [45000, 1000, 0.05, 120],
+                [45001, 2500, 0.12, 340]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute("home.numberFormat", json!({"range": "A2:A3", "code": "m/d/yyyy"})).unwrap();
+    s.execute("home.numberFormat", json!({"range": "B2:B3", "code": "#,##0"})).unwrap();
+    s.execute("home.numberFormat", json!({"range": "C2:C3", "code": "0%"})).unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Day", "Amount", "Rate"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.layout", json!({"layout": "tabular"})).unwrap();
+    s.execute("pivot.subtotals", json!({"mode": "none"})).unwrap();
+
+    let raw = gridcraft_xlsx::write_xlsx(&s.doc().unwrap().wb).unwrap();
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(&raw)).unwrap();
+    let mut parts: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).unwrap();
+        let mut b = Vec::new();
+        f.read_to_end(&mut b).unwrap();
+        parts.insert(f.name().unwrap().into_owned(), b);
+    }
+
+    // Patch Excel-authored `pivotCacheDefinition1.xml` (with `numFmtId="14"` / `"3"` / `"9"`
+    // and `<d v="2023-03-15T00:00:00"/>` / `<n v="1000"/>` / `<n v="0.05"/>`) and `<rowItems>`/`<colItems>`.
+    let cache_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" refreshOnLoad="0" recordCount="2">
+  <cacheSource type="worksheet"><worksheetSource ref="A1:D3" sheet="Sheet1"/></cacheSource>
+  <cacheFields count="4">
+    <cacheField name="Day" numFmtId="14"><sharedItems containsDate="1" count="2"><d v="2023-03-15T00:00:00"/><d v="2023-03-16T00:00:00"/></sharedItems></cacheField>
+    <cacheField name="Amount" numFmtId="3"><sharedItems containsNumber="1" count="2"><n v="1000"/><n v="2500"/></sharedItems></cacheField>
+    <cacheField name="Rate" numFmtId="9"><sharedItems containsNumber="1" count="2"><n v="0.05"/><n v="0.12"/></sharedItems></cacheField>
+    <cacheField name="Sales" numFmtId="0"><sharedItems containsNumber="1" count="0"/></cacheField>
+  </cacheFields>
+</pivotCacheDefinition>"#;
+    parts.insert("xl/pivotCache/pivotCacheDefinition1.xml".into(), cache_xml.as_bytes().to_vec());
+
+    let pt_xml = String::from_utf8(parts["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+    let injected = r#"<rowItems count="3"><i><x v="0"/><x v="0"/><x v="0"/></i><i><x v="1"/><x v="1"/><x v="1"/></i><i t="grand"><x/></i></rowItems><colItems count="1"><i><x/></i></colItems>"#;
+    parts.insert("xl/pivotTables/pivotTable1.xml".into(), pt_xml.replace("<dataFields", &format!("{injected}<dataFields")).into_bytes());
+
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in &parts {
+            zw.start_file(name, opts).unwrap();
+            std::io::Write::write_all(&mut zw, data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    let mut reopened = Session::new();
+    reopened.execute("file.open", json!({"name": "fmt.xlsx", "base64": crate::io::base64_encode(buf.get_ref())})).unwrap();
+    reopened.execute("sheet.activate", json!({"sheet": "Sheet2"})).unwrap();
+    assert!(pt(&reopened).data_index.cells().is_some(), "OOXML data_index populated on open");
+
+    let check_all = |s: &mut Session, col: &str| {
+        let formulas = [
+            r#"=GETPIVOTDATA("Sales",$A$3,"Day","3/15/2023","Amount","1,000","Rate","5%")"#,
+            r#"=GETPIVOTDATA("Sales",$A$3,"Day",DATE(2023,3,15),"Amount",1000,"Rate",0.05)"#,
+            r#"=GETPIVOTDATA("Sales",$A$3,"Day","3/15/2023","Amount",1000,"Rate","5%")"#,
+            r#"=GETPIVOTDATA("Sales",$A$3,"Day",45000,"Amount","1,000","Rate",0.05)"#,
+        ];
+        for (i, f) in formulas.iter().enumerate() {
+            let cell = format!("{col}{}", i + 1);
+            s.execute("cell.set", json!({"cell": cell, "input": f})).unwrap();
+            assert_eq!(val(s, &cell), Value::Number(120.0), "{f}");
+        }
+        let cell2 = format!("{col}5");
+        s.execute("cell.set", json!({"cell": cell2, "input": r#"=GETPIVOTDATA("Sales",$A$3,"Day","3/16/2023","Amount","2,500","Rate","12%")"#}))
+            .unwrap();
+        assert_eq!(val(s, &cell2), Value::Number(340.0));
+    };
+
+    // Before pivot.refresh (OOXML index): displayed labels AND numeric/DATE serials all hit.
+    check_all(&mut reopened, "G");
+    // After pivot.refresh (engine index): identical hits.
+    reopened.execute("pivot.refresh", json!({})).unwrap();
+    check_all(&mut reopened, "H");
+}
+
+#[test]
+fn getpivotdata_hostile_overlong_numfmt_falls_back_to_general_without_hanging() {
+    use std::io::Read;
+
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["Amount", "Sales"],
+                [1000, 120],
+                [1001, 340]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Amount"], "values": ["Sales"]})).unwrap();
+
+    let raw = gridcraft_xlsx::write_xlsx(&s.doc().unwrap().wb).unwrap();
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(&raw)).unwrap();
+    let mut parts: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).unwrap();
+        let mut b = Vec::new();
+        f.read_to_end(&mut b).unwrap();
+        parts.insert(f.name().unwrap().into_owned(), b);
+    }
+
+    // Custom `<numFmt formatCode>` >100 KiB (well beyond `4 * MAX_FORMAT_CODE_CHARS`):
+    // `read_plain` uses `display::parsed(code)` so every item falls back to General in O(1).
+    let huge_code = "#,##0;".repeat(20_000);
+    assert!(huge_code.len() > 4 * gridcraft_numfmt::MAX_FORMAT_CODE_CHARS);
+    let styles_xml = String::from_utf8(parts["xl/styles.xml"].clone()).unwrap();
+    let numfmt_el = format!(r#"<numFmt numFmtId="164" formatCode="{huge_code}"/>"#);
+    let patched_styles = if styles_xml.contains("<numFmts") {
+        styles_xml.replacen("</numFmts>", &format!("{numfmt_el}</numFmts>"), 1)
+    } else {
+        styles_xml.replacen("<fonts", &format!(r#"<numFmts count="1">{numfmt_el}</numFmts><fonts"#), 1)
+    };
+    parts.insert("xl/styles.xml".into(), patched_styles.into_bytes());
+
+    let n_items = 500usize;
+    let shared_nums: String = (0..n_items).map(|i| format!(r#"<n v="{}"/>"#, 1000 + i)).collect();
+    let cache_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" refreshOnLoad="0" recordCount="{n_items}">
+  <cacheSource type="worksheet"><worksheetSource ref="A1:B3" sheet="Sheet1"/></cacheSource>
+  <cacheFields count="2">
+    <cacheField name="Amount" numFmtId="164"><sharedItems containsNumber="1" count="{n_items}">{shared_nums}</sharedItems></cacheField>
+    <cacheField name="Sales" numFmtId="0"><sharedItems containsNumber="1" count="0"/></cacheField>
+  </cacheFields>
+</pivotCacheDefinition>"#
+    );
+    let pf_items: String = (0..n_items).map(|i| format!(r#"<item x="{i}"/>"#)).collect();
+    let row_items: String = (0..n_items).map(|i| format!(r#"<i><x v="{i}"/></i>"#)).collect();
+    let pt_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="PivotTable1" cacheId="1" colGrandTotals="0" rowGrandTotals="0" dataCaption="Values">
+  <location ref="A3:B{}" firstHeaderRow="1" firstDataRow="1" firstDataCol="1" rowPageCount="0" colPageCount="0"/>
+  <pivotFields count="2">
+    <pivotField axis="axisRow" numFmtId="164" showAll="0"><items count="{n_items}">{pf_items}</items></pivotField>
+    <pivotField dataField="1" showAll="0"/>
+  </pivotFields>
+  <rowFields count="1"><field x="0"/></rowFields>
+  <rowItems count="{n_items}">{row_items}</rowItems>
+  <colItems count="1"><i><x/></i></colItems>
+  <dataFields count="1"><dataField name="Sum of Sales" fld="1"/></dataFields>
+</pivotTableDefinition>"#,
+        3 + n_items
+    );
+    parts.insert("xl/pivotCache/pivotCacheDefinition1.xml".into(), cache_xml.into_bytes());
+    parts.insert("xl/pivotTables/pivotTable1.xml".into(), pt_xml.into_bytes());
+
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in &parts {
+            zw.start_file(name, opts).unwrap();
+            std::io::Write::write_all(&mut zw, data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    let mut reopened = Session::new();
+    reopened.execute("file.open", json!({"name": "huge-numfmt.xlsx", "base64": crate::io::base64_encode(buf.get_ref())})).unwrap();
+    reopened.execute("sheet.activate", json!({"sheet": "Sheet2"})).unwrap();
+    let index = &pt(&reopened).data_index;
+    assert!(index.cells().is_some(), "OOXML data_index populated");
+    let first = index.find("Sales", &[("Amount", "1000", false)]).expect("General-formatted label 1000 indexed");
+    assert_eq!(first.items[0].value, Value::Number(1000.0));
+    let last = index.find("Sales", &[("Amount", "1499", false)]).expect("General-formatted label 1499 indexed");
+    assert_eq!(last.items[0].value, Value::Number(1499.0));
+    assert!(index.find("Sales", &[("Amount", "1,000", false)]).is_none(), "overlong formatCode fell back to General, not #,##0");
+}
+
+#[test]
+fn getpivotdata_ooxml_missing_and_literal_blank_before_and_after_refresh() {
+    use std::io::Read;
+
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["Group", "Sales"],
+                ["(blank)", 100],
+                [null, 7],
+                ["Alpha", 42]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Group"], "values": ["Sales"]})).unwrap();
+
+    let raw = gridcraft_xlsx::write_xlsx(&s.doc().unwrap().wb).unwrap();
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(&raw)).unwrap();
+    let mut parts: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).unwrap();
+        let mut b = Vec::new();
+        f.read_to_end(&mut b).unwrap();
+        parts.insert(f.name().unwrap().into_owned(), b);
+    }
+
+    // Patch Excel-authored `pivotCacheDefinition1.xml` with literal `<s v="(blank)"/>`, `<m/>`
+    // (missing/empty), and `<s v="Alpha"/>`, plus matching `<rowItems>`/`<colItems>` so the
+    // literal `"(blank)"` item precedes the genuinely empty `<m/>` item in the stored layout.
+    let cache_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" refreshOnLoad="0" recordCount="3">
+  <cacheSource type="worksheet"><worksheetSource ref="A1:B4" sheet="Sheet1"/></cacheSource>
+  <cacheFields count="2">
+    <cacheField name="Group" numFmtId="0"><sharedItems containsBlank="1" count="3"><s v="(blank)"/><s v="Alpha"/><m/></sharedItems></cacheField>
+    <cacheField name="Sales" numFmtId="0"><sharedItems containsNumber="1" count="0"/></cacheField>
+  </cacheFields>
+</pivotCacheDefinition>"#;
+    parts.insert("xl/pivotCache/pivotCacheDefinition1.xml".into(), cache_xml.as_bytes().to_vec());
+
+    let pt_xml = String::from_utf8(parts["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+    let injected = r#"<rowItems count="4"><i><x v="0"/></i><i><x v="1"/></i><i><x v="2"/></i><i t="grand"><x/></i></rowItems><colItems count="1"><i><x/></i></colItems>"#;
+    parts.insert("xl/pivotTables/pivotTable1.xml".into(), pt_xml.replace("<dataFields", &format!("{injected}<dataFields")).into_bytes());
+
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in &parts {
+            zw.start_file(name, opts).unwrap();
+            std::io::Write::write_all(&mut zw, data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    let mut reopened = Session::new();
+    reopened.execute("file.open", json!({"name": "blank-items.xlsx", "base64": crate::io::base64_encode(buf.get_ref())})).unwrap();
+    reopened.execute("sheet.activate", json!({"sheet": "Sheet2"})).unwrap();
+    assert!(pt(&reopened).data_index.cells().is_some(), "OOXML data_index populated on open");
+
+    let check_all = |s: &mut Session, col: &str| {
+        let cases = [
+            (r#"=GETPIVOTDATA("Sales",$A$3,"Group","")"#, 7.0),
+            (r#"=GETPIVOTDATA("Sales",$A$3,"Group",)"#, 7.0),
+            (r#"=GETPIVOTDATA("Sales",$A$3,"Group",Z1)"#, 7.0),
+            (r#"=GETPIVOTDATA("Sales",$A$3,"Group","(blank)")"#, 100.0),
+            (r#"=GETPIVOTDATA("Sales",$A$3,"Group","Alpha")"#, 42.0),
+        ];
+        for (i, (f, expected)) in cases.iter().enumerate() {
+            let cell = format!("{col}{}", i + 1);
+            s.execute("cell.set", json!({"cell": cell, "input": f})).unwrap();
+            assert_eq!(val(s, &cell), Value::Number(*expected), "{f}");
+        }
+    };
+
+    // Before pivot.refresh (OOXML index): `<m/>` blank queries hit 7, literal `"(blank)"` hits 100.
+    check_all(&mut reopened, "G");
+    // After pivot.refresh (engine index): identical separation.
+    reopened.execute("pivot.refresh", json!({})).unwrap();
+    check_all(&mut reopened, "H");
 }

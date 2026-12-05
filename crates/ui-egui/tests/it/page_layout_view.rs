@@ -72,7 +72,8 @@ fn cells_are_hit_through_the_page_transform() {
     assert_eq!(sh.view, SheetViewMode::PageLayout);
     // Cells start inside the first page's margins, not at the grid's corner.
     let a1 = g.cell_rect(sh, CellRef::new(0, 0));
-    let content = screen(&g, pg.page_x(0) + pg.margins[0], pg.page_y(0) + pg.margins[2]);
+    let (cx, cy, _, _) = pg.content_rect(0, 0);
+    let content = screen(&g, cx, cy);
     assert!((a1.left() - content.x).abs() < 0.5 && (a1.top() - content.y).abs() < 0.5, "{a1:?} vs {content:?}");
     let c5 = g.cell_rect(sh, CellRef::parse("C5").unwrap()).center();
     assert_eq!(g.cell_at(sh, c5), CellRef::parse("C5").unwrap());
@@ -293,6 +294,39 @@ fn header_and_footer_margins_are_dragged_on_the_vertical_ruler() {
     mouse(&mut h, Event::PointerMoved(to));
     release(&mut h, to);
     assert!((margins(&h)[5] - (start[5] + 0.2)).abs() < 0.03, "{:?}", margins(&h));
+}
+
+/// The vertical ruler measures the page in its own vertical units (rows convert to points at
+/// another rate than columns): at 50% zoom, the half-inch tick 4.5 in below the top margin sits
+/// where 4.5 in of the page's height lands on screen.
+#[test]
+fn vertical_ruler_ticks_follow_the_page_height() {
+    let mut h = fixture();
+    h.state_mut().run("view.zoom", json!({"percent": 50})).unwrap();
+    h.run_steps(4);
+    let g = geo(&h);
+    let pg = g.paper.clone().unwrap();
+    let (_, py, _, _) = pg.page_rect(0, 0);
+    let units_per_pt = pg.page_h / f64::from(pg.paper_pt.1);
+    let want = screen(&g, 0.0, py + pg.margins[2] + 4.5 * 72.0 * units_per_pt).y;
+    let left = h.state().grid.rect.unwrap().left();
+    let ruler = left..=left + gridcraft_ui_egui::paper_view::RULER;
+    // Half-inch ticks are the 4-point marks on the vertical ruler.
+    let ticks: Vec<f32> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::LineSegment { points: [a, b], .. }
+                if a.y == b.y && ruler.contains(&a.x) && ruler.contains(&b.x) && ((b.x - a.x).abs() - 4.0).abs() < 0.01 =>
+            {
+                Some(a.y)
+            }
+            _ => None,
+        })
+        .collect();
+    let nearest = ticks.iter().copied().min_by(|a, b| (a - want).abs().total_cmp(&(b - want).abs())).unwrap();
+    assert!((nearest - want).abs() < 0.5, "tick at {nearest}, 4.5 in at {want}: {ticks:?}");
 }
 
 #[test]

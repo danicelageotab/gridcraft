@@ -25,6 +25,15 @@ fn quoted_sheet_qualified_name_keeps_quotes() {
 }
 
 #[test]
+fn localized_entry_resolves_sheet_qualified_tables() -> Result<(), ParseError> {
+    let input = "SUMA(Dane!Transakcje[#Dane];1,5)";
+    let parse_entry = |sheet: &str| parse_cell_input(input, FormulaLocale::Pl, |_| false, |s, t| s == sheet && t == "Transakcje");
+    assert_eq!(parse_entry("Dane")?, parse("SUM(Transakcje[#Data],1.5)")?);
+    assert!(parse_entry("Archiwum").is_err());
+    Ok(())
+}
+
+#[test]
 fn intersection_with_deleted_operand_reparses() {
     // Deleting the columns of an intersection operand prints `A1:B2 #REF!`; that text must parse back.
     assert_eq!(rt("A1:B2 #REF!"), "A1:B2 #REF!");
@@ -90,6 +99,98 @@ fn normalises() {
 }
 
 #[test]
+fn linked_workbook_sheet_ranges_round_trip() {
+    // MS-XLSX `sheet-range = [workbook-index] sheet-name ":" sheet-name`, quoted or not.
+    let span = |a: &str, b: &str| SheetSel::Span(a.into(), b.into());
+    for (src, sheet) in [
+        ("SUM([1]Jan:Dec!A1)", span("[1]Jan", "Dec")),
+        ("SUM('[1]Jan:Dec'!A1)", span("[1]Jan", "Dec")),
+        ("SUM('[1]Jan:My Dec'!A1)", span("[1]Jan", "My Dec")),
+        ("SUM('Jan:[1]Dec'!A1)", span("Jan", "[1]Dec")),
+        ("[2]Prices!B2", SheetSel::Named("[2]Prices".into())),
+    ] {
+        let e = parse(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        let first = match &e {
+            Expr::Call(_, args) => args.first(),
+            r => Some(r),
+        };
+        let Some(Expr::Ref(r)) = first else { panic!("{src}: {e:?}") };
+        assert_eq!(r.sheet, sheet, "{src}");
+        // What the printer writes reads back as the same formula.
+        let printed = print(&e);
+        assert_eq!(parse(&printed).ok(), Some(e), "{src} printed as {printed}");
+    }
+}
+
+#[test]
+fn names_of_linked_workbooks_print_as_excel_writes_them() {
+    // `[1]!Rate` is the linked workbook's own name: Excel writes no quotes, and `'[1]'!Rate`
+    // would name a sheet called `[1]` in this workbook. A sheet of the link is quoted as needed, and
+    // so is a DDE item that isn't a plain word (`[2]!'0#NG: 2 16'`), as written.
+    for (src, printed) in [
+        ("[1]!Rate", "[1]!Rate"),
+        ("SUM([1]!Rate,1)", "SUM([1]!Rate,1)"),
+        ("[1]Prices!Rate", "[1]Prices!Rate"),
+        ("'My Sheet'!Total", "'My Sheet'!Total"),
+        ("[2]!'0#NG: 2 16 6 14'", "[2]!'0#NG: 2 16 6 14'"),
+        ("SUM([2]!'it''s',1)", "SUM([2]!'it''s',1)"),
+        ("[2]!'''bid!ask[slot]'''", "[2]!'''bid!ask[slot]'''"),
+        ("[18446744073709551616]!'bid!ask'", "[18446744073709551616]!'bid!ask'"),
+        ("'[2]Bid!Ask'!Price", "'[2]Bid!Ask'!Price"),
+    ] {
+        let expr = parse(src).unwrap();
+        assert_eq!(print(&expr), printed, "{src}");
+        assert_eq!(parse(printed).unwrap(), expr, "{printed}");
+    }
+}
+
+#[test]
+fn book_only_references_print_back_without_quotes() {
+    // `[1]!A1` (only a defined name should follow `[1]!`, but files may hold it) must not become
+    // `'[1]'!A1`, a reference to a sheet called `[1]`.
+    for src in ["[1]!A1", "[1]!$B$2", "SUM([1]!A1:B2)", "[0]!A1"] {
+        assert_eq!(print(&parse(src).unwrap()), src);
+    }
+}
+
+#[test]
+fn deleted_references_into_linked_workbooks_keep_the_link() {
+    // Excel writes `[1]Data!#REF!` for a reference whose cells were deleted in the linked
+    // workbook; the link stays in the formula.
+    for src in ["[1]Data!#REF!+1", "SUM('[1]My Data'!#REF!)", "SUM([1]Jan:Dec!#REF!)"] {
+        assert_eq!(print(&parse(src).unwrap()), src);
+    }
+    assert_eq!(print(&parse("Data!#REF!+1").unwrap()), "#REF!+1");
+}
+
+#[test]
+fn workbook_zero_is_this_workbook() {
+    // `[0]` (MS-XLSX) is the workbook itself: read as a local reference, it follows its sheet.
+    for (src, local) in [
+        ("[0]Data!B2", "Data!B2"),
+        ("'[0]My Data'!B2", "'My Data'!B2"),
+        ("SUM([0]Jan:Dec!A1)", "SUM(Jan:Dec!A1)"),
+        ("[0]!Rate", "Rate"),
+        ("[0]Data!Rate", "Data!Rate"),
+        ("[00]Data!B2", "Data!B2"),
+    ] {
+        assert_eq!(parse(src).unwrap(), parse(local).unwrap(), "{src}");
+    }
+    assert_eq!(print(&rename_sheet(parse("[0]Data!B2*2").unwrap(), "Data", "Local")), "Local!B2*2");
+}
+
+#[test]
+fn renaming_or_deleting_a_sheet_leaves_linked_spans_alone() {
+    // `[1]Jan:Dec` is a span of the linked workbook's sheets; this workbook's `Dec` isn't in it.
+    let order = ["Jan".to_string(), "Dec".to_string()];
+    for src in ["SUM([1]Jan:Dec!A1)+Dec!A1", "SUM('[1]Jan:Dec'!A1)+Dec!A1"] {
+        let renamed = print(&rename_sheet(parse(src).unwrap(), "Dec", "December"));
+        assert_eq!(renamed, "SUM([1]Jan:Dec!A1)+December!A1", "{src}");
+        let deleted = print(&crate::adjust::delete_sheet(parse(src).unwrap(), "Dec", &order));
+        assert_eq!(deleted, "SUM([1]Jan:Dec!A1)+#REF!", "{src}");
+    }
+}
+#[test]
 fn spill_operator() -> Result<(), Box<dyn std::error::Error>> {
     for f in ["A1#", "Sheet1!$D$1#", "SUM(B2#)", "'My Sheet'!A1#*2", "ROWS(A1#)+1", "IF(A1,#N/A,#REF!)"] {
         assert_eq!(rt(f), f);
@@ -98,12 +199,53 @@ fn spill_operator() -> Result<(), Box<dyn std::error::Error>> {
     // Files spell it ANCHORARRAY.
     assert_eq!(rt("_xlfn.ANCHORARRAY(Sheet1!$D$1)"), "Sheet1!$D$1#");
     assert_eq!(rt("SUM(ANCHORARRAY(B2))"), "SUM(B2#)");
-    // Only a cell can spill.
-    assert!(parse("A1:B2#").is_err());
+    // An arbitrary name is not a spill anchor.
     assert!(parse("Name#").is_err());
     // Deleting the anchor's sheet leaves #REF!.
     assert_eq!(print(&crate::adjust::delete_sheet(parse("SUM(Data!A1#)")?, "Data", &[])), "SUM(#REF!)");
     Ok(())
+}
+
+#[test]
+fn spill_anchor_ends_an_intersection_operand() {
+    assert_eq!(parse("A1# B1:C2").unwrap(), parse("_xlfn.ANCHORARRAY(A1) B1:C2").unwrap());
+    for (spaced, canonical) in [("A1# + 1", "A1#+1"), ("A1# -1", "A1#-1"), ("SUM(A1# )", "SUM(A1#)"), ("SUM(A1# ,1)", "SUM(A1#,1)"), ("A1# ", "A1#")]
+    {
+        assert_eq!(rt(spaced), canonical, "{spaced}");
+    }
+}
+
+#[test]
+fn evidenced_non_cell_spills_parse_as_anchorarray_calls() {
+    for (shown, file) in [
+        ("A1:B2#", "_xlfn.ANCHORARRAY(A1:B2)"),
+        ("((A1))#", "_xlfn.ANCHORARRAY(((A1)))"),
+        ("(A1,B2)#", "_xlfn.ANCHORARRAY((A1,B2))"),
+        ("(A1:B2)#", "_xlfn.ANCHORARRAY((A1:B2))"),
+        ("OFFSET(A1, 1, 1)#", "_xlfn.ANCHORARRAY(OFFSET(A1,1,1))"),
+        ("A1:INDEX(A1:A4, 2)#", "A1:_xlfn.ANCHORARRAY(INDEX(A1:A4,2))"),
+    ] {
+        assert_eq!(parse(shown).unwrap(), parse(file).unwrap(), "{shown}");
+    }
+    // Forms the cached formula text doesn't show keep the call spelling.
+    for unsupported in ["(A1+B2)#", "SUM(A1)#", "(Name)#", "A:B#", "(A1,B2:C3)#", "(A1#)#", "(OFFSET(A1,1,1))#", "(INDEX(A1:A4,2))#", "((A1,B2))#"] {
+        assert!(parse(unsupported).is_err(), "{unsupported}");
+    }
+}
+
+/// A LET or LAMBDA variable named ANCHORARRAY doesn't capture `#`, and only its unprefixed
+/// call is the variable's.
+#[test]
+fn spill_operator_under_an_anchorarray_variable() {
+    for (src, canonical) in [
+        ("LET(anchorarray,1,A1#)", "LET(anchorarray,1,A1#)"),
+        ("LET(anchorarray,1,_xlfn.ANCHORARRAY(A1))", "LET(anchorarray,1,A1#)"),
+        ("LET(anchorarray,1,A1:B2#)", "LET(anchorarray,1,_xlfn.ANCHORARRAY(A1:B2))"),
+        ("LET(anchorarray,LAMBDA(x,x),ANCHORARRAY(A1))", "LET(anchorarray,LAMBDA(x,x),ANCHORARRAY(A1))"),
+    ] {
+        assert_eq!(rt(src), canonical, "{src}");
+        assert_eq!(rt(canonical), canonical, "{canonical}");
+    }
 }
 
 /// Files spell `@x` as `_xlfn.SINGLE(x)`; an operation inside keeps its parentheses.
@@ -391,6 +533,18 @@ fn trim_references() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn only_file_trim_calls_become_trim_references() -> Result<(), Box<dyn std::error::Error>> {
+    for (name, range) in [("_TRO_ALL", "A1.:.E10"), ("_TRO_LEADING", "A1.:E10"), ("_TRO_TRAILING", "A1:.E10")] {
+        assert_eq!(parse(&format!("_xlfn.{name}(A1:E10)"))?, parse(range)?);
+        assert_eq!(parse(&format!("_XlFn.{}(A1:E10)", name.to_ascii_lowercase()))?, parse(range)?);
+        for prefix in ["", "_xlfn._xlws.", "_xlws."] {
+            assert!(matches!(parse(&format!("{prefix}{name}(A1:E10)"))?, Expr::Call(n, _) if n == name));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn trim_references_adjust() -> Result<(), Box<dyn std::error::Error>> {
     let ins = Edit::Insert { axis: Axis::Rows, at: 2, count: 2 };
     let e = parse("SUM(A1:.A5)+SUM(B:.B)+ROWS(2.:.4)")?;
@@ -520,6 +674,13 @@ fn spanish_input_counts_left_operand_of_a_chain_at_the_same_depth() -> Result<()
     let chain = Expr::Binary(BinOp::Add, Box::new(wrap(deepest)), Box::new(Expr::Number(1.0)));
     assert!(es(&chain).is_ok());
     Ok(())
+}
+
+#[test]
+fn spanish_input_preserves_variables_of_qualified_binders() {
+    let expr = crate::parse_input("LET(let;0;lambda;0;_xlfn.LET(verdadero;2;_xlfn.LAMBDA(falso;verdadero+falso)(5)))", FormulaLocale::Es, |_| false)
+        .unwrap();
+    assert_eq!(crate::print(&expr), "LET(let,0,lambda,0,_xlfn.LET(verdadero,2,_xlfn.LAMBDA(falso,verdadero+falso)(5)))");
 }
 
 #[test]
@@ -837,4 +998,72 @@ fn wrappers_stacked_across_levels_are_bounded_as_a_whole() {
     assert!(parse(&stacked(7)).is_err(), "7 x 41 wrappers on one path");
     assert!(parse(&format!("{}1{}", "(".repeat(200), ")".repeat(200))).is_ok());
     assert!(parse(&format!("={}", vec!["A1%"; 100].join("+"))).is_ok(), "siblings are not stacked");
+}
+
+#[test]
+fn print_shifted_matches_shift_relative_including_oob_spill_and_trim() -> Result<(), Box<dyn std::error::Error>> {
+    let cases = [
+        "A1+$B$2+C$3+$D4",
+        "SUM(A2:B10)+INDEX(Sheet1!$A$1:$C$100,MATCH(A2,Sheet1!$A$1:$A$100,0),2)",
+        "A1#+B2:.C5+1:3+A:B",
+        "IF(A2=\"hello\",B2*2,C2)",
+    ];
+    for src in cases {
+        let e = parse(src)?;
+        for (dr, dc) in [(0, 0), (5, 0), (100, 3), (-1, 0), (0, -2), (-5, -5)] {
+            let expected = print(&adjust::shift_relative(e.clone(), dr, dc));
+            let actual = print_shifted(&e, dr, dc);
+            assert_eq!(actual, expected, "src={src} dr={dr} dc={dc}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_residues_save_as_the_shortest_signed_offset() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::adjust::{BIFF8_COLS, BIFF8_ROWS, legacy_signed_offset, legacy_to_xlsx_residues};
+    // Below half the grid an offset stays positive; from half on (the tie too) it is negative.
+    assert_eq!(legacy_signed_offset(0, BIFF8_ROWS), 0);
+    assert_eq!(legacy_signed_offset(32_767, BIFF8_ROWS), 32_767);
+    assert_eq!(legacy_signed_offset(32_768, BIFF8_ROWS), -32_768);
+    assert_eq!(legacy_signed_offset(65_530, BIFF8_ROWS), -6);
+    assert_eq!(legacy_signed_offset(127, BIFF8_COLS), 127);
+    assert_eq!(legacy_signed_offset(128, BIFF8_COLS), -128);
+    assert_eq!(legacy_signed_offset(255, BIFF8_COLS), -1);
+    let save = |f: &str| crate::parse_name(f).map(|e| print(&legacy_to_xlsx_residues(e)));
+    // Six up, one left, both, and a small positive offset; `$` parts are kept as they are.
+    assert_eq!(save("Sheet1!A65531")?, "Sheet1!A1048571");
+    assert_eq!(save("Sheet1!IV1")?, "Sheet1!XFD1");
+    assert_eq!(save("Sheet1!IV65536")?, "Sheet1!XFD1048576");
+    assert_eq!(save("Sheet1!D3")?, "Sheet1!D3");
+    assert_eq!(save("Sheet1!$IV65531")?, "Sheet1!$IV1048571");
+    assert_eq!(save("Sheet1!IV$65531")?, "Sheet1!XFD$65531");
+    assert_eq!(save("SUM(Sheet1!A65534:A65536)")?, "SUM(Sheet1!A1048574:A1048576)");
+    assert_eq!(save("Sheet1!65531:65536")?, "Sheet1!1048571:1048576");
+    assert_eq!(save("Sheet1!IV:IV")?, "Sheet1!XFD:XFD");
+    Ok(())
+}
+
+#[test]
+fn legacy_names_keep_relative_offsets_through_inserts_and_deletes() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::adjust::adjust_legacy_name;
+    // `[]` is how a workbook-level name's host is spelled (no sheet's references are taken for it).
+    let adj = |f: &str, e: &Edit| crate::parse_name(f).map(|x| print(&adjust_legacy_name(x, "[]", "Sheet1", e)));
+    let ins = Edit::Insert { axis: Axis::Rows, at: 2, count: 2 };
+    // A relative residue is an offset from the cell using the name, not a cell: it stays. A `$`
+    // row moves as an ordinary reference does.
+    assert_eq!(adj("Sheet1!A65531", &ins)?, "Sheet1!A65531");
+    assert_eq!(adj("Sheet1!$A$5", &ins)?, "Sheet1!$A$7");
+    assert_eq!(adj("Sheet1!A$5", &ins)?, "Sheet1!A$7");
+    assert_eq!(adj("Sheet1!$A5", &ins)?, "Sheet1!$A5");
+    let del = Edit::Delete { axis: Axis::Rows, at: 2, count: 2 }; // rows 3-4
+    assert_eq!(adj("Sheet1!A65531", &del)?, "Sheet1!A65531");
+    assert_eq!(adj("Sheet1!A$3", &del)?, "#REF!");
+    assert_eq!(adj("Sheet1!B$6", &del)?, "Sheet1!B$4");
+    // Columns: a relative column stays, a `$` one moves; another sheet's references don't.
+    let ins = Edit::Insert { axis: Axis::Cols, at: 0, count: 1 };
+    assert_eq!(adj("Sheet1!IV1", &ins)?, "Sheet1!IV1");
+    assert_eq!(adj("Sheet1!$C1", &ins)?, "Sheet1!$D1");
+    assert_eq!(adj("Other!$C1", &ins)?, "Other!$C1");
+    Ok(())
 }

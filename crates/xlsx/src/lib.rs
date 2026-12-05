@@ -18,20 +18,31 @@ mod controls;
 mod crypto;
 mod csv;
 mod drawing;
+mod export_names;
+mod external;
 mod extlist;
 mod feature_bags;
 mod fmla;
+mod import_rules;
 mod ods;
+mod ods_formula;
+mod ods_numfmt;
+mod ods_settings;
+mod ods_style;
 mod omml;
 mod package;
 mod passthrough;
 mod pivot;
 mod python_part;
 mod read;
+mod rich_errors;
+mod rich_text;
 mod richdata;
 mod sheet_read;
 mod sheet_write;
+mod slicer;
 mod styles;
+mod table_names;
 mod tables;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
@@ -49,11 +60,27 @@ use gridcraft_model::Workbook;
 
 pub use crypto::{DecryptError, check_encryption, decrypt};
 pub use csv::{MAX_CSV_BYTES, decode_text, read_csv, read_csv_with_report, write_csv, write_csv_limited, write_tsv};
-pub use ods::read_ods;
+pub use ods::{read_ods, read_ods_with};
 pub use package::MAX_PART;
-pub use passthrough::rebase_links;
+pub use passthrough::{chart_drawing_parents, place_after_open_sizing, rebase_links, rewrite_kept_names};
+pub use tables::file_function_name;
 pub use xls::{read_xls, read_xls_with};
 pub use xlsb::read_xlsb;
+
+/// Reads a named stream directly under the compound file's root storage, case-insensitively.
+pub fn compound_root_stream(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
+    let file = craft_cfb::CompoundFile::open(bytes).ok()?;
+    file.read(file.child(0, name)?).ok()
+}
+
+#[cfg(test)]
+#[test]
+fn a_root_stream_is_read_by_name_from_the_file() {
+    let file = testing::compound_file(&[("Workbook", b"biff"), ("\u{5}SummaryInformation", b"props")]);
+    assert_eq!(compound_root_stream(&file, "\u{5}summaryinformation").as_deref(), Some(&b"props"[..]));
+    assert_eq!(compound_root_stream(&file, "Book"), None);
+    assert_eq!(compound_root_stream(b"not a compound file", "Workbook"), None);
+}
 
 /// Errors from reading or writing files.
 #[derive(Debug, thiserror::Error)]
@@ -72,12 +99,10 @@ pub enum IoError {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReadReport {
     pub warnings: Vec<String>,
-    /// A CSV read: how many records the text has and the most fields one of them has, blank ones
-    /// included, which a paste covers. The sheet's used range holds only the non-empty cells.
+    /// CSV record count and maximum field count, including blanks in the paste footprint.
     pub records: u32,
     pub fields: u32,
-    /// A CSV read: the text has records past a sheet's last row, or fields past its last column,
-    /// which were left out.
+    /// The CSV held records or fields beyond the worksheet bounds that were left out.
     pub truncated: bool,
 }
 
@@ -118,7 +143,7 @@ impl Default for FunctionInfo {
 /// package relationships, so every main-part content type is accepted), with the default
 /// [`FunctionInfo`].
 pub fn read_xlsx(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
-    read::read_xlsx(bytes, ReadOptions::default())
+    read::read_xlsx(bytes, ReadOptions::default(), gridcraft_model::Geometry::host)
 }
 
 /// Caller-supplied function facts for [`read_xlsx_with`]: both legacy-formula [`FunctionInfo`]
@@ -127,29 +152,33 @@ pub fn read_xlsx(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
 pub struct ReadOptions<'a> {
     pub functions: FunctionInfo,
     pub known_function: Option<&'a dyn Fn(&str) -> bool>,
+    /// Formats a value under an Excel number-format code and date system. Format crates do not
+    /// depend on `gridcraft-numfmt`, so callers (such as `engine::io::read_plain`) supply this
+    /// callback; direct `read_xlsx` callers without `format_value` receive raw item labels.
+    pub format_value: Option<fn(&gridcraft_core::Value, &str, DateSystem) -> String>,
 }
 
 impl<'a> From<FunctionInfo> for ReadOptions<'a> {
     fn from(functions: FunctionInfo) -> Self {
-        Self { functions, known_function: None }
+        Self { functions, known_function: None, format_value: None }
     }
 }
 
 impl<'a> From<(FunctionInfo, &'a dyn Fn(&str) -> bool)> for ReadOptions<'a> {
     fn from((functions, known): (FunctionInfo, &'a dyn Fn(&str) -> bool)) -> Self {
-        Self { functions, known_function: Some(known) }
+        Self { functions, known_function: Some(known), format_value: None }
     }
 }
 
 impl<'a, F: Fn(&str) -> bool> From<&'a F> for ReadOptions<'a> {
     fn from(known: &'a F) -> Self {
-        Self { functions: FunctionInfo::default(), known_function: Some(known) }
+        Self { functions: FunctionInfo::default(), known_function: Some(known), format_value: None }
     }
 }
 
 /// [`read_xlsx`] with caller-supplied function facts and/or Google Sheets export unwrap predicate (#2871).
 pub fn read_xlsx_with<'a>(bytes: &[u8], opts: impl Into<ReadOptions<'a>>) -> Result<(Workbook, ReadReport), IoError> {
-    read::read_xlsx(bytes, opts.into())
+    read::read_xlsx(bytes, opts.into(), gridcraft_model::Geometry::host)
 }
 
 /// The part of a zip package that declares more than [`MAX_PART`] unpacked bytes, with that size:
@@ -195,16 +224,17 @@ impl XlsxKind {
         }
     }
 
-    /// Whether this kind may carry a VBA project (`.xlsm`, `.xltm`).
+    /// Whether this kind may carry a VBA project or Excel 4.0 macro sheets (`.xlsm`, `.xltm`).
     pub fn is_macro_enabled(self) -> bool {
         matches!(self, XlsxKind::MacroWorkbook | XlsxKind::MacroTemplate)
     }
 }
 
-/// Writes a workbook as an `.xlsx` package, or as an `.xlsm` one when it holds a VBA project,
-/// with the default [`FunctionInfo`].
+/// Writes a workbook as an `.xlsx` package, or as an `.xlsm` one when it holds a VBA project or
+/// Excel 4.0 macro sheets, with the default [`FunctionInfo`].
 pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>, IoError> {
-    let kind = if wb.vba_project.is_some() { XlsxKind::MacroWorkbook } else { XlsxKind::Workbook };
+    let macros = wb.vba_project.is_some() || wb.preserved.as_deref().is_some_and(gridcraft_model::Preserved::has_macro_sheets);
+    let kind = if macros { XlsxKind::MacroWorkbook } else { XlsxKind::Workbook };
     write::write_xlsx(wb, kind, FunctionInfo::default())
 }
 
@@ -224,8 +254,14 @@ pub fn write_xlsx_named(wb: &Workbook, kind: XlsxKind, book_name: &str) -> Resul
     write::write_xlsx_named(wb, kind, Some(book_name))
 }
 
-/// Writes a workbook with caller-supplied function facts and file name.
-pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: &str, functions: FunctionInfo) -> Result<Vec<u8>, IoError> {
+/// Changes or omissions made when writing the workbook to an XLSX-family package.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WriteReport {
+    pub warnings: Vec<String>,
+}
+
+/// Writes a workbook with caller-supplied function facts and file name, returning any save warnings.
+pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: &str, functions: FunctionInfo) -> Result<(Vec<u8>, WriteReport), IoError> {
     write::write_xlsx_named_with(wb, kind, Some(book_name), functions)
 }
 
@@ -265,7 +301,7 @@ pub enum Format {
     Unknown,
 }
 
-/// Guesses the format from content: ODS mimetype, XLSB package content types, other ZIP packages as XLSX, text as CSV.
+/// Guesses the format from content: ODS mimetype (or a flat ODS document), XLSB package content types, other ZIP packages as XLSX, text as CSV.
 pub fn sniff(bytes: &[u8]) -> Format {
     if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") || bytes.starts_with(b"PK\x07\x08") {
         return if ods::has_mimetype(bytes) {
@@ -287,6 +323,9 @@ pub fn sniff(bytes: &[u8]) -> Format {
         } else {
             Format::LegacyBinary
         };
+    }
+    if ods::is_flat(bytes) {
+        return Format::Ods;
     }
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) || bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return Format::Csv;

@@ -1,8 +1,5 @@
 use super::items::{Acc, FieldItems, Node, is_collapsed};
-use super::{
-    BorderLine, BorderStyle, Color, Fill, HAlign, HashMap, MAX_COLS, MAX_OUTPUT_CELLS, MAX_ROWS, NumFmt, PivotDataCell, PivotField, PivotLayout,
-    PivotTable, Style, Value,
-};
+use super::{Color, HAlign, HashMap, MAX_COLS, MAX_OUTPUT_CELLS, MAX_ROWS, NumFmt, PivotDataCell, PivotField, PivotLayout, PivotTable, Style, Value};
 
 // ---------------------------------------------------------------- output
 
@@ -38,7 +35,7 @@ pub struct OutCell {
     pub value: Value,
     pub kind: CellKind,
     pub indent: u8,
-    pub num_fmt: Option<String>,
+    pub num_fmt: Option<NumFmt>,
 }
 
 impl OutCell {
@@ -57,10 +54,16 @@ pub struct Output {
     pub width: u32,
     /// Grid rows of the innermost (or collapsed) items: a PivotChart's categories.
     pub chart_rows: Vec<u32>,
-    /// Grid columns of item (not total) values with their series names: a PivotChart's series.
-    pub chart_cols: Vec<(u32, String)>,
+    /// Grid columns of item (not total) values with their items (column items, then the value
+    /// field when there are several): a PivotChart's series.
+    pub chart_cols: Vec<(u32, Vec<String>)>,
+    /// The last item of every `chart_cols` entry is a value field's name when several values are
+    /// shown in columns; Excel can show the values caption at any level of the column items.
+    pub chart_value_item: bool,
     /// Grid column holding the innermost row labels (`None` without row fields).
     pub label_col: Option<u32>,
+    /// Number of leading row-label columns before the first data column (`firstDataCol`).
+    pub row_label_cols: u32,
     /// Every value cell with the items that locate it (for GETPIVOTDATA).
     pub data: Vec<PivotDataCell>,
 }
@@ -90,7 +93,7 @@ impl Grid {
         self.kinds.push(kind);
         Ok(self.rows.len() - 1)
     }
-    pub(super) fn set(&mut self, r: usize, c: usize, value: Value, kind: CellKind, indent: u8, fmt: Option<String>) {
+    pub(super) fn set(&mut self, r: usize, c: usize, value: Value, kind: CellKind, indent: u8, fmt: Option<NumFmt>) {
         if let Some(cell) = self.rows.get_mut(r).and_then(|row| row.get_mut(c)) {
             *cell = OutCell { value, kind, indent, num_fmt: fmt };
         }
@@ -111,7 +114,7 @@ pub(super) struct Line {
     pub(super) path: Vec<u32>,
     pub(super) values: bool,
     /// (column, value, indent, number format)
-    pub(super) labels: Vec<(usize, Value, u8, Option<String>)>,
+    pub(super) labels: Vec<Label>,
     /// The value field of the line when Σ Values sits in Rows (`None`: one per data column).
     pub(super) vi: Option<usize>,
 }
@@ -144,7 +147,7 @@ pub(super) struct Ctx<'a> {
     pub(super) pt: &'a PivotTable,
     pub(super) rows: Vec<&'a PivotField>,
     pub(super) row_items: Vec<FieldItems>,
-    pub(super) row_fmts: Vec<String>,
+    pub(super) row_fmts: Vec<NumFmt>,
     /// Depth of Σ Values among the row fields when it sits in Rows (two or more value fields).
     pub(super) vpos: Option<usize>,
     /// Value field captions.
@@ -152,7 +155,7 @@ pub(super) struct Ctx<'a> {
 }
 
 /// A label cell of a report line: (column, value, indent, number format).
-type Label = (usize, Value, u8, Option<String>);
+type Label = (usize, Value, u8, Option<NumFmt>);
 
 /// Whether an axis field shows subtotals (its own setting, else the table's).
 pub(super) fn shows_subtotals(pt: &PivotTable, f: Option<&&PivotField>) -> bool {
@@ -161,7 +164,7 @@ pub(super) fn shows_subtotals(pt: &PivotTable, f: Option<&&PivotField>) -> bool 
 
 impl Ctx<'_> {
     /// (shown value, number format, item label, shown label) of a row item.
-    fn label_cell(&self, depth: usize, item: u32) -> (Value, Option<String>, String, String) {
+    fn label_cell(&self, depth: usize, item: u32) -> (Value, Option<NumFmt>, String, String) {
         let Some(it) = self.row_items.get(depth).and_then(|fi| fi.get(item)) else {
             return (Value::Empty, None, String::new(), String::new());
         };
@@ -412,60 +415,15 @@ pub(super) fn data_cols_exceed_sheet(col_groups: usize, grand_total: bool, value
 
 // ---------------------------------------------------------------- styling and writing
 
-/// Colours for a PivotTable style name (our own palette, keyed by the familiar
-/// `PivotStyleLight1…28 / Medium1…28 / Dark1…28` names).
-pub(super) struct Look {
-    header_fill: Color,
-    header_font: Color,
-    line: Color,
-    filter_fill: Color,
-}
-
-pub(super) fn look(style: &str) -> Look {
-    let rest = style.strip_prefix("PivotStyle").unwrap_or(style);
-    let (fam, n) = ["Light", "Medium", "Dark"]
-        .iter()
-        .find_map(|f| rest.strip_prefix(f).map(|num| (*f, num.parse::<u32>().unwrap_or(16))))
-        .unwrap_or(("Light", 16));
-    let k = n.saturating_sub(1) % 7;
-    let acc = if k == 0 { None } else { Some(3 + k as u8) };
-    let tone = |tint: i16| match acc {
-        Some(a) => Color::Theme(a, tint),
-        None => Color::Theme(1, tint.clamp(-1000, 1000)),
-    };
-    match fam {
-        "Dark" => Look { header_fill: Color::Theme(1, 0), header_font: Color::Theme(0, 0), line: tone(0), filter_fill: tone(600) },
-        "Medium" => Look { header_fill: tone(0), header_font: Color::Theme(0, 0), line: tone(0), filter_fill: tone(800) },
-        _ => Look { header_fill: tone(800), header_font: Color::Auto, line: tone(400), filter_fill: tone(800) },
-    }
-}
-
-pub(super) fn cell_style(lk: &Look, rk: RowKind, cell: &OutCell, last_header: bool) -> Style {
+/// Structural cell style written by `refresh`: alignment, indent, number format, and placeholder
+/// hint only. Visual fills, font colours, bold, and borders are layered dynamically by
+/// [`crate::pivot::pivot_cell_style`] so refreshed and unrefreshed PivotTables share one source of
+/// truth.
+pub(super) fn cell_style(rk: RowKind, cell: &OutCell) -> Style {
     let mut s = Style::default();
-    match rk {
-        RowKind::Header => {
-            s.font.bold = true;
-            s.fill = Fill::solid(lk.header_fill);
-            s.font.color = lk.header_font;
-            if last_header {
-                s.borders.bottom = BorderLine { style: BorderStyle::Thin, color: lk.line };
-            }
-        }
-        RowKind::Filter => {
-            s.fill = Fill::solid(lk.filter_fill);
-            s.font.bold = last_header;
-        }
-        RowKind::Item(parent) => s.font.bold = parent,
-        RowKind::Subtotal => s.font.bold = true,
-        RowKind::Grand => {
-            s.font.bold = true;
-            s.borders.top = BorderLine { style: BorderStyle::Thin, color: lk.line };
-        }
-        RowKind::Placeholder => {
-            s.font.italic = true;
-            s.font.color = Color::Theme(1, 500);
-        }
-        RowKind::Blank => {}
+    if rk == RowKind::Placeholder {
+        s.font.italic = true;
+        s.font.color = Color::Theme(1, 500);
     }
     if matches!(cell.kind, CellKind::RowLabel | CellKind::ColLabel | CellKind::Subtotal | CellKind::GrandTotal) && !cell.value.is_number() {
         s.align.h = HAlign::Left;
@@ -475,7 +433,7 @@ pub(super) fn cell_style(lk: &Look, rk: RowKind, cell: &OutCell, last_header: bo
     }
     s.align.indent = cell.indent.min(15);
     if let Some(f) = &cell.num_fmt {
-        s.num_fmt = NumFmt::new(f);
+        s.num_fmt = f.clone();
     }
     s
 }

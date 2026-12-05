@@ -136,6 +136,8 @@ Ranked; estimates in Opus 5.5 agent-hours. Detail and the full beta-gate list in
 
 | Date | What landed |
 |---|---|
+| 2026-11-24 | `gridcraft-cli display` exports versioned, read-only JSON for Excel parity checks: rendered cell text, effective styles and conditional adornments, sheet geometry, and drawing anchors |
+| 2026-11-25 | Form drop-downs: Insert › Controls places a drop-down, and XLSX files read and write legacy drop-down lists (`objectType="Drop"`) with their linked cell, input range, chosen item and rows; their hidden drawing stand-in no longer shows as a shape. The closed box shows the chosen item as its source cell shows it; a click or Enter opens the list, and choosing an item writes its 1-based position to the linked cell as one undo step. Editing the source cells changes the list, and inserts, deletes, cut-moves and sheet renames move the references. `insert.dropDown`, `control.format` and `control.setValue` do the same for scripts, the CLI and MCP |
 | 2026-12-02 | Agents in the open window: while the ArtCraft Launcher's AI agents switch names GridCraft, plain `gridcraft-cli mcp` reaches the open window by itself (no port or token in the client's configuration; the window proves it holds the token first), confined to the agent folders; File › Options › Agents shows the link and the folders, the `agent_folders` tool names them, and `--headless` / `--when-closed` choose a session without a window; `--connect` is deprecated (#5012) |
 | 2026-11-16 | A selected chart outlines its data as Excel does (series names red, category labels purple, values one blue block), and dragging a corner of the values outline changes the cells the chart plots: series keep their formatting, a wider block adds series, aligned names and labels follow, one undo step, Esc cancels; `chart.setValuesRange` does the same for scripts, the CLI and MCP (#4389, #4390) |
 | 2026-11-06 | A sheet keeps its own scroll position when sheets are inserted, deleted or moved before it: a new PivotTable or inserted sheet opens at the top instead of where its neighbour was scrolled; a closed window's positions are let go (#3485) |
@@ -297,6 +299,7 @@ Ranked; estimates in Opus 5.5 agent-hours. Detail and the full beta-gate list in
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-25 | minor | Progress log: form drop-downs |
 | 2026-11-16 | minor | Progress log: chart data outline in three colours, dragged from its corners (#4389, #4390) |
 | 2026-11-03 | minor | IRR's Newton solver checks its scaled polynomial residual before accepting a small step; the roadmap qualifies XIRR's known `#NUM!` differences |
 | 2026-11-06 | trivial | Progress log: scroll positions follow their sheet through sheet inserts, deletes and moves (#3485) |

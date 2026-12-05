@@ -1,7 +1,22 @@
 use super::{
-    Anchor, AnchorMode, Arc, Cell, CellRef, Comment, EngineError, Formula, Hyperlink, Json, LineInfo, Ordering, RangeRef, Result, Session, Sheet,
-    Value, bad, bool_param, col_param, data_range, edit, guess_header, json, ok, sort_compare, split_sheet, str_param, target_sheet,
+    Anchor, AnchorMode, Arc, Cell, CellRef, Comment, EngineError, Hyperlink, Json, LineInfo, Ordering, RangeRef, Result, Session, Sheet, Value, bad,
+    bool_param, col_param, data_range, edit, guess_header, json, ok, sort_compare, split_sheet, str_param, target_sheet,
 };
+use crate::cmd::sheet::{changed_lines, drawing_placement_hits};
+use gridcraft_core::MAX_ROWS;
+use gridcraft_model::{DrawingRef, ObjKind, ObjRef, ObjectRect};
+
+enum SortGeometry {
+    /// In a group overlapping the sorted block: keeps its place on the sheet.
+    Grouped {
+        top: f64,
+    },
+    /// In a group clear of the block: left to follow the line changes by its mode.
+    Follow,
+    Refit {
+        bottom: (u32, u32, f32, f32),
+    },
+}
 
 #[derive(Clone)]
 struct SortKey {
@@ -109,6 +124,7 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
     }
     edit(s, |cx| {
         let Some(sh) = cx.wb.sheet(sheet) else { return Ok(Json::Null) };
+        super::super::edit::check_pivot_writes(Some(sh), [body])?;
         if sh.merges.iter().any(|m| m.intersects(&body) && !m.is_single()) {
             return Err(EngineError::Other("To do this, all the merged cells need to be the same size.".into()));
         }
@@ -130,12 +146,22 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
             };
             (v, color)
         };
-        let mut order: Vec<u32> = (0..n).collect();
-        let keyed: Vec<Vec<(Value, u32)>> = (0..n).map(|i| keys.iter().map(|k| key_val(i, k)).collect()).collect();
-        order.sort_by(|&a, &b| {
+        // Hidden lines on the sort axis keep their place: only the lines showing are sorted, among
+        // the positions they occupy ("Sort data in a range or table": hidden rows are not moved
+        // when you sort rows, nor hidden columns when you sort columns). A line shown with no
+        // size counts as hidden: Excel for Mac left rows saved as `ht="0"` without `hidden` in
+        // place (Batch 5 probe `x38-collapsed-sort-moves`).
+        let shown: Vec<u32> =
+            (0..n).filter(|&i| if by_cols { sh.col_width(body.start.col + i) > 0.0 } else { sh.row_height(body.start.row + i) > 0.0 }).collect();
+        if shown.len() < 2 {
+            return Ok(Json::Null);
+        }
+        let keyed: Vec<Vec<(Value, u32)>> = shown.iter().map(|&i| keys.iter().map(|k| key_val(i, k)).collect()).collect();
+        let mut ranked: Vec<usize> = (0..shown.len()).collect();
+        ranked.sort_by(|&a, &b| {
             for (ki, k) in keys.iter().enumerate() {
-                let (va, ca) = &keyed[a as usize][ki];
-                let (vb, cb) = &keyed[b as usize][ki];
+                let (va, ca) = &keyed[a][ki];
+                let (vb, cb) = &keyed[b][ki];
                 let plain = || {
                     if case && va.is_text() && vb.is_text() {
                         sort_compare(va, vb).then_with(|| case_order(va.as_text().unwrap_or(""), vb.as_text().unwrap_or("")))
@@ -168,39 +194,52 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
             }
             Ordering::Equal
         });
-        if order.iter().enumerate().all(|(i, &o)| i as u32 == o) {
+        // Only moved lines have cells to rewrite, as (destination, source).
+        let moves: Vec<(u32, u32)> =
+            shown.iter().zip(&ranked).filter_map(|(&dst, &rank)| shown.get(rank).map(|&src| (dst, src))).filter(|&(dst, src)| dst != src).collect();
+        if moves.is_empty() {
             return Ok(Json::Null);
+        }
+        // Keep the same bounding-box limit for the separate automatic row fit. In a row
+        // sort, fit every shown body row (even if its sorted position is unchanged), but
+        // never fit a row the permutation excluded. In a column sort the rows are lanes,
+        // not the lines being sorted.
+        cx.explicit_fit_rows = true;
+        if body.count() <= 200_000 {
+            if by_cols {
+                cx.fit_rows.extend((body.start.row..=body.end.row).map(|row| (sheet, row)));
+            } else {
+                cx.fit_rows.extend(shown.into_iter().map(|i| (sheet, body.start.row + i)));
+            }
         }
         // Move whole lines (cells with formulas adjusted for relative references).
         let lanes: Vec<u32> = if by_cols { (body.start.row..=body.end.row).collect() } else { (body.start.col..=body.end.col).collect() };
         // Notes and hyperlinks hang off a cell, not a row, so they travel with the row they
         // describe — the way cell pictures and row heights do. Collect them before inserting,
         // so a swap can't resurrect one from a destination that is also a source.
-        let side: Vec<(CellRef, Comment)> = order
+        let side: Vec<(CellRef, Comment)> = moves
             .iter()
-            .enumerate()
-            .flat_map(|(dst_i, &src_i)| lanes.iter().map(move |&k| (src_i, dst_i as u32, k)))
+            .flat_map(|&(dst_i, src_i)| lanes.iter().map(move |&k| (src_i, dst_i, k)))
             .filter_map(|(src_i, dst_i, k)| sh.comments.get(&line(src_i, k)).map(|cm| (line(dst_i, k), cm.clone())))
             .collect();
-        let links: Vec<(CellRef, Hyperlink)> = order
+        let links: Vec<(CellRef, Hyperlink)> = moves
             .iter()
-            .enumerate()
-            .flat_map(|(dst_i, &src_i)| lanes.iter().map(move |&k| (src_i, dst_i as u32, k)))
+            .flat_map(|&(dst_i, src_i)| lanes.iter().map(move |&k| (src_i, dst_i, k)))
             .filter_map(|(src_i, dst_i, k)| sh.hyperlinks.get(&line(src_i, k)).map(|h| (line(dst_i, k), h.clone())))
             .collect();
-        let mut moved: Vec<(CellRef, Option<Cell>)> = Vec::with_capacity(body.count() as usize);
+        let mut moved: Vec<(CellRef, Option<Cell>)> = Vec::with_capacity(moves.len().checked_mul(lanes.len()).unwrap_or(0));
         let mut pictures = Vec::new();
-        for (dst_i, &src_i) in order.iter().enumerate() {
+        for &(dst_i, src_i) in &moves {
             for &k in &lanes {
                 let src = line(src_i, k);
-                let dst = line(dst_i as u32, k);
+                let dst = line(dst_i, k);
                 let mut cell = sh.cell(src).cloned();
                 if let Some(c) = cell.as_mut()
                     && let Some(f) = &c.formula
                     && let Some(e) = f.expr()
                 {
                     let shifted = gridcraft_formula::adjust::shift_relative(e, dst.row as i64 - src.row as i64, dst.col as i64 - src.col as i64);
-                    c.formula = Some(Arc::new(Formula::from_expr(shifted)));
+                    c.formula = Some(Arc::new(f.rewritten(shifted)));
                 }
                 if let Some(picture) = sh.cell_pictures.get(&src) {
                     pictures.push((dst, picture.clone()));
@@ -208,49 +247,86 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
                 moved.push((dst, cell));
             }
         }
-        // Row heights travel with rows.
-        let heights: Vec<Option<LineInfo>> =
-            if by_cols { vec![] } else { order.iter().map(|&i| sh.rows.get(&(body.start.row + i)).copied()).collect() };
-        // Floating objects anchored inside the sorted body travel with their lines, unless they
-        // are pinned absolutely ("Don't move or size with cells", `editAs="absolute"`). Reordering
-        // is the inverse of `order`: `dst_of[src] = dst`.
+        // Row heights travel with rows. Both ends of a move are shown rows, so the moved
+        // line's settings, visibility included, replace the destination's.
+        let heights: Vec<(u32, Option<LineInfo>)> = if by_cols {
+            vec![]
+        } else {
+            moves.iter().map(|&(dst, src)| (body.start.row + dst, sh.rows.get(&(body.start.row + src)).copied())).collect()
+        };
+        // Ungrouped floating objects anchored inside the sorted body travel with their lines,
+        // unless pinned absolutely. The identity holds on every line not in `moves`.
         let dst_of: Vec<u32> = {
-            let mut v = vec![0u32; order.len()];
-            for (dst_i, &src_i) in order.iter().enumerate() {
-                if let Some(slot) = v.get_mut(src_i as usize) {
-                    *slot = dst_i as u32;
+            let mut v: Vec<u32> = (0..n).collect();
+            for &(dst, src) in &moves {
+                if let Some(slot) = v.get_mut(src as usize) {
+                    *slot = dst;
                 }
             }
             v
         };
-        // The object's own geometry (its top-left anchor cell, offset and size) is read from the
-        // pre-sort `sh`; a two-cell object's bottom-right cell is derived from its size here so it
-        // can be re-fitted to the lines it spans after the sort.
-        let objs: Vec<Anchor> = sh.object_anchors().copied().collect();
-        let descs: Vec<(u32, u32, f32, f32)> = objs
-            .iter()
-            .map(|a| {
+        // Read geometry before the row heights are permuted. Ungrouped objects may be refitted
+        // to their new lines using their bottom-right corner. Groups overlapping the sorted block,
+        // and their members, keep their sheet position, not their position relative to the
+        // permuted rows; other groups follow the line changes like any drawing outside it.
+        let (x0, y0) = (sh.col_left(body.start.col), sh.row_top(body.start.row));
+        let block = ObjectRect { x: x0, y: y0, w: sh.col_left(body.end.col + 1) - x0, h: sh.row_top(body.end.row + 1) - y0 };
+        let grouped = sh.grouped_objects(block);
+        let objs: Vec<_> = sh
+            .object_refs()
+            .zip(sh.object_anchors().copied())
+            .map(|(o, a)| {
+                let top = sh.row_top(a.cell.row) + f64::from(a.dy);
+                match grouped.get(&o) {
+                    Some(true) => return (o, a, SortGeometry::Grouped { top }),
+                    Some(false) => return (o, a, SortGeometry::Follow),
+                    None => {}
+                }
                 let x2 = sh.col_left(a.cell.col) + a.dx as f64 + a.width.max(0.0) as f64;
-                let y2 = sh.row_top(a.cell.row) + a.dy as f64 + a.height.max(0.0) as f64;
+                let y2 = top + f64::from(a.height.max(0.0));
                 let tc = sh.col_at(x2);
                 let tr = sh.row_at(y2);
-                (tc, tr, (x2 - sh.col_left(tc)) as f32, (y2 - sh.row_top(tr)) as f32)
+                let bottom = (tc, tr, (x2 - sh.col_left(tc)) as f32, (y2 - sh.row_top(tr)) as f32);
+                (o, a, SortGeometry::Refit { bottom })
             })
             .collect();
-        let shm = cx.sheet_mut(sheet)?;
-        for (c, cell) in &moved {
+        let before = (!by_cols
+            && sh.groups.iter().any(|g| {
+                grouped.get(&ObjRef::new(ObjKind::Group, g.id)) == Some(&true)
+                    && g.file.as_ref().is_some_and(|f| !f.edited)
+                    && g.anchor.mode == AnchorMode::MoveAndSize
+                    && (g.anchor.width == 0.0 || g.anchor.height == 0.0)
+            }))
+        .then(|| Arc::clone(&cx.wb.sheets[sheet]));
+        let shm = cx.wb.sheet_mut(sheet).ok_or_else(|| EngineError::Other("no such sheet".into()))?;
+        for (row, h) in heights {
+            // A source row without a record is the default line: it replaces the destination's
+            // settings too, so its outline level and collapsed-summary marker (X44) don't stay
+            // behind while the row they belonged to moves.
+            match h {
+                Some(info) => shm.rows.insert(row, info),
+                None => shm.rows.remove(&row),
+            };
+        }
+        // Rows take their formats before their cells land, so an empty record is kept exactly
+        // where it overrides the row format it moves with.
+        for (c, cell) in moved {
             match cell {
-                Some(x) => shm.set_cell(*c, x.clone()),
+                Some(cell) => shm.set_cell(c, cell),
                 None => {
-                    shm.remove_cell(*c);
+                    shm.remove_cell(c);
                 }
             }
+            cx.changed.push((sheet, c));
         }
-        // Every cell of the body is the destination of exactly one source cell, so clearing the
-        // body and inserting the permuted entries is the same permutation the cells went through.
-        for c in body.iter() {
-            shm.comments.remove(&c);
-            shm.hyperlinks.remove(&c);
+        // Every cell of a moved line is the destination of exactly one source cell, so clearing
+        // those lines and inserting the permuted entries is the same permutation the cells went
+        // through.
+        for &(dst_i, _) in &moves {
+            for &k in &lanes {
+                shm.comments.remove(&line(dst_i, k));
+                shm.hyperlinks.remove(&line(dst_i, k));
+            }
         }
         for (at, cm) in side {
             shm.comments.insert(at, cm);
@@ -259,62 +335,94 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
             shm.hyperlinks.insert(at, h);
         }
         shm.cell_pictures.extend(pictures);
-        for (i, h) in heights.into_iter().enumerate() {
-            let row = body.start.row + i as u32;
-            match h {
-                Some(info) => {
-                    shm.rows.insert(row, LineInfo { hidden: shm.rows.get(&row).is_some_and(|x| x.hidden), ..info });
-                }
-                None => {
-                    if let Some(e) = shm.rows.get_mut(&row) {
-                        e.size = None;
-                    }
-                }
-            }
-        }
-        // Re-anchor floating objects now that the row heights are final. `objs` was collected in
-        // `object_anchors` order, which `object_anchors_mut` repeats.
+        // Re-anchor floating objects on the sorted grid, before automatic row fitting.
         // Only objects anchored inside the sorted block move: within its lines on the sort axis
         // and within its span on the other axis (a picture beside the block stays put).
         let (b0, b1) = if by_cols { (body.start.col, body.end.col) } else { (body.start.row, body.end.row) };
         let (o0, o1) = if by_cols { (body.start.row, body.end.row) } else { (body.start.col, body.end.col) };
-        let new_anchors: Vec<Anchor> = objs
+        let new_anchors: Vec<_> = objs
             .into_iter()
-            .zip(descs)
-            .map(|(a, desc)| {
-                let other = if by_cols { a.cell.row } else { a.cell.col };
-                if other < o0 || other > o1 { a } else { sorted_anchor(shm, a, desc, by_cols, b0, b1, &dst_of) }
+            .map(|(o, a, geometry)| {
+                let anchor = match geometry {
+                    SortGeometry::Grouped { top } => Some(fixed_sort_anchor(shm, a, top)),
+                    SortGeometry::Follow => None,
+                    SortGeometry::Refit { bottom } => {
+                        let other = if by_cols { a.cell.row } else { a.cell.col };
+                        if other < o0 || other > o1 { None } else { sorted_anchor(shm, a, bottom, by_cols, b0, b1, &dst_of) }
+                    }
+                };
+                (o, anchor)
             })
             .collect();
-        for (a, n) in shm.object_anchors_mut().zip(new_anchors) {
-            *a = n;
+        for (a, (_, n)) in shm.object_anchors_mut().zip(&new_anchors) {
+            if let Some(n) = n {
+                *a = *n;
+            }
         }
-        for (c, _) in moved {
-            cx.changed.push((sheet, c));
+        if let Some(before) = before {
+            let changed = changed_lines(&before.rows, &shm.rows, (before.default_row_height, shm.default_row_height), MAX_ROWS);
+            // `before` is only kept for a row sort. Rows outside the intersecting part of
+            // the run stay put; within it, the permutation must send no row out of the run.
+            // Hidden and zero-height rows never move, so a run can lose a row only when it
+            // shows one, which takes a marker offset past its cell.
+            let rows_stay = |start: u32, end: u32| {
+                let lo = start.max(b0);
+                let hi = end.min(b1 + 1);
+                lo >= hi || dst_of[(lo - b0) as usize..(hi - b0) as usize].iter().all(|&d| (start..end).contains(&(b0 + d)))
+            };
+            for &(o, _) in &new_anchors {
+                if o.kind == ObjKind::Group && grouped.get(&o) == Some(&true) {
+                    let r = DrawingRef::Group(o.id);
+                    let affected = before.drawing_files.get(&r).is_some_and(|file| drawing_placement_hits(&before, r, file, true, &changed));
+                    shm.keep_sorted_group_collapse(&before, o.id, affected, &rows_stay);
+                }
+            }
         }
+        // What the sort placed is on the lines it leaves: following the sorted row heights must
+        // not move it again (though the row fit after the sort does).
+        let uid = shm.uid.get();
+        for (o, anchor) in new_anchors {
+            if let Some(anchor) = anchor {
+                shm.discard_stale_drawing_placement(o, anchor);
+                cx.placed.push((uid, o));
+            }
+        }
+        shm.discard_changed_drawing_files();
         cx.structural = true;
         Ok(Json::Null)
     })?;
     Ok(json!({"sorted": body.a1()}))
 }
 
-/// Re-anchor one floating object for a sort. `bottom` is the object's bottom-right line and the
-/// offset of that corner inside it, measured before the sort. `map` (via `dst_of`) translates a
-/// line index on the moving axis and is the identity outside `b0..=b1`. `sh` is the post-sort
-/// grid (row heights already reordered), so re-fitting uses the heights the object lands on.
+/// Preserve the sheet-space top of a grouped drawing over permuted row heights. Leave an
+/// unchanged row origin alone, including for a stored marker with an out-of-cell offset.
+fn fixed_sort_anchor(sh: &Sheet, mut anchor: Anchor, top: f64) -> Anchor {
+    if (sh.row_top(anchor.cell.row) + f64::from(anchor.dy) - top).abs() > 1e-6 {
+        let row = sh.row_at(top);
+        anchor.cell.row = row;
+        anchor.dy = (top - sh.row_top(row)) as f32;
+    }
+    anchor
+}
+
+/// Re-anchor one floating object for a sort; `None` when the sort leaves it where it is. `bottom`
+/// is the object's bottom-right line and the offset of that corner inside it, measured before the
+/// sort. `map` (via `dst_of`) translates a line index on the moving axis and is the identity
+/// outside `b0..=b1`. `sh` is the post-sort grid (row heights already reordered), so re-fitting
+/// uses the heights the object lands on.
 /// Objects pinned absolutely ("Don't move or size with cells") never move; "move but don't size"
 /// keeps its size; "move and size" is re-fitted when its whole extent stays inside the body, and
 /// keeps its size when the sort turns its lines around (its bottom line now sorts before its top
 /// line), since the lines then enclose nothing to stretch it between.
-fn sorted_anchor(sh: &Sheet, a: Anchor, bottom: (u32, u32, f32, f32), by_cols: bool, b0: u32, b1: u32, dst_of: &[u32]) -> Anchor {
+fn sorted_anchor(sh: &Sheet, a: Anchor, bottom: (u32, u32, f32, f32), by_cols: bool, b0: u32, b1: u32, dst_of: &[u32]) -> Option<Anchor> {
     if a.mode == AnchorMode::Absolute {
-        return a;
+        return None;
     }
     let (tc, tr, tdx, tdy) = bottom;
     let map = |v: u32| -> u32 { if v >= b0 && v <= b1 { dst_of.get((v - b0) as usize).map_or(v, |&d| b0 + d) } else { v } };
     let (axis_start, axis_end) = if by_cols { (a.cell.col, tc) } else { (a.cell.row, tr) };
     if axis_start < b0 || axis_start > b1 {
-        return a;
+        return None;
     }
     let (nr, nc) = if by_cols { (a.cell.row, map(a.cell.col)) } else { (map(a.cell.row), a.cell.col) };
     if a.mode == AnchorMode::MoveAndSize && axis_end >= b0 && axis_end <= b1 {
@@ -326,9 +434,9 @@ fn sorted_anchor(sh: &Sheet, a: Anchor, bottom: (u32, u32, f32, f32), by_cols: b
         // An extent that is not positive means the sort put the bottom-right line before the
         // top-left one on that axis: the object keeps its old size there.
         let fit = |extent: f64, old: f32| if extent > 0.0 { extent as f32 } else { old.max(0.0) };
-        Anchor { cell: CellRef::new(nr, nc), dx: a.dx, dy: a.dy, width: fit(x2 - x1, a.width), height: fit(y2 - y1, a.height), mode: a.mode }
+        Some(Anchor { cell: CellRef::new(nr, nc), dx: a.dx, dy: a.dy, width: fit(x2 - x1, a.width), height: fit(y2 - y1, a.height), mode: a.mode })
     } else {
-        Anchor { cell: CellRef::new(nr, nc), ..a }
+        Some(Anchor { cell: CellRef::new(nr, nc), ..a })
     }
 }
 

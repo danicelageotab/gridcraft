@@ -81,7 +81,19 @@ pub fn look(style: &str) -> TableLook {
         }
         ("Medium", 0) => {
             let line = Some(a(400, black));
-            TableLook { header_fill: Some(main), header_font: white, band1: Some(a(800, grey)), top: line, sides: line, bottom: line, ..plain }
+            // The Medium2 wholeTable border includes horizontal rules as well as the frame.
+            let horizontal = if n == 2 { line } else { None };
+            TableLook {
+                header_fill: Some(main),
+                header_font: white,
+                band1: Some(a(800, grey)),
+                top: line,
+                header_bottom: horizontal,
+                inner_h: horizontal,
+                sides: line,
+                bottom: line,
+                ..plain
+            }
         }
         ("Medium", 1) => TableLook {
             header_fill: Some(main),
@@ -183,10 +195,12 @@ pub fn cell_look(lk: &TableLook, p: TableParts, row: u32, col: u32, rows: u32, c
     }
     b.bottom = thin(if row == last_row {
         lk.bottom
+    } else if p.totals_row && row.saturating_add(1) == last_row {
+        // The totals row draws its own top rule, even under the header: ECMA-376 applies
+        // Total Row after Whole Table and Header Row.
+        None
     } else if is_header {
         lk.header_bottom
-    } else if p.totals_row && row.saturating_add(1) == last_row {
-        None // the totals row draws its own top rule
     } else {
         lk.inner_h
     });
@@ -338,6 +352,7 @@ pub(crate) fn sync_headers(cx: &mut crate::cmd::Ctx) {
     // (both kept up to date, so a wide header row stays linear).
     type Names = (std::collections::HashMap<String, usize>, std::collections::HashMap<String, usize>);
     let mut names: std::collections::HashMap<(usize, usize), Names> = std::collections::HashMap::new();
+    let mut cf_by_sheet: std::collections::HashMap<usize, crate::cf::CfCache> = std::collections::HashMap::new();
     for (si, c) in changed {
         let Some(sh) = cx.wb.sheet(si) else { continue };
         let Some(ti) = sh.tables.iter().position(|t| t.header_row && c.row == t.range.start.row && t.range.contains(c)) else { continue };
@@ -349,7 +364,7 @@ pub(crate) fn sync_headers(cx: &mut crate::cmd::Ctx) {
         let value = sh.value(c);
         let text = match value.as_text() {
             Some(t) => t.to_string(),
-            None => crate::display::cell_text(&cx.wb, sh, c),
+            None => crate::display::cell_text_with_cf(&cx.wb, si, sh, c, cf_by_sheet.entry(si).or_default()),
         };
         // Headers hold constant text: a formula (or a spilled value) there becomes its text.
         let is_text = value.is_text() && sh.cell(c).is_some_and(|x| x.formula.is_none());
@@ -387,8 +402,33 @@ pub(crate) fn sync_headers(cx: &mut crate::cmd::Ctx) {
     if renames.is_empty() {
         return;
     }
-    // Structured references follow the new names.
+    // Slicers and structured references follow the new names.
     for i in 0..cx.wb.sheets.len() {
+        let slicers = cx.wb.sheets[i]
+            .slicers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, sl)| {
+                let gridcraft_model::SlicerSource::Table { table, column, .. } = &sl.source else { return None };
+                let mut updated = column.as_str();
+                for (_, renamed_table, _, old, new) in &renames {
+                    if table.eq_ignore_ascii_case(renamed_table) && updated.eq_ignore_ascii_case(old) {
+                        updated = new;
+                    }
+                }
+                (updated != column).then(|| (index, updated.to_owned()))
+            })
+            .collect::<Vec<_>>();
+        if !slicers.is_empty()
+            && let Some(sh) = cx.wb.sheet_mut(i)
+        {
+            for (index, new) in slicers {
+                if let gridcraft_model::SlicerSource::Table { column, .. } = &mut sh.slicers[index].source {
+                    *column = new;
+                }
+            }
+        }
+
         let formulas: Vec<(CellRef, std::sync::Arc<Formula>)> =
             cx.wb.sheets.get(i).map(|s| s.cells.iter().filter_map(|(c, x)| x.formula.clone().map(|f| (c, f))).collect()).unwrap_or_default();
         for (c, f) in formulas {
@@ -412,7 +452,7 @@ pub(crate) fn sync_headers(cx: &mut crate::cmd::Ctx) {
                 o => o,
             });
             if hit && let Some(cell) = cx.wb.sheet_mut(i).and_then(|s| s.cells.get_mut(c)) {
-                cell.formula = Some(std::sync::Arc::new(Formula::from_expr(ne)));
+                cell.formula = Some(std::sync::Arc::new(f.rewritten(ne)));
             }
         }
     }
@@ -421,8 +461,8 @@ pub(crate) fn sync_headers(cx: &mut crate::cmd::Ctx) {
 
 /// Grows a table over an entry made right next to it, as Excel's "Include new rows and columns in
 /// table" does: a cell filled in the row below adds the row (its formulas, formats and validation
-/// filled down), one in the column to the right adds a column. Totals rows, other tables, protected
-/// sheets and commands that enter no data (sort, Format Painter, checkboxes) stop it.
+/// filled down), one in the column to the right adds a column. Totals rows, other tables, PivotTable
+/// reports, protected sheets and commands that enter no data (sort, Format Painter, checkboxes) stop it.
 pub(crate) fn auto_expand_tables(cx: &mut crate::cmd::Ctx) {
     if !cx.entry || cx.wb.sheets.iter().all(|s| s.tables.is_empty()) || cx.changed.is_empty() {
         return;
@@ -465,54 +505,44 @@ fn expand_pass(cx: &mut crate::cmd::Ctx, changed: &[(usize, CellRef)], rows: boo
         };
 
         for ti in 0..num_tables {
-            // Read fresh table metadata directly from the sheet without cloning the tables collection
-            let Some((t_range, t_totals, t_header, num_columns)) =
-                cx.wb.sheet(si).and_then(|sh| sh.tables.get(ti)).map(|t| (t.range, t.totals_row, t.header_row, t.columns.len()))
-            else {
-                continue;
-            };
+            let Some(sh) = cx.wb.sheet(si) else { continue };
+            // Read fresh metadata: an earlier entry may already have expanded this table.
+            let Some(t) = sh.tables.get(ti) else { continue };
+            let t_range = t.range;
 
             // Downward expansion: row immediately below the table, within table columns
             let is_row_below =
-                rows && c.row == t_range.end.row.saturating_add(1) && c.col >= t_range.start.col && c.col <= t_range.end.col && !t_totals;
+                rows && c.row == t_range.end.row.saturating_add(1) && c.col >= t_range.start.col && c.col <= t_range.end.col && !t.totals_row;
             // Rightward expansion: column immediately to the right of the table, within table rows
             let is_col_right = !rows && c.col == t_range.end.col.saturating_add(1) && c.row >= t_range.start.row && c.row <= t_range.end.row;
             if !is_row_below && !is_col_right {
                 continue;
             }
-            // Only now, for a cell next to this table: the ranges it must not grow over.
-            let other_ranges: Vec<RangeRef> = match cx.wb.sheet(si) {
-                Some(sh) => sh.tables.iter().enumerate().filter(|(oi, _)| *oi != ti).map(|(_, ot)| ot.range).collect(),
-                None => continue,
-            };
+            let end = if is_row_below { CellRef::new(c.row, t_range.end.col) } else { CellRef::new(t_range.end.row, c.col) };
+            let new_range = RangeRef::new(t_range.start, end);
+            // A neighboring entry still succeeds when only the proposed expansion hits a report.
+            if crate::cmd::edit::pivot_edit_message(sh, new_range).is_some()
+                || sh.tables.iter().enumerate().any(|(oi, other)| oi != ti && other.range.intersects(&new_range))
+                || arrays.entry(si).or_insert_with(|| multi_cell_arrays(sh)).iter().any(|r| r.intersects(&new_range))
+            {
+                continue;
+            }
 
             if is_row_below {
-                grow_down(cx, si, c, ti, (t_range, t_header, num_columns), &other_ranges, arrays);
-            } else if is_col_right {
-                grow_right(cx, si, c, ti, t_range, &other_ranges, arrays);
+                let table = (t_range, t.header_row, t.columns.len());
+                grow_down(cx, si, ti, table, new_range);
+            } else {
+                grow_right(cx, si, ti, new_range);
             }
         }
     }
 }
 
-/// Grows table `ti` of sheet `si` down to the row of `c`, an entry just below it: validation,
-/// formats and the calculated columns' formulas follow into the new rows.
-fn grow_down(
-    cx: &mut crate::cmd::Ctx,
-    si: usize,
-    c: CellRef,
-    ti: usize,
-    (t_range, t_header, num_columns): (RangeRef, bool, usize),
-    other_ranges: &[RangeRef],
-    arrays: &mut std::collections::HashMap<usize, Vec<RangeRef>>,
-) {
-    let new_range = RangeRef::new(t_range.start, CellRef::new(c.row, t_range.end.col));
-    let arr = arrays.entry(si).or_insert_with(|| cx.wb.sheet(si).map(multi_cell_arrays).unwrap_or_default());
-    if other_ranges.iter().chain(arr.iter()).any(|r| r.intersects(&new_range)) {
-        return;
-    }
+/// Grows table `ti` of sheet `si` down: validation, formats and the calculated columns' formulas
+/// follow into the new row.
+fn grow_down(cx: &mut crate::cmd::Ctx, si: usize, ti: usize, (t_range, t_header, num_columns): (RangeRef, bool, usize), new_range: RangeRef) {
     let old_end_row = t_range.end.row;
-    let new_end_row = c.row;
+    let new_end_row = new_range.end.row;
     // Below a table with no data rows the row above is the header: the new row takes
     // neither its format nor anything else from it.
     let first_data_row = t_range.start.row.saturating_add(u32::from(t_header));
@@ -602,18 +632,17 @@ fn grow_down(
             let shifted = sh_mut.cell(prev_cell).and_then(|cl| cl.formula.as_ref()).and_then(|f| {
                 let expr = f.expr()?;
                 let moved = gridcraft_formula::adjust::shift_relative(first?, i64::from(prev_cell.row.saturating_sub(first_data_row)), 0);
-                (moved == expr).then(|| Formula {
-                    dynamic: f.dynamic,
-                    array: f.array.filter(|a| a.is_single()).map(|_| RangeRef::new(target_cell, target_cell)),
-                    ..Formula::from_expr(gridcraft_formula::adjust::shift_relative(expr, 1, 0))
+                (moved == expr).then(|| {
+                    f.rewritten(gridcraft_formula::adjust::shift_relative(expr, 1, 0))
+                        .with_array(f.array.filter(|a| a.is_single()).map(|_| RangeRef::new(target_cell, target_cell)))
                 })
             });
             if let Some(shifted) = shifted {
                 let formula = Some(std::sync::Arc::new(shifted));
-                sh_mut.set_cell(target_cell, Cell { value: gridcraft_core::Value::Empty, formula, style, py: None });
+                sh_mut.set_cell(target_cell, Cell { formula, style, ..Default::default() });
                 filled.insert(target_cell);
             } else if style != own_style {
-                sh_mut.set_cell(target_cell, Cell { value: gridcraft_core::Value::Empty, formula: None, style, py: None });
+                sh_mut.set_cell(target_cell, Cell::styled(gridcraft_core::Value::Empty, style));
             }
         }
     }
@@ -634,29 +663,14 @@ fn grow_down(
     }
 }
 
-/// Grows table `ti` of sheet `si` right to the column of `c`, an entry just right of it: the new
-/// column is named from its header cell, or `ColumnN`.
-fn grow_right(
-    cx: &mut crate::cmd::Ctx,
-    si: usize,
-    c: CellRef,
-    ti: usize,
-    t_range: RangeRef,
-    other_ranges: &[RangeRef],
-    arrays: &mut std::collections::HashMap<usize, Vec<RangeRef>>,
-) {
-    let new_range = RangeRef::new(t_range.start, CellRef::new(t_range.end.row, c.col));
-    let arr = arrays.entry(si).or_insert_with(|| cx.wb.sheet(si).map(multi_cell_arrays).unwrap_or_default());
-    if other_ranges.iter().chain(arr.iter()).any(|r| r.intersects(&new_range)) {
-        return;
-    }
-
+/// Grows table `ti` of sheet `si` right: the new column is named from its header cell, or `ColumnN`.
+fn grow_right(cx: &mut crate::cmd::Ctx, si: usize, ti: usize, new_range: RangeRef) {
     // The header cell names the column when it holds something (entered in this edit or
     // earlier); otherwise the column gets the lowest free `ColumnN`, as in Excel. A table
     // without a header row keeps the name on the column only: its first row is data. Headers
     // hold constant text, as Resize Table leaves them: a formula there (not yet calculated in
     // this edit) is named by its result and replaced by it, and a number becomes its text.
-    let header_cell = CellRef::new(t_range.start.row, c.col);
+    let header_cell = CellRef::new(new_range.start.row, new_range.end.col);
     let (header_name, write_header) = match cx.wb.sheet(si) {
         Some(sh) => {
             let Some(t) = sh.tables.get(ti) else { return };
@@ -706,8 +720,8 @@ fn grow_right(
     if write_header {
         cx.touch(si, header_cell);
     }
-    for r in t_range.start.row..=t_range.end.row {
-        cx.grown.push((si, CellRef::new(r, c.col)));
+    for r in new_range.start.row..=new_range.end.row {
+        cx.grown.push((si, CellRef::new(r, new_range.end.col)));
     }
 }
 
@@ -1255,14 +1269,13 @@ mod tests {
         {
             let sh = std::sync::Arc::make_mut(&mut s.active_mut().unwrap().wb).sheet_mut(0).unwrap();
             let cell = sh.cells.get_mut(CellRef::new(1, 1)).unwrap();
-            let f = cell.formula.as_ref().unwrap();
-            cell.formula = Some(std::sync::Arc::new(gridcraft_model::Formula { dynamic: true, ..(**f).clone() }));
+            std::sync::Arc::make_mut(cell.formula.as_mut().unwrap()).dynamic = true;
         }
 
         s.execute("cell.set", json!({"cell": "A3", "input": 3})).unwrap();
         let sh = s.doc().unwrap().wb.sheet(0).unwrap();
         let f = sh.cell(CellRef::new(2, 1)).and_then(|c| c.formula.clone()).unwrap();
-        assert_eq!(f.text, "SUM(A3:A3*2)");
+        assert_eq!(f.text(), "SUM(A3:A3*2)");
         assert!(f.dynamic);
     }
 

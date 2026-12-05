@@ -1,5 +1,6 @@
-use quick_xml::Reader;
+use quick_xml::NsReader;
 use quick_xml::events::Event;
+use quick_xml::name::ResolveResult;
 
 use super::{
     AutoFilter, CellRef, Comment, Ctx, El, FilterCriterion, HashMap, MAX_COLS, MAX_ROWS, NoteBox, NoteCorner, RangeRef, Sheet, Table, TableColumn,
@@ -9,7 +10,7 @@ use crate::write::NS_MAIN;
 
 /// `rels` maps relationship ids to relationships (the first of duplicate ids). `budget` counts the
 /// cells and bytes this sheet's hyperlinks have copied so far, across `<hyperlinks>` blocks.
-pub(super) fn from_craft_table(cx: &mut Ctx<'_>, t: &craft_xlsx::Table) -> Table {
+pub(super) fn from_craft_table(cx: &mut Ctx<'_>, t: &craft_xlsx::Table) -> (Table, Option<RangeRef>) {
     let columns = t
         .columns
         .iter()
@@ -49,10 +50,18 @@ pub(super) fn from_craft_table(cx: &mut Ctx<'_>, t: &craft_xlsx::Table) -> Table
         .collect();
     let xml_table = t.table_type.as_deref() == Some("xml");
     let si = t.style.as_ref();
-    let filter = t.auto_filter.as_ref().and_then(|af| read_autofilter(cx, &super::from_craft_el(af))).map(|af| af.criteria).unwrap_or_default();
-    Table {
+    let (range, filter) = t
+        .auto_filter
+        .as_ref()
+        .and_then(|af| read_autofilter(cx, &super::from_craft_el(af)))
+        .map(|af| (Some(af.range), af.criteria))
+        .unwrap_or_default();
+    let name = t.display_name.as_deref().or(t.name.as_deref()).unwrap_or("Table");
+    let table = Table {
         id: t.id.unwrap_or(0),
-        name: t.display_name.as_deref().or(t.name.as_deref()).unwrap_or("Table").to_string(),
+        name: name.to_string(),
+        // A blank object name names nothing, so it reads as missing.
+        xlsx_name: t.name.as_deref().filter(|&n| !n.trim().is_empty() && n != name).map(str::to_string),
         range: super::to_range_ref(t.range),
         header_row: t.header_row_count.unwrap_or(1) > 0,
         totals_row: t.totals_row_count.unwrap_or(0) > 0,
@@ -66,8 +75,10 @@ pub(super) fn from_craft_table(cx: &mut Ctx<'_>, t: &craft_xlsx::Table) -> Table
         filter,
         table_type: xml_table.then(|| "xml".to_string()),
         connection_id: t.connection_id.filter(|_| xml_table),
+        uid: Default::default(),
         query_table: None,
-    }
+    };
+    (table, range)
 }
 
 pub(super) fn apply_craft_comments(comments: &craft_xlsx::Comments, sheet: &mut Sheet) {
@@ -104,7 +115,7 @@ pub(super) fn apply_craft_note_shapes(shapes: &[craft_xlsx::NoteShape], sheet: &
                 row_px,
             };
             let nb = NoteBox { from: corner(c1, dx1, r1, dy1), to: corner(c2, dx2, r2, dy2), size_pt: s.size_pt };
-            c.note_box = (nb != crate::sheet_write::DEFAULT_NOTE_BOX).then_some(nb);
+            c.note_box = (nb != NoteBox::DEFAULT).then_some(nb);
         }
     }
 }
@@ -170,7 +181,14 @@ pub fn read_autofilter(cx: &mut Ctx<'_>, e: &El) -> Option<AutoFilter> {
             }
         } else if let Some(c) = fc.child("colorFilter") {
             let Some(dxf) = c.attr_u32("dxfId").and_then(|i| cx.dxfs.get(i as usize)) else { continue };
-            if c.flag("cellColor", true) { FilterCriterion::FillColor(dxf.fill.fg) } else { FilterCriterion::FontColor(dxf.font.color) }
+            // A font-colour filter matches cell fonts, which keep Text 1 as automatic.
+            if c.flag("cellColor", true) {
+                FilterCriterion::FillColor(dxf.fill.fg)
+            } else if dxf.dxf_stated.color {
+                FilterCriterion::AutomaticFontColor
+            } else {
+                FilterCriterion::FontColor(crate::styles::cell_font_color(dxf.font.color))
+            }
         } else if let Some(i) = fc.child("iconFilter") {
             let Some(set) = i.attr("iconSet") else { continue };
             FilterCriterion::Icon { set: set.to_string(), id: i.attr_u32("iconId") }
@@ -200,7 +218,7 @@ pub(super) fn read_query_table(cx: &mut Ctx<'_>, part: &str, source: &craft_xlsx
         // Its own relationships (none in practice) would need to be kept with it.
         let own_rels = cx.pkg.rels(&n).ok().is_none_or(|r| !r.is_empty());
         let text = String::from_utf8(bytes).ok()?;
-        (!own_rels && xml::parse(text.as_bytes()).is_ok() && is_query_table_root(&text)).then_some(text)
+        (!own_rels && is_query_table_root(text.as_bytes())).then_some(text)
     });
     match kept {
         Some(text) => {
@@ -208,30 +226,39 @@ pub(super) fn read_query_table(cx: &mut Ctx<'_>, part: &str, source: &craft_xlsx
             t.table_type = Some("queryTable".to_string());
             t.connection_id = source.connection_id;
         }
-        None => cx.warn(format!("table \"{}\": its query table could not be kept; the table was kept as a plain table", t.name)),
+        None => cx.warn(format!("table \"{}\": its query table could not be read for editing", t.name)),
     }
 }
 
-/// Whether a part's root is `queryTable` in the SpreadsheetML namespace. `El` drops namespaces, so
-/// this reads the root start tag itself, for a default or a prefixed namespace binding.
-fn is_query_table_root(text: &str) -> bool {
-    let mut reader = Reader::from_reader(text.as_bytes());
+/// Whether the query is a complete XML part rooted in a SpreadsheetML `queryTable`.
+/// Unlike the recovery reader, this gates raw XML that would be copied into a new file.
+pub(crate) fn is_query_table_root(text: &[u8]) -> bool {
+    let mut reader = NsReader::from_reader(text);
     let mut buf = Vec::new();
+    let (mut root, mut depth, mut nodes) = (false, 0usize, 0usize);
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e) | Event::Empty(e)) => {
-                let raw = e.name();
-                let raw = raw.as_ref();
-                let (prefix, local) = raw.split_once(':').unwrap_or(("", raw));
-                return local == "queryTable"
-                    && e.attributes().flatten().any(|a| {
-                        let key = a.key.as_ref();
-                        let bound = if prefix.is_empty() { key == "xmlns" } else { key.strip_prefix("xmlns:") == Some(prefix) };
-                        bound && a.value.as_ref() == NS_MAIN
-                    });
+        let Ok((ns, event)) = reader.read_resolved_event_into(&mut buf) else { return false };
+        let open = matches!(&event, Event::Start(_));
+        match event {
+            Event::Start(e) | Event::Empty(e) => {
+                if depth == 0 {
+                    if root || e.local_name().as_ref() != "queryTable" || !matches!(ns, ResolveResult::Bound(ns) if ns.as_ref() == NS_MAIN) {
+                        return false;
+                    }
+                    root = true;
+                }
+                nodes += 1;
+                if depth >= xml::MAX_DEPTH || nodes > xml::MAX_XML_NODES {
+                    return false;
+                }
+                depth += usize::from(open);
             }
-            Ok(Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::DocType(_)) => {}
-            Ok(Event::Text(t)) if t.as_bytes().iter().all(u8::is_ascii_whitespace) => {}
+            Event::End(_) if depth != 0 => depth -= 1,
+            Event::Text(t) if depth != 0 || t.as_bytes().iter().all(u8::is_ascii_whitespace) => {}
+            Event::Comment(_) | Event::PI(_) => {}
+            Event::Decl(_) | Event::DocType(_) if !root => {}
+            Event::CData(_) | Event::GeneralRef(_) if depth != 0 => {}
+            Event::Eof => return root && depth == 0,
             _ => return false,
         }
         buf.clear();

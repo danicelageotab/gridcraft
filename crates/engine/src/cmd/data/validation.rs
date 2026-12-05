@@ -176,6 +176,9 @@ pub(super) fn validation(s: &mut Session, p: &Json) -> Result<Json> {
         // An unknown type used to give an "any value" rule, saved as `type="none"`: no validation.
         other => return Err(bad("data.validation", format!("unknown type `{other}` (any, whole, decimal, list, date, time, textLength, custom)"))),
     };
+    for f in [str_param(p, "formula1"), str_param(p, "formula2")].into_iter().flatten() {
+        super::edit::refuse_linked_books(f)?;
+    }
     if kind == ValidationKind::List && str_param(p, "formula1").is_none_or(|f| f.trim().trim_start_matches('=').is_empty()) {
         return Err(bad("data.validation", "a list validation needs `formula1`"));
     }
@@ -510,8 +513,12 @@ pub fn check_validation(wb: &Workbook, sheet: usize, at: CellRef, input: &str) -
     } else {
         let mut w = wb.clone();
         if let Some(sh) = w.sheet_mut(sheet) {
-            let style = sh.style_id(at);
-            sh.cells.set(at, Cell { value: v.clone(), style, ..Default::default() });
+            let cell = Cell::styled(v.clone(), sh.style_id(at));
+            if cell.is_blank() {
+                sh.cells.remove(at);
+            } else {
+                sh.set_cell_record(at, cell);
+            }
         }
         entered = w;
         &entered

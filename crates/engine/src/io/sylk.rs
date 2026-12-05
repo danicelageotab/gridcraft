@@ -33,16 +33,15 @@ pub fn read(name: &str, bytes: &[u8]) -> Result<(Workbook, Vec<String>)> {
         let mut cell = Cell::value(value);
         if let Some(a1) = &c.formula {
             let f = Formula::new(a1);
-            if f.expr.is_some() {
+            if f.has_cached_expr() {
                 cell.formula = Some(Arc::new(f));
             } else {
                 skipped += 1;
             }
         }
         if let Some(code) = &c.format {
-            cell.style = *styles
-                .entry(code.as_str())
-                .or_insert_with(|| wb.styles.intern(Style { num_fmt: NumFmt(Arc::from(code.as_str())), ..Style::default() }));
+            cell.style =
+                *styles.entry(code.as_str()).or_insert_with(|| wb.styles.intern(Style { num_fmt: NumFmt::from_flattened(code), ..Style::default() }));
         }
         sheet.set_cell(CellRef::new(row, col), cell);
     }

@@ -1,36 +1,234 @@
 //! Formula text conversion between the model (canonical text, no `=`) and files (`_xlfn.`
 //! prefixes for newer functions).
 
+use std::borrow::Cow;
+
 use gridcraft_formula::Expr;
 use gridcraft_model::Formula;
 
 struct Xlsx;
 
+const XLSX_SCALAR_TEXT_LIMIT: usize = 255;
+
 impl gridcraft_formula::printer::Dialect for Xlsx {
     fn scalar_text_limit(&self) -> Option<std::num::NonZeroUsize> {
-        std::num::NonZeroUsize::new(255)
+        std::num::NonZeroUsize::new(XLSX_SCALAR_TEXT_LIMIT)
     }
+}
+
+/// Cell formula spelling, keeping the canonical export path (including legacy intersection)
+/// unless the stored presentation can be written in file syntax and reads back unchanged.
+pub(crate) fn cell_to_file(f: &Formula, legacy: Option<String>) -> Cow<'_, str> {
+    let mut file = legacy;
+    if let Some(text) = f.display_text().and_then(|display| presented_file_text(f, display, &mut file)) {
+        return text;
+    }
+    Cow::Owned(file.unwrap_or_else(|| to_file(f)))
+}
+
+/// Whether [`cell_to_file`] saves `f` as its canonical file text (`legacy()` for a legacy
+/// export), so that a shared run can leave it textless. Free for a formula without presentation.
+pub(crate) fn saves_canonical_text(f: &Formula, legacy: impl FnOnce() -> Option<String>) -> bool {
+    let Some(display) = f.display_text() else { return true };
+    let mut file = legacy();
+    presented_file_text(f, display, &mut file).is_none_or(|text| *text == *file.get_or_insert_with(|| to_file(f)))
+}
+
+/// The stored presentation `display` in file form, when it reads back as `f`'s canonical formula.
+/// `file` holds the canonical file text, computed into it when the conversion needs it.
+fn presented_file_text<'a>(f: &Formula, display: &'a str, file: &mut Option<String>) -> Option<Cow<'a, str>> {
+    // Reading strips compatibility prefixes the formula bar may still show, so a presentation
+    // that mentions one must take the canonical writer's prefixes, not keep its own.
+    let candidate = if file.is_some() || mentions_file_prefix(display) || f.expr_shifted().is_none_or(|(e, _, _)| needs_file_spelling(e, true)) {
+        apply_file_spelling(display, file.get_or_insert_with(|| to_file(f)))?
+    } else {
+        Cow::Borrowed(display)
+    };
+    let canonical = f.text();
+    (!candidate.starts_with('=')
+        && gridcraft_formula::parse(&candidate).is_ok_and(|e| {
+            let e = if candidate.as_bytes().windows(PARAM_PREFIX.len()).any(|w| w.eq_ignore_ascii_case(PARAM_PREFIX.as_bytes())) {
+                strip_param_prefixes(e)
+            } else {
+                e
+            };
+            gridcraft_formula::print(&e) == canonical
+        }))
+    .then_some(candidate)
+}
+
+/// Whether the presentation has a compatibility prefix on a name or call. Text literals and
+/// sheet names can contain the same bytes but must not force alignment with the canonical text.
+fn mentions_file_prefix(text: &str) -> bool {
+    use gridcraft_formula::lexer::{Tok, tokenize};
+
+    let max = gridcraft_formula::MAX_FORMULA_LEN;
+    text.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"_xl"))
+        && (text.len() <= max || text.chars().count() <= max)
+        && tokenize(text).is_ok_and(|tokens| {
+            tokens.iter().any(|t| match &t.tok {
+                Tok::Word(name) | Tok::Func(name) => !split_file_prefix(name).0.is_empty() || unprefix(name, "_xleta.").is_some(),
+                _ => false,
+            })
+        })
+}
+
+/// Transfer the canonical writer's compatibility tokens onto the formula-bar spelling. Align
+/// tokens rather than bytes so that spaces, literal spelling and sheet quoting are left alone.
+/// If the two spellings cannot be aligned (e.g. a trim operator becomes a call with extra
+/// arguments), leave the decision to the canonical path rather than guessing.
+fn apply_file_spelling<'a>(display: &'a str, file: &str) -> Option<Cow<'a, str>> {
+    use gridcraft_formula::lexer::{Tok, tokenize};
+
+    // Bound tokenization even when a model caller attached an arbitrary presentation string.
+    let max = gridcraft_formula::MAX_FORMULA_LEN;
+    if display.len() > max && display.chars().count() > max {
+        return None;
+    }
+    let source = tokenize(display).ok()?;
+    let mut source = source.iter().filter(|t| t.tok != Tok::Space).peekable();
+    let mut stack = Vec::new();
+    let mut output = String::new();
+    let mut pos = 0;
+    let mut write = |start: usize, end: usize, replacement: &str| {
+        output.push_str(&display[pos..start]);
+        output.push_str(replacement);
+        pos = end;
+    };
+    let file = tokenize(file).ok()?;
+    let mut file = file.iter().filter(|t| t.tok != Tok::Space).peekable();
+    // Track the original source delimiters as well as the wrappers added by file syntax.
+    enum Delimiter {
+        Ordinary,
+        Single { grouped: bool },
+        Spill,
+    }
+    let mut source_end = 0;
+    while let Some(token) = file.next() {
+        match &token.tok {
+            Tok::Func(n) if n == "_xlfn.SINGLE" && source.peek().is_some_and(|t| t.tok == Tok::Op("@")) => {
+                let at = source.next()?;
+                let grouped = source.peek().is_some_and(|t| t.tok == Tok::LParen) && file.peek().is_some_and(|t| t.tok != Tok::LParen);
+                write(at.start, at.end, "_xlfn.SINGLE(");
+                source_end = at.end;
+                if grouped {
+                    let open = source.next()?;
+                    write(open.start, open.end, "");
+                    source_end = open.end;
+                }
+                stack.push(Delimiter::Single { grouped });
+                continue;
+            }
+            Tok::Func(n)
+                if n == "_xlfn.ANCHORARRAY"
+                    && !matches!(source.peek().map(|t| &t.tok), Some(Tok::Func(n)) if split_file_prefix(n).1.eq_ignore_ascii_case("ANCHORARRAY")) =>
+            {
+                let start = source.peek()?.start;
+                write(start, start, "_xlfn.ANCHORARRAY(");
+                stack.push(Delimiter::Spill);
+                continue;
+            }
+            Tok::RParen => match stack.pop()? {
+                Delimiter::Single { grouped: true } => {
+                    source_end = source.next().filter(|t| t.tok == Tok::RParen)?.end;
+                    continue;
+                }
+                Delimiter::Single { grouped: false } => {
+                    write(source_end, source_end, ")");
+                    continue;
+                }
+                Delimiter::Spill => {
+                    let hash = source.next().filter(|t| t.tok == Tok::Op("#"))?;
+                    write(hash.start, hash.end, ")");
+                    source_end = hash.end;
+                    continue;
+                }
+                Delimiter::Ordinary => {}
+            },
+            Tok::LParen | Tok::Func(_) => stack.push(Delimiter::Ordinary),
+            _ => {}
+        }
+        // The canonical printer elides a deleted local sheet and the `[0]!` qualifier for a
+        // local name. Leave both in the source and let the re-parse check their meaning.
+        if source.peek().is_some_and(|t| matches!(&t.tok, Tok::Sheet(..))) && !matches!(token.tok, Tok::Sheet(..)) {
+            source.next()?;
+        }
+        let t = source.next()?;
+        source_end = t.end;
+        match (&token.tok, &t.tok) {
+            (Tok::Func(name), Tok::Func(spelling)) | (Tok::Word(name), Tok::Word(spelling)) => {
+                let (prefix, name) = split_file_prefix(name);
+                let (old, bare) = split_file_prefix(spelling);
+                if !name.eq_ignore_ascii_case(bare) {
+                    return None;
+                }
+                if prefix != old {
+                    write(t.start, t.start + old.len(), prefix);
+                }
+            }
+            (Tok::Struct(file), Tok::Struct(src)) if src.trim_start().starts_with('@') => {
+                write(t.start + 1, t.end - 1, file);
+            }
+            (Tok::Struct(_), Tok::Struct(_)) | (Tok::Sheet(..), Tok::Sheet(..)) => {}
+            (file, display) if file == display => {}
+            _ => return None,
+        }
+    }
+    if source.next().is_some() || !stack.is_empty() {
+        return None;
+    }
+    if output.is_empty() && pos == 0 {
+        return Some(Cow::Borrowed(display));
+    }
+    output.push_str(&display[pos..]);
+    Some(Cow::Owned(output))
+}
+
+fn split_file_prefix(name: &str) -> (&str, &str) {
+    for prefix in ["_xlfn._xlws.", "_xlfn.", "_xlws.", "_xlpm.", "_xludf."] {
+        if let Some(bare) = unprefix(name, prefix) {
+            return (&name[..prefix.len()], bare);
+        }
+    }
+    ("", name)
 }
 
 /// Formula text for a file.
 pub fn to_file(f: &Formula) -> String {
+    if let Some((base, dr, dc)) = f.expr_shifted() {
+        return to_file_shifted(base, dr, dc);
+    }
     match f.expr_arc() {
         // Most formulas have nothing the file spells differently: print them without copying.
-        Some(e) if !needs_file_spelling(&e) => gridcraft_formula::printer::print_with(&e, &Xlsx),
+        Some(e) if !needs_file_spelling(&e, false) => gridcraft_formula::printer::print_with(&e, &Xlsx),
         Some(e) => expr_to_file(Expr::clone(&e)),
-        None => f.text.clone(),
+        None => f.text().into_owned(),
     }
 }
 
-/// Whether [`expr_to_file`] would change anything in `e`: a LET or LAMBDA (parameter prefixes),
-/// a function with a file prefix, a spill, `@` or trim operator, or a structured reference.
-fn needs_file_spelling(e: &Expr) -> bool {
+/// File-format spelling of `base` shifted by `(dr, dc)` without cloning when no file-spelling rewrite applies.
+pub fn to_file_shifted(base: &Expr, dr: i32, dc: i32) -> String {
+    if !needs_file_spelling(base, false) {
+        return gridcraft_formula::printer::print_shifted_with(base, i64::from(dr), i64::from(dc), &Xlsx);
+    }
+    let expr = if dr == 0 && dc == 0 { base.clone() } else { gridcraft_formula::adjust::shift_relative(base.clone(), i64::from(dr), i64::from(dc)) };
+    expr_to_file(expr)
+}
+
+/// Whether the expression needs a file-spelling rewrite before printing. When keeping the
+/// stored presentation, also check the text limit which the file printer would enforce itself.
+fn needs_file_spelling(e: &Expr, preserving_display: bool) -> bool {
     let mut found = false;
     e.walk(&mut |x| {
         found |= match x {
-            Expr::Call(name, _) => name == "LET" || name == "LAMBDA" || crate::tables::file_function_name(name).is_some(),
+            Expr::Call(name, _) => {
+                matches!(gridcraft_formula::builtin_identity(name), "LET" | "LAMBDA") || gridcraft_formula::file_prefix(name).is_some()
+            }
             Expr::Unary(gridcraft_formula::UnOp::Spill | gridcraft_formula::UnOp::At | gridcraft_formula::UnOp::Trim(_), _) => true,
             Expr::Struct(_) => true,
+            Expr::Text(t) if preserving_display && t.len() > XLSX_SCALAR_TEXT_LIMIT => {
+                t.encode_utf16().take(XLSX_SCALAR_TEXT_LIMIT + 1).count() > XLSX_SCALAR_TEXT_LIMIT
+            }
             _ => false,
         }
     });
@@ -72,9 +270,13 @@ fn prefix_params(e: Expr, scope: &[String]) -> Expr {
             acc
         }
         Expr::Invoke(c, args) => Expr::Invoke(sub(c, scope), args.into_iter().map(|a| prefix_params(a, scope)).collect()),
-        Expr::Call(name, args) if name == "LET" || name == "LAMBDA" => {
+        // A LET-bound LAMBDA called by name, e.g. `f(3)`.
+        Expr::Call(name, args) if scope.iter().any(|s| s.eq_ignore_ascii_case(&name)) => {
+            Expr::Call(format!("{PARAM_PREFIX}{name}"), args.into_iter().map(|a| prefix_params(a, scope)).collect())
+        }
+        Expr::Call(name, args) if matches!(gridcraft_formula::builtin_identity(&name), "LET" | "LAMBDA") => {
             let last = args.len().saturating_sub(1);
-            let is_let = name == "LET";
+            let is_let = gridcraft_formula::builtin_identity(&name) == "LET";
             let mut sc = scope.to_vec();
             let mut pending: Option<String> = None;
             let mut out = Vec::with_capacity(args.len());
@@ -99,10 +301,6 @@ fn prefix_params(e: Expr, scope: &[String]) -> Expr {
                 }
             }
             Expr::Call(name, out)
-        }
-        // A LET-bound LAMBDA called by name, e.g. `f(3)`.
-        Expr::Call(name, args) if scope.iter().any(|s| s.eq_ignore_ascii_case(&name)) => {
-            Expr::Call(format!("{PARAM_PREFIX}{name}"), args.into_iter().map(|a| prefix_params(a, scope)).collect())
         }
         Expr::Call(name, args) => Expr::Call(name, args.into_iter().map(|a| prefix_params(a, scope)).collect()),
         other => other,
@@ -169,7 +367,176 @@ pub fn from_file(text: &str) -> String {
     }
 }
 
-fn strip_param_prefixes(e: Expr) -> Expr {
+/// `text` (a formula as a file spells it) with each unprefixed call of one of `names` marked
+/// `_xludf.`, or `None` when there is none. `names` are workbook LAMBDA names that newer
+/// functions share: files spell those functions `_xlfn.TRIMRANGE`, and Excel reads
+/// `TRIMRANGE(1)` as a call of the workbook's `TrimRange` (Batch 5, `x30-lambda-collisions`
+/// A1, A3). The model's `_xludf.` call keeps that binding through editing and saving.
+pub(crate) fn bind_name_calls(text: &str, names: &std::collections::HashSet<String>) -> Option<String> {
+    use gridcraft_formula::{
+        MAX_FORMULA_LEN,
+        lexer::{Tok, tokenize},
+    };
+    if names.is_empty() || !text.contains('(') || text.len() > MAX_FORMULA_LEN && text.chars().count() > MAX_FORMULA_LEN {
+        return None;
+    }
+    // The future-function catalog is bounded; lookup needs no per-token heap allocation.
+    let mut upper = [0; 32];
+    let tokens = tokenize(text).ok()?;
+    let mut bound = String::new();
+    let mut pos = 0;
+    for t in &tokens {
+        let Tok::Func(spelling) = &t.tok else { continue };
+        let Some(key) = upper.get_mut(..spelling.len()) else { continue };
+        key.copy_from_slice(spelling.as_bytes());
+        key.make_ascii_uppercase();
+        if std::str::from_utf8(key).is_ok_and(|n| names.contains(n)) {
+            bound.push_str(text.get(pos..t.start)?);
+            bound.push_str("_xludf.");
+            pos = t.start;
+        }
+    }
+    if pos == 0 && bound.is_empty() {
+        return None;
+    }
+    bound.push_str(text.get(pos..)?);
+    Some(bound)
+}
+
+/// Excel stores some formula-bar operators and names as compatibility functions. Preserve the
+/// surrounding source layout, but only change actual tokens, not literals or sheet names. A
+/// formula holding a file-only spelling the formula bar shows otherwise (`[#This Row]`,
+/// `_xleta.SUM`, `_xludf.`, `_xlfn._TRO_ALL(…)`, or a `_xlfn.` call the model keeps qualified
+/// against a LET variable) keeps the canonical text instead.
+pub(crate) fn formula_bar_text(text: &str, canonical: &str) -> Option<String> {
+    formula_bar_text_with_spills(text, canonical, true)
+}
+
+fn formula_bar_text_with_spills(text: &str, canonical: &str, show_spills: bool) -> Option<String> {
+    use gridcraft_formula::{
+        StructItem,
+        lexer::{Tok, tokenize},
+        parser::{file_trim_mode, is_spill_anchor, parse_struct},
+    };
+
+    let body = text.strip_prefix('=').unwrap_or(text);
+    if body == canonical {
+        return None;
+    }
+    if canonical.contains("_xlfn.")
+        && tokenize(canonical).is_ok_and(|ts| ts.iter().any(|t| matches!(&t.tok, Tok::Func(s) if gridcraft_formula::qualified_builtin(s).is_some())))
+    {
+        return None;
+    }
+    let tokens = tokenize(body).ok()?;
+    // Only keep rewrite slots for prefixed tokens and their closing parentheses. A stack also
+    // tracks ordinary parentheses so that we never take a nested call's `)` for the wrapper's.
+    let mut edits = Vec::new();
+    enum Wrapper {
+        Ordinary,
+        Single { edit: usize, group: bool },
+        Spill { edit: usize, prefix_end: usize },
+    }
+    let mut stack = Vec::new();
+    let mut in_array = 0_usize;
+    let mut previous_end = 0;
+    let mut rewrote_spill = false;
+    for t in &tokens {
+        let prev = previous_end;
+        if t.tok != Tok::Space {
+            previous_end = t.end;
+        }
+        match &t.tok {
+            Tok::Func(spelling) => {
+                let name = ["_xlfn._xlws.", "_xlfn.", "_xlws."].iter().find_map(|p| unprefix(spelling, p));
+                if name.is_some_and(|n| n.eq_ignore_ascii_case("SINGLE")) {
+                    stack.push(Wrapper::Single { edit: edits.len(), group: false });
+                    edits.push((t.start, t.end, "@"));
+                } else if let Some(name) = name.filter(|n| show_spills && n.eq_ignore_ascii_case("ANCHORARRAY")) {
+                    stack.push(Wrapper::Spill { edit: edits.len(), prefix_end: t.start + spelling.len() - name.len() });
+                    edits.push((t.start, t.end, ""));
+                } else {
+                    if unprefix(spelling, "_xludf.").is_some() || file_trim_mode(spelling).is_some() {
+                        return None;
+                    }
+                    if let Some(name) = name.or_else(|| unprefix(spelling, PARAM_PREFIX)) {
+                        edits.push((t.start, t.start + spelling.len() - name.len(), ""));
+                    }
+                    stack.push(Wrapper::Ordinary);
+                }
+            }
+            Tok::LParen => stack.push(Wrapper::Ordinary),
+            Tok::RParen => match stack.pop()? {
+                Wrapper::Ordinary => {}
+                Wrapper::Spill { edit, prefix_end } => {
+                    let operand = &body[edits[edit].1..t.start];
+                    if gridcraft_formula::parse(operand).is_ok_and(|e| is_spill_anchor(&e)) {
+                        // `#` must touch the operand even with space before `)` in the file.
+                        rewrote_spill = true;
+                        edits.push((prev, prev, "#"));
+                        edits.push((t.start, t.end, ""));
+                    } else {
+                        edits[edit].1 = prefix_end;
+                    }
+                }
+                Wrapper::Single { edit, group } => {
+                    if group {
+                        edits[edit].2 = "@(";
+                    }
+                    edits.push((t.start, t.end, if group { ")" } else { "" }));
+                }
+            },
+            Tok::LBrace => in_array += 1,
+            Tok::RBrace => in_array = in_array.saturating_sub(1),
+            Tok::Word(word) => match unprefix(word, PARAM_PREFIX) {
+                Some(name) => edits.push((t.start, t.end, name)),
+                None if unprefix(word, "_xleta.").is_some() => return None,
+                None => {}
+            },
+            // An escaped `'#This Row` in a column label is not the file-only item.
+            Tok::Struct(spec)
+                if !spec.trim_start().starts_with('@')
+                    && spec.as_bytes().windows(b"#this row".len()).any(|w| w.eq_ignore_ascii_case(b"#this row"))
+                    && parse_struct("", spec).is_ok_and(|r| r.specifiers.contains(&StructItem::ThisRow)) =>
+            {
+                return None;
+            }
+            Tok::Op(op) if in_array == 0 => {
+                if let Some(Wrapper::Single { edit, group }) = stack.last_mut() {
+                    // A leading sign follows `@` directly (Excel shows `@-A1:A3`); a binary
+                    // operand needs grouping.
+                    *group |= !matches!(*op, "+" | "-") || prev != edits[*edit].1;
+                }
+            }
+            Tok::Comma if in_array == 0 && matches!(stack.last(), Some(Wrapper::Single { .. })) => return None,
+            _ => {}
+        }
+    }
+    if !stack.is_empty() {
+        return None;
+    }
+    let mut display = String::with_capacity(body.len());
+    let mut pos = 0;
+    for (start, end, replacement) in edits {
+        display.push_str(&body[pos..start]);
+        display.push_str(replacement);
+        pos = end;
+    }
+    display.push_str(&body[pos..]);
+    // A bare reference can still be ambiguous in context (e.g. at the end of a range).
+    // In that case preserve the calls and their layout instead of producing a different AST.
+    if rewrote_spill && !gridcraft_formula::parse(&display).is_ok_and(|e| gridcraft_formula::print(&e) == canonical) {
+        return formula_bar_text_with_spills(text, canonical, false);
+    }
+    (display != canonical).then_some(display)
+}
+
+fn unprefix<'a>(word: &'a str, prefix: &str) -> Option<&'a str> {
+    word.get(..prefix.len())?.eq_ignore_ascii_case(prefix).then(|| &word[prefix.len()..])
+}
+
+/// `e` with Excel's `_xlpm.` prefix dropped from LET/LAMBDA parameter names: the model's spelling.
+pub(crate) fn strip_param_prefixes(e: Expr) -> Expr {
     e.map(&mut |x| match x {
         Expr::Name(n) => Expr::Name(strip_param_prefix(n)),
         Expr::Call(n, args) => Expr::Call(strip_param_prefix(n), args),
@@ -179,7 +546,7 @@ fn strip_param_prefixes(e: Expr) -> Expr {
 
 /// The function Google Sheets' XLSX export wraps formulas in when it thinks Excel lacks one of
 /// their functions.
-const DUMMY_FUNCTION: &str = "__xludf.DUMMYFUNCTION";
+pub(crate) const DUMMY_FUNCTION: &str = "__xludf.DUMMYFUNCTION";
 
 /// Whether `text` may hold Google Sheets' export wrapper: a cheap test before parsing.
 fn mentions_dummy_function(text: &str) -> bool {
@@ -213,6 +580,11 @@ fn dummy_function_inner(e: &Expr, known: &dyn Fn(&str) -> bool) -> Option<Expr> 
         return None;
     }
     let [Expr::Text(src)] = inner.as_slice() else { return None };
+    // COMPUTED_VALUE is a Google Sheets marker, not a formula that can be evaluated by Excel.
+    // Keep the wrapper so IFERROR evaluates to the cached fallback.
+    if src.eq_ignore_ascii_case("COMPUTED_VALUE") {
+        return None;
+    }
     // The text came out of a formula within the length limit, so it is within it too; check
     // anyway rather than rely on that.
     if src.len() > gridcraft_formula::MAX_FORMULA_LEN && src.chars().count() > gridcraft_formula::MAX_FORMULA_LEN {
@@ -220,11 +592,19 @@ fn dummy_function_inner(e: &Expr, known: &dyn Fn(&str) -> bool) -> Option<Expr> 
     }
     let parsed = gridcraft_formula::parse(src).ok()?;
     // A function GridCraft can't calculate would show `#NAME?` where Excel shows the cached
-    // value; a wrapper inside the text is one too, so only one level is ever unwrapped.
+    // value; a wrapper inside the text is one too, so only one level is ever unwrapped. Google
+    // Sheets' FILTER and SORT have variadic arguments whose meanings differ from Excel's, and
+    // its regex functions return capture groups rather than Excel's whole-match result.
     let mut all_known = true;
     parsed.walk(&mut |x| {
-        if let Expr::Call(n, _) = x {
-            all_known &= known(n);
+        if let Expr::Call(n, args) = x {
+            let plain_regex = args.get(1).is_some_and(|pattern| matches!(pattern, Expr::Text(s) if !s.contains('(')));
+            let plain_replace = args.get(2).is_some_and(|rep| matches!(rep, Expr::Text(s) if !s.contains('$') && !s.contains('\\')));
+            let incompatible = (n.eq_ignore_ascii_case("FILTER") && args.len() > 2)
+                || (n.eq_ignore_ascii_case("SORT") && args.len() > 4)
+                || (n.eq_ignore_ascii_case("REGEXEXTRACT") && !plain_regex)
+                || (n.eq_ignore_ascii_case("REGEXREPLACE") && !(plain_regex || plain_replace));
+            all_known &= !incompatible && known(n);
         }
     });
     all_known.then_some(parsed)
@@ -287,8 +667,18 @@ mod tests {
         let expected = format!("LEN((\"{first}\"&\"😀\"\"last\"))");
         assert_eq!(to_file(&Formula::new(&input)), expected);
         assert_eq!(text_to_file(&input), expected);
+        let mut f = Formula::new(&input);
+        f.set_display_text(format!(" {input} "));
+        assert_eq!(cell_to_file(&f, None), expected);
     }
     use super::*;
+
+    #[test]
+    fn shared_formula_xlsx_splits_overlong_scalar_literals() {
+        let first = "a".repeat(254);
+        let base = gridcraft_formula::parse(&format!("A1&\"{first}😀\"")).unwrap();
+        assert_eq!(to_file_shifted(&base, 1, 1), format!("B2&(\"{first}\"&\"😀\")"));
+    }
 
     /// Formulas without a file spelling skip the rewrite; the text must be what it would give.
     #[test]
@@ -365,6 +755,23 @@ mod tests {
     }
 
     #[test]
+    fn qualified_binders_write_local_parameters_and_calls() {
+        let model = "LET(let,LAMBDA(x,99),lambda,LAMBDA(x,98),_xlfn.LET(worker,_xlfn.LAMBDA(x,x),WORKER(7)))";
+        let file = "_xlfn.LET(_xlpm.let,_xlfn.LAMBDA(_xlpm.x,99),_xlpm.lambda,_xlfn.LAMBDA(_xlpm.x,98),_xlfn.LET(_xlpm.worker,_xlfn.LAMBDA(_xlpm.x,_xlpm.x),_xlpm.WORKER(7)))";
+        assert_eq!(to_file(&Formula::new(model)), file);
+        assert_eq!(from_file(file), model);
+    }
+
+    #[test]
+    fn standalone_qualified_binders_take_the_file_spelling_path() {
+        // An already-parsed AST can carry a qualified binder without an enclosing scope.
+        let lambda = Expr::Call("_xlfn.LAMBDA".into(), vec![Expr::Name("param".into()), Expr::Name("param".into())]);
+        assert_eq!(to_file_shifted(&lambda, 0, 0), "_xlfn.LAMBDA(_xlpm.param,_xlpm.param)");
+        let let_call = Expr::Call("_xlfn.LET".into(), vec![Expr::Name("local".into()), Expr::Number(1.0), Expr::Name("local".into())]);
+        assert_eq!(to_file_shifted(&let_call, 0, 0), "_xlfn.LET(_xlpm.local,1,_xlpm.local)");
+    }
+
+    #[test]
     fn spill_references() {
         assert_eq!(to_file(&Formula::new("SUM(Sheet1!$D$1#)+B2#")), "SUM(_xlfn.ANCHORARRAY(Sheet1!$D$1))+_xlfn.ANCHORARRAY(B2)");
         assert_eq!(text_to_file("=Sheet1!$D$1#"), "_xlfn.ANCHORARRAY(Sheet1!$D$1)");
@@ -372,8 +779,26 @@ mod tests {
         // Found by the command-sequence fuzzer: deleting the anchor of `H5#` left `=#REF!` in
         // the workbook but `ANCHORARRAY(#REF!)` in the file, which read back differently.
         let deleted = Formula::from_expr(Expr::Unary(gridcraft_formula::UnOp::Spill, Box::new(Expr::Error(gridcraft_core::CellError::Ref))));
-        assert_eq!(deleted.text, "#REF!");
+        assert_eq!(deleted.text(), "#REF!");
         assert_eq!(to_file(&deleted), "#REF!");
+    }
+
+    #[test]
+    fn spill_references_under_an_anchorarray_variable() {
+        // LET and LAMBDA variables must not capture the spill operator in the file.
+        for (model, file) in [
+            ("LET(anchorarray,1,A1#)", "_xlfn.LET(_xlpm.anchorarray,1,_xlfn.ANCHORARRAY(A1))"),
+            ("LET(anchorarray,1,_xlfn.ANCHORARRAY(A1:B2))", "_xlfn.LET(_xlpm.anchorarray,1,_xlfn.ANCHORARRAY(A1:B2))"),
+            ("LAMBDA(anchorarray,A1#)", "_xlfn.LAMBDA(_xlpm.anchorarray,_xlfn.ANCHORARRAY(A1))"),
+            ("LAMBDA(anchorarray,_xlfn.ANCHORARRAY(A1:B2))", "_xlfn.LAMBDA(_xlpm.anchorarray,_xlfn.ANCHORARRAY(A1:B2))"),
+            ("LAMBDA(anchorarray,ANCHORARRAY(A1))", "_xlfn.LAMBDA(_xlpm.anchorarray,_xlpm.ANCHORARRAY(A1))"),
+        ] {
+            assert_eq!(text_to_file(model), file, "{model}");
+            assert_eq!(from_file(file), model, "{file}");
+        }
+        assert_eq!(text_to_file("LET(anchorarray,1,A1:B2#)"), "_xlfn.LET(_xlpm.anchorarray,1,_xlfn.ANCHORARRAY(A1:B2))");
+        assert_eq!(text_to_file("LAMBDA(anchorarray,A1:B2#)"), "_xlfn.LAMBDA(_xlpm.anchorarray,_xlfn.ANCHORARRAY(A1:B2))");
+        assert_eq!(from_file("_xlfn.LAMBDA(_xlpm.anchorarray,ANCHORARRAY(A1))"), "LAMBDA(anchorarray,ANCHORARRAY(A1))");
     }
 
     #[test]
@@ -419,7 +844,7 @@ mod tests {
         // `Table1[#REF!]` was found by the command-sequence fuzzer (seed 40).
         for text in ["SUM(Table1[Done!])", "Table1[#REF!]", "Table1[@[x!]]", "Sheet2!A1+Table1[[#All],[a!b]]"] {
             let f = Formula::new(text);
-            assert_eq!(from_file(&to_file(&f)), f.text);
+            assert_eq!(from_file(&to_file(&f)), f.text());
         }
     }
 
@@ -515,5 +940,33 @@ mod tests {
         // A LET-bound LAMBDA called by name.
         assert_eq!(to_file(&Formula::new("LET(f,LAMBDA(x,x*2),f(3))")), "_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2),_xlpm.F(3))");
         assert_eq!(from_file("_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2),_xlpm.f(3))"), "LET(f,LAMBDA(x,x*2),F(3))");
+    }
+}
+#[cfg(test)]
+mod google_wrapper_regressions {
+    use super::{from_file, test_known_function, unwrap_google_sheets};
+
+    fn read(file: &str) -> String {
+        let text = from_file(file);
+        unwrap_google_sheets(&text, &test_known_function).unwrap_or(text)
+    }
+    #[test]
+    fn computed_value_keeps_cached_wrapper() {
+        let file = "IFERROR(__xludf.DUMMYFUNCTION(\"COMPUTED_VALUE\"),632928)";
+        assert_eq!(read(file), "IFERROR(__XLUDF.DUMMYFUNCTION(\"COMPUTED_VALUE\"),632928)");
+    }
+
+    #[test]
+    fn sheets_incompatible_signatures_keep_cached_wrapper() {
+        for file in [
+            "IFERROR(__xludf.DUMMYFUNCTION(\"FILTER(A1:A3,B1:B3>0,C1:C3>0)\"),0)",
+            "IFERROR(__xludf.DUMMYFUNCTION(\"SORT(A1:A3,1,TRUE,2,TRUE)\"),0)",
+            "IFERROR(__xludf.DUMMYFUNCTION(\"REGEXEXTRACT(A1,\"\"(a)\"\")\"),0)",
+            "IFERROR(__xludf.DUMMYFUNCTION(\"REGEXEXTRACT(A1,B1)\"),0)",
+            "IFERROR(__xludf.DUMMYFUNCTION(\"REGEXREPLACE(A1,\"\"(a)\"\",\"\"$1\"\")\"),0)",
+        ] {
+            let text = read(file);
+            assert!(text.contains("DUMMYFUNCTION"), "{file} -> {text}");
+        }
     }
 }

@@ -23,6 +23,25 @@ fn quoting_and_newlines() {
     assert_eq!(v(&wb, 3, 0), Value::text("last"));
 }
 
+#[test]
+fn paste_extent_excludes_sep_line_but_includes_trailing_blanks() {
+    let csv = b"sep=;\nname;amount;\nAda;12\n\n";
+    let (wb, report) = read_csv_with_report(csv, &CsvOptions { delimiter: 0, ..Default::default() }).unwrap();
+    assert_eq!((report.records, report.fields, report.truncated), (3, 3, false));
+    assert_eq!(v(&wb, 0, 0), Value::text("name"));
+    assert_eq!(v(&wb, 1, 1), Value::Number(12.0));
+}
+
+#[test]
+fn paste_extent_distinguishes_exact_width_from_truncation() {
+    let delimiters = vec![b','; MAX_COLS as usize];
+    let opts = CsvOptions { delimiter: b',', ..Default::default() };
+    for (data, truncated) in [(&delimiters[..delimiters.len() - 1], false), (&delimiters[..], true)] {
+        let (_, report) = read_csv_with_report(data, &opts).unwrap();
+        assert_eq!((report.records, report.fields, report.truncated), (1, MAX_COLS, truncated));
+    }
+}
+
 fn date(y: i64, m: i64, d: i64) -> Value {
     Value::Number(gridcraft_core::date::serial_from_ymd(DateSystem::D1900, y, m, d).unwrap())
 }
@@ -564,4 +583,18 @@ fn sep_line_without_a_free_stand_in_is_refused() {
     let text = format!("sep=\r\n{all}\r\n");
     let opts = CsvOptions { delimiter: 0, parse_values: false, ..Default::default() };
     assert!(matches!(read_csv(text.as_bytes(), &opts), Err(IoError::Format(_))));
+}
+
+/// A date CSV recognises gets the built-in short date (with time: short date and time), as a
+/// typed date does: it follows the region on screen and saves as ID 14 or 22.
+#[test]
+fn recognised_dates_get_the_built_in_date_formats() {
+    let wb = read_csv(b"2/10/2001,2/5/2002 14:53\n", &CsvOptions::default()).unwrap();
+    let sh = wb.sheet(0).unwrap();
+    let fmt = |c| wb.styles.get(sh.style_id(CellRef::new(0, c))).num_fmt.clone();
+    assert_eq!((fmt(0).builtin_id(), fmt(1).builtin_id()), (Some(14), Some(22)));
+    let bytes = crate::write_xlsx(&wb).unwrap();
+    let mut pkg = crate::package::Package::open(&bytes).unwrap();
+    let styles = String::from_utf8(pkg.read("xl/styles.xml").unwrap().unwrap()).unwrap();
+    assert!(styles.contains("<xf numFmtId=\"14\"") && styles.contains("<xf numFmtId=\"22\""), "{styles}");
 }

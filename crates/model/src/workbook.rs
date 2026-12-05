@@ -1,15 +1,220 @@
 //! Workbooks.
 
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use gridcraft_core::DateSystem;
+use gridcraft_core::{CellRef, DateSystem, RangeRef, Value};
 use gridcraft_formula::Expr;
 use serde::{Deserialize, Serialize};
 
 use crate::cell::Formula;
 use crate::sheet::Sheet;
 use crate::style::{StyleTable, Theme};
+
+struct TableRename<'a> {
+    /// Present on rename, absent on sheet copy (which only retargets structured references).
+    wb: Option<&'a Workbook>,
+    old: &'a str,
+    new: &'a str,
+}
+
+impl TableRename<'_> {
+    fn replacement(&self, n: &str, sheet: usize, env: &[String]) -> Option<Expr> {
+        let wb = self.wb?;
+        if n.starts_with('[') {
+            return None;
+        }
+        let (scope, bare, qualifier) = match n.rsplit_once('!') {
+            Some((s, b)) => (wb.sheet_index(s)?, b, Some(s)),
+            None => (sheet, n, None),
+        };
+        if !bare.eq_ignore_ascii_case(self.old) || wb.name(bare, scope).is_some() {
+            return None;
+        }
+        let renamed = qualifier.map_or_else(|| self.new.into(), |s| format!("{s}!{}", self.new));
+        Some(if env.iter().any(|local| gridcraft_formula::same_name(local, &renamed)) || wb.name(self.new, scope).is_some() {
+            Expr::Struct(gridcraft_formula::StructRef { table: self.new.into(), specifiers: vec![], col_start: None, col_end: None })
+        } else {
+            Expr::Name(renamed)
+        })
+    }
+
+    /// The replacement for a table token (`structured`) or a free name read on `sheet`.
+    fn token(&self, n: &str, structured: bool, sheet: usize, env: &[String]) -> Option<Expr> {
+        if structured {
+            return n.eq_ignore_ascii_case(self.old).then(|| Expr::Name(self.new.into()));
+        }
+        self.replacement(n, sheet, env)
+    }
+
+    /// Formula text read on `sheet` with the table renamed, when that changes it.
+    fn text(&self, text: &str, sheet: usize) -> Option<String> {
+        self.expression_text(gridcraft_formula::parse_name(text).ok()?, text, sheet)
+    }
+
+    fn expression_text(&self, mut e: Expr, text: &str, sheet: usize) -> Option<String> {
+        if !self.might_use_table(&e) || !rewrite_table_tokens(&mut e, &|n, structured, env| self.token(n, structured, sheet, env)) {
+            return None;
+        }
+        let prefix = if text.trim_start().starts_with('=') { "=" } else { "" };
+        Some(format!("{prefix}{}", gridcraft_formula::print(&e)))
+    }
+
+    /// Sheet `i`'s cell formulas that change with the table renamed.
+    fn cells(&self, sheet: &Sheet, i: usize) -> Vec<(CellRef, Formula)> {
+        sheet
+            .cells
+            .iter()
+            .filter_map(|(c, cell)| {
+                let f = cell.formula.as_ref()?;
+                f.with_expr(|e| {
+                    if !self.might_use_table(e) {
+                        return None;
+                    }
+                    let mut ne = e.clone();
+                    rewrite_table_tokens(&mut ne, &|n, structured, env| self.token(n, structured, i, env))
+                        .then(|| (c, f.rewritten(ne).with_array(f.array)))
+                })?
+            })
+            .collect()
+    }
+
+    fn features(&self, sheet: &mut Sheet, si: usize) {
+        let text = |f: &mut String| {
+            if let Some(new) = self.text(f, si) {
+                *f = new;
+            }
+        };
+        let threshold = |v: &mut crate::CfValueKind| {
+            if let crate::CfValueKind::Formula(f) = v {
+                text(f);
+            }
+        };
+        for cf in &mut sheet.cond_formats {
+            match &mut cf.rule {
+                crate::CfRule::CellIs { a, b, .. } => {
+                    text(a);
+                    b.iter_mut().for_each(text);
+                }
+                crate::CfRule::Expression { formula, .. } => text(formula),
+                crate::CfRule::ColorScale { stops } => stops.iter_mut().for_each(|(v, _)| threshold(v)),
+                crate::CfRule::DataBar { min, max, .. } => {
+                    threshold(min);
+                    threshold(max);
+                }
+                crate::CfRule::IconSet { thresholds, .. } => thresholds.iter_mut().for_each(threshold),
+                _ => {}
+            }
+        }
+        for dv in &mut sheet.validations {
+            text(&mut dv.f1);
+            dv.f2.iter_mut().for_each(text);
+        }
+        for chart in &mut sheet.charts {
+            for series in &mut chart.series {
+                text(&mut series.values);
+                series.categories.iter_mut().for_each(text);
+                series.bubble_sizes.iter_mut().for_each(text);
+                // A bare series title can be literal text, even if it is the table name.
+                if let Some(name) = &mut series.name
+                    && let Ok(e) = gridcraft_formula::parse(name)
+                    && (name.trim_start().starts_with('=') || matches!(&e, Expr::Struct(r) if r.table.eq_ignore_ascii_case(self.old)))
+                    && let Some(new) = self.expression_text(e, name, si)
+                {
+                    *name = new;
+                }
+            }
+        }
+    }
+
+    fn might_use_table(&self, e: &Expr) -> bool {
+        let mut found = false;
+        e.walk(&mut |e| {
+            found |= match e {
+                Expr::Name(n) => n.rsplit('!').next().is_some_and(|n| n.eq_ignore_ascii_case(self.old)),
+                Expr::Struct(r) => r.table.eq_ignore_ascii_case(self.old),
+                _ => false,
+            };
+        });
+        found
+    }
+}
+
+/// Rewrites table tokens and free names, leaving LET/LAMBDA binders, bound names and text alone.
+/// The callback receives a name, whether it is the table token of a structured reference, and
+/// the lexical binders currently in scope. For a table token it returns the new name, or any
+/// other expression to take the whole structured reference's place.
+pub fn rewrite_table_tokens(e: &mut Expr, replacement: &impl Fn(&str, bool, &[String]) -> Option<Expr>) -> bool {
+    fn args(xs: &mut [Expr], env: &mut Vec<String>, replacement: &impl Fn(&str, bool, &[String]) -> Option<Expr>) -> bool {
+        xs.iter_mut().fold(false, |changed, e| visit(e, env, replacement) | changed)
+    }
+    fn visit(mut e: &mut Expr, env: &mut Vec<String>, replacement: &impl Fn(&str, bool, &[String]) -> Option<Expr>) -> bool {
+        let mut changed = false;
+        while let Expr::Binary(_, a, b) = e {
+            changed |= visit(b, env, replacement);
+            e = a;
+        }
+        changed
+            | match e {
+                Expr::Struct(st) if !st.table.is_empty() => match replacement(&st.table, true, env) {
+                    Some(Expr::Name(n)) => {
+                        st.table = n;
+                        true
+                    }
+                    Some(other) => {
+                        *e = other;
+                        true
+                    }
+                    None => false,
+                },
+                Expr::Name(n) if !env.iter().any(|local| gridcraft_formula::same_name(local, n)) => match replacement(n, false, env) {
+                    Some(new) => {
+                        *e = new;
+                        true
+                    }
+                    None => false,
+                },
+                Expr::Call(name, args) if gridcraft_formula::builtin_identity(name) == "LET" && args.len() >= 3 && args.len() % 2 != 0 => {
+                    let Some((body, pairs)) = args.split_last_mut() else { return changed };
+                    let before = env.len();
+                    let mut rewritten = false;
+                    for [binder, value] in pairs.as_chunks_mut::<2>().0 {
+                        let Expr::Name(n) = binder else {
+                            env.truncate(before);
+                            return changed | rewritten;
+                        };
+                        rewritten |= visit(value, env, replacement);
+                        env.push(n.clone());
+                    }
+                    rewritten |= visit(body, env, replacement);
+                    env.truncate(before);
+                    rewritten
+                }
+                Expr::Call(name, args) if gridcraft_formula::builtin_identity(name) == "LAMBDA" => {
+                    let Some((body, params)) = args.split_last_mut() else { return changed };
+                    let before = env.len();
+                    for param in params {
+                        let Expr::Name(n) = param else {
+                            env.truncate(before);
+                            return changed;
+                        };
+                        env.push(n.trim_start_matches('[').trim_end_matches(']').into());
+                    }
+                    let rewritten = visit(body, env, replacement);
+                    env.truncate(before);
+                    rewritten
+                }
+                Expr::Call(name, _) if gridcraft_formula::builtin_identity(name) == "LET" => false,
+                Expr::Call(_, xs) => args(xs, env, replacement),
+                Expr::Invoke(c, xs) => visit(c, env, replacement) | args(xs, env, replacement),
+                Expr::Array(rows) => rows.iter_mut().fold(false, |changed, row| args(row, env, replacement) | changed),
+                Expr::Unary(_, inner) | Expr::Paren(inner) => visit(inner, env, replacement),
+                _ => false,
+            }
+    }
+    visit(e, &mut Vec::new(), replacement)
+}
 
 /// Most equation source, in bytes, one [`Workbook::refresh_equations`] lays out: about 2,500
 /// typical equations, or a few seconds of the slowest 4 KB sources.
@@ -142,6 +347,57 @@ pub struct DefinedName {
     pub formula: String,
     pub comment: String,
     pub hidden: bool,
+    /// The name's identity while the app runs ([`DefinitionUid`]). Not in JSON or the file.
+    #[serde(skip)]
+    pub uid: DefinitionUid,
+    /// Read from an Excel 97-2003 (`.xls`) file with relative parts: Compatibility Mode keeps
+    /// such a workbook on the 65,536 × 256 grid, and [MS-XLS] RgceLocRel wraps a relative row
+    /// modulo 65,536 and column modulo 256. The text keeps the residues as seen from A1
+    /// (`A65531` is six rows up), so calculation wraps its relative parts on that grid
+    /// ([`gridcraft_formula::adjust::BIFF8_ROWS`]), structural edits leave them in place, and an
+    /// XLSX save writes them for the big grid. A definition replaced in GridCraft is an ordinary
+    /// one. Kept in JSON; never written to an XLSX file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_grid: bool,
+}
+
+/// Whether canonical formula text starts with a direct `LAMBDA(` call. This is a prefix
+/// check, not a parse or a test of what the formula evaluates to.
+pub fn starts_with_lambda(formula: &str) -> bool {
+    formula.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("LAMBDA("))
+}
+
+/// The identity of a defined name or table while the app runs, so that what was bound to it (a
+/// PivotTable's source) can tell it from another one with the same text. Editing the definition
+/// keeps it; a definition deleted and made again gets a new one (they are never reused), and
+/// undo brings the old one back with the definition. Never saved. It is not content: any two
+/// compare equal, so comparing names compares what they hold; compare identities with
+/// [`DefinitionUid::get`].
+#[derive(Clone, Copy, Debug)]
+pub struct DefinitionUid(u64);
+
+/// The next [`DefinitionUid`]; 0 is never given out.
+static NEXT_DEFINITION_UID: AtomicU64 = AtomicU64::new(1);
+
+impl DefinitionUid {
+    pub fn fresh() -> DefinitionUid {
+        DefinitionUid(NEXT_DEFINITION_UID.fetch_add(1, Ordering::Relaxed))
+    }
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for DefinitionUid {
+    fn default() -> DefinitionUid {
+        DefinitionUid::fresh()
+    }
+}
+
+impl PartialEq for DefinitionUid {
+    fn eq(&self, _: &DefinitionUid) -> bool {
+        true
+    }
 }
 
 /// The language, script, country and font a document gives one script's text by default, each
@@ -202,8 +458,107 @@ pub struct DocProps {
     pub company: String,
     pub keywords: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_modified_by: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub modified: String,
 }
 
+/// The values a linked workbook had when the file was last saved with the link updated
+/// (`<externalLink>` `sheetDataSet`). `[n]` in a formula is the workbook's `external_books[n - 1]`.
+/// GridCraft doesn't open linked files: references into them read these values, as Excel does
+/// while the source is closed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExternalBook {
+    pub sheets: Vec<ExternalSheet>,
+    /// The linked workbook's defined names (`[1]!Rates`, `[1]Sheet1!Rates`).
+    pub names: Vec<ExternalName>,
+    /// The link isn't to a workbook (a DDE or OLE link), or its part is missing or unreadable.
+    /// What formulas read through it can't be calculated, apart from `items`: the cells keep the
+    /// values saved for them.
+    pub opaque: bool,
+    /// A DDE link's items with the values saved for them (`[1]!Price` reads item `Price`). An
+    /// item saved without values isn't here.
+    pub items: Vec<(String, Value)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExternalSheet {
+    pub name: String,
+    /// Cached cells, sorted by position (row, then column).
+    pub cells: Vec<(CellRef, Value)>,
+    /// The last update of the link couldn't read this sheet (`refreshError`): Excel keeps the
+    /// cells it had saved. What it shows for anything else in it differs between files (`#REF!`
+    /// or 0); see `gridcraft_calc::linked_value`.
+    pub refresh_error: bool,
+    /// The link saved no cells for this sheet at all (no `sheetData` for it, as when the file
+    /// has no `sheetDataSet`): what Excel showed for references into it isn't known.
+    pub missing: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExternalName {
+    pub name: String,
+    /// Index into the book's `sheets` of the sheet the name is scoped to; `None` = workbook scope.
+    pub sheet: Option<usize>,
+    /// What the name refers to (without `=`); its sheets are the linked workbook's. Empty when
+    /// the file saved the name without a definition.
+    pub refers_to: String,
+}
+
+impl ExternalBook {
+    pub fn sheet(&self, name: &str) -> Option<&ExternalSheet> {
+        self.sheets.get(self.sheet_index(name)?)
+    }
+    /// The position in `sheets` of the sheet named `name`.
+    pub fn sheet_index(&self, name: &str) -> Option<usize> {
+        self.sheets.iter().position(|s| s.name.eq_ignore_ascii_case(name))
+    }
+    /// The name `name` as seen from sheet `sheet` (`None` = from the workbook): the sheet's own
+    /// name first, then the workbook-scoped one.
+    pub fn name(&self, name: &str, sheet: Option<&str>) -> Option<&ExternalName> {
+        let si = sheet.and_then(|s| self.sheet_index(s));
+        let find = |scope: Option<usize>| self.names.iter().find(|n| n.sheet == scope && n.name.eq_ignore_ascii_case(name));
+        si.and_then(|i| find(Some(i))).or_else(|| find(None))
+    }
+    /// The value saved for DDE item `name` as a formula writes it: `[1]!Price`, or quoted when it
+    /// isn't a plain word (`[1]!'0#NG: 2 16'`, `''` for a quote).
+    pub fn item(&self, name: &str) -> Option<&Value> {
+        let name = name.strip_prefix('\'').and_then(|n| n.strip_suffix('\'')).unwrap_or(name);
+        let decoded = name.contains("''").then(|| name.replace("''", "'"));
+        let name = decoded.as_deref().unwrap_or(name);
+        self.items.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v)
+    }
+}
+
+impl ExternalSheet {
+    /// The cached value at `c` (blank when the link didn't store the cell).
+    pub fn value(&self, c: CellRef) -> Value {
+        self.cached_value(c).cloned().unwrap_or_default()
+    }
+
+    /// Looks up a cached cell record, distinguishing a saved blank from an absent record.
+    pub fn cached_value(&self, c: CellRef) -> Option<&Value> {
+        self.cells.binary_search_by_key(&c, |(p, _)| *p).ok().and_then(|i| self.cells.get(i)).map(|(_, v)| v)
+    }
+    /// The last refresh failed and this sheet contains no cached cells.
+    pub fn unreadable(&self) -> bool {
+        self.refresh_error && self.cells.is_empty()
+    }
+    /// The cached cells inside `range`, in order.
+    pub fn cells_in(&self, range: RangeRef) -> impl Iterator<Item = &(CellRef, Value)> {
+        let from = self.cells.partition_point(|(p, _)| p.row < range.start.row);
+        self.cells.get(from..).unwrap_or_default().iter().take_while(move |(p, _)| p.row <= range.end.row).filter(move |(p, _)| range.contains(*p))
+    }
+    /// The smallest range holding every cached cell.
+    pub fn extent(&self) -> Option<RangeRef> {
+        let (first, last) = (self.cells.first()?.0, self.cells.last()?.0);
+        let (c0, c1) = self.cells.iter().fold((u32::MAX, 0), |(a, b), (p, _)| (a.min(p.col), b.max(p.col)));
+        Some(RangeRef::new(CellRef::new(first.row, c0), CellRef::new(last.row, c1)))
+    }
+}
 /// One phonetic (furigana) run of a string item (`<rPh>`): the reading `text` and the range of the
 /// base text it annotates.
 ///
@@ -245,6 +600,10 @@ pub struct PhoneticString {
     pub props: Option<PhoneticProps>,
 }
 
+fn is_all(s: &ShowObjects) -> bool {
+    *s == ShowObjects::All
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Workbook {
     pub sheets: Vec<Arc<Sheet>>,
@@ -281,17 +640,30 @@ pub struct Workbook {
     pub custom_lists: Vec<Vec<String>>,
     /// Named cell styles (Cell Styles gallery): name → style.
     pub cell_styles: Vec<(String, crate::style::Style)>,
-    /// Phonetic (furigana) data of shared strings (`xl/sharedStrings.xml`), one entry per string
-    /// text, so that an open + save keeps a Japanese workbook's readings. Written back next to the
-    /// `<si>` holding the same text.
+    /// XLSX font-table entry zero when it differs from the default cell format's font.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xlsx_width_font: Option<crate::Font>,
+    /// The XLSX number-format table explicitly declares built-in ID 0 with an empty code.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub xlsx_empty_general_declaration: bool,
+    /// Phonetic (furigana) data of shared strings (`xl/sharedStrings.xml`), one entry per distinct
+    /// reading of a text, so that an open + save keeps a Japanese workbook's readings. A text cell
+    /// takes the first entry with its text, unless its sheet names another one (or none) for it
+    /// in [`crate::Sheet::phonetic_cells`]: the same kanji can be read differently in two cells,
+    /// and Excel then holds two `<si>` items with the same base text.
     ///
-    /// Keyed by text because that is all a cell keeps of its shared string: the saved table holds
-    /// each text once (the format's `uniqueCount`), so two `<si>` items that share a base text can
-    /// only keep one reading — the reader keeps the first and warns. Empty for workbooks without
-    /// phonetic data; not present in older JSON. Modelled data (unlike [`Workbook::preserved`],
-    /// which holds unmodelled parts), so it is saved to JSON as well as to XLSX.
+    /// Empty for workbooks without phonetic data; not present in older JSON. Modelled data
+    /// (unlike [`Workbook::preserved`], which holds unmodelled parts), so it is saved to JSON as
+    /// well as to XLSX.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub phonetics: Vec<PhoneticString>,
+    /// The formatted runs of rich text values, each stored once; cells name theirs with
+    /// [`crate::Cell::rich`]. Empty for workbooks without rich text; not present in older JSON.
+    #[serde(default, skip_serializing_if = "crate::rich::RichTexts::is_empty")]
+    pub rich_texts: crate::rich::RichTexts,
+    /// Custom indexed colours used by rich-text runs. Older workbooks use the default palette.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rich_text_palette: Option<Arc<[u32]>>,
     /// VBA project (`xl/vbaProject.bin`) carried through unchanged. GridCraft does not run
     /// macros; the blob is preserved so that saving a macro-enabled workbook never destroys the
     /// macros it arrived with. base64 in JSON. `None` = the workbook has no macros. Shared, so a
@@ -328,6 +700,13 @@ pub struct Workbook {
     /// `preserved` are relative to. Saving into another folder rewrites them from there. Not in JSON.
     #[serde(skip)]
     pub source_dir: Option<std::path::PathBuf>,
+    /// Linked workbooks' cached values, in `<externalReferences>` order (`[1]` is the first).
+    /// Read from the file; the link parts themselves are kept for saving in `preserved`. Shared,
+    /// as sheets are: edits and undo history clone the workbook, never this cache. Not in JSON,
+    /// like the link parts: a workbook without them has no links, so a typed `[1]` is refused
+    /// rather than saved into a file that has no link for it.
+    #[serde(skip)]
+    pub external_books: Arc<Vec<ExternalBook>>,
     /// The region whose formats this workbook is typed and shown in (Options › Region). A runtime
     /// setting of the application, not of the file: it is not saved, and the engine session sets
     /// it on every document it holds. en-US until then.
@@ -340,10 +719,6 @@ pub struct Workbook {
     /// the links in memory are still written for the old one. Not in JSON.
     #[serde(skip)]
     pub source_path: Option<std::path::PathBuf>,
-}
-
-fn is_all(s: &ShowObjects) -> bool {
-    *s == ShowObjects::All
 }
 
 impl Default for Workbook {
@@ -421,6 +796,9 @@ pub struct RefHost<'a> {
     /// scope sheet, where they are read), or [`NAME_HOST`] for a workbook-level defined name
     /// (read on whichever sheet uses it).
     pub name: &'a str,
+    /// A legacy-grid `.xls` defined name ([`DefinedName::legacy_grid`]): its relative parts are
+    /// offsets from the cell that uses it, which a structural edit must leave in place.
+    pub legacy_grid: bool,
 }
 
 /// [`RefHost::name`] for a workbook-level defined name: `[` and `]` can't be in a sheet's name, so
@@ -464,7 +842,7 @@ impl Workbook {
         let sheet_names: Vec<String> = self.sheets.iter().map(|s| s.name.clone()).collect();
         for n in &mut self.names {
             let name = n.scope.and_then(|i| sheet_names.get(i)).map_or(NAME_HOST, String::as_str);
-            let host = RefHost { sheet: n.scope, name };
+            let host = RefHost { sheet: n.scope, name, legacy_grid: n.legacy_grid };
             rewrite_with(&mut n.formula, &|e| f(host, e), gridcraft_formula::parse_name);
         }
         // A series name is read by the chart as a reference when it starts with `=`, names a
@@ -484,10 +862,10 @@ impl Workbook {
             // Worked out on the shared sheet; a list is copied only when something in it
             // changes, and a sheet nothing changes on stays shared with undo snapshots.
             let sh: &Sheet = shared;
-            let host = RefHost { sheet: Some(si), name: &sh.name };
+            let host = RefHost { sheet: Some(si), name: &sh.name, legacy_grid: false };
             let f = |e: Expr| f(host, e);
             let changes = |t: &str| rewrite_with(&mut t.to_string(), &f, gridcraft_formula::parse);
-            let cells: Vec<(gridcraft_core::CellRef, Formula)> = sh
+            let cells: Vec<(gridcraft_core::CellRef, crate::cell::Formula)> = sh
                 .cells
                 .iter()
                 .filter_map(|(c, cell)| {
@@ -495,7 +873,7 @@ impl Workbook {
                     // its stored text, even text that isn't canonical, and isn't printed.
                     let old = cell.formula.as_ref()?;
                     let new = old.with_expr(|e| Some(f(e.clone())).filter(|n| n != e))??;
-                    Some((c, Formula { array: old.array, dynamic: old.dynamic, ..Formula::from_expr(new) }))
+                    Some((c, old.rewritten(new).with_array(old.array)))
                 })
                 .collect();
             let cond_formats = sh.cond_formats.iter().any(|cf| cf.rule.formulas().into_iter().any(|t| changes(t))).then(|| {
@@ -634,7 +1012,11 @@ impl Workbook {
             write_reservation: None,
             custom_lists: vec![],
             cell_styles: vec![],
+            xlsx_width_font: None,
+            xlsx_empty_general_declaration: false,
             phonetics: vec![],
+            rich_texts: crate::rich::RichTexts::default(),
+            rich_text_palette: None,
             vba_project: None,
             csv_delimiter: None,
             macros: crate::macros::Macros::default(),
@@ -643,9 +1025,15 @@ impl Workbook {
             text_defaults: TextDefaults::default(),
             preserved: None,
             source_dir: None,
+            external_books: Arc::default(),
             region: gridcraft_core::region::default_region(),
             source_path: None,
         }
+    }
+
+    /// The palette against which a run's stored indexed ink is resolved.
+    pub fn run_palette(&self) -> &[u32] {
+        self.rich_text_palette.as_deref().unwrap_or(&gridcraft_core::color::INDEXED)
     }
     pub fn sheet(&self, i: usize) -> Option<&Sheet> {
         self.sheets.get(i).map(|s| s.as_ref())
@@ -667,6 +1055,15 @@ impl Workbook {
     }
     pub fn active(&self) -> Option<&Sheet> {
         self.sheet(self.active_sheet())
+    }
+    /// The runs `cell` shows: its rich text while it holds a text value with the runs' text and
+    /// no formula or Python code; `None` for plain text and every other cell.
+    pub fn cell_runs(&self, cell: &crate::Cell) -> Option<&crate::rich::RichText> {
+        if cell.rich.is_none() || cell.formula.is_some() || cell.py.is_some() {
+            return None;
+        }
+        let Value::Text(text) = &cell.value else { return None };
+        self.rich_texts.get(cell.rich).filter(|rich| rich.text_matches(text))
     }
     /// A fresh sheet name `SheetN` not in use.
     pub fn next_sheet_name(&self) -> String {
@@ -705,10 +1102,15 @@ impl Workbook {
             .find(|n| n.scope == Some(sheet) && n.name.eq_ignore_ascii_case(name))
             .or_else(|| self.names.iter().find(|n| n.scope.is_none() && n.name.eq_ignore_ascii_case(name)))
     }
+    /// Finds the defined name of exactly scope `scope` (`None`: workbook scope), as `Data!rData`
+    /// names the one of sheet `Data` only.
+    pub fn name_in_scope(&self, name: &str, scope: Option<usize>) -> Option<&DefinedName> {
+        self.names.iter().find(|n| n.scope == scope && n.name.eq_ignore_ascii_case(name))
+    }
     /// Spells calls of LAMBDA names the way the names are defined (`Double(4)`, where the
     /// parser gives `DOUBLE(4)`: it upper-cases function names, as built-in ones are shown).
-    pub fn name_call_case(&self, e: Expr) -> Expr {
-        spell_calls(e, &self.lambda_names())
+    pub fn name_call_case(&self, e: Expr, sheet: usize) -> Expr {
+        spell_calls(e, &self.lambda_names(), &self.names, Some(sheet))
     }
     /// [`Workbook::name_call_case`] for every cell formula and defined name (after reading a
     /// file).
@@ -717,15 +1119,27 @@ impl Workbook {
         if lambdas.is_empty() {
             return;
         }
-        for sheet in self.sheets.iter_mut() {
+        for (si, sheet) in self.sheets.iter_mut().enumerate() {
+            // Call spelling depends on the sheet scope, not on a follower's reference shift.
+            let mut shared = HashMap::new();
             let fixed: Vec<_> = sheet
                 .cells
                 .iter()
                 .filter_map(|(c, cell)| {
                     let f = cell.formula.as_ref()?;
-                    let e = f.expr()?;
-                    let ne = spell_calls(e.clone(), &lambdas);
-                    (ne != e).then(|| (c, Formula { array: f.array, dynamic: f.dynamic, ..Formula::from_expr(ne) }))
+                    if f.is_shared()
+                        && let Some((base, _, _)) = f.expr_shifted()
+                    {
+                        let new_base = shared.entry(Arc::as_ptr(base)).or_insert_with(|| {
+                            let rewritten = spell_calls(base.as_ref().clone(), &lambdas, &self.names, Some(si));
+                            (rewritten != **base).then(|| Arc::new(rewritten))
+                        });
+                        return Some((c, f.with_shared_base(Arc::clone(new_base.as_ref()?))?));
+                    }
+                    f.with_expr(|e| {
+                        let rewritten = spell_calls(e.clone(), &lambdas, &self.names, Some(si));
+                        (rewritten != *e).then(|| (c, f.rewritten(rewritten).with_array(f.array)))
+                    })?
                 })
                 .collect();
             if fixed.is_empty() {
@@ -738,19 +1152,23 @@ impl Workbook {
                 }
             }
         }
-        for n in self.names.iter_mut() {
-            if let Ok(e) = gridcraft_formula::parse_name(&n.formula) {
-                let ne = spell_calls(e.clone(), &lambdas);
-                if ne != e {
-                    n.formula = gridcraft_formula::print(&ne);
-                }
-            }
+        let fixed: Vec<_> = self
+            .names
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| {
+                let e = gridcraft_formula::parse_name(&n.formula).ok()?;
+                let ne = spell_calls(e.clone(), &lambdas, &self.names, n.scope);
+                (ne != e).then(|| (i, gridcraft_formula::print(&ne)))
+            })
+            .collect();
+        for (i, text) in fixed {
+            self.names[i].formula = text;
         }
     }
-    /// Names of the defined names holding a LAMBDA (callable like functions).
-    fn lambda_names(&self) -> Vec<String> {
-        let is_lambda = |f: &str| f.trim_start_matches('=').trim_start().get(..7).is_some_and(|p| p.eq_ignore_ascii_case("LAMBDA("));
-        self.names.iter().filter(|n| is_lambda(&n.formula)).map(|n| n.name.clone()).collect()
+    /// Names of the defined names holding a LAMBDA (callable like functions), as they are spelled.
+    pub(crate) fn lambda_names(&self) -> Vec<String> {
+        self.names.iter().filter(|n| starts_with_lambda(n.formula.trim_start_matches('=').trim_start())).map(|n| n.name.clone()).collect()
     }
     /// Table by name across sheets: (sheet index, table index).
     pub fn table(&self, name: &str) -> Option<(usize, usize)> {
@@ -761,6 +1179,102 @@ impl Workbook {
         }
         None
     }
+    /// Whether a table can't take `name` because the one namespace tables share with defined names
+    /// (ECMA-376 Part 1 §18.5.1.2) already holds it: another table than `except` (the table being
+    /// renamed), a defined name of any scope, including the names of kept chart, dialog and macro
+    /// sheets, an imported slicer cache's name (written as a workbook name, `#N/A`, when the file
+    /// had no marker for it), or a name the file format reserves ([`reserved_name`]). Names are
+    /// the same regardless of case in any script ([`gridcraft_formula::same_name`]), as the XLSX
+    /// save's repair of colliding table names compares them. Allocates nothing: it runs on what
+    /// the user types.
+    pub fn table_name_taken(&self, name: &str, except: Option<(usize, usize)>) -> bool {
+        let same = |other: &str| gridcraft_formula::same_name(other, name);
+        let tables = self.sheets.iter().enumerate().flat_map(|(si, s)| s.tables.iter().enumerate().map(move |(ti, t)| ((si, ti), t)));
+        let mut kept_names = self.preserved.iter().flat_map(|p| &p.sheets).flat_map(|s| &s.names);
+        reserved_name(name)
+            || tables.filter(|(at, _)| Some(*at) != except).any(|(_, t)| same(&t.name))
+            || self.names.iter().any(|n| same(&n.name))
+            || kept_names.any(|n| same(&n.name))
+            || self.sheets.iter().flat_map(|s| &s.slicers).any(|sl| !sl.imported_cache.name.is_empty() && same(&sl.imported_cache.name))
+    }
+    /// The name Insert Table gives a new table: the first of `Table1`, `Table2`… that
+    /// [`Self::table_name_taken`] leaves free.
+    pub fn next_table_name(&self) -> String {
+        next_table_name_with(&mut 1, |name| self.table_name_taken(name, None))
+    }
+    /// Renames a table using the original workbook to resolve references. Callers with an
+    /// existing original snapshot can apply [`crate::table_refs::TableRename`] directly.
+    pub fn rename_table(&mut self, si: usize, ti: usize, name: &str) {
+        let original = self.clone();
+        if let Some(rename) = crate::table_refs::TableRename::new(&original, (si, ti), name) {
+            rename.apply(self);
+        }
+    }
+
+    /// Points sheet `si`'s own references to table `old` at table `new`, as a sheet copy does for
+    /// each table it copies (`si` the copy, `old` the original table and `new` its copy). That
+    /// retargets cells, formatting and validation rules, chart series, and the supplied copy-local
+    /// names. Table slicers also follow the copy. Bare table names are left alone.
+    pub fn retarget_table_on_sheet(&mut self, si: usize, old: &str, new: &str, copied_names: &mut [DefinedName]) {
+        if si >= self.sheets.len() {
+            return;
+        }
+        let rename = TableRename { wb: None, old, new };
+        for name in copied_names {
+            if let Some(formula) = rename.text(&name.formula, si) {
+                name.formula = formula;
+            }
+        }
+        let columns: Vec<(usize, usize, Option<String>, Option<String>)> = self.sheets[si]
+            .tables
+            .iter()
+            .enumerate()
+            .flat_map(|(ti, t)| t.columns.iter().enumerate().map(move |(ci, c)| (ti, ci, c)))
+            .filter_map(|(ti, ci, c)| {
+                let formula = c.formula.as_deref().and_then(|f| rename.text(f, si));
+                let label = c.totals_label.as_deref().filter(|_| c.totals == crate::TotalsFn::Custom).and_then(|f| rename.text(f, si));
+                (formula.is_some() || label.is_some()).then_some((ti, ci, formula, label))
+            })
+            .collect();
+        let cells = rename.cells(&self.sheets[si], si);
+        rename.features(Arc::make_mut(&mut self.sheets[si]), si);
+        self.set_formulas(si, cells);
+        let names_old = |s: &crate::Slicer| matches!(&s.source, crate::SlicerSource::Table { table, .. } if table.eq_ignore_ascii_case(old));
+        if columns.is_empty() && !self.sheets[si].slicers.iter().any(names_old) {
+            return;
+        }
+        let sheet = Arc::make_mut(&mut self.sheets[si]);
+        for (ti, ci, formula, label) in columns {
+            let c = &mut sheet.tables[ti].columns[ci];
+            if formula.is_some() {
+                c.formula = formula;
+            }
+            if label.is_some() {
+                c.totals_label = label;
+            }
+        }
+        for sl in sheet.slicers.iter_mut() {
+            if let crate::SlicerSource::Table { table, .. } = &mut sl.source
+                && table.eq_ignore_ascii_case(old)
+            {
+                *table = new.to_string();
+            }
+        }
+    }
+
+    /// Puts rewritten formulas in sheet `i`'s cells.
+    fn set_formulas(&mut self, i: usize, rewritten: Vec<(CellRef, Formula)>) {
+        if rewritten.is_empty() {
+            return;
+        }
+        let sheet = Arc::make_mut(&mut self.sheets[i]);
+        for (c, f) in rewritten {
+            if let Some(cell) = sheet.cells.get_mut(c) {
+                cell.formula = Some(Arc::new(f));
+            }
+        }
+    }
+
     /// Rebuilds the cached layout of every equation whose source changed (or was never laid
     /// out, as after loading a file). One call lays out at most [`MAX_EQUATION_LAYOUT_BYTES`] of
     /// source: one equation can take a tenth of a second to lay out, so a file with thousands of
@@ -806,7 +1320,31 @@ impl Workbook {
                     .chain(s.shapes.iter().map(|o| o.id))
                     .chain(s.tables.iter().map(|o| o.id))
                     .chain(s.slicers.iter().map(|o| o.id))
+                    // Members too: an id a group still lists (its object deleted) isn't handed out again.
+                    .chain(s.groups.iter().flat_map(|g| {
+                        std::iter::once(g.id).chain(g.members.iter().map(|r| {
+                            let (crate::DrawingRef::Chart(id)
+                            | crate::DrawingRef::Image(id)
+                            | crate::DrawingRef::Shape(id)
+                            | crate::DrawingRef::Slicer(id)
+                            | crate::DrawingRef::Group(id)) = *r;
+                            id
+                        }))
+                    }))
                     .chain(s.controls.iter().map(|o| o.id))
+                    // And the objects kept hyperlinks belong to: a link read from the file stays
+                    // with its object (deleted, undo brings both back), never a new one.
+                    .chain(s.preserved.iter().flat_map(|p| p.object_links.iter().flat_map(|l| l.links.iter())).map(|l| {
+                        let (crate::DrawingRef::Chart(id)
+                        | crate::DrawingRef::Image(id)
+                        | crate::DrawingRef::Shape(id)
+                        | crate::DrawingRef::Slicer(id)
+                        | crate::DrawingRef::Group(id)) = l.object;
+                        id
+                    }))
+                    // Kept chart parts and drawing companions must not follow a replacement,
+                    // even when its content is identical to the object that was deleted.
+                    .chain(s.preserved.iter().flat_map(|p| p.charts.iter().map(|c| c.id).chain(p.drawing_companion_object_ids.iter().copied())))
             })
             .collect();
         used.sort_unstable();
@@ -837,23 +1375,183 @@ impl Workbook {
     }
 }
 
+/// Allocates the first free `Table<n>` at or after `next`, advancing the cursor so batch
+/// repair need not search occupied numbers again. `taken` receives the lowercase spelling.
+pub fn next_table_name_with(next: &mut u64, mut taken: impl FnMut(&str) -> bool) -> String {
+    use std::fmt::Write;
+
+    let mut name = String::from("table");
+    loop {
+        name.truncate("table".len());
+        let _ = write!(name, "{next}");
+        *next += 1;
+        if !taken(&name) {
+            name[..1].make_ascii_uppercase();
+            return name;
+        }
+    }
+}
+
+/// Whether the file format keeps `name` for itself, in any case: `_xlnm.` starts SpreadsheetML's
+/// built-in names (ECMA-376 Part 1 §18.2.5: "End users shall not use this string for custom
+/// names"), and `_xlchart.` the hidden names an Excel 2016 chart (histogram, waterfall…) reads its
+/// data through, which the XLSX writer makes on save and the reader takes back as the charts'.
+pub fn reserved_name(name: &str) -> bool {
+    ["_xlnm.", "_xlchart."].iter().any(|p| name.get(..p.len()).is_some_and(|head| head.eq_ignore_ascii_case(p)))
+}
+
 /// Calls of the names in `lambdas` spelled as the names are.
-fn spell_calls(e: Expr, lambdas: &[String]) -> Expr {
+fn spell_calls(e: Expr, lambdas: &[String], names: &[DefinedName], sheet: Option<usize>) -> Expr {
     if lambdas.is_empty() {
         return e;
     }
     e.map(&mut |x| match x {
-        Expr::Call(n, args) => match lambdas.iter().find(|l| l.eq_ignore_ascii_case(&n)) {
-            Some(l) => Expr::Call(l.clone(), args),
+        Expr::Call(n, args) => match lambda_call_spelling(&n, lambdas, names, sheet) {
+            Some(l) => Expr::Call(l, args),
             None => Expr::Call(n, args),
         },
         other => other,
     })
 }
 
+/// The new spelling of a call of one of the workbook's LAMBDA names (`lambdas`, as they are
+/// spelled), when it changes: `DOUBLE` → `Double`, and `_xludf.VSTACK` → `_xludf.VStack`, which
+/// calls the name `VStack`, not the built-in. An unprefixed call of a built-in keeps the parser's
+/// spelling: the built-in, not a same-named LAMBDA, is what it calls.
+pub(crate) fn lambda_call_spelling(call: &str, lambdas: &[String], names: &[DefinedName], sheet: Option<usize>) -> Option<String> {
+    match gridcraft_formula::user_defined_name(call) {
+        Some(bare) => {
+            let matching = |n: &&DefinedName| n.name.eq_ignore_ascii_case(bare);
+            let found = sheet
+                .and_then(|s| names.iter().filter(matching).find(|n| n.scope == Some(s)))
+                .or_else(|| names.iter().filter(matching).find(|n| n.scope.is_none()))?;
+            (found.name != bare).then(|| format!("_xludf.{}", found.name))
+        }
+        None => lambdas
+            .iter()
+            .find(|l| l.eq_ignore_ascii_case(call))
+            .filter(|l| l.as_str() != call && !gridcraft_functions::is_known_function(l) && gridcraft_formula::file_prefix(l).is_none())
+            .cloned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A LET or LAMBDA kept qualified (`_xlfn.LET` under a variable `let`) still binds its
+    /// names: renaming the free name `Sales` leaves its locals alone.
+    #[test]
+    fn table_token_rewrite_respects_qualified_binders() -> Result<(), Box<dyn std::error::Error>> {
+        let text = "LET(let,0,lambda,0,_xlfn.LET(Sales,1,Sales+_xlfn.LAMBDA(Sales,Sales)(2))+Sales)";
+        let mut e = gridcraft_formula::parse(text)?;
+        assert_eq!(gridcraft_formula::print(&e), text);
+        let rename = |n: &str, _: bool, _: &[String]| n.eq_ignore_ascii_case("Sales").then(|| Expr::Name("Orders".into()));
+        assert!(rewrite_table_tokens(&mut e, &rename));
+        assert_eq!(gridcraft_formula::print(&e), "LET(let,0,lambda,0,_xlfn.LET(Sales,1,Sales+_xlfn.LAMBDA(Sales,Sales)(2))+Orders)");
+        Ok(())
+    }
+
+    #[test]
+    fn name_call_case_keeps_rewritten_followers_shared() -> Result<(), Box<dyn std::error::Error>> {
+        let mut wb = Workbook::new();
+        wb.names.push(DefinedName {
+            name: "VStack".into(),
+            scope: Some(0),
+            formula: "LAMBDA(x,x)".into(),
+            comment: String::new(),
+            hidden: false,
+            uid: DefinitionUid::fresh(),
+            legacy_grid: false,
+        });
+        let base = Arc::new(gridcraft_formula::parse("_xludf.VSTACK(A1)")?);
+        let sheet = wb.sheet_mut(0).ok_or("missing sheet")?;
+        let first = CellRef::new(0, 1);
+        let follower = CellRef::new(1, 1);
+        sheet.set_cell(first, crate::Cell::formula(Formula::from_shared(Arc::clone(&base), 0, 0)));
+        sheet.set_cell(follower, crate::Cell::formula(Formula::from_shared(base, 1, 0)));
+        wb.apply_name_call_case();
+        let sheet = wb.sheet(0).ok_or("missing sheet")?;
+        let formula_at = |c| sheet.cell(c).and_then(|cell| cell.formula.as_deref()).ok_or("missing formula");
+        let f1 = formula_at(first)?;
+        let f2 = formula_at(follower)?;
+        assert!(f1.is_shared() && f2.is_shared());
+        let (master, _, _) = f1.expr_shifted().ok_or("missing first template")?;
+        let (second, dr, dc) = f2.expr_shifted().ok_or("missing follower template")?;
+        assert!(Arc::ptr_eq(master, second));
+        assert_eq!((dr, dc), (1, 0));
+        assert_eq!(f1.text(), "_xludf.VStack(A1)");
+        assert_eq!(f2.text(), "_xludf.VStack(A2)");
+        Ok(())
+    }
+
+    /// Renaming a table rewrites a legacy array formula's text and keeps its array range.
+    #[test]
+    fn rename_table_keeps_the_array_range_of_a_formula_it_rewrites() {
+        let mut wb = Workbook::new();
+        let range = |a: &str| RangeRef::parse(a).unwrap_or_else(|| RangeRef::new(CellRef::new(0, 0), CellRef::new(0, 0)));
+        let at = CellRef::new(0, 2);
+        if let Some(sh) = wb.sheet_mut(0) {
+            let col = |n: &str| crate::TableColumn {
+                name: n.into(),
+                totals: crate::TotalsFn::None,
+                totals_label: None,
+                formula: None,
+                unique_name: None,
+                query_field_id: None,
+                xml: None,
+            };
+            sh.tables.push(crate::Table {
+                id: 1,
+                name: "Items".into(),
+                xlsx_name: None,
+                range: range("A1:A3"),
+                header_row: true,
+                totals_row: false,
+                columns: vec![col("V")],
+                style: String::new(),
+                banded_rows: false,
+                banded_cols: false,
+                first_col: false,
+                last_col: false,
+                filter_button: true,
+                filter: vec![],
+                table_type: None,
+                connection_id: None,
+                query_table: None,
+                uid: Default::default(),
+            });
+            sh.set_cell(at, crate::Cell::formula(Formula::new("TRANSPOSE(Items[V])").with_array(Some(range("C1:D1")))));
+        }
+        // Table slicers on any sheet follow the rename; one naming another table doesn't.
+        let slicer = |table: &str| crate::Slicer {
+            id: 0,
+            source: crate::SlicerSource::Table { table: table.into(), column: "V".into(), selected: Some(vec!["1".into()]) },
+            caption: String::new(),
+            anchor: crate::Anchor::default(),
+            columns: 1,
+            name: String::new(),
+            style: String::new(),
+            row_height: None,
+            imported_cache: Default::default(),
+        };
+        let mut other = crate::Sheet::new("Other");
+        other.slicers = vec![slicer("ITEMS"), slicer("Elsewhere")];
+        wb.sheets.push(Arc::new(other));
+        wb.rename_table(0, 0, "Renamed");
+        let f = wb.sheet(0).and_then(|sh| sh.cell(at)).and_then(|c| c.formula.clone());
+        assert_eq!(f.as_deref().map(Formula::text).as_deref(), Some("TRANSPOSE(Renamed[V])"));
+        assert_eq!(f.and_then(|f| f.array), Some(range("C1:D1")));
+        let tables: Vec<&str> = wb.sheets[1]
+            .slicers
+            .iter()
+            .filter_map(|s| match &s.source {
+                crate::SlicerSource::Table { table, .. } => Some(table.as_str()),
+                crate::SlicerSource::Pivot { .. } => None,
+            })
+            .collect();
+        assert_eq!(tables, ["Renamed", "Elsewhere"]);
+    }
 
     #[test]
     fn phonetics_are_additive_in_json() -> Result<(), Box<dyn std::error::Error>> {
@@ -878,10 +1576,10 @@ mod tests {
     fn rewrite_references_leaves_untouched_sheets_shared() -> Result<(), Box<dyn std::error::Error>> {
         let mut wb = Workbook::new();
         let mut other = Sheet::new("Other");
-        other.set_cell(gridcraft_core::CellRef::new(0, 0), crate::Cell::formula(Formula::new("Sheet1!A1+1")));
+        other.set_cell(gridcraft_core::CellRef::new(0, 0), crate::Cell::formula(crate::Formula::new("Sheet1!A1+1")));
         wb.sheets.push(Arc::new(other));
         let mut third = Sheet::new("Third");
-        third.set_cell(gridcraft_core::CellRef::new(0, 0), crate::Cell::formula(Formula::new("A1+1")));
+        third.set_cell(gridcraft_core::CellRef::new(0, 0), crate::Cell::formula(crate::Formula::new("A1+1")));
         // A rule that doesn't name the sheet leaves its sheet shared; one that does is rewritten.
         third.validations.push(crate::Validation { f1: "=A1>0".into(), ..Default::default() });
         wb.sheets.push(Arc::new(third));
@@ -899,7 +1597,7 @@ mod tests {
         assert!(!shared(3)?, "Fourth's rule names Sheet1");
         assert_eq!(wb.sheets.get(3).and_then(|s| s.validations.first()).map(|v| v.f1.as_str()), Some("=Data!A1>0"));
         let f = wb.sheets.get(1).and_then(|s| s.cell(gridcraft_core::CellRef::new(0, 0))).and_then(|c| c.formula.clone()).ok_or("formula")?;
-        assert_eq!(f.text, "Data!A1+1");
+        assert_eq!(f.text(), "Data!A1+1");
         Ok(())
     }
 
@@ -1009,6 +1707,15 @@ mod tests {
         }
         assert_eq!(wb.free_object_ids(4), vec![1, 2, 4, 5], "3 and the largest id are taken");
         assert_eq!(wb.next_object_id(), 1);
+    }
+
+    #[test]
+    fn free_object_ids_skip_deleted_drawing_companion_objects() -> Result<(), &'static str> {
+        let mut wb = Workbook::new();
+        wb.sheet_mut(0).ok_or("missing sheet")?.preserved =
+            Some(std::sync::Arc::new(crate::Preserved { drawing_companion_object_ids: vec![2, u32::MAX], ..Default::default() }));
+        assert_eq!(wb.free_object_ids(3), vec![1, 3, 4]);
+        Ok(())
     }
 
     /// A file can use the largest id and the one below it: nothing is free above them, so the free

@@ -7,6 +7,7 @@
 //! Every formula in the file is a legacy (pre-dynamic-array) one, so it is read with Excel's
 //! implicit `@` (see `array_formula.rs`), like an `.xlsx` formula saved without `cm`.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use craft_xls as x;
@@ -118,13 +119,13 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
         // about records it could not decode.
         for (dropped, skipped) in [
             (!s.conditional_formats.is_empty(), x::Warning::ConditionalFormattingSkipped),
-            (s.validations.iter().any(|v| validation_of(v).is_none()), x::Warning::DataValidationSkipped),
+            (s.validations.iter().any(|v| validation_of(v, &book.names).is_none()), x::Warning::DataValidationSkipped),
         ] {
             if dropped {
                 report.warn(warning(&skipped));
             }
         }
-        let sheet = sheet_of(s, &styles, &mut unparsed);
+        let sheet = sheet_of(s, &styles, &book.names, &mut unparsed);
         wb.sheets.push(Arc::new(sheet));
     }
     if unparsed {
@@ -133,7 +134,19 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
     wb.calc = calc_of(&book.calc);
     wb.calc.precision_as_displayed = book.precision_as_displayed;
     for n in &book.names {
-        wb.names.push(DefinedName { name: n.name.clone(), scope: n.scope, formula: n.formula.clone(), comment: String::new(), hidden: n.hidden });
+        let formula = with_trim_prefixes(&n.formula, &book.names).into_owned();
+        // Excel keeps an .xls workbook on Compatibility Mode's 65,536 × 256 grid: a name with
+        // relative parts wraps there, from whichever cell uses it.
+        let legacy_grid = gridcraft_formula::parse_name(&formula).is_ok_and(|e| gridcraft_formula::adjust::has_relative_refs(&e));
+        wb.names.push(DefinedName {
+            name: n.name.clone(),
+            scope: n.scope,
+            formula,
+            comment: String::new(),
+            hidden: n.hidden,
+            uid: Default::default(),
+            legacy_grid,
+        });
     }
     // Every .xls formula is a legacy (pre-dynamic-array) one: read with Excel's implicit `@`, like
     // an .xlsx formula without `cm`. Ctrl+Shift+Enter arrays are read as they are.
@@ -148,6 +161,9 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
         0,
         "Imported from an Excel 97-2003 (.xls) workbook: values, formulas, cell formatting, merged cells, column widths, row heights, defined names and data validation were read. Charts, pictures, comments and other features are not imported yet. Save as .xlsx; saving .xls is not supported.".into(),
     );
+    if let Some(notice) = crate::export_names::import_notice(&wb, functions) {
+        report.warnings.insert(0, notice);
+    }
     Ok((wb, report))
 }
 
@@ -195,9 +211,42 @@ fn calc_of(c: &x::Calc) -> CalcSettings {
     calc
 }
 
+/// craft-xls drops the `_xlfn.` of a newer function's name, so a trim reference, which `.xlsx`
+/// spells as the newer function `_xlfn._TRO_ALL(…)`, comes as `_TRO_ALL(…)`, just as a call to a
+/// workbook name `_TRO_ALL` does. A `_TRO_*` call is the trim reference unless the workbook
+/// defines a name so spelled (in any scope); it gets its prefix back so the parser reads it as
+/// one, and the formula comes back in canonical text (`A1.:.E10`) as an `.xlsx` one would.
+fn with_trim_prefixes<'a>(text: &'a str, names: &[x::DefinedName]) -> Cow<'a, str> {
+    use gridcraft_formula::{
+        lexer::{Tok, tokenize},
+        parser::trim_function_mode,
+    };
+    if !text.as_bytes().windows(5).any(|w| w.eq_ignore_ascii_case(b"_TRO_")) {
+        return Cow::Borrowed(text);
+    }
+    let Ok(tokens) = tokenize(text) else { return Cow::Borrowed(text) };
+    let mut out = String::new();
+    let mut from = 0;
+    for t in &tokens {
+        if let Tok::Func(name) = &t.tok
+            && trim_function_mode(name).is_some()
+            && !names.iter().any(|n| n.name.eq_ignore_ascii_case(name))
+        {
+            out.push_str(text.get(from..t.start).unwrap_or(""));
+            out.push_str("_xlfn.");
+            from = t.start;
+        }
+    }
+    if out.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(text.get(from..).unwrap_or(""));
+    Cow::Owned(crate::fmla::from_file(&out))
+}
+
 /// One worksheet. `unparsed` is set when a formula's text is one GridCraft can't parse: the cell
 /// keeps its saved result.
-fn sheet_of(s: &x::Sheet, styles: &[StyleId], unparsed: &mut bool) -> Sheet {
+fn sheet_of(s: &x::Sheet, styles: &[StyleId], names: &[x::DefinedName], unparsed: &mut bool) -> Sheet {
     let style = |f: Option<u16>| f.and_then(|i| styles.get(usize::from(i)).copied()).unwrap_or(StyleId::DEFAULT);
     let mut sheet = Sheet::new(&s.name);
     sheet.visibility = match s.visibility {
@@ -205,23 +254,13 @@ fn sheet_of(s: &x::Sheet, styles: &[StyleId], unparsed: &mut bool) -> Sheet {
         x::Visibility::VeryHidden => Visibility::VeryHidden,
         _ => Visibility::Visible,
     };
-    for (at, c) in &s.cells {
-        let formula = c.formula.as_ref().and_then(|f| {
-            let mut parsed = Formula::new(&f.text);
-            if parsed.expr.is_none() {
-                *unparsed = true;
-                return None;
-            }
-            // A one-cell Ctrl+Shift+Enter array keeps its range, as when an .xlsx is read: it
-            // evaluates as an array, not with implicit intersection.
-            parsed.array = f.array.map(range);
-            Some(Arc::new(parsed))
-        });
-        sheet.cells.set(cell_ref(*at), Cell { value: value(&c.value), formula, style: style(c.format), py: None });
-    }
     sheet.merges = s.merges.iter().map(|r| range(*r)).collect();
     if let Some(h) = s.default_row_height {
-        sheet.default_row_height = pt_to_px(f64::from(h) / 20.0);
+        let px = pt_to_px(f64::from(h) / 20.0);
+        sheet.default_row_height = px;
+        if (px - gridcraft_model::DEFAULT_ROW_HEIGHT).abs() > 0.01 {
+            sheet.default_row_height_custom = Some(true);
+        }
     }
     for (&col, c) in &s.columns {
         let px = col_width_to_px(f64::from(c.width) / 256.0);
@@ -234,6 +273,7 @@ fn sheet_of(s: &x::Sheet, styles: &[StyleId], unparsed: &mut bool) -> Sheet {
             outline: c.outline,
             collapsed: c.collapsed,
             style: c.format.map(|f| style(Some(f))).filter(|&id| id != StyleId::DEFAULT),
+            ..Default::default()
         };
         if info != LineInfo::default() {
             sheet.cols.insert(u32::from(col), info);
@@ -248,10 +288,27 @@ fn sheet_of(s: &x::Sheet, styles: &[StyleId], unparsed: &mut bool) -> Sheet {
             outline: row.outline,
             collapsed: row.collapsed,
             style: row.format.map(|f| style(Some(f))).filter(|&id| id != StyleId::DEFAULT),
+            ..LineInfo::default()
         };
         if info != LineInfo::default() {
             sheet.rows.insert(r, info);
         }
+    }
+    for (at, c) in &s.cells {
+        let formula = c.formula.as_ref().and_then(|f| {
+            let mut parsed = Formula::new(&with_trim_prefixes(&f.text, names));
+            if !parsed.has_cached_expr() {
+                *unparsed = true;
+                return None;
+            }
+            // A one-cell Ctrl+Shift+Enter array keeps its range, as when an .xlsx is read: it
+            // evaluates as an array, not with implicit intersection.
+            parsed.array = f.array.map(range);
+            Some(Arc::new(parsed))
+        });
+        // The line formats are in place, so an empty record is kept only where it overrides its
+        // row or column format.
+        sheet.set_cell_record(cell_ref(*at), Cell { value: value(&c.value), formula, style: style(c.format), rich: Default::default(), py: None });
     }
     if let Some(v) = s.view {
         sheet.show_formulas = v.show_formulas;
@@ -260,7 +317,7 @@ fn sheet_of(s: &x::Sheet, styles: &[StyleId], unparsed: &mut bool) -> Sheet {
         sheet.show_zeros = v.show_zeros;
         sheet.right_to_left = v.right_to_left;
     }
-    sheet.validations = s.validations.iter().filter_map(validation_of).collect();
+    sheet.validations = s.validations.iter().filter_map(|v| validation_of(v, names)).collect();
     if let Some(text) = &s.print_area {
         sheet.print.print_area = crate::read::parse_print_area(text);
     }
@@ -274,7 +331,7 @@ fn sheet_of(s: &x::Sheet, styles: &[StyleId], unparsed: &mut bool) -> Sheet {
 
 /// A data validation rule, as `sheet_read` maps a SpreadsheetML `dataValidation`: a list that
 /// is not a literal refers to cells (`=…`).
-fn validation_of(v: &x::DataValidation) -> Option<Validation> {
+fn validation_of(v: &x::DataValidation, names: &[x::DefinedName]) -> Option<Validation> {
     let ranges: Vec<RangeRef> = v.ranges.iter().map(|r| range(*r)).collect();
     if ranges.is_empty() {
         return None;
@@ -289,11 +346,8 @@ fn validation_of(v: &x::DataValidation) -> Option<Validation> {
         x::ValidationType::Custom => ValidationKind::Custom,
         _ => ValidationKind::Any,
     };
-    let f1 = if kind == ValidationKind::List && !v.formula1.is_empty() && !v.formula1.starts_with('"') {
-        format!("={}", v.formula1)
-    } else {
-        v.formula1.clone()
-    };
+    let f1 = with_trim_prefixes(&v.formula1, names);
+    let f1 = if kind == ValidationKind::List && !f1.is_empty() && !f1.starts_with('"') { format!("={f1}") } else { f1.into_owned() };
     Some(Validation {
         ranges,
         kind,
@@ -308,7 +362,7 @@ fn validation_of(v: &x::DataValidation) -> Option<Validation> {
             _ => CfOperator::Between,
         },
         f1,
-        f2: v.formula2.clone(),
+        f2: v.formula2.as_deref().map(|f| with_trim_prefixes(f, names).into_owned()),
         allow_blank: v.allow_blank,
         in_cell_dropdown: v.in_cell_dropdown,
         input_title: v.prompt_title.clone(),
@@ -333,7 +387,8 @@ fn color(c: x::Color) -> Color {
 }
 
 fn font_of(f: &x::Font) -> Font {
-    let mut font = Font::default();
+    // BIFF fonts name a fixed face; there is no DrawingML font scheme link.
+    let mut font = Font { minor: false, ..Font::default() };
     if let Some(name) = &f.name {
         font.name = name.clone();
     }
@@ -420,7 +475,7 @@ fn style_of(f: &x::CellFormat) -> Style {
     let b = f.borders;
     Style {
         font: font_of(&f.font),
-        num_fmt: if f.number_format.eq_ignore_ascii_case("General") { NumFmt::default() } else { NumFmt::new(&f.number_format) },
+        num_fmt: if f.number_format.eq_ignore_ascii_case("General") { NumFmt::default() } else { NumFmt::from_flattened(&f.number_format) },
         protection: Protection { locked: f.locked, hidden: f.hidden },
         align: Alignment {
             h: match a.h {
@@ -458,8 +513,32 @@ fn style_of(f: &x::CellFormat) -> Style {
         fill: match pattern(f.fill.pattern) {
             PatternType::None => Fill::default(),
             PatternType::Solid => Fill::solid(color(f.fill.fg)),
-            p => Fill { pattern: p, fg: color(f.fill.fg), bg: color(f.fill.bg) },
+            p => Fill { pattern: p, fg: color(f.fill.fg), bg: color(f.fill.bg), gradient: false },
         },
         ..Style::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A formatted blank is stored only where its format differs from the one its row (first)
+    /// or column would give it.
+    #[test]
+    fn formatted_blanks_are_kept_only_where_they_override_their_line() {
+        let mut s = x::Sheet::default();
+        s.columns.insert(1, x::Column { format: Some(1), ..Default::default() });
+        s.rows.insert(4, x::Row { format: Some(2), ..Default::default() });
+        for (row, format) in [(0, 1), (1, 2), (4, 2)] {
+            s.cells.insert(x::CellRef::new(row, 1), x::Cell { format: Some(format), ..Default::default() });
+        }
+        let styles = [StyleId::DEFAULT, StyleId(1), StyleId(2)];
+        let sheet = sheet_of(&s, &styles, &[], &mut false);
+        let stored = |row| sheet.cells.get(CellRef::new(row, 1)).map(|c| c.style);
+        assert_eq!(stored(0), None, "the column format already applies");
+        assert_eq!(stored(1), Some(StyleId(2)));
+        assert_eq!(stored(4), None, "the row format already applies");
+        assert_eq!(sheet.cells.len(), 1);
     }
 }

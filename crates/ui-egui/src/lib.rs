@@ -55,6 +55,7 @@ pub mod objects;
 pub mod outline;
 pub mod panes;
 pub mod paper_view;
+mod pivot_filter;
 pub mod pivot_pane;
 pub mod printing;
 pub mod quick_analysis;
@@ -89,7 +90,7 @@ mod services;
 mod state;
 
 pub use clock::{monotonic_ms, now_ms};
-pub use services::{Chrome, Inbox, Services};
+pub use services::{Chrome, HostSaveFn, Inbox, Services};
 pub use state::{NoticeKind, OpenWindow, SaveAnswer, SaveLossAnswer, SheetView};
 pub mod desktop_theme;
 
@@ -268,6 +269,9 @@ pub struct SheetApp {
     pub toast: Option<(String, f64)>,
     /// Dismissible info bar under the ribbon (open-time notices).
     pub notice: Option<Notice>,
+    /// Per open workbook (its `uid`): the path it was saved to and the save warnings last shown
+    /// for it there, so AutoSave shows a notice again only when the warnings change.
+    save_warnings_shown: std::collections::HashMap<u64, (Option<String>, Vec<String>)>,
     pub services: Services,
     pub printing: printing::State,
     print_feedback_seen: Option<printing::Feedback>,

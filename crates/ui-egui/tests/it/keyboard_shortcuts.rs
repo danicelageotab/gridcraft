@@ -284,6 +284,40 @@ fn selection_mode_command_sets_and_reports_without_a_dialog() {
 }
 
 #[test]
+fn formula_from_above_a_table_total_keeps_the_table_name() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Qty"], [3], [4]]})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:A3", "hasHeaders": true})).unwrap();
+    s.execute("table.totalRow", json!({"table": "Table1", "on": true})).unwrap();
+    s.execute("cell.set", json!({"cell": "A4", "input": "=SUBTOTAL(109,Table1[Qty])"})).unwrap();
+    s.execute("selection.set", json!({"range": "A5"})).unwrap();
+    let mut h = harness(s);
+    key(&mut h, Key::Quote, CTRL);
+    // The total shows as `=SUBTOTAL(109,[Qty])` in its own cell; below the table that would
+    // name no table.
+    assert_eq!(h.state().editor.as_ref().map(|e| e.text.clone()).as_deref(), Some("=SUBTOTAL(109,Table1[Qty])"));
+}
+
+#[test]
+fn formula_from_above_localizes_a_table_formula_before_entry() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Qty"], [3], [4]]})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:A3", "hasHeaders": true})).unwrap();
+    s.execute("table.totalRow", json!({"table": "Table1", "on": true})).unwrap();
+    s.execute("cell.set", json!({"cell": "A4", "input": "=SUM(Table1[Qty],1.5)"})).unwrap();
+    s.execute("selection.set", json!({"range": "A5"})).unwrap();
+    let mut h = harness(s);
+    h.state_mut().run("app.language.set", json!({"language": "es"})).unwrap();
+    key(&mut h, Key::Quote, CTRL);
+    assert_eq!(h.state().editor.as_ref().map(|e| e.text.as_str()), Some("=SUMA(Table1[Qty];1,5)"));
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    let sh = h.state().session.active().unwrap().wb.active().unwrap();
+    assert_eq!(sh.value(CellRef::parse("A5").unwrap()), gridcraft_engine::core::Value::Number(8.5));
+}
+
+#[test]
 fn windows_and_mac_variants() {
     let cmd = CTRL;
     let mac_cmd = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
@@ -363,7 +397,8 @@ fn alt_down_opens_autofilter_headers_without_changing_the_workbook() {
             let mut h = harness(session);
             let before = h.state().session.active().unwrap().wb.clone();
             key(&mut h, Key::ArrowDown, Modifiers::ALT);
-            let (column, _row, at) = h.state().grid.filter_menu.expect("Alt+Down must open the filter header menu");
+            let menu = h.state().grid.filter_menu.expect("Alt+Down must open the filter header menu");
+            let (column, at) = (menu.header.col, menu.at);
             let d = h.state().session.active().unwrap();
             let active = CellRef::parse(cell).unwrap();
             assert_eq!(column, active.col);
@@ -413,7 +448,7 @@ fn alt_down_only_opens_enabled_table_filter_buttons() {
         session.execute("selection.set", json!({"cell": "B1"})).unwrap();
         let mut h = harness(session);
         key(&mut h, Key::ArrowDown, Modifiers::ALT);
-        assert_eq!(h.state().grid.filter_menu.map(|(column, _, _)| column), enabled.then_some(1));
+        assert_eq!(h.state().grid.filter_menu.map(|menu| menu.header.col), enabled.then_some(1));
         assert_eq!(h.state().session.active().unwrap().selection.active.a1(), "B1");
     }
 }

@@ -1,5 +1,6 @@
 use super::graph::{HashMap, HashSet, Key};
-use super::{Evaluator, Host, Workbook, stack_position};
+use super::{Evaluator, Host, OneCellReading, Workbook, reads_linked, stack_position};
+use crate::eval::PivotIndexState;
 use crate::spill_index::{Cover, SpillIndex};
 use gridcraft_core::{Array, CellError, CellRef, RangeRef, Value};
 use gridcraft_formula::Expr;
@@ -17,12 +18,18 @@ const MAX_ITERATION_WORK: usize = 10_000_000;
 /// A block's results by last row: its sum and count, or `None` when it can't be summed from constants.
 type BlockSums = std::collections::BTreeMap<u32, Option<(f64, u64)>>;
 
+/// Maximum cells in a single range array kept in [`PassHost::range_cache`], and total cells cached
+/// across all ranges before the cache is evicted to bound pass memory.
+const MAX_SINGLE_CACHE_CELLS: usize = 524_288;
+const MAX_RANGE_CACHE_CELLS: usize = 4_000_000;
 pub(super) struct PassHost<'a> {
     wb: &'a Workbook,
-    exprs: &'a HashMap<Key, std::sync::Arc<Expr>>,
+    exprs: &'a HashMap<Key, (std::sync::Arc<Expr>, i32, i32)>,
     pub(super) results: HashMap<Key, Value>,
     pending: HashSet<Key>,
     in_progress: HashSet<Key>,
+    /// Values formulas showed before this pass cleared spill layout.
+    saved: Option<&'a HashMap<Key, Value>>,
     /// New spills found during the pass: anchor → array.
     pub(super) spills: HashMap<Key, std::sync::Arc<Array>>,
     /// Where the areas in `spills` are, so a read finds the ones it meets without scanning them all.
@@ -30,6 +37,14 @@ pub(super) struct PassHost<'a> {
     /// Used range per sheet: the workbook doesn't change during a pass, and working it out walks
     /// every row, so once per sheet rather than once per range read.
     used: HashMap<usize, Option<RangeRef>>,
+    /// Evaluated range arrays (`(sheet, range)` → `(Arc<Array>, index_accounted)`) once every cell
+    /// in the range has finished evaluating; entries on a sheet are invalidated only when a
+    /// multi-cell dynamic-array spill lands on that sheet.
+    range_cache: HashMap<(usize, RangeRef), (std::sync::Arc<Array>, bool)>,
+    range_cache_cells: usize,
+    /// Bounding box of kept spills per sheet, maintained incrementally so `used_range` and
+    /// `range_sum` stay O(1) even when hundreds of spills exist on another sheet.
+    sheet_spill_bounds: HashMap<usize, RangeRef>,
     rng: &'a mut u64,
     /// Who held a spill before the calculation; unset: every formula did (reading order decides).
     pub(super) standing: Option<&'a super::Standing>,
@@ -75,6 +90,14 @@ pub(super) struct PassHost<'a> {
     pub(super) tainted: HashSet<Key>,
     /// Whether the formula being evaluated has read a previous value.
     taint: bool,
+    /// Whether the formula being evaluated used something in a linked workbook that can't be
+    /// calculated from the link's saved values ([`Host::note_unknown_link`]).
+    unknown_link: bool,
+    /// After an edit, the formulas that read a changed cell, directly or through other formulas
+    /// (see [`Calc::readers`]). A formula over something uncalculable in a linked workbook keeps
+    /// the value it showed unless it is one of them; then it is calculated, the uncalculable part
+    /// being `#REF!`. `None` (loading, F9): every such formula keeps its value.
+    pub(super) reached: Option<&'a HashSet<Key>>,
     /// "Set precision as displayed" is on: results are rounded to their cells' formats before
     /// they are stored or read by other formulas.
     precision: Option<crate::DisplayedPrecision>,
@@ -90,19 +113,36 @@ pub(super) struct PassHost<'a> {
     /// result is laid out (an array spills from the cell, as a formula's does). Each one is in
     /// `pending` until it is laid out, so a formula that reads it first gets its new value.
     python: HashMap<Key, Value>,
+    /// How SUMPRODUCT reads a reference that holds one cell: the current Excel's, unless
+    /// [`evaluate_expr_as`](super::evaluate_expr_as) reads an older Excel's cache again.
+    pub(super) reading: OneCellReading,
+    /// Memoized lazy pivot-index build outcomes per `(sheet, pivot_idx)` for this pass so
+    /// repeated `GETPIVOTDATA` formulas against a stale/unindexable pivot do not rebuild the
+    /// pivot index on every call.
+    pivot_index_state: HashMap<(usize, usize), PivotIndexState>,
 }
 
 impl<'a> PassHost<'a> {
-    pub(super) fn new(wb: &'a Workbook, exprs: &'a HashMap<Key, std::sync::Arc<Expr>>, rng: &'a mut u64, now: f64) -> Self {
+    pub(super) fn new(
+        wb: &'a Workbook,
+        exprs: &'a HashMap<Key, (std::sync::Arc<Expr>, i32, i32)>,
+        rng: &'a mut u64,
+        now: f64,
+        saved: Option<&'a HashMap<Key, Value>>,
+    ) -> Self {
         PassHost {
             wb,
             exprs,
             results: HashMap::with_capacity_and_hasher(exprs.len(), Default::default()),
             pending: exprs.keys().copied().collect(),
             in_progress: HashSet::default(),
+            saved,
             spills: HashMap::default(),
             spill_index: SpillIndex::default(),
             used: HashMap::default(),
+            range_cache: HashMap::default(),
+            range_cache_cells: 0,
+            sheet_spill_bounds: HashMap::default(),
             rng,
             standing: None,
             now,
@@ -126,11 +166,15 @@ impl<'a> PassHost<'a> {
             members: HashSet::default(),
             tainted: HashSet::default(),
             taint: false,
+            unknown_link: false,
+            reached: None,
             precision: wb.calc.precision_as_displayed.then(crate::DisplayedPrecision::new),
             stack_top: 0,
             out_of_stack: false,
             sums: HashMap::default(),
             python: HashMap::default(),
+            reading: OneCellReading::default(),
+            pivot_index_state: HashMap::default(),
         }
     }
 
@@ -194,6 +238,7 @@ fn spill_blocked(host: &PassHost<'_>, (sheet, anchor): Key, a: &Array) -> bool {
     end.row >= gridcraft_core::MAX_ROWS
         || end.col >= gridcraft_core::MAX_COLS
         || sh.merges.iter().any(|m| m.intersects(&range))
+        || sh.pivots.iter().filter_map(|pt| pt.last_range).any(|report| report.intersects(&range))
         || (a.data.len() > 1 && sh.tables.iter().any(|t| t.range.contains(anchor)))
         || sh.cells.iter_range(range).any(|(c, cell)| c != anchor && (!cell.value.is_empty() || cell.formula.is_some()))
         || sh.spill.range(range.start..=range.end).any(|(c, _)| range.contains(*c) && spilled_over(*c))
@@ -243,10 +288,59 @@ fn stored_spill_in<'s>(sheet: &'s gridcraft_model::Sheet, range: RangeRef, f: &m
 }
 
 impl PassHost<'_> {
+    fn clear_range_cache(&mut self) {
+        self.range_cache.clear();
+        self.range_cache_cells = 0;
+    }
+
+    /// Invalidates cached range arrays on `sheet` only, preserving cached ranges and lookup
+    /// indexes on all other sheets.
+    fn invalidate_sheet_range_cache(&mut self, sheet: usize) {
+        let mut freed = 0usize;
+        self.range_cache.retain(|&(s, _), (arr, accounted)| {
+            if s == sheet {
+                let cost = if *accounted { arr.data.len().saturating_mul(2) } else { arr.data.len() };
+                freed = freed.saturating_add(cost);
+                false
+            } else {
+                true
+            }
+        });
+        self.range_cache_cells = self.range_cache_cells.saturating_sub(freed);
+    }
+
+    /// Records a surviving spill in per-sheet bounds and invalidates `range_cache` on `sheet`
+    /// only when the spill writes off-anchor cells (`rows > 1 || cols > 1`).
+    fn record_kept_spill(&mut self, (sheet, anchor): Key, a: &Array) {
+        if a.rows >= 1 && a.cols >= 1 {
+            let end = CellRef::new(
+                anchor.row.saturating_add((a.rows as u32).saturating_sub(1)),
+                anchor.col.saturating_add((a.cols as u32).saturating_sub(1)),
+            );
+            let r = RangeRef::new(anchor, end);
+            self.sheet_spill_bounds.entry(sheet).and_modify(|prev| *prev = prev.union(&r)).or_insert(r);
+            if a.rows > 1 || a.cols > 1 {
+                self.invalidate_sheet_range_cache(sheet);
+            }
+        }
+    }
+
+    fn rebuild_spill_bounds(&mut self) {
+        self.sheet_spill_bounds.clear();
+        for (&(sheet, anchor), a) in &self.spills {
+            if a.rows >= 1 && a.cols >= 1 {
+                let end = CellRef::new(
+                    anchor.row.saturating_add((a.rows as u32).saturating_sub(1)),
+                    anchor.col.saturating_add((a.cols as u32).saturating_sub(1)),
+                );
+                let r = RangeRef::new(anchor, end);
+                self.sheet_spill_bounds.entry(sheet).and_modify(|prev| *prev = prev.union(&r)).or_insert(r);
+            }
+        }
+    }
+
     fn range_has_spill(&mut self, sheet: usize, range: RangeRef) -> bool {
-        let mut arrays = Vec::new();
-        self.spill_index.meeting(sheet, range, &mut arrays);
-        if !arrays.is_empty() {
+        if self.spill_index.intersects(sheet, range) {
             return true;
         }
         let Some(sh) = self.wb.sheet(sheet) else { return false };
@@ -317,9 +411,10 @@ impl PassHost<'_> {
         if let Some(result) = self.python.get(&k).cloned() {
             return self.python_result(k, result);
         }
-        let Some(expr) = self.exprs.get(&k) else {
+        let Some((expr, dr, dc)) = self.exprs.get(&k) else {
             return self.wb.sheet(k.0).map(|s| s.value(k.1)).unwrap_or_default();
         };
+        let (expr, shift) = (std::sync::Arc::clone(expr), (*dr, *dc));
         if self.suspend.is_some() {
             // Unwinding to `calculate`: the value is thrown away. A formula read at the limit is
             // calculated with the suspended one, so the evaluations are not restarted for each.
@@ -352,13 +447,15 @@ impl PassHost<'_> {
         if self.iterate {
             self.stack.push(k);
         }
-        let expr = std::sync::Arc::clone(expr);
+        let outer_unknown = std::mem::replace(&mut self.unknown_link, false);
         let outer_out_of_stack = std::mem::replace(&mut self.out_of_stack, false);
+        let legacy = self.wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.formula.as_ref()).and_then(|f| f.array);
         let v = {
-            let mut ev = Evaluator::new(self, k.0, k.1);
+            let mut ev = Evaluator::with_shift(self, k.0, k.1, shift).with_legacy_array(legacy.is_some());
             ev.value_root(&expr)
         };
         let out_of_stack = std::mem::replace(&mut self.out_of_stack, outer_out_of_stack);
+        let unknown = std::mem::replace(&mut self.unknown_link, outer_unknown);
         if out_of_stack && self.depth > 1 && self.suspend.is_none() {
             // It ran out of the stack left below the formulas that read it: it is calculated
             // from the top instead, as a formula needed at `MAX_NESTED` levels deep is.
@@ -382,8 +479,10 @@ impl PassHost<'_> {
             self.taint = outer_taint;
             return Value::Error(CellError::Calc);
         }
+        // Excel keeps showing what it saved for a formula over a linked value it can't calculate,
+        // until the formula has to be calculated again.
+        let v = if unknown && !self.reached.is_some_and(|r| r.contains(&k)) { self.saved_value(k).unwrap_or(v) } else { v };
         // A legacy array formula fills the range it was entered in.
-        let legacy = self.wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.formula.as_ref()).and_then(|f| f.array);
         let v = match legacy {
             Some(range) => fit_to_range(v, range),
             None => v,
@@ -403,7 +502,7 @@ impl PassHost<'_> {
         // A blank cell shows as 0 in a formula's result, inside an array as well (`=A1:A3`,
         // FILTER or SORT of a range with blanks). GROUPBY and PIVOTBY lay out blank cells
         // of their own, which stay blank.
-        let keep_blanks = matches!(&*expr, Expr::Call(n, _) if matches!(n.as_str(), "GROUPBY" | "PIVOTBY"));
+        let keep_blanks = matches!(&*expr, Expr::Call(n, _) if n.eq_ignore_ascii_case("GROUPBY") || n.eq_ignore_ascii_case("PIVOTBY"));
         let v = match v {
             Value::Array(a) => {
                 let a = if keep_blanks || !a.data.iter().any(|x| matches!(x, Value::Empty)) {
@@ -445,16 +544,40 @@ impl PassHost<'_> {
             v => v,
         };
         // An array that can't spill is #SPILL! for the formulas evaluated after it in this pass too.
-        let v = match self.spills.get(&k) {
-            Some(a) if spill_blocked(self, k, a) => {
+        let v = match self.spills.get(&k).cloned() {
+            Some(a) if spill_blocked(self, k, &a) => {
                 self.spills.remove(&k);
                 self.spill_index.remove(k);
                 Value::Error(CellError::Spill)
             }
-            _ => v,
+            Some(a) => {
+                self.record_kept_spill(k, &a);
+                v
+            }
+            None => v,
         };
         self.results.insert(k, v.clone());
         v
+    }
+
+    /// The value a formula showed before this pass, if any: what it was saved with, or last
+    /// calculated to. A spilled array, or a legacy array formula's range, comes back whole. A
+    /// blank formula cell has none (a typed formula, or one a structural edit made read other
+    /// cells): formulas show 0 for blank.
+    fn saved_value(&self, k @ (sheet, at): Key) -> Option<Value> {
+        if let Some(v) = self.saved.and_then(|saved| saved.get(&k)) {
+            return Some(v.clone());
+        }
+        let sh = self.wb.sheet(sheet)?;
+        if sh.value(at).is_empty() {
+            return None;
+        }
+        let block = sh.spill_ranges.get(&at).copied().or_else(|| sh.cell(at)?.formula.as_ref()?.array);
+        if let Some(range) = block.filter(|r| !r.is_single()) {
+            let data = range.iter().map(|c| sh.value(c)).collect();
+            return Array::new(range.height() as usize, range.width() as usize, data).map(|a| Value::Array(std::sync::Arc::new(a)));
+        }
+        Some(sh.value(at))
     }
 
     /// A Python cell's kept result as its value: an array spills from the cell unless it is
@@ -477,13 +600,17 @@ impl PassHost<'_> {
             }
             v => v,
         };
-        let v = match self.spills.get(&k) {
-            Some(a) if spill_blocked(self, k, a) => {
+        let v = match self.spills.get(&k).cloned() {
+            Some(a) if spill_blocked(self, k, &a) => {
                 self.spills.remove(&k);
                 self.spill_index.remove(k);
                 Value::Error(CellError::Spill)
             }
-            _ => v,
+            Some(a) => {
+                self.record_kept_spill(k, &a);
+                v
+            }
+            None => v,
         };
         self.results.insert(k, v.clone());
         v
@@ -532,6 +659,8 @@ impl PassHost<'_> {
                 self.spills.remove(&a);
                 self.spill_index.remove(a);
             }
+            self.rebuild_spill_bounds();
+            self.clear_range_cache();
             for k in &again {
                 self.calculate(*k);
             }
@@ -584,11 +713,37 @@ impl Host for PassHost<'_> {
     fn workbook(&self) -> &Workbook {
         self.wb
     }
+    fn note_unknown_link(&mut self) {
+        self.unknown_link = true;
+    }
     fn stack_top(&self) -> Option<usize> {
         (self.depth > 1).then_some(self.stack_top)
     }
     fn stack_exhausted(&mut self) {
         self.out_of_stack = true;
+    }
+    fn is_cell_active(&self, sheet: usize, c: CellRef) -> bool {
+        let k = (sheet, c);
+        self.in_progress.contains(&k) || self.waiting.contains(&k)
+    }
+    fn is_cell_occupied(&self, sheet: usize, c: CellRef) -> bool {
+        let k = (sheet, c);
+        if let Some(v) = self.results.get(&k) {
+            return !v.is_empty();
+        }
+        let covering = match self.spill_index.covering(sheet, c) {
+            Cover::None => None,
+            Cover::One(a) => self.spills.get_key_value(&(sheet, a)),
+            Cover::Many => self.spills.iter().find(|(a, arr)| a.0 == sheet && spill_covers(a.1, arr, c)),
+        };
+        if let Some((anchor, arr)) = covering {
+            let (dr, dc) = ((c.row - anchor.1.row) as usize, (c.col - anchor.1.col) as usize);
+            return !arr.get(dr, dc).is_none_or(Value::is_empty);
+        }
+        self.wb.sheet(sheet).is_some_and(|s| s.cell(c).is_some_and(|cell| cell.formula.is_some() || cell.py.is_some()) || !s.value(c).is_empty())
+    }
+    fn one_cell_reading(&self) -> OneCellReading {
+        self.reading
     }
     fn spill_range(&mut self, sheet: usize, anchor: CellRef) -> Option<RangeRef> {
         let k = (sheet, anchor);
@@ -713,6 +868,45 @@ impl Host for PassHost<'_> {
         }
         out
     }
+    /// Evaluates `range` into a shared [`Array`], caching ranges up to [`MAX_SINGLE_CACHE_CELLS`]
+    /// while no cell inside `range` is in progress or waiting and dynamic-array spills are unchanged.
+    fn range_array(&mut self, sheet: usize, range: RangeRef) -> Option<std::sync::Arc<Array>> {
+        if !self.iterate
+            && let Some((arr, accounted)) = self.range_cache.get_mut(&(sheet, range))
+        {
+            let arr = std::sync::Arc::clone(arr);
+            if !*accounted && arr.has_lookup_index() {
+                *accounted = true;
+                self.range_cache_cells = self.range_cache_cells.saturating_add(arr.data.len());
+                if self.range_cache_cells > MAX_RANGE_CACHE_CELLS {
+                    // Keep the entry we just hit so an indexed range never evicts itself.
+                    self.range_cache.clear();
+                    let cost = arr.data.len().saturating_mul(2);
+                    self.range_cache.insert((sheet, range), (std::sync::Arc::clone(&arr), true));
+                    self.range_cache_cells = cost;
+                }
+            }
+            return Some(arr);
+        }
+        let (h, w) = (range.height() as usize, range.width() as usize);
+        let cells = h.saturating_mul(w);
+        let data = self.range_values(sheet, range);
+        let arr = std::sync::Arc::new(Array::new(h, w, data)?);
+        if !self.iterate
+            && cells <= MAX_SINGLE_CACHE_CELLS
+            && self.suspend.is_none()
+            && !self.in_progress.iter().any(|&(s, c)| s == sheet && range.contains(c))
+            && !self.waiting.iter().any(|&(s, c)| s == sheet && range.contains(c))
+        {
+            if self.range_cache_cells.saturating_add(cells) > MAX_RANGE_CACHE_CELLS {
+                self.range_cache.clear();
+                self.range_cache_cells = 0;
+            }
+            self.range_cache_cells = self.range_cache_cells.saturating_add(cells);
+            self.range_cache.insert((sheet, range), (std::sync::Arc::clone(&arr), false));
+        }
+        Some(arr)
+    }
     fn visit_range(&mut self, sheet: usize, range: RangeRef, f: &mut dyn FnMut(&Value) -> bool) -> bool {
         let wb = self.wb;
         let Some(sh) = wb.sheet(sheet) else { return false };
@@ -766,7 +960,7 @@ impl Host for PassHost<'_> {
     fn range_sum(&mut self, sheet: usize, range: RangeRef) -> Option<(f64, u64)> {
         // Constants can't change during a pass, so a block's result stays valid for it. Spills
         // found in this pass (and iteration, which tracks what a read depends on) go the long way.
-        if self.iterate || self.spills.keys().any(|a| a.0 == sheet) {
+        if self.iterate || self.sheet_spill_bounds.contains_key(&sheet) {
             return None;
         }
         let sh = self.wb.sheet(sheet)?;
@@ -809,7 +1003,11 @@ impl Host for PassHost<'_> {
     }
     fn used_range(&mut self, sheet: usize) -> Option<RangeRef> {
         let wb = self.wb;
-        *self.used.entry(sheet).or_insert_with(|| wb.sheet(sheet).and_then(|s| s.used_range()))
+        let base = *self.used.entry(sheet).or_insert_with(|| crate::eval::used_range_of(wb, sheet));
+        match self.sheet_spill_bounds.get(&sheet) {
+            Some(sb) => Some(base.map_or(*sb, |prev| prev.union(sb))),
+            None => base,
+        }
     }
     fn now_serial(&self) -> f64 {
         self.now
@@ -823,4 +1021,43 @@ impl Host for PassHost<'_> {
         *self.rng = x;
         (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
     }
+    fn ensure_pivot_index(&mut self, sheet: usize, pivot_idx: usize) -> PivotIndexState {
+        if let Some(&state) = self.pivot_index_state.get(&(sheet, pivot_idx)) {
+            return state;
+        }
+        let state = crate::pivotdata::build_pivot_index(self.wb, sheet, pivot_idx);
+        self.pivot_index_state.insert((sheet, pivot_idx), state);
+        state
+    }
+}
+
+/// The arrays formulas into linked workbooks showed before a full recalculation clears spill
+/// layout, by anchor: what `PassHost::saved_value` hands back for them. Empty without links.
+pub(super) fn saved_arrays(wb: &Workbook) -> HashMap<Key, Value> {
+    if wb.external_books.is_empty() {
+        return HashMap::default();
+    }
+    let linked_arrays: HashSet<Key> = wb
+        .sheets
+        .iter()
+        .enumerate()
+        .flat_map(|(sheet, sh)| {
+            sh.cells.iter().filter_map(move |(at, cell)| {
+                let formula = cell.formula.as_ref()?;
+                let block = sh.spill_ranges.get(&at).copied().or(formula.array);
+                (block.is_some_and(|range| !range.is_single()) && reads_linked(wb, sheet, formula)).then_some((sheet, at))
+            })
+        })
+        .collect();
+    let mut saved = HashMap::with_capacity_and_hasher(linked_arrays.len(), Default::default());
+    for &(sheet, at) in &linked_arrays {
+        let Some(sh) = wb.sheet(sheet) else { continue };
+        let block = sh.spill_ranges.get(&at).copied().or_else(|| sh.cell(at).and_then(|c| c.formula.as_ref()?.array));
+        let Some(range) = block.filter(|r| !r.is_single()) else { continue };
+        let data = range.iter().map(|c| sh.value(c)).collect();
+        if let Some(array) = Array::new(range.height() as usize, range.width() as usize, data) {
+            saved.insert((sheet, at), Value::Array(std::sync::Arc::new(array)));
+        }
+    }
+    saved
 }

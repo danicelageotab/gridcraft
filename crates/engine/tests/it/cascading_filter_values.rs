@@ -34,6 +34,8 @@ fn python_cells_offer_cached_results_without_exposing_or_changing_code() {
     assert_eq!(doc.wb.active().unwrap().cell(CellRef::parse("B3").unwrap()).unwrap().py.as_ref().unwrap().code, "secret_input * 2");
 }
 
+/// A slicer's native table criteria still hide rows outside the worksheet filter's columns, and
+/// keep doing so on Reapply; the worksheet filter's own choices stay independent of them.
 #[test]
 fn slicer_criteria_outside_the_sheet_filters_columns_are_still_applied() {
     let mut s = Session::new();
@@ -50,7 +52,7 @@ fn slicer_criteria_outside_the_sheet_filters_columns_are_still_applied() {
     assert_eq!(sh.autofilter.as_ref().unwrap().range.a1(), "A1:A3");
     assert!(!sh.is_row_hidden(1));
     assert!(sh.is_row_hidden(2));
-    assert_eq!(filter_values(&s.doc().unwrap().wb, 0, 0), vec![("one".into(), true)]);
+    assert_eq!(filter_values(&s.doc().unwrap().wb, 0, 0), vec![("one".into(), true), ("two".into(), true)]);
 
     s.execute("data.reapply", json!({})).unwrap();
     assert!(s.doc().unwrap().wb.active().unwrap().is_row_hidden(2));
@@ -232,6 +234,19 @@ fn choices_match_color_criteria_and_do_not_infer_icon_matches_from_hidden_rows()
         vec![("plain".into(), true), ("red".into(), true)],
         "unsupported icon criteria cannot distinguish manual and current-column hiding"
     );
+}
+
+#[test]
+fn stated_automatic_font_colour_filter_matches_automatic_cell_fonts() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Name", "Color"], ["red", 1], ["plain", 2]]})).unwrap();
+    s.execute("home.fontColor", json!({"range": "B2", "color": "#FF0000"})).unwrap();
+    s.execute("data.filter", json!({"range": "A1:B3"})).unwrap();
+    let sh = Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap();
+    sh.autofilter.as_mut().unwrap().criteria = vec![(1, FilterCriterion::AutomaticFontColor)];
+    s.execute("data.reapply", json!({})).unwrap();
+    assert_eq!(filter_values(&s.doc().unwrap().wb, 0, 0), vec![("plain".into(), true)]);
 }
 
 #[test]

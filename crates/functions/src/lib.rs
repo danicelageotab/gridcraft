@@ -80,6 +80,7 @@ pub(crate) mod text;
 pub(crate) mod util;
 
 pub use ets::Timeline;
+pub use lookup::{lookup_vec_pos, vh_lookup_pos};
 pub use stat::{aggregate_values, aggregate_values_k};
 
 /// The numbers `SUM` adds from `args`, in order, with its coercion and error rules: numbers in a
@@ -97,16 +98,39 @@ pub struct Arg {
     /// A written argument whose value came out blank (a lookup of an empty cell): given, not
     /// omitted, although its value is `Value::Empty`.
     pub blank_value: bool,
+    /// A reference read only inside its sheet's used range (`A:A`, `1:1`): the reference's full
+    /// (height, width). Its array holds the top-left part; every cell past it is blank. `None`
+    /// when the value has the reference's shape.
+    pub full_shape: Option<(usize, usize)>,
 }
 
 impl Arg {
     /// A literal (non-reference) argument.
     pub fn val(value: impl Into<Value>) -> Arg {
-        Arg { value: value.into(), from_ref: false, blank_value: false }
+        Arg { value: value.into(), from_ref: false, blank_value: false, full_shape: None }
     }
     /// An argument that came from a cell or range reference.
     pub fn reference(value: impl Into<Value>) -> Arg {
-        Arg { value: value.into(), from_ref: true, blank_value: false }
+        Arg { value: value.into(), from_ref: true, blank_value: false, full_shape: None }
+    }
+
+    /// (height, width) of the argument as written: the reference's full shape when its value was
+    /// cut to the used range, else the shape of its value (1×1 for a scalar).
+    pub fn shape(&self) -> (usize, usize) {
+        self.full_shape.unwrap_or(match &self.value {
+            Value::Array(a) => (a.rows, a.cols),
+            _ => (1, 1),
+        })
+    }
+
+    /// Cells of the reference past its value: blanks the used range cut off.
+    pub fn cut_blanks(&self) -> u64 {
+        let (h, w) = self.shape();
+        let read = match &self.value {
+            Value::Array(a) => a.data.len(),
+            _ => 1,
+        };
+        (h as u64).saturating_mul(w as u64).saturating_sub(read as u64)
     }
 }
 
@@ -117,6 +141,10 @@ pub trait Ctx {
     fn now_serial(&self) -> f64;
     /// Uniform in [0, 1).
     fn random(&mut self) -> f64;
+    /// Whether the worksheet containing the calling formula uses Lotus transition evaluation.
+    fn transition_evaluation(&self) -> bool {
+        false
+    }
     /// For the database functions: whether the formula in the criteria cell at (`row`, `col`) holds
     /// for `record` (a row of `db` below its labels). `None` when that cell holds no formula or the
     /// criteria didn't come from a reference.
@@ -245,21 +273,77 @@ fn registry() -> &'static (Vec<FnSpec>, HashMap<&'static str, usize>) {
     })
 }
 
+/// Names of functions the evaluator implements itself (merged into the function list for UI).
+pub const SPECIAL_FUNCTIONS: &[&str] = &[
+    "IF",
+    "IFS",
+    "IFERROR",
+    "IFNA",
+    "CHOOSE",
+    "SWITCH",
+    "ROW",
+    "COLUMN",
+    "ROWS",
+    "COLUMNS",
+    "AREAS",
+    "ISREF",
+    "ISFORMULA",
+    "FORMULATEXT",
+    "SHEET",
+    "SHEETS",
+    "OFFSET",
+    "INDIRECT",
+    "INDEX",
+    "CELL",
+    "TRIMRANGE",
+    "GETPIVOTDATA",
+    "SUBTOTAL",
+    "AGGREGATE",
+    "TEXT",
+    "LET",
+    "LAMBDA",
+    "ISOMITTED",
+    "MAP",
+    "REDUCE",
+    "SCAN",
+    "BYROW",
+    "BYCOL",
+    "MAKEARRAY",
+];
+
+/// Whether the worksheet library or the evaluator handles this function name.
+pub fn is_known_function(name: &str) -> bool {
+    canonical_function_name(name).is_some()
+}
+
+/// Canonical spelling of a worksheet or evaluator built-in, if it is known.
+pub fn canonical_function_name(name: &str) -> Option<&'static str> {
+    SPECIAL_FUNCTIONS.iter().copied().find(|special| special.eq_ignore_ascii_case(name)).or_else(|| lookup(name).map(|spec| spec.name))
+}
+
+/// No registered function name is longer (`registry_is_consistent` checks it), so an upper-cased
+/// name to look up fits a buffer this long.
+const MAX_NAME_LEN: usize = 32;
+
 /// Looks a function up by name (case-insensitive; `_xlfn.`- and `_xlws.`-free names). A
-/// `_xludf.` name is user-defined and never found.
+/// `_xludf.` name is user-defined and never found. Never allocates: the evaluator looks up every
+/// call of a defined LAMBDA name, every time it runs.
 pub fn lookup(name: &str) -> Option<&'static FnSpec> {
-    let mut n = name.trim().to_ascii_uppercase();
-    loop {
-        if let Some(r) = n.strip_prefix("_XLFN.") {
-            n = r.to_string();
-        } else if let Some(r) = n.strip_prefix("_XLWS.") {
-            n = r.to_string();
-        } else {
-            break;
-        }
+    let strip = |n: &'static str, s: &str| -> Option<usize> { s.get(..n.len()).filter(|p| p.eq_ignore_ascii_case(n)).map(|_| n.len()) };
+    let mut n = name.trim();
+    while let Some(len) = strip("_XLFN.", n).or_else(|| strip("_XLWS.", n)) {
+        n = &n[len..];
+    }
+    let mut buf = [0u8; MAX_NAME_LEN];
+    if n.bytes().any(|b| b.is_ascii_lowercase()) {
+        // A longer name is no function's.
+        let upper = buf.get_mut(..n.len())?;
+        upper.copy_from_slice(n.as_bytes());
+        upper.make_ascii_uppercase();
+        n = std::str::from_utf8(upper).ok()?;
     }
     let (v, map) = registry();
-    map.get(n.as_str()).and_then(|&i| v.get(i))
+    map.get(n).and_then(|&i| v.get(i))
 }
 
 /// Every registered function.
@@ -285,6 +369,7 @@ mod tests {
         for s in all() {
             assert!(seen.insert(s.name), "duplicate function {}", s.name);
             assert_eq!(s.name, s.name.to_ascii_uppercase(), "{} not upper-case", s.name);
+            assert!(s.name.len() <= MAX_NAME_LEN && lookup(&s.name.to_ascii_lowercase()).is_some_and(|f| f.name == s.name), "{} lookup", s.name);
             assert!(s.min_args <= s.max_args, "{} arity", s.name);
             assert!(!s.description.is_empty() && !s.signature.is_empty(), "{} docs", s.name);
         }
@@ -292,6 +377,8 @@ mod tests {
         assert!(all().len() >= 400);
         assert!(lookup("_xlfn._xlws.sort").is_some_and(|s| s.name == "SORT"));
         assert!(lookup("nosuchfn").is_none());
+        assert!(lookup(" _XlFn._xlws.Sort ").is_some_and(|s| s.name == "SORT"));
+        assert!(lookup(&"x".repeat(MAX_NAME_LEN + 1)).is_none() && lookup("_xludf.sum").is_none());
         for s in all() {
             assert!(lookup(&format!("_xlfn.{}", s.name.to_ascii_lowercase())).is_some_and(|x| x.name == s.name));
         }

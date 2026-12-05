@@ -22,7 +22,6 @@ craft-cfb = { workspace = true }
 craft-csv = { workspace = true }
 craft-drawingml = { workspace = true }
 craft-math = { workspace = true }
-craft-ods = { workspace = true }
 craft-offcrypto = { workspace = true }
 craft-opc = { workspace = true }
 craft-xls = { workspace = true }
@@ -31,8 +30,15 @@ craft-xlsx = { workspace = true }
 thiserror = { workspace = true }
 quick-xml = { workspace = true }
 zip = { workspace = true }
+flate2 = { workspace = true }
+crc32fast = { workspace = true }
 sha2 = { workspace = true }
+log = { workspace = true }
 
 [dev-dependencies]
 # Every registered function name, for the formula file-spelling test.
 gridcraft-functions = { workspace = true }
+gridcraft-numfmt = { workspace = true }
+serde_json = { workspace = true }
+# Synthetic BIFF8 workbooks with a built-in date format, for the XLS format-identity test.
+craft-xls = { workspace = true, features = ["test-support"] }

@@ -583,9 +583,11 @@ fn theme(s: &mut Session, p: &Json) -> Result<Json> {
         cx.wb.theme.colors = colors;
         if let Some(m) = &major {
             cx.wb.theme.major_font = m.clone();
+            cx.wb.theme.major_latin_unset = m.is_empty();
         }
         if let Some(m) = &minor {
             cx.wb.theme.minor_font = m.clone();
+            cx.wb.theme.minor_latin_unset = m.is_empty();
         }
         Ok(Json::Null)
     })

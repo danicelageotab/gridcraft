@@ -23,6 +23,18 @@ pub enum Visibility {
     VeryHidden,
 }
 
+pub(crate) fn drawing_reference(o: ObjRef) -> Option<crate::DrawingRef> {
+    use crate::DrawingRef;
+    match o.kind {
+        ObjKind::Chart => Some(DrawingRef::Chart(o.id)),
+        ObjKind::Image => Some(DrawingRef::Image(o.id)),
+        ObjKind::Shape | ObjKind::Equation => Some(DrawingRef::Shape(o.id)),
+        ObjKind::Group => Some(DrawingRef::Group(o.id)),
+        ObjKind::Slicer => Some(DrawingRef::Slicer(o.id)),
+        ObjKind::Control => None,
+    }
+}
+
 /// How a sheet is displayed (View › Workbook Views; `<sheetView view="…">` in XLSX).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -95,6 +107,12 @@ pub struct Sheet {
     /// sheet by its id keeps finding it; 0 for a sheet the file did not have. Not in JSON.
     #[serde(skip)]
     pub file_id: u32,
+    /// Whether this sheet was copied in the current session. Not persisted.
+    #[serde(skip)]
+    pub copied_in_session: bool,
+    /// Whether this worksheet uses Lotus 1-2-3 transition formula evaluation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transition_evaluation: bool,
     pub cells: CellStore,
     /// Static pictures are sparse rich content. Ordinary cells carry no picture pointer.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "picture_map")]
@@ -110,6 +128,19 @@ pub struct Sheet {
     /// Default column width and row height in pixels at 96 dpi (a file stores row heights in points).
     pub default_col_width: f32,
     pub default_row_height: f32,
+    /// Imported base column width in characters, when no explicit default width overrides it.
+    /// Only CELL("width") reads this; layout uses `default_col_width`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xlsx_base_col_width: Option<u8>,
+    /// Geometry profile of the worksheet, separate from the values saved in the source file.
+    #[serde(default, skip_serializing_if = "crate::Geometry::is_legacy")]
+    pub geometry: crate::Geometry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_geometry: Option<crate::SavedSheetGeometry>,
+    /// Whether `sheetFormatPr customHeight="1"` was set in the source file (`None` when
+    /// created programmatically or unspecified, falling back to `DEFAULT_ROW_HEIGHT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_row_height_custom: Option<bool>,
     pub merges: Vec<RangeRef>,
     /// Frozen rows and columns (top/left).
     pub freeze: Option<(u32, u32)>,
@@ -151,6 +182,18 @@ pub struct Sheet {
     /// On-sheet slicer widgets (filter a table column by clicking value tiles).
     #[serde(default)]
     pub slicers: Vec<Slicer>,
+    /// Groups of floating objects (members back to front; nested groups too).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<crate::DrawingGroup>,
+    /// Source DrawingML placements, keyed by the imported object's model identity.
+    #[serde(skip)]
+    pub drawing_files: std::collections::HashMap<crate::DrawingRef, crate::DrawingFile>,
+    /// DrawingML nonvisual IDs and names, independent of editable geometry.
+    #[serde(skip)]
+    pub drawing_names: std::collections::HashMap<crate::DrawingRef, (usize, String)>,
+    /// Imported top-level drawing order, independent of geometry edits and object IDs.
+    #[serde(skip)]
+    pub drawing_order: std::collections::HashMap<crate::DrawingRef, usize>,
     /// Form controls (buttons, sliders, spin buttons). They paint above every other object and
     /// take clicks first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -158,6 +201,12 @@ pub struct Sheet {
     /// PivotTables whose output lives on this sheet.
     #[serde(default)]
     pub pivots: Vec<PivotTable>,
+    /// Report areas of the file's PivotTables that GridCraft did not import (an .xls PivotTable,
+    /// an ODS DataPilot table). Their cells are plain cells; `GETPIVOTDATA` over one shows the
+    /// value the file saved until the formula has to be calculated again. Moved with rows and
+    /// columns; not in JSON.
+    #[serde(skip)]
+    pub unimported_pivots: Vec<RangeRef>,
     pub protection: Option<SheetProtection>,
     /// Allow Edit Ranges (meaningful while the sheet is protected).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -173,6 +222,11 @@ pub struct Sheet {
     /// tables). Goes away with the sheet; not in JSON.
     #[serde(skip)]
     pub preserved: Option<Arc<crate::preserved::Preserved>>,
+    /// Text cells whose reading (furigana) is not the first one of their text in
+    /// [`crate::Workbook::phonetics`]: the index of theirs there, or `None` for a cell whose text
+    /// has no reading. Applies while the cell holds that reading's text. Not in JSON.
+    #[serde(skip)]
+    pub phonetic_cells: BTreeMap<CellRef, Option<u32>>,
 }
 
 fn yes() -> bool {
@@ -195,6 +249,8 @@ impl Sheet {
             name: name.into(),
             uid: SheetUid::fresh(),
             file_id: 0,
+            copied_in_session: false,
+            transition_evaluation: false,
             cells: CellStore::new(),
             cell_pictures: BTreeMap::new(),
             spill: BTreeMap::new(),
@@ -203,6 +259,10 @@ impl Sheet {
             rows: BTreeMap::new(),
             default_col_width: DEFAULT_COL_WIDTH,
             default_row_height: DEFAULT_ROW_HEIGHT,
+            xlsx_base_col_width: None,
+            geometry: crate::Geometry::default(),
+            saved_geometry: None,
+            default_row_height_custom: None,
             merges: vec![],
             freeze: None,
             tab_color: None,
@@ -228,8 +288,13 @@ impl Sheet {
             shapes: vec![],
             sparklines: vec![],
             slicers: vec![],
+            groups: vec![],
+            drawing_files: std::collections::HashMap::new(),
+            drawing_names: std::collections::HashMap::new(),
+            drawing_order: std::collections::HashMap::new(),
             controls: vec![],
             pivots: vec![],
+            unimported_pivots: vec![],
             protection: None,
             edit_ranges: vec![],
             print: PrintSettings::default(),
@@ -237,6 +302,7 @@ impl Sheet {
             view_top_left: CellRef::default(),
             view: SheetViewMode::Normal,
             preserved: None,
+            phonetic_cells: BTreeMap::new(),
         }
     }
 
@@ -295,6 +361,8 @@ impl Sheet {
             if s.kind == ShapeKind::Equation { ObjKind::Equation } else { ObjKind::Shape }
         } else if self.slicers.iter().any(|o| o.id == id) {
             ObjKind::Slicer
+        } else if self.drawing_group(id).is_some() {
+            ObjKind::Group
         } else if self.controls.iter().any(|o| o.id == id) {
             ObjKind::Control
         } else {
@@ -317,17 +385,22 @@ impl Sheet {
             ObjKind::Shape => self.shapes.iter().find(|c| c.id == o.id).map(|c| c.anchor),
             ObjKind::Slicer => self.slicers.iter().find(|c| c.id == o.id).map(|c| c.anchor),
             ObjKind::Equation => self.shapes.iter().find(|c| c.id == o.id && c.kind == ShapeKind::Equation).map(|c| c.anchor),
+            ObjKind::Group => self.group_anchor(o.id).or_else(|| self.drawing_group(o.id).map(|g| g.anchor)),
             ObjKind::Control => self.controls.iter().find(|c| c.id == o.id).map(|c| c.anchor),
         }
     }
 
     pub fn object_anchor_mut(&mut self, o: ObjRef) -> Option<&mut Anchor> {
+        if let Some(reference) = drawing_reference(o) {
+            self.invalidate_drawing_file(reference);
+        }
         match o.kind {
             ObjKind::Chart => self.charts.iter_mut().find(|c| c.id == o.id).map(|c| &mut c.anchor),
             ObjKind::Image => self.images.iter_mut().find(|c| c.id == o.id).map(|c| &mut c.anchor),
             ObjKind::Shape => self.shapes.iter_mut().find(|c| c.id == o.id).map(|c| &mut c.anchor),
             ObjKind::Slicer => self.slicers.iter_mut().find(|c| c.id == o.id).map(|c| &mut c.anchor),
             ObjKind::Equation => self.shapes.iter_mut().find(|c| c.id == o.id && c.kind == ShapeKind::Equation).map(|c| &mut c.anchor),
+            ObjKind::Group => self.groups.iter_mut().find(|g| g.id == o.id).map(|g| &mut g.anchor),
             ObjKind::Control => self.controls.iter_mut().find(|c| c.id == o.id).map(|c| &mut c.anchor),
         }
     }
@@ -339,12 +412,24 @@ impl Sheet {
             v.retain(|x| !f(x));
             v.len() != n
         }
+        if let Some(reference) = drawing_reference(o) {
+            self.invalidate_drawing_file(reference);
+            self.drawing_names.remove(&reference);
+            self.drawing_order.remove(&reference);
+        }
         match o.kind {
             ObjKind::Chart => take(&mut self.charts, |c| c.id == o.id),
             ObjKind::Image => take(&mut self.images, |c| c.id == o.id),
             ObjKind::Shape => take(&mut self.shapes, |c| c.id == o.id),
             ObjKind::Slicer => take(&mut self.slicers, |c| c.id == o.id),
             ObjKind::Equation => take(&mut self.shapes, |c| c.id == o.id && c.kind == ShapeKind::Equation),
+            ObjKind::Group => {
+                let had = self.drawing_group(o.id).is_some();
+                if had {
+                    self.delete_group(o.id);
+                }
+                had
+            }
             ObjKind::Control => take(&mut self.controls, |c| c.id == o.id),
         }
     }
@@ -359,7 +444,20 @@ impl Sheet {
             .chain(self.images.iter().map(|o| &o.anchor))
             .chain(self.shapes.iter().map(|o| &o.anchor))
             .chain(self.slicers.iter().map(|o| &o.anchor))
+            .chain(self.groups.iter().map(|g| &g.anchor))
             .chain(self.controls.iter().map(|o| &o.anchor))
+    }
+
+    /// The objects [`Sheet::object_anchors`] visits, in its order. Every shape, an equation
+    /// included, is an [`ObjKind::Shape`], as line following names it.
+    pub fn object_refs(&self) -> impl Iterator<Item = ObjRef> + '_ {
+        let refs = |kind: ObjKind| move |id: u32| ObjRef::new(kind, id);
+        (self.charts.iter().map(|o| o.id).map(refs(ObjKind::Chart)))
+            .chain(self.images.iter().map(|o| o.id).map(refs(ObjKind::Image)))
+            .chain(self.shapes.iter().map(|o| o.id).map(refs(ObjKind::Shape)))
+            .chain(self.slicers.iter().map(|o| o.id).map(refs(ObjKind::Slicer)))
+            .chain(self.groups.iter().map(|g| g.id).map(refs(ObjKind::Group)))
+            .chain(self.controls.iter().map(|o| o.id).map(refs(ObjKind::Control)))
     }
 
     pub fn object_anchors_mut(&mut self) -> impl Iterator<Item = &mut Anchor> {
@@ -369,6 +467,7 @@ impl Sheet {
             .chain(self.images.iter_mut().map(|o| &mut o.anchor))
             .chain(self.shapes.iter_mut().map(|o| &mut o.anchor))
             .chain(self.slicers.iter_mut().map(|o| &mut o.anchor))
+            .chain(self.groups.iter_mut().map(|g| &mut g.anchor))
             .chain(self.controls.iter_mut().map(|o| &mut o.anchor))
     }
     /// Displayed value of a cell: its own value, or a spilled value.
@@ -418,9 +517,10 @@ impl Sheet {
         }
     }
     pub fn style_id(&self, c: CellRef) -> StyleId {
-        if let Some(cell) = self.cells.get(c) {
-            return cell.style;
-        }
+        self.cells.get(c).map_or_else(|| self.inherited_style_id(c), |cell| cell.style)
+    }
+    /// The style at this address in the absence of an individual cell record.
+    pub fn inherited_style_id(&self, c: CellRef) -> StyleId {
         if let Some(s) = self.rows.get(&c.row).and_then(|r| r.style) {
             return s;
         }
@@ -428,12 +528,21 @@ impl Sheet {
     }
     pub fn set_value(&mut self, c: CellRef, v: Value) {
         let style = self.style_id(c);
-        self.set_cell(c, Cell { value: v, formula: None, style, py: None });
+        self.set_cell(c, Cell { value: v, formula: None, style, rich: Default::default(), py: None });
     }
     /// Replaces content, removing any picture at this address. Style-only edits use set_style.
     pub fn set_cell(&mut self, c: CellRef, cell: Cell) {
         self.cell_pictures.remove(&c);
-        self.cells.set(c, cell);
+        self.set_cell_record(c, cell);
+    }
+    /// Replaces a scalar record without touching pictures. A blank is only needed if its
+    /// style differs from the row or column style that would otherwise apply.
+    pub fn set_cell_record(&mut self, c: CellRef, cell: Cell) {
+        if !cell.has_content() && cell.is_redundant(self.inherited_style_id(c)) {
+            self.cells.remove(c);
+        } else {
+            self.cells.set(c, cell);
+        }
     }
     pub fn remove_cell(&mut self, c: CellRef) -> Option<Cell> {
         self.cell_pictures.remove(&c);
@@ -447,7 +556,7 @@ impl Sheet {
     /// Pictures retain a scalar fallback for calculation and unsupported consumers.
     pub fn set_picture(&mut self, c: CellRef, picture: Arc<CellPicture>) {
         let style = self.style_id(c);
-        self.cells.set(c, Cell { value: Value::Error(gridcraft_core::CellError::Value), formula: None, style, py: None });
+        self.cells.set(c, Cell { value: Value::Error(gridcraft_core::CellError::Value), formula: None, style, rich: Default::default(), py: None });
         self.cell_pictures.insert(c, picture);
     }
     pub fn input_text(&self, c: CellRef) -> String {
@@ -456,7 +565,7 @@ impl Sheet {
     pub fn set_style(&mut self, c: CellRef, style: StyleId) {
         let mut cell = self.cells.get(c).cloned().unwrap_or_default();
         cell.style = style;
-        self.cells.set(c, cell);
+        self.set_cell_record(c, cell);
     }
 
     // ---- geometry
@@ -498,16 +607,42 @@ impl Sheet {
     pub fn is_row_filtered(&self, row: u32) -> bool {
         self.is_row_hidden(row) && self.filter_row_spans().iter().any(|&(first, last)| row >= first && row <= last)
     }
+    /// Fold the exact worksheet proxy into its table, preferring existing native criteria.
+    pub fn adopt_table_autofilter(&mut self, table: usize) {
+        let t = &mut self.tables[table];
+        if let Some(af) = self.autofilter.take_if(|af| t.matches_autofilter(af.range)) {
+            for (offset, criterion) in af.criteria {
+                if !t.filter.iter().any(|(o, _)| *o == offset) {
+                    t.filter.push((offset, criterion));
+                }
+            }
+        }
+    }
+
+    /// Effective range of a worksheet AutoFilter, including when it proxies a table's filter.
+    pub fn effective_autofilter_range(&self, range: RangeRef) -> RangeRef {
+        self.tables.iter().find(|t| t.totals_row && t.range == range).and_then(Table::autofilter_range).unwrap_or(range)
+    }
+
     /// The row spans (first, last) an applied filter can hide: the data rows of the sheet
     /// AutoFilter while it has criteria, and of each filtered table.
     pub fn filter_row_spans(&self) -> Vec<(u32, u32)> {
-        let sheet = self.autofilter.as_ref().filter(|af| !af.criteria.is_empty()).map(|af| (af.range.start.row.saturating_add(1), af.range.end.row));
+        let sheet = self.autofilter.as_ref().filter(|af| !af.criteria.is_empty()).map(|af| {
+            let range = self.effective_autofilter_range(af.range);
+            (range.start.row.saturating_add(1), range.end.row)
+        });
         let tables = self.tables.iter().filter(|t| !t.filter.is_empty()).filter_map(|t| t.data_range()).map(|r| (r.start.row, r.end.row));
         sheet.into_iter().chain(tables).collect()
     }
     pub fn is_col_hidden(&self, col: u32) -> bool {
-        self.cols.get(&col).is_some_and(|r| r.hidden)
+        self.cols.get(&col).is_some_and(|line| line.hidden || (self.geometry != crate::Geometry::Legacy && line.size == Some(0.0)))
     }
+    /// Whether the row stores any cell, styled blanks included, or a cell picture.
+    pub fn row_has_cells(&self, row: u32) -> bool {
+        self.cells.row(row, 0, gridcraft_core::MAX_COLS - 1).next().is_some()
+            || self.cell_pictures.range(CellRef::new(row, 0)..=CellRef::new(row, gridcraft_core::MAX_COLS - 1)).next().is_some()
+    }
+
     /// Y offset (points) of the top of `row`.
     pub fn row_top(&self, row: u32) -> f64 {
         let mut y = row as f64 * self.default_row_height as f64;
@@ -541,12 +676,79 @@ impl Sheet {
     pub fn table_at(&self, c: CellRef) -> Option<&Table> {
         self.tables.iter().find(|t| t.range.contains(c))
     }
+    pub fn pivot_at(&self, c: CellRef) -> Option<&PivotTable> {
+        self.pivots.iter().find(|p| p.last_range.is_some_and(|r| r.contains(c)))
+    }
+
+    /// The shared work extent: stored cells (styled blanks included) and spills. Print, export,
+    /// calculation, charts, pivots and the other work bounds use it; inspection and Last Cell
+    /// use [`Sheet::reported_used_range`] instead.
     pub fn used_range(&self) -> Option<RangeRef> {
         let mut r = self.cells.used_range();
         for sr in self.spill_ranges.values() {
             r = Some(r.map_or(*sr, |x| x.union(sr)));
         }
         r
+    }
+    /// The worksheet's reported UsedRange: the shared extent grown by measured row heights,
+    /// row styles and column styles, plus the line metadata described in parity note X33.
+    /// A row height can be saved even when it isn't an effective geometry override. A bare row
+    /// (`saved_element` alone) doesn't count. Lines grow only their own axis; an axis with no
+    /// cells or counted lines spans its first line.
+    pub fn reported_used_range(&self) -> Option<RangeRef> {
+        fn span(lines: &BTreeMap<u32, LineInfo>, cells: Option<(u32, u32)>, counts: impl Fn(&LineInfo) -> bool) -> Option<(u32, u32)> {
+            if let Some((start, end)) = cells {
+                let first = lines.range(..start).find(|(_, l)| counts(l)).map_or(start, |(&i, _)| i);
+                let last =
+                    lines.range((std::ops::Bound::Excluded(end), std::ops::Bound::Unbounded)).rfind(|(_, l)| counts(l)).map_or(end, |(&i, _)| i);
+                return Some((first, last));
+            }
+            let mut lines = lines.iter();
+            let (&first, _) = lines.find(|(_, l)| counts(l))?;
+            let last = lines.rfind(|(_, l)| counts(l)).map_or(first, |(&i, _)| i);
+            Some((first, last))
+        }
+        let cells = self.used_range();
+        let rows = span(&self.rows, cells.map(|u| (u.start.row, u.end.row)), |l| {
+            l.size.is_some() || l.saved_size.is_some() || l.style.is_some() || l.hidden || l.outline > 0 || l.collapsed
+        });
+        let cols = span(&self.cols, cells.map(|u| (u.start.col, u.end.col)), |l| l.style.is_some() || l.outline > 0 || l.collapsed);
+        if rows.is_none() && cols.is_none() {
+            return None;
+        }
+        let (r0, r1) = rows.unwrap_or_default();
+        let (c0, c1) = cols.unwrap_or_default();
+        Some(RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1)))
+    }
+    /// Excel's Last Cell (Ctrl+End, Go To Special › Last cell): the bottom-right corner of
+    /// [`Sheet::reported_used_range`], stepped back over its trailing rows and columns of zero
+    /// size (hidden ones included), never past its first line; A1 on an empty sheet.
+    pub fn last_cell(&self) -> CellRef {
+        self.last_cell_if_used().unwrap_or_default()
+    }
+
+    /// Last Cell for reports that distinguish an empty sheet from a used A1.
+    pub fn last_cell_if_used(&self) -> Option<CellRef> {
+        fn visible_end(lines: &BTreeMap<u32, LineInfo>, default_size: f32, start: u32, mut end: u32) -> u32 {
+            for (&line, info) in lines.range(start..=end).rev() {
+                if line < end && default_size > 0.0 {
+                    return end;
+                }
+                if !info.hidden && info.size.unwrap_or(default_size) > 0.0 {
+                    return line;
+                }
+                if line == start {
+                    return start;
+                }
+                end = line - 1;
+            }
+            if default_size > 0.0 { end } else { start }
+        }
+        let u = self.reported_used_range()?;
+        Some(CellRef::new(
+            visible_end(&self.rows, self.default_row_height, u.start.row, u.end.row),
+            visible_end(&self.cols, self.default_col_width, u.start.col, u.end.col),
+        ))
     }
     pub fn is_protected(&self) -> bool {
         self.protection.is_some()
@@ -942,6 +1144,10 @@ mod tests {
                 source: None,
                 by_rows: false,
                 pivot: None,
+                axis_number_formats: Default::default(),
+                pivot_label_formats: Default::default(),
+                area_style: Default::default(),
+                user_shapes: Default::default(),
             }),
             ObjKind::Image => s.images.push(Image { id, anchor, data: Arc::new(vec![]), mime: String::new(), alt: String::new() }),
             ObjKind::Shape | ObjKind::Equation => s.shapes.push(Shape {
@@ -955,9 +1161,29 @@ mod tests {
                 format: ShapeFormat::default(),
                 math: EquationCache::default(),
             }),
-            ObjKind::Slicer => {
-                s.slicers.push(Slicer { id, table: String::new(), column: String::new(), caption: String::new(), anchor, selected: None, columns: 1 })
-            }
+            ObjKind::Slicer => s.slicers.push(Slicer {
+                id,
+                source: crate::SlicerSource::Table { table: String::new(), column: String::new(), selected: None },
+                caption: String::new(),
+                anchor,
+                columns: 1,
+                name: String::new(),
+                style: String::new(),
+                row_height: None,
+                imported_cache: Default::default(),
+            }),
+            ObjKind::Group => s.groups.push(crate::DrawingGroup {
+                id,
+                name: String::new(),
+                anchor,
+                child_offset: (0, 0),
+                child_extent: (1, 1),
+                flip: (false, false),
+                rotation: 0,
+                member_rotations: Vec::new(),
+                members: Vec::new(),
+                file: None,
+            }),
             ObjKind::Control => s.controls.push(FormControl { id, anchor, ..Default::default() }),
         }
     }

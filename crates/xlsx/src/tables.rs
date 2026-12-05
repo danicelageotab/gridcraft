@@ -18,7 +18,7 @@ const BUILTIN_FORMATS: [(u32, &str); 36] = [
     (11, "0.00E+00"),
     (12, "# ?/?"),
     (13, "# ??/??"),
-    (14, "m/d/yyyy"),
+    (14, gridcraft_core::region::EN_US.short_date),
     (15, "d-mmm-yy"),
     (16, "d-mmm"),
     (17, "mmm-yy"),
@@ -26,11 +26,11 @@ const BUILTIN_FORMATS: [(u32, &str); 36] = [
     (19, "h:mm:ss AM/PM"),
     (20, "h:mm"),
     (21, "h:mm:ss"),
-    (22, "m/d/yyyy h:mm"),
-    (37, "#,##0 ;(#,##0)"),
-    (38, "#,##0 ;[Red](#,##0)"),
+    (22, gridcraft_core::region::EN_US.datetime),
+    (37, "#,##0_);(#,##0)"),
+    (38, "#,##0_);[Red](#,##0)"),
     (39, "#,##0.00;(#,##0.00)"),
-    (40, "#,##0.00;[Red](#,##0.00)"),
+    (40, "#,##0.00_);[Red](#,##0.00)"),
     (41, "_(* #,##0_);_(* \\(#,##0\\);_(* \"-\"_);_(@_)"),
     (42, "_(\"$\"* #,##0_);_(\"$\"* \\(#,##0\\);_(\"$\"* \"-\"_);_(@_)"),
     (43, "_(* #,##0.00_);_(* \\(#,##0.00\\);_(* \"-\"??_);_(@_)"),
@@ -46,11 +46,10 @@ pub fn builtin_format(id: u32) -> Option<&'static str> {
     BUILTIN_FORMATS.iter().find(|(i, _)| *i == id).map(|(_, c)| *c)
 }
 
-/// Id to write for a format code when it is a locale-independent built-in. The currency formats
-/// 5–8 and the accounting formats with a currency, 42 and 44, are written as custom formats because
-/// their meaning depends on the reader's locale.
+/// Id to write for a locale-independent code. Regional dates are written by explicit identity
+/// only; a literal code that happens to match their en-US spelling stays literal.
 pub fn builtin_id(code: &str) -> Option<u32> {
-    BUILTIN_FORMATS.iter().find(|(i, c)| *c == code && !matches!(i, 5..=8 | 42 | 44)).map(|(i, _)| *i)
+    BUILTIN_FORMATS.iter().find(|(i, c)| *c == code && !matches!(i, 5..=8 | 14 | 22 | 42 | 44)).map(|(i, _)| *i)
 }
 
 pub use gridcraft_core::color::INDEXED;
@@ -112,190 +111,9 @@ pub fn paper_dimension_pt(value: &str) -> Option<f32> {
     (n.is_finite() && n > 0.0).then_some(n * factor)
 }
 
-/// Functions introduced after Excel 2007 that files store with the `_xlfn.` prefix. Entries with
-/// `_xlws.` get `_xlfn._xlws.`.
-/// NETWORKDAYS.INTL and WORKDAY.INTL are in the file format's own function list, so they're saved without `_xlfn.` (#3517).
-const FUTURE_FUNCTIONS: &[&str] = &[
-    "ACOT",
-    "ACOTH",
-    "AGGREGATE",
-    "ARABIC",
-    "ARRAYTOTEXT",
-    "BASE",
-    "BETA.DIST",
-    "BETA.INV",
-    "BINOM.DIST",
-    "BINOM.DIST.RANGE",
-    "BINOM.INV",
-    "BITAND",
-    "BITLSHIFT",
-    "BITOR",
-    "BITRSHIFT",
-    "BITXOR",
-    "BYCOL",
-    "BYROW",
-    "CEILING.MATH",
-    "CEILING.PRECISE",
-    "CHISQ.DIST",
-    "CHISQ.DIST.RT",
-    "CHISQ.INV",
-    "CHISQ.INV.RT",
-    "CHISQ.TEST",
-    "CHOOSECOLS",
-    "CHOOSEROWS",
-    "COMBINA",
-    "CONCAT",
-    "CONFIDENCE.NORM",
-    "CONFIDENCE.T",
-    "COT",
-    "COTH",
-    "COVARIANCE.P",
-    "COVARIANCE.S",
-    "CSC",
-    "CSCH",
-    "DAYS",
-    "DECIMAL",
-    "DETECTLANGUAGE",
-    "DROP",
-    "ENCODEURL",
-    "ERF.PRECISE",
-    "ERFC.PRECISE",
-    "EXPAND",
-    "EXPON.DIST",
-    "F.DIST",
-    "F.DIST.RT",
-    "F.INV",
-    "F.INV.RT",
-    "F.TEST",
-    "FIELDVALUE",
-    "FILTERXML",
-    "FLOOR.MATH",
-    "FLOOR.PRECISE",
-    "FORECAST.ETS",
-    "FORECAST.ETS.CONFINT",
-    "FORECAST.ETS.SEASONALITY",
-    "FORECAST.ETS.STAT",
-    "FORECAST.LINEAR",
-    "FORMULATEXT",
-    "GAMMA",
-    "GAMMA.DIST",
-    "GAMMA.INV",
-    "GAMMALN.PRECISE",
-    "GAUSS",
-    "GROUPBY",
-    "HSTACK",
-    "HYPGEOM.DIST",
-    "IFNA",
-    "IFS",
-    "IMAGE",
-    "IMCOSH",
-    "IMCOT",
-    "IMCSC",
-    "IMCSCH",
-    "IMSEC",
-    "IMSECH",
-    "IMSINH",
-    "IMTAN",
-    "ISFORMULA",
-    "ISOMITTED",
-    "ISOWEEKNUM",
-    "LAMBDA",
-    "LET",
-    "LOGNORM.DIST",
-    "LOGNORM.INV",
-    "MAKEARRAY",
-    "MAP",
-    "MAXIFS",
-    "MINIFS",
-    "MODE.MULT",
-    "MODE.SNGL",
-    "MUNIT",
-    "NEGBINOM.DIST",
-    "NORM.DIST",
-    "NORM.INV",
-    "NORM.S.DIST",
-    "NORM.S.INV",
-    "NUMBERVALUE",
-    "PDURATION",
-    "PERCENTILE.EXC",
-    "PERCENTILE.INC",
-    "PERCENTOF",
-    "PERCENTRANK.EXC",
-    "PERCENTRANK.INC",
-    "PERMUTATIONA",
-    "PHI",
-    "PIVOTBY",
-    "POISSON.DIST",
-    "QUARTILE.EXC",
-    "QUARTILE.INC",
-    "RANDARRAY",
-    "RANK.AVG",
-    "RANK.EQ",
-    "REDUCE",
-    "REGEXEXTRACT",
-    "REGEXREPLACE",
-    "REGEXTEST",
-    "RRI",
-    "SCAN",
-    "SEC",
-    "SECH",
-    "SEQUENCE",
-    "SHEET",
-    "SHEETS",
-    "SINGLE",
-    "SKEW.P",
-    "SORTBY",
-    "STDEV.P",
-    "STDEV.S",
-    "STOCKHISTORY",
-    "SWITCH",
-    "T.DIST",
-    "T.DIST.2T",
-    "T.DIST.RT",
-    "T.INV",
-    "T.INV.2T",
-    "T.TEST",
-    "TAKE",
-    "TEXTAFTER",
-    "TEXTBEFORE",
-    "TEXTJOIN",
-    "TEXTSPLIT",
-    "TOCOL",
-    "TOROW",
-    "TRANSLATE",
-    "TRIMRANGE",
-    "UNICHAR",
-    "UNICODE",
-    "UNIQUE",
-    "VALUETOTEXT",
-    "VAR.P",
-    "VAR.S",
-    "VSTACK",
-    "WEBSERVICE",
-    "WEIBULL.DIST",
-    "WRAPCOLS",
-    "WRAPROWS",
-    "XLOOKUP",
-    "XMATCH",
-    "XOR",
-    "Z.TEST",
-    "_xlws.FILTER",
-    "_xlws.SORT",
-];
-
 /// The name to write for a function (`XLOOKUP` → `_xlfn.XLOOKUP`, `FILTER` → `_xlfn._xlws.FILTER`).
 pub fn file_function_name(name: &str) -> Option<String> {
-    let u = name.to_ascii_uppercase();
-    for f in FUTURE_FUNCTIONS {
-        if let Some(ws) = f.strip_prefix("_xlws.") {
-            if ws == u {
-                return Some(format!("_xlfn._xlws.{u}"));
-            }
-        } else if *f == u {
-            return Some(format!("_xlfn.{u}"));
-        }
-    }
-    None
+    gridcraft_formula::file_prefix(name).map(|prefix| format!("{prefix}{}", name.to_ascii_uppercase()))
 }
 
 // ---------------------------------------------------------------- units
@@ -309,12 +127,16 @@ pub fn col_width_to_px(w: f64) -> f32 {
     (((256.0 * w + (128.0f64 / 7.0).trunc()) / 256.0) * 7.0).trunc() as f32
 }
 
-/// Model width (px) → stored column width.
+/// Model width (px) → stored column width that the legacy profile reads back as `px`, up to its
+/// layout bound (`Geometry::stored_width_px`).
 pub fn px_to_col_width(px: f32) -> f64 {
-    let px = (px.max(0.0) as f64).round().min(1790.0);
-    let back = |w: f64| col_width_to_px(w) as f64;
+    let legacy = gridcraft_model::Geometry::Legacy;
+    let px = (px.max(0.0) as f64).round().min(f64::from(legacy.stored_width_px(f64::MAX)));
+    // Keep the previous encoding through its 1790 px cutoff, including widths whose
+    // candidate the 255-character reader rejected and sent through the fallback.
+    let back = |w: f64| f64::from(if px <= 1790.0 { col_width_to_px(w) } else { legacy.stored_width_px(w) });
     let chars = if px > 12.0 { ((px - 5.0) / 7.0 * 100.0 + 0.5).trunc() / 100.0 } else { px / 12.0 };
-    let w = ((chars * 7.0 + 5.0) / 7.0 * 256.0).trunc() / 256.0;
+    let w = (((chars * 7.0 + 5.0) / 7.0 * 256.0).trunc() / 256.0).min(gridcraft_model::Geometry::MAX_STORED_WIDTH);
     if back(w) == px {
         return w;
     }
@@ -366,6 +188,32 @@ mod tests {
     }
 
     #[test]
+    fn legacy_widths_at_the_old_save_cutoff_keep_their_encoding() {
+        for (px, width) in [
+            (1785.0, 255.00390625),
+            (1786.0, 255.07421875),
+            (1787.0, 255.21875),
+            (1788.0, 255.359375),
+            (1789.0, 255.50390625),
+            (1790.0, 255.64453125),
+        ] {
+            assert_eq!(px_to_col_width(px), width, "px {px}");
+        }
+    }
+
+    /// A legacy width wider than the editor's 255 characters (one read from a file, then copied to
+    /// another column) saves as itself, up to the layout bound the reader applies.
+    #[test]
+    fn legacy_widths_past_the_editor_limit_save_as_read() {
+        let legacy = gridcraft_model::Geometry::Legacy;
+        let bound = legacy.stored_width_px(f64::MAX);
+        for px in [legacy.stored_width_px(309.410625), bound] {
+            assert_eq!(legacy.stored_width_px(px_to_col_width(px)), px, "px {px}");
+        }
+        assert_eq!(px_to_col_width(bound + 100.0), px_to_col_width(bound));
+    }
+
+    #[test]
     fn builtin_format_ids() {
         // The one table of built-in formats (gridcraft-numfmt has none: file formats do not depend on it).
         assert_eq!((0..=60).filter(|&id| builtin_format(id).is_some()).count(), 36);
@@ -375,7 +223,7 @@ mod tests {
         // 23-36 are locale formats, above 49 is custom.
         assert_eq!((23..=36).find_map(builtin_format), None);
         assert_eq!(builtin_format(50), None);
-        // Writing: an exact (case-sensitive) code gives its id, except the locale-dependent currency and accounting formats 5-8, 42 and 44.
+        // Only locale-independent formats are inferred from their spellings.
         assert_eq!(builtin_id("General"), Some(0));
         assert_eq!(builtin_id("GENERAL"), None);
         assert_eq!(builtin_id("[H]:MM:SS"), None);
@@ -383,7 +231,7 @@ mod tests {
         assert_eq!(builtin_id("#,##0.00_);(#,##0.00)"), None);
         for id in 0..=60 {
             let Some(code) = builtin_format(id) else { continue };
-            let expected = if matches!(id, 5..=8 | 42 | 44) { None } else { Some(id) };
+            let expected = if matches!(id, 5..=8 | 14 | 22 | 42 | 44) { None } else { Some(id) };
             assert_eq!(builtin_id(code), expected, "id {id}");
         }
     }

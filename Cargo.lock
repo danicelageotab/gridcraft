@@ -2979,6 +2979,7 @@ dependencies = [
  "muda",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "pollster 1.0.1",
  "rfd",
  "serde_json",
@@ -2996,7 +2997,6 @@ dependencies = [
  "gridcraft-functions",
  "gridcraft-model",
  "gridcraft-numfmt",
- "log",
 ]
 
 [[package]]
@@ -3018,8 +3018,11 @@ dependencies = [
  "gridcraft-engine",
  "gridcraft-mcp",
  "gridcraft-sandbox",
+ "gridcraft-ui-egui",
+ "gridcraft-xlsx",
  "log",
  "quick-xml 0.42.0",
+ "serde",
  "serde_json",
  "zip",
 ]
@@ -3032,7 +3035,6 @@ dependencies = [
  "js-sys",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3057,6 +3059,7 @@ dependencies = [
  "gridcraft-calc",
  "gridcraft-chart",
  "gridcraft-core",
+ "gridcraft-fontmetrics",
  "gridcraft-formula",
  "gridcraft-functions",
  "gridcraft-math",
@@ -3071,9 +3074,12 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "unicode-segmentation",
- "web-time",
  "zip",
 ]
+
+[[package]]
+name = "gridcraft-fontmetrics"
+version = "0.20.0"
 
 [[package]]
 name = "gridcraft-formula"
@@ -3122,6 +3128,7 @@ version = "0.20.0"
 dependencies = [
  "gridcraft-core",
  "gridcraft-formula",
+ "gridcraft-functions",
  "gridcraft-math",
  "serde",
  "serde_json",
@@ -3180,6 +3187,7 @@ dependencies = [
  "epaint_default_fonts",
  "gridcraft-chart",
  "gridcraft-engine",
+ "gridcraft-fontmetrics",
  "gridcraft-xlsx",
  "image",
  "log",
@@ -3221,18 +3229,22 @@ dependencies = [
  "craft-csv",
  "craft-drawingml",
  "craft-math",
- "craft-ods",
  "craft-offcrypto",
  "craft-opc",
  "craft-xls",
  "craft-xlsx",
  "craft-xml",
+ "crc32fast",
+ "flate2",
  "gridcraft-core",
  "gridcraft-formula",
  "gridcraft-functions",
  "gridcraft-math",
  "gridcraft-model",
+ "gridcraft-numfmt",
+ "log",
  "quick-xml 0.42.0",
+ "serde_json",
  "sha2 0.11.1",
  "thiserror 2.0.21",
  "zip",
@@ -8463,6 +8475,8 @@ version = "0.20.0"
 dependencies = [
  "gridcraft-engine",
  "serde_json",
+ "tempfile",
+ "zip",
 ]
 
 [[package]]
@@ -8791,18 +8805,3 @@ dependencies = [
  "syn 3.0.6",
  "winnow",
 ]
-
-[[patch.unused]]
-name = "egui_demo_lib"
-version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=b9770908e0f304896f9658d239a7b29cf8af1564#b9770908e0f304896f9658d239a7b29cf8af1564"
-
-[[patch.unused]]
-name = "egui_inspection"
-version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=b9770908e0f304896f9658d239a7b29cf8af1564#b9770908e0f304896f9658d239a7b29cf8af1564"
-
-[[patch.unused]]
-name = "egui_system_font_provider"
-version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=b9770908e0f304896f9658d239a7b29cf8af1564#b9770908e0f304896f9658d239a7b29cf8af1564"

@@ -46,14 +46,16 @@ fn series(name: &str, values: &str) -> Series {
         kind: None,
         smooth: false,
         trendlines: Vec::new(),
+        label_number_format: None,
         quartiles: Default::default(),
         number_format: None,
         innermost_categories: false,
+        ..Default::default()
     }
 }
 
 fn name(n: &str, scope: Option<usize>, formula: &str) -> DefinedName {
-    DefinedName { name: n.into(), scope, formula: formula.into(), comment: String::new(), hidden: false }
+    DefinedName { name: n.into(), scope, formula: formula.into(), comment: String::new(), hidden: false, uid: Default::default(), legacy_grid: false }
 }
 
 /// Excel draws a chart blank when a `<c:f>` holds a bare name (observed in Excel for Windows,
@@ -78,15 +80,19 @@ fn chart_names_are_written_qualified() {
         legend: LegendPos::Bottom,
         data_labels: false,
         data_table: None,
-        gridlines: true,
         style: 2,
         hole_size: 75,
         first_slice_angle: 0,
         x_title: None,
-        y_title: None,
+        gridlines: true,
         source: None,
+        y_title: None,
         by_rows: false,
         pivot: None,
+        axis_number_formats: Default::default(),
+        pivot_label_formats: Vec::new(),
+        area_style: Default::default(),
+        user_shapes: Vec::new(),
     });
     wb.sheets = vec![Arc::new(s), Arc::new(Sheet::new("My Data"))];
     wb.names = vec![
@@ -168,6 +174,10 @@ fn chart_names_keep_spaces_around_a_quoted_sheet_name() {
         source: None,
         by_rows: false,
         pivot: None,
+        axis_number_formats: Default::default(),
+        pivot_label_formats: Vec::new(),
+        area_style: Default::default(),
+        user_shapes: Vec::new(),
     });
     wb.sheets = vec![Arc::new(s), Arc::new(Sheet::new(" Sales "))];
     wb.names = vec![
