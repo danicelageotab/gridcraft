@@ -1071,38 +1071,49 @@ fn assert_diagram_graph(saved: &[u8]) {
 #[test]
 fn link_only_picture_keeps_qualified_payload_and_external_target() {
     // Exercise inherited namespace bindings, escaped target text and a non-rId identifier.
-    let pic = r#"<p:pic macro=''><p:nvPicPr><p:cNvPr id='12' name='Link'/><p:cNvPicPr/></p:nvPicPr><p:blipFill><a:blip q:link='external-image' /><!-- untouched --></p:blipFill><p:spPr/></p:pic>"#;
+    let pic = r#"<p:pic macro=''><p:nvPicPr><p:cNvPr id='12' name='Link'><a:hlinkClick q:id='local-link'/></p:cNvPr><p:cNvPicPr/></p:nvPicPr><p:blipFill><a:blip q:link='external-image' /><!-- untouched --></p:blipFill><p:spPr/></p:pic>"#;
     let drawing = format!(
         r#"<p:wsDr xmlns:p="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:oneCellAnchor xmlns:q="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:from><p:col>2</p:col><p:colOff>10</p:colOff><p:row>4</p:row><p:rowOff>30</p:rowOff></p:from><p:ext cx="12345" cy="56789"/>{pic}<p:clientData/></p:oneCellAnchor></p:wsDr>"#
     );
     let srels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/source.xml"/></Relationships>"#;
-    let drels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="external-image" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="https://example.invalid/a?x=1&amp;y=%20" TargetMode="External"/></Relationships>"#;
+    let drels = r##"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="external-image" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="https://example.invalid/a?x=1&amp;y=%20" TargetMode="External"/><Relationship Id="local-link" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="#Sheet1!A1"/></Relationships>"##;
     let input = minimal(
         r#"<sheetData/><drawing r:id="rId1"/>"#,
         &[("xl/worksheets/_rels/sheet1.xml.rels", srels), ("xl/drawings/source.xml", &drawing), ("xl/drawings/_rels/source.xml.rels", drels)],
         "",
         "",
     );
-    let (wb, rep) = read_xlsx(&input).unwrap();
-    assert!(rep.warnings.iter().all(|w| w == "no styles part"), "{:?}", rep.warnings);
-    let s = wb.sheet(0).unwrap();
-    assert!(s.images.is_empty());
-    let o = &s.opaque_drawings[0];
-    assert_eq!(o.anchor.cell, at("C5"));
-    assert_eq!(o.anchor.mode, AnchorMode::MoveOnly);
-    assert!(o.package.parts.is_empty());
-    let saved = crate::write_xlsx(&wb).unwrap();
-    let mut pkg = crate::package::Package::open(&saved).unwrap();
-    let name = drawing_part(&mut pkg);
-    let xml = String::from_utf8(pkg.read(&name).unwrap().unwrap()).unwrap();
-    assert!(xml.contains(pic.split_once(" macro").unwrap().1));
-    let rels = pkg.rels(&name).unwrap();
-    assert_eq!(rels.len(), 1);
-    assert_eq!((rels[0].id.as_str(), rels[0].target.as_str(), rels[0].external), ("external-image", "https://example.invalid/a?x=1&y=%20", true));
-    let (back, rep) = read_xlsx(&saved).unwrap();
-    let s = back.sheet(0).unwrap();
-    assert!(rep.warnings.is_empty() && s.images.is_empty());
-    assert_eq!(s.opaque_drawings[0].anchor, o.anchor);
+    let strict = super::passthrough_tests::strict_kept::strict_copy(&input);
+    for input in [&input, &strict] {
+        let (wb, rep) = read_xlsx(input).unwrap();
+        assert!(rep.warnings.iter().all(|w| w == "no styles part"), "{:?}", rep.warnings);
+        let s = wb.sheet(0).unwrap();
+        assert!(s.images.is_empty());
+        let o = &s.opaque_drawings[0];
+        assert_eq!(o.anchor.cell, at("C5"));
+        assert_eq!(o.anchor.mode, AnchorMode::MoveOnly);
+        assert!(o.package.parts.is_empty());
+        let saved = crate::write_xlsx(&wb).unwrap();
+        let mut pkg = crate::package::Package::open(&saved).unwrap();
+        let name = drawing_part(&mut pkg);
+        let xml = String::from_utf8(pkg.read(&name).unwrap().unwrap()).unwrap();
+        assert!(xml.contains(pic.split_once(" macro").unwrap().1));
+        assert!(!xml.contains("http://purl.oclc.org/ooxml"));
+        let rel_xml = pkg.read_xml(&craft_opc::rels_path(&name)).unwrap().unwrap();
+        let local = rel_xml.kids("Relationship").find(|r| r.attr("Id") == Some("local-link")).unwrap();
+        assert_eq!(local.attr("Type"), Some("http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"));
+        assert_eq!(local.attr("Target"), Some("#Sheet1!A1"));
+        assert!(local.attr("TargetMode").is_none());
+        assert!(rel_xml.kids("Relationship").all(|r| r.attr("Type").is_some_and(|t| !t.contains("http://purl.oclc.org/ooxml"))));
+        let rels = pkg.rels(&name).unwrap();
+        assert_eq!(rels.len(), 2);
+        let image = rels.iter().find(|r| r.id == "external-image").unwrap();
+        assert_eq!((image.kind.as_str(), image.target.as_str(), image.external), ("image", "https://example.invalid/a?x=1&y=%20", true));
+        let (back, rep) = read_xlsx(&saved).unwrap();
+        let s = back.sheet(0).unwrap();
+        assert!(rep.warnings.is_empty() && s.images.is_empty());
+        assert_eq!(s.opaque_drawings[0].anchor, o.anchor);
+    }
 }
 
 #[test]

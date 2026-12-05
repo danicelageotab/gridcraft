@@ -6779,6 +6779,61 @@ fn opaque_group_member_moves_and_its_parts_follow_sheet_copy_and_delete() {
 }
 
 #[test]
+fn json_drops_opaque_payloads_and_the_surviving_group_still_moves_and_saves() {
+    use gridcraft_model::{AnchorMode, DrawingGroup, DrawingRef, OpaqueDrawing, OpaqueDrawingParts, PreservedPart};
+    use std::sync::Arc;
+
+    let mut session = s();
+    let image = add_image(&mut session, "B5", AnchorMode::MoveOnly);
+    let wb = Arc::make_mut(&mut session.doc_mut().unwrap().wb);
+    let id = wb.next_object_id();
+    let group = id + 1;
+    let sh = wb.sheet_mut(0).unwrap();
+    let anchor = sh.images[0].anchor;
+    sh.opaque_drawings.push(OpaqueDrawing {
+        id,
+        anchor,
+        xml: Arc::from("<opaque-test-payload/>"),
+        package: Arc::new(OpaqueDrawingParts {
+            roots: vec![],
+            parts: vec![PreservedPart { name: "xl/opaque-test-part.xml".into(), ..Default::default() }],
+        }),
+    });
+    sh.groups.push(DrawingGroup {
+        id: group,
+        name: "Mixed".into(),
+        anchor,
+        child_offset: (0, 0),
+        child_extent: (381000, 381000),
+        flip: (false, false),
+        rotation: 0,
+        member_rotations: vec![],
+        members: vec![DrawingRef::Opaque(id), DrawingRef::Image(image)],
+        file: None,
+    });
+
+    let saved = crate::io::save_bytes(wb, "book.json").unwrap();
+    let text = std::str::from_utf8(&saved).unwrap();
+    assert!(!text.contains("opaque_drawings") && !text.contains("opaque-test-"));
+    let (mut opened, _) = crate::io::open_bytes("book.json", &saved).unwrap();
+    let sh = opened.sheet_mut(0).unwrap();
+    assert!(sh.opaque_drawings.is_empty());
+    assert_eq!(sh.groups[0].members, [DrawingRef::Opaque(id), DrawingRef::Image(image)]);
+    let from = sh.drawing_rect(DrawingRef::Group(group)).unwrap();
+    sh.transform_group(group, from, gridcraft_model::ObjectRect { x: from.x + 64.0, ..from });
+    let moved = sh.images[0].anchor;
+    assert_ne!(moved.cell, anchor.cell);
+
+    let saved = crate::io::save_bytes(&opened, "book.xlsx").unwrap();
+    let (back, report) = gridcraft_xlsx::read_xlsx(&saved).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let sh = back.sheet(0).unwrap();
+    assert!(sh.opaque_drawings.is_empty());
+    assert_eq!(sh.images[0].anchor.cell, moved.cell);
+    assert_eq!(sh.groups[0].members, [DrawingRef::Image(sh.images[0].id)]);
+}
+
+#[test]
 fn source_group_placement_survives_copy_and_only_safe_line_edits() {
     use gridcraft_model::{AnchorMode, DrawingFile, DrawingGroup, DrawingMarker, DrawingPlacement, DrawingRef, GroupFile, GroupFileMember};
     let mut s = s();

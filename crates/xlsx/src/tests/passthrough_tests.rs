@@ -20,7 +20,7 @@ mod drawing_objects;
 mod kept_pivots;
 mod kept_sheets;
 mod rich_values;
-mod strict_kept;
+pub(super) mod strict_kept;
 mod table_children;
 mod theme_kept;
 mod vml_objects;

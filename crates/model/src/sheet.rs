@@ -181,7 +181,7 @@ pub struct Sheet {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<crate::DrawingGroup>,
     /// Kept drawings that are not shown or selectable but still follow the sheet geometry.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip)]
     pub opaque_drawings: Vec<crate::OpaqueDrawing>,
     /// Source DrawingML placements, keyed by the imported object's model identity.
     #[serde(skip)]

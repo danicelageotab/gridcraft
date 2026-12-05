@@ -3,10 +3,8 @@
 //! tables, form controls, OLE objects, chart sheets, and the original XML of embedded charts).
 //!
 //! The data is opaque to everything except the file-format crate: the model only holds it, so a
-//! sheet's kept content disappears with the sheet. Standalone kept drawing objects carry their
-//! package data in the serialized model too.
+//! sheet's kept content disappears with the sheet. It is not part of the JSON format.
 
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use gridcraft_core::{CellRef, Value};
@@ -18,7 +16,7 @@ use crate::style::Style;
 
 /// A relationship from an owning part (the package root, the workbook or a sheet, or a kept part)
 /// to a kept part or to an external target.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreservedRel {
     /// The id in the source file (`rId7`). Rebuilt owners may assign a new id except when an
     /// opaque object names this id in kept bytes.
@@ -32,7 +30,7 @@ pub struct PreservedRel {
 }
 
 /// A kept package part.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreservedPart {
     /// Part name in the source file (no leading `/`).
     pub name: String,
@@ -51,7 +49,7 @@ pub struct PreservedPart {
 
 /// An unmodeled DrawingML object. Its payload is opaque to the model; it still moves like a
 /// picture and participates in drawing order and groups.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OpaqueDrawing {
     pub id: u32,
     pub anchor: crate::Anchor,
@@ -61,7 +59,7 @@ pub struct OpaqueDrawing {
     pub package: Arc<OpaqueDrawingParts>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpaqueDrawingParts {
     pub roots: Vec<PreservedRel>,
     pub parts: Vec<PreservedPart>,
