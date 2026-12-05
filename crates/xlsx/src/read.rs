@@ -747,7 +747,7 @@ pub fn read_xlsx<'a>(
         }
         cx.sheet_svg_blips.clear();
         cx.sheet_chart_user_shapes.clear();
-        let (mut sheet, read_controls) = match crate::sheet_read::read_sheet(&mut cx, &rel.target, &name) {
+        let (mut sheet, read_controls) = match crate::sheet_read::read_sheet(&mut cx, &mut kept, &rel.target, &name) {
             Ok(s) => s,
             Err(IoError::TooLarge(m)) => return Err(IoError::TooLarge(m)),
             Err(e) => {
@@ -874,6 +874,10 @@ pub fn read_xlsx<'a>(
     // Legacy formulas read as dynamic-array formulas with Excel's implicit `@`.
     crate::array_formula::apply_legacy(&mut wb, legacy_formulas, functions);
     crate::passthrough::seal_cell_meta(&mut wb);
+    // Assign opaque IDs after importing visible objects, so they do not renumber `display` IDs.
+    for sh in wb.sheets.iter_mut().filter(|sh| !sh.opaque_drawings.is_empty()) {
+        crate::drawing::finish_opaque_ids(&mut cx, Arc::make_mut(sh));
+    }
     wb.styles = cx.styles;
     wb.phonetics = cx.phonetics;
     if cx.palette != crate::tables::INDEXED {

@@ -232,7 +232,12 @@ fn to_range_ref(r: craft_xlsx::Range) -> RangeRef {
 
 /// Reads the sheet part `part`, with the VML shape numbers of the form controls read into the
 /// model (pass-through keeps the other controls).
-pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, crate::controls::ReadControls), IoError> {
+pub fn read_sheet(
+    cx: &mut Ctx<'_>,
+    kept: &mut crate::passthrough::KeptReader,
+    part: &str,
+    name: &str,
+) -> Result<(Sheet, crate::controls::ReadControls), IoError> {
     let Some(bytes) = cx.pkg.read_required(part)? else {
         return Err(IoError::Format(format!("missing part {part}")));
     };
@@ -269,7 +274,7 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
         && let Some(rel) = rels.iter().find(|r| r.id == id)
     {
         let target = rel.target.clone();
-        crate::drawing::read_drawing(cx, &target, &mut read_controls, &mut sheet)?;
+        crate::drawing::read_drawing(cx, kept, &target, &mut read_controls, &mut sheet)?;
     }
 
     // Build a minimal CraftSheetPart shell (table_parts + legacy_drawing + rels) for tables/comments/note shapes.
@@ -1414,6 +1419,11 @@ mod tests {
         }
     }
 
+    fn read_test_sheet(cx: &mut Ctx<'_>) -> Result<(Sheet, crate::controls::ReadControls), IoError> {
+        let mut kept = crate::passthrough::KeptReader::new(cx, &crate::xml::El::default());
+        read_sheet(cx, &mut kept, "xl/worksheets/sheet1.xml", "Data")
+    }
+
     /// #2159: the workbook-wide cell cap refuses the open once passed, across sheets.
     #[test]
     fn cells_past_the_workbook_cap_are_refused() {
@@ -1421,9 +1431,9 @@ mod tests {
         let pkg = crate::package::Package::open(&bytes).unwrap();
         let mut cx = ctx(pkg);
         cx.cells = MAX_CELLS - 2;
-        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        let (sheet, _) = read_test_sheet(&mut cx).unwrap();
         assert_eq!(sheet.cells.len(), 2);
-        assert!(matches!(read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data"), Err(IoError::TooLarge(_))));
+        assert!(matches!(read_test_sheet(&mut cx), Err(IoError::TooLarge(_))));
     }
 
     /// #2159: the cells of a row dropped for its row number still count against the cap, so a
@@ -1434,11 +1444,11 @@ mod tests {
         let bytes = crate::tests::minimal(rows, &[], "", "");
         let pkg = crate::package::Package::open(&bytes).unwrap();
         let mut cx = ctx(pkg);
-        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        let (sheet, _) = read_test_sheet(&mut cx).unwrap();
         assert!(sheet.cells.is_empty(), "both rows are dropped");
         assert_eq!(cx.cells, 3);
         cx.cells = MAX_CELLS - 2;
-        assert!(matches!(read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data"), Err(IoError::TooLarge(_))));
+        assert!(matches!(read_test_sheet(&mut cx), Err(IoError::TooLarge(_))));
     }
 
     #[test]
@@ -1461,7 +1471,7 @@ mod tests {
         let bytes = crate::tests::minimal(xml, &[], "", "");
         let pkg = crate::package::Package::open(&bytes).unwrap();
         let mut cx = ctx(pkg);
-        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        let (sheet, _) = read_test_sheet(&mut cx).unwrap();
         assert_eq!(sheet.value(CellRef::parse("A1").unwrap()), Value::text("a\nb\nc\rd"));
         assert_eq!(sheet.value(CellRef::parse("B1").unwrap()), Value::text("x\ny\nz"));
         assert_eq!(sheet.value(CellRef::parse("C1").unwrap()), Value::text("p\nq\nr"));
@@ -1491,7 +1501,7 @@ mod tests {
         ]);
         let pkg = crate::package::Package::open(&bytes).unwrap();
         let mut cx = ctx(pkg);
-        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        let (sheet, _) = read_test_sheet(&mut cx).unwrap();
         assert_eq!(sheet.value(CellRef::parse("A1").unwrap()), Value::text("café\u{FFFD}"));
         assert_eq!(sheet.value(CellRef::parse("B1").unwrap()), Value::text("na\u{FFFD}ve\nok"));
     }
@@ -1508,7 +1518,7 @@ mod tests {
         let bytes = crate::tests::minimal(xml, &[], "", "");
         let pkg = crate::package::Package::open(&bytes).unwrap();
         let mut cx = ctx(pkg);
-        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        let (sheet, _) = read_test_sheet(&mut cx).unwrap();
         assert_eq!(sheet.value(CellRef::parse("A1").unwrap()), Value::Number(1.0));
         assert_eq!(sheet.value(CellRef::parse("B1").unwrap()), Value::Number(2.0));
         assert_eq!(sheet.value(CellRef::parse("C1").unwrap()), Value::Number(3.0));
@@ -1521,7 +1531,7 @@ mod tests {
         let bytes = crate::tests::minimal(xml, &[], "", "");
         let pkg = crate::package::Package::open(&bytes).unwrap();
         let mut cx = ctx(pkg);
-        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        let (sheet, _) = read_test_sheet(&mut cx).unwrap();
         assert_eq!(sheet.value(CellRef::parse("A1").unwrap()), Value::Number(4.0));
         assert!(
             cx.report.warnings.iter().any(|w| w.contains("3 cells or rows outside the 1,048,576 × 16,384 grid were dropped")),
@@ -1544,7 +1554,7 @@ mod tests {
         ]);
         let pkg = crate::package::Package::open(&bytes).unwrap();
         let mut cx = ctx(pkg);
-        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        let (sheet, _) = read_test_sheet(&mut cx).unwrap();
         assert_eq!(sheet.value(CellRef::parse("A1").unwrap()), Value::Number(1.0));
         assert_eq!(sheet.value(CellRef::parse("A2").unwrap()), Value::Number(2.0));
         assert!(cx.report.warnings.iter().any(|w| w.contains("is damaged (unexpected end of file)")), "{:?}", cx.report.warnings);
@@ -1564,7 +1574,7 @@ mod tests {
         ]);
         let pkg = crate::package::Package::open(&bytes).unwrap();
         let mut cx = ctx(pkg);
-        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        let (sheet, _) = read_test_sheet(&mut cx).unwrap();
         assert_eq!(sheet.value(CellRef::parse("A1").unwrap()), Value::Number(1.0));
         assert_eq!(sheet.value(CellRef::parse("A2").unwrap()), Value::Number(2.0));
         assert!(cx.report.warnings.iter().any(|w| w.contains("is damaged (")), "{:?}", cx.report.warnings);

@@ -403,10 +403,10 @@ pub struct Ctx<'a> {
     pub entry: bool,
     /// Structural edits recorded for macro range following (sheet name, edit), in rewrite order.
     pub edits: Vec<(String, gridcraft_formula::adjust::Edit)>,
-    /// Floating objects the command placed itself on the lines it leaves (sheet uid, object,
-    /// every shape as an `ObjKind::Shape`): following the command's own line changes leaves
-    /// them alone, but the row fit after the command still moves them.
-    pub placed: Vec<(u64, gridcraft_model::ObjRef)>,
+    /// Floating objects the command placed itself on the lines it leaves (sheet uid, object).
+    /// Following the command's own line changes leaves them alone, but the row fit after it
+    /// still moves them.
+    pub placed: Vec<(u64, gridcraft_model::FloatingRef)>,
 }
 
 pub(crate) fn edit<R>(s: &mut Session, f: impl FnOnce(&mut Ctx) -> Result<R>) -> Result<R> {

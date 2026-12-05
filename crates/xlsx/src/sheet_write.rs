@@ -672,8 +672,16 @@ fn write_sheet_drawing_rel(
         None => Vec::new(),
     };
     let mut drels = Rels::default();
+    crate::passthrough::write_opaque_drawing_parts(sheet, &mut drels, out);
     let proxies = kept.control_proxies(&mut drels);
-    if images.is_empty() && sheet.charts.is_empty() && shapes.is_empty() && slicers.is_empty() && stand_ins.is_empty() && proxies.is_empty() {
+    if images.is_empty()
+        && sheet.charts.is_empty()
+        && shapes.is_empty()
+        && slicers.is_empty()
+        && stand_ins.is_empty()
+        && proxies.is_empty()
+        && sheet.opaque_drawings.is_empty()
+    {
         return None;
     }
     out.drawings += 1;
@@ -727,6 +735,7 @@ fn write_sheet_drawing_rel(
             objs.push(Obj::Slicer(sl, p.name.clone()));
         }
     }
+    objs.extend(sheet.opaque_drawings.iter().map(Obj::Opaque));
     let objects = objs.iter().filter_map(|o| match o {
         Obj::Image(i, _) => Some(DrawingRef::Image(i.id)),
         Obj::Shape(s) => Some(DrawingRef::Shape(s.id)),
