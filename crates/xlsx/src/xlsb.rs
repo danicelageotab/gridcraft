@@ -2,7 +2,7 @@
 //! Cell values, formulas, defined names, and merged cells are imported; formatting, charts,
 //! images, macros and other workbook features are not imported.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -64,6 +64,35 @@ pub(super) fn import_limits() -> craft_xlsx::Limits {
     let limits = craft_xlsx::Limits::default();
     // Keep the lower decoded-text budget in the browser's WebAssembly heap.
     if cfg!(target_arch = "wasm32") { craft_xlsx::Limits { binary_text: 64 << 20, ..limits } } else { limits }
+}
+
+/// The pinned BIFF decoder exposes text, not PtgName identities. Mask XML-forbidden characters
+/// with a word character so the lexer can see the token boundaries, then match the original
+/// spelling of name tokens, not occurrences in a string, sheet qualifier or table reference.
+fn references_xml_forbidden_name(text: &str, names: &HashSet<&str>) -> bool {
+    use gridcraft_formula::lexer::{Tok, tokenize};
+
+    if names.is_empty() || text.chars().all(craft_xml::is_xml_char) {
+        return false;
+    }
+    let mut masked = text.as_bytes().to_vec();
+    for (i, c) in text.char_indices().filter(|&(_, c)| !craft_xml::is_xml_char(c)) {
+        // Keep byte offsets aligned with the original text, including for U+FFFE/U+FFFF.
+        masked[i..i + c.len_utf8()].fill(b'?');
+    }
+    let Ok(masked) = std::str::from_utf8(&masked) else { return false };
+    let Ok(tokens) = tokenize(masked) else { return false };
+    tokens.iter().enumerate().any(|(i, token)| {
+        let end = match token.tok {
+            Tok::Word(_) if !tokens.get(i + 1).is_some_and(|next| matches!(next.tok, Tok::Struct(_))) => token.end,
+            Tok::Func(_) => token.end - 1, // The token includes the opening parenthesis.
+            _ => return false,
+        };
+        if matches!(i.checked_sub(1).and_then(|j| tokens.get(j)).map(|t| &t.tok), Some(Tok::Sheet(sheet, _)) if sheet.starts_with('[')) {
+            return false;
+        }
+        text.get(token.start..end).is_some_and(|raw| names.contains(raw))
+    })
 }
 
 fn map_formula(f: &craft_xlsx::CellFormula, at: craft_xlsx::CellRef, report: &mut ReadReport) -> Option<Formula> {
@@ -160,6 +189,8 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
     let stored: Vec<(usize, &str)> =
         book.sheets.iter().enumerate().filter(|(_, e)| e.kind == craft_xlsx::SheetKind::Worksheet).map(|(i, e)| (i, e.name.as_str())).collect();
     let sheet_names = crate::import_rules::stored_sheet_names(&wb, &stored, &mut report).map_err(|e| IoError::Format(format!("XLSB: {e}")))?;
+    let xml_forbidden_names: HashSet<&str> =
+        book.defined_names.iter().filter_map(|n| (!n.name.chars().all(craft_xml::is_xml_char)).then_some(n.name.as_str())).collect();
     let ambiguous = crate::import_rules::AmbiguousQualifiers::new(stored.iter().map(|&(_, name)| name));
     let qualifier_error = |e| craft_xlsx::Error::Invalid(format!("XLSB: {e}"));
     for n in &book.defined_names {
@@ -190,7 +221,14 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
                     if let Some(f) = &cell.formula {
                         ambiguous.check(&f.text).map_err(qualifier_error)?;
                     }
-                    let formula = cell.formula.as_ref().and_then(|f| map_formula(f, cell.at, &mut report));
+                    let formula = cell.formula.as_ref().and_then(|f| {
+                        if references_xml_forbidden_name(&f.text, &xml_forbidden_names) {
+                            report.warn("XLSB: some formulas were kept as their saved results (defined names with XML-forbidden characters)");
+                            None
+                        } else {
+                            map_formula(f, cell.at, &mut report)
+                        }
+                    });
                     if !value.is_empty() || formula.is_some() {
                         sheet.cells.set(
                             CellRef::new(cell.at.row, cell.at.col),
