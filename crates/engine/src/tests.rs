@@ -6899,8 +6899,11 @@ fn package_parts(bytes: &[u8]) -> std::collections::HashMap<String, Vec<u8>> {
         .collect()
 }
 
-/// The relationships of `part` as (id, type, resolved target or external target, external).
-fn part_rels(parts: &std::collections::HashMap<String, Vec<u8>>, part: &str) -> Vec<(String, String, String, bool)> {
+/// A part's relationships as (id, type, resolved target or external target, external).
+type PartRels = Vec<(String, String, String, bool)>;
+
+/// The relationships of `part`.
+fn part_rels(parts: &std::collections::HashMap<String, Vec<u8>>, part: &str) -> PartRels {
     let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
     let Some(xml) = parts.get(&format!("{dir}/_rels/{file}.rels")) else { return vec![] };
     let xml = std::str::from_utf8(xml).unwrap();
@@ -6931,7 +6934,7 @@ fn part_rels(parts: &std::collections::HashMap<String, Vec<u8>>, part: &str) -> 
 
 /// Each sheet's drawing: every `r:` reference resolves, every internal target exists, and no
 /// relationship ID repeats. Returns (drawing part, its XML, its relationships) per sheet.
-fn resolved_drawings(bytes: &[u8]) -> Vec<(String, String, Vec<(String, String, String, bool)>)> {
+fn resolved_drawings(bytes: &[u8]) -> Vec<(String, String, PartRels)> {
     let parts = package_parts(bytes);
     let mut sheets: Vec<_> = parts.keys().filter(|n| n.starts_with("xl/worksheets/sheet") && n.ends_with(".xml")).cloned().collect();
     sheets.sort();
