@@ -95,6 +95,44 @@ fn references_xml_forbidden_name(text: &str, names: &HashSet<&str>) -> bool {
     })
 }
 
+#[cfg(test)]
+#[test]
+fn xml_forbidden_name_references_are_name_tokens_only() {
+    let names: HashSet<&str> = ["Rate\u{1}Flag", "A?\u{1}", "Bad\u{FFFE}", "Ünï\u{1}", "A1\u{1}"].into_iter().collect();
+    let found = |text: &str| references_xml_forbidden_name(text, &names);
+    for text in [
+        "Rate\u{1}Flag",
+        "Sheet1!Rate\u{1}Flag+1",
+        "'My\u{1}Sheet'!Rate\u{1}Flag",
+        "SUM(Rate\u{1}Flag, 1)",
+        "Rate\u{1}Flag(2)",
+        "A?\u{1}*2",
+        "Bad\u{FFFE}&\"x\"",
+        "Ünï\u{1}-1",
+        "A1\u{1}+A1",
+    ] {
+        assert!(found(text), "{text:?}");
+    }
+    for text in [
+        "\"Rate\u{1}Flag\"",
+        "LEN(\"Rate\u{1}Flag\")&A1",
+        "'Rate\u{1}Flag'!A1",
+        "'My\u{1}Sheet'!A1",
+        "Table1[Rate\u{1}Flag]",
+        "Table1[[#This Row],[Rate\u{1}Flag]]",
+        "[1]!Rate\u{1}Flag",
+        "[1]Sheet1!Rate\u{1}Flag",
+        "A?\u{1}x+1",
+        "Rate\u{1}Flag?",
+        "Rate\u{1}",
+        "SUM(A1)",
+        // Text the lexer refuses stays a formula: it never evaluated, so saving can't break it.
+        "Rate\u{1}Flag+\"open",
+    ] {
+        assert!(!found(text), "{text:?}");
+    }
+}
+
 fn map_formula(f: &craft_xlsx::CellFormula, at: craft_xlsx::CellRef, report: &mut ReadReport) -> Option<Formula> {
     let text = crate::fmla::from_file(f.text.trim());
     if text.is_empty() {
