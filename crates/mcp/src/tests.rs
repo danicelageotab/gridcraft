@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::{Headless, PROTOCOL_VERSION, Server, tool_definitions};
+use crate::{Backend, Headless, PROTOCOL_VERSION, Server, tool_definitions};
 
 fn server() -> Server {
     Server::new(Box::new(Headless::new()))
