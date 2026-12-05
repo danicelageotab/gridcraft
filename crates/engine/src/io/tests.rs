@@ -2464,7 +2464,7 @@ fn workbook_json_has_no_control_group_reference() {
     assert_eq!(back.sheet(0).unwrap().controls[0].id, 1);
 
     wire["sheets"][0]["groups"][0]["members"][0] = json!({"control": 1});
-    let error = open_bytes("book.json", &serde_json::to_vec(&wire).unwrap()).err().expect("a control group member is not valid JSON input");
+    let error = open_bytes("book.json", &serde_json::to_vec(&wire).unwrap()).expect_err("a control group member is not valid JSON input");
     assert!(error.to_string().contains("unknown variant `control`"), "{error}");
 
     wb.sheet_mut(0).unwrap().groups[0].members[0] = DrawingRef::Control(1);
