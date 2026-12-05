@@ -413,8 +413,8 @@ fn pivot_normalized_mixed_field_keeps_date_bounds_without_adding_numeric_bounds(
 
 /// The usual layout of a numeric field: no shared items, the numbers inline in the records. A
 /// record number that becomes `#NUM!` is saved as an error, so the field flags say so, and the
-/// numeric bounds describe the numbers left. Excel writes bounds on such a childless
-/// `sharedItems` (5,288 of them in Excel-saved public files).
+/// numeric bounds describe the numbers left, matching childless `sharedItems` observed in
+/// public workbooks that identify Microsoft Excel as the application.
 #[test]
 fn pivot_record_numbers_made_errors_update_the_field_description() {
     let bytes = replace_parts(&mut [

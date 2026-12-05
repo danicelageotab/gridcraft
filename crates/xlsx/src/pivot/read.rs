@@ -574,9 +574,8 @@ fn read_cached_fields(cx: &mut Ctx<'_>, x: &El) -> Option<(Vec<FieldIn>, Vec<Piv
 
 /// Excel counts error items as strings. Once a cached number became `#NUM!`, the field's
 /// type flags describe both its shared items and its records. Numeric bounds never sit beside
-/// date bounds, and a field with shared items needs a numeric one among them (MS-OI29500
-/// §18.10.1.90 k–n); a field with none, its numbers all in the records, keeps them, as Excel
-/// writes such fields.
+/// date bounds. MS-OI29500 §18.10.1.90 k–n requires a numeric child; for empty `sharedItems`,
+/// accept the records-only layout observed in public Excel-attributed files.
 fn describe_num_errors(field: &mut PivotCacheField, col: usize, records: &[Vec<Value>], record_dates: &DateItems) {
     let PivotCacheField { shared, items, item_dates, .. } = field;
     let had_description = shared.is_some();
