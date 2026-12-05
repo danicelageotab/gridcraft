@@ -387,14 +387,15 @@ mod tests {
     }
 
     /// #2163: a NaN column index is refused (it used to become 0 and underflow to `usize::MAX`).
+    /// No value holds a NaN (X106); one that gets here anyway coerces to `#NUM!`.
     #[test]
-    fn nan_index_is_a_value_error() {
+    fn nan_index_is_refused() {
         use crate::util::testutil::*;
         use gridcraft_core::CellError;
         let table = rf(arr(vec![vec![tv("Field"), tv("Other")], vec![nv(1.0), nv(2.0)]]));
         let nan = || av(Value::Number(f64::NAN));
-        assert_eq!(ev("VLOOKUP", vec![n(1.0), table.clone(), nan()]), Value::Error(CellError::Value));
-        assert_eq!(ev("HLOOKUP", vec![t("Field"), table.clone(), nan()]), Value::Error(CellError::Value));
+        assert_eq!(ev("VLOOKUP", vec![n(1.0), table.clone(), nan()]), Value::Error(CellError::Num));
+        assert_eq!(ev("HLOOKUP", vec![t("Field"), table.clone(), nan()]), Value::Error(CellError::Num));
         assert_eq!(ev("DSUM", vec![table.clone(), nan(), table.clone()]), Value::Error(CellError::Value));
         assert_eq!(ev("VLOOKUP", vec![n(1.0), table, n(2.0)]), Value::Number(2.0));
     }

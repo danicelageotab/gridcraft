@@ -65,7 +65,8 @@ fn ods_typed_values_and_formula_caches_are_read_and_survive_xlsx() {
         Value::Number(85.0),
         text("#DIV/0!"),
         text("[Unavailable ODS formula result]"),
-        text("unavailable"),
+        // `NaN` is the `#NUM!` it stands for (X106), not its displayed text.
+        Value::Error(gridcraft_core::CellError::Num),
         Value::Bool(false),
     ];
     for (c, value) in expected.iter().enumerate() {
