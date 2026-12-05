@@ -411,8 +411,10 @@ fn pivot_normalized_mixed_field_keeps_date_bounds_without_adding_numeric_bounds(
     assert!(field.contains(r##"<e v="#NUM!"/><n v="151.25"/>"##), "{field}");
 }
 
-/// Inline numeric records contribute to the field type flags, but without a shared numeric
-/// child the cache definition cannot carry numeric bounds (MS-OI29500 §18.10.1.90).
+/// The usual layout of a numeric field: no shared items, the numbers inline in the records. A
+/// record number that becomes `#NUM!` is saved as an error, so the field flags say so, and the
+/// numeric bounds describe the numbers left. Excel writes bounds on such a childless
+/// `sharedItems` (5,288 of them in Excel-saved public files).
 #[test]
 fn pivot_record_numbers_made_errors_update_the_field_description() {
     let bytes = replace_parts(&mut [
@@ -435,10 +437,16 @@ fn pivot_record_numbers_made_errors_update_the_field_description() {
     let parts = unzip(&saved);
     let def = parts.values().find(|xml| xml.contains("type=\"consolidation\"")).unwrap();
     let field = def.split("<cacheField name=\"Value\"").nth(1).unwrap().split("</cacheField>").next().unwrap();
-    for token in [r#"containsString="1""#, r#"containsSemiMixedTypes="1""#, r#"containsMixedTypes="1""#, r#"containsNumber="1""#] {
+    for token in [
+        r#"containsString="1""#,
+        r#"containsSemiMixedTypes="1""#,
+        r#"containsMixedTypes="1""#,
+        r#"containsNumber="1""#,
+        r#"minValue="1.21""#,
+        r#"maxValue="17""#,
+    ] {
         assert!(field.contains(token), "missing {token}: {field}");
     }
-    assert!(!field.contains("minValue=") && !field.contains("maxValue="), "no shared <n> children: {field}");
     assert!(parts.values().any(|xml| xml.contains("<pivotCacheRecords") && xml.contains(r##"<e v="#NUM!"/>"##)));
     let (back, _) = read_xlsx(&saved).unwrap();
     assert_eq!(

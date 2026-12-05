@@ -573,8 +573,10 @@ fn read_cached_fields(cx: &mut Ctx<'_>, x: &El) -> Option<(Vec<FieldIn>, Vec<Piv
 }
 
 /// Excel counts error items as strings. Once a cached number became `#NUM!`, the field's
-/// type flags describe both its shared items and its records. Numeric bounds also require
-/// a numeric child in `sharedItems` and cannot coexist with date bounds (MS-OI29500 §18.10.1.90).
+/// type flags describe both its shared items and its records. Numeric bounds never sit beside
+/// date bounds, and a field with shared items needs a numeric one among them (MS-OI29500
+/// §18.10.1.90 k–n); a field with none, its numbers all in the records, keeps them, as Excel
+/// writes such fields.
 fn describe_num_errors(field: &mut PivotCacheField, col: usize, records: &[Vec<Value>], record_dates: &DateItems) {
     let PivotCacheField { shared, items, item_dates, .. } = field;
     let had_description = shared.is_some();
@@ -606,7 +608,7 @@ fn describe_num_errors(field: &mut PivotCacheField, col: usize, records: &[Vec<V
     options.mixed = Some(range.is_some() || options.date == Some(true));
     options.number = Some(range.is_some());
     options.integer = range.map(|(_, _, int)| int);
-    let bounds = range.filter(|_| has_shared_number && options.min_date.is_none() && options.max_date.is_none());
+    let bounds = range.filter(|_| (items.is_empty() || has_shared_number) && options.min_date.is_none() && options.max_date.is_none());
     options.min_value = bounds.map(|(min, _, _)| min);
     options.max_value = bounds.map(|(_, max, _)| max);
 }
@@ -2218,5 +2220,30 @@ mod tests {
             assert_eq!((st.string, st.semi_mixed, st.non_date, st.mixed, st.number), (Some(true), Some(true), Some(true), Some(true), Some(false)));
             assert_eq!((st.integer, st.min_value, st.max_value), (None, None, None));
         }
+    }
+
+    /// Numeric bounds after a number became `#NUM!`: kept over the numbers left when the field has
+    /// no shared items (its numbers are all in the records, as Excel writes them), dropped when it
+    /// has shared items but no number among them.
+    #[test]
+    fn num_error_bounds_follow_the_shared_items() {
+        let num = Value::Error(CellError::Num);
+        let declared = PivotSharedItems {
+            semi_mixed: Some(false),
+            string: Some(false),
+            number: Some(true),
+            min_value: Some(1.0),
+            max_value: Some(9.0),
+            ..Default::default()
+        };
+        let records = [vec![Value::Number(5.0)], vec![num.clone()], vec![Value::Number(7.5)]];
+        let bounds = |items: Vec<Value>| {
+            let mut field = PivotCacheField { items, shared: Some(declared.clone()), ..Default::default() };
+            describe_num_errors(&mut field, 0, &records, &BTreeMap::new());
+            let st = field.shared.unwrap_or_default();
+            (st.number, st.integer, st.min_value, st.max_value)
+        };
+        assert_eq!(bounds(Vec::new()), (Some(true), Some(false), Some(5.0), Some(7.5)));
+        assert_eq!(bounds(vec![num, Value::text("x")]), (Some(true), Some(false), None, None));
     }
 }
