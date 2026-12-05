@@ -716,3 +716,46 @@ fn a_resized_row_inside_a_move_only_group_keeps_the_group_and_its_members() {
         assert_rect(got, want, what);
     }
 }
+
+/// Control markers are not DrawingML placements: they neither join the structural marker remap
+/// and its row fit check, nor make a sheet count as one whose DrawingML markers were remapped.
+/// Deleting a row below a control leaves its markers describing it, and the row fit that follows
+/// (B40's `=A30` becomes `#REF!` in B39 and fits its 36 pt row) keeps them on a sheet whose
+/// picture placement was remapped. With no such placement, the fit is a grid edit, after which
+/// the markers are not reused.
+#[test]
+fn a_row_deleted_below_a_control_keeps_its_markers_only_beside_a_remapped_drawing() {
+    use gridcraft_model::{ControlKind, DrawingFile, DrawingMarker, DrawingPlacement, FormControl, Sheet};
+    for with_picture in [true, false] {
+        let mut s = s();
+        s.execute("cell.set", json!({"cell": "B40", "input": "=A30"})).unwrap();
+        if with_picture {
+            let r = DrawingRef::Image(add_image(&mut s, "H2", AnchorMode::MoveOnly));
+            let sh = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap();
+            let from = DrawingMarker { col: 7, row: 1, col_off: 0, row_off: 0 };
+            sh.drawing_files
+                .insert(r, DrawingFile { anchor: sh.images[0].anchor, placement: DrawingPlacement::OneCell { from, ext: (381_000, 381_000) } });
+        }
+        let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+        let large = wb.styles.derive(StyleId::DEFAULT, |st| st.font.size = 36.0);
+        let id = wb.next_object_id();
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.set_style(CellRef::new(39, 1), large);
+        let placement = DrawingPlacement::TwoCell {
+            from: DrawingMarker { row: 1, col: 1, col_off: 28_575, row_off: 38_100 },
+            to: DrawingMarker { row: 3, col: 2, col_off: 2_000_000, row_off: 38_100 },
+            edit_as: Some("oneCell".into()),
+        };
+        let anchor = Sheet::control_anchor(&placement, sh);
+        sh.controls.push(FormControl { id, kind: ControlKind::Button, anchor, ..Default::default() });
+        sh.drawing_files.insert(DrawingRef::Control(id), DrawingFile { anchor, placement: placement.clone() });
+        let unfitted = sh.row_height(38);
+
+        s.execute("home.deleteRows", json!({"rows": "30:30"})).unwrap();
+        let sh = s.doc().unwrap().wb.sheet(0).unwrap();
+        assert!(sh.row_height(38) > unfitted + 20.0, "the rewritten formula's row fits");
+        assert_eq!(sh.controls[0].anchor, anchor);
+        let kept = sh.control_placement(id, anchor);
+        assert_eq!(kept, with_picture.then_some(&placement), "with_picture {with_picture}");
+    }
+}
