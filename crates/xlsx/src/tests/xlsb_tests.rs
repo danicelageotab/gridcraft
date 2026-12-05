@@ -435,15 +435,116 @@ fn xlsb_formulas_defined_names_and_external_links_delegate_to_craft_xlsx() {
     assert_eq!(rt.sheets[0].value(CellRef::new(0, 2)), Value::Number(99.0));
 }
 
+/// A sheet name [MS-XLSB] 2.4.316 BrtBundleSh forbids (`/`) is repaired as the XLSX and ODS readers
+/// repair it, with their warning; the defined name and formula that refer to the sheet follow it.
+/// A name the format allows (`History`) is kept as stored.
 #[test]
-fn xlsb_external_book_formulas_and_names_decode_and_roundtrip_through_xlsx() {
+fn xlsb_sheet_names_the_format_forbids_are_repaired_and_references_follow() {
     let mut wb_records = record(131, &[]);
     let mut props = 0u32.to_le_bytes().to_vec();
     props.extend(0u32.to_le_bytes());
     props.extend(wide(""));
     wb_records.extend(record(153, &props));
     wb_records.extend(record(143, &[]));
-    for (id, rel, name, state) in [(1u32, "one", "Data", 0u32), (2, "two", "Hidden", 1)] {
+    for (id, rel, name) in [(1u32, "one", "History"), (2, "two", "a/b")] {
+        let mut data = 0u32.to_le_bytes().to_vec();
+        data.extend(id.to_le_bytes());
+        data.extend(wide(rel));
+        data.extend(wide(name));
+        wb_records.extend(record(156, &data));
+    }
+    wb_records.extend(record(144, &[]));
+    wb_records.extend(record(357, &[]));
+    // ixti 0 references sheet 1 (`a/b`); ixti 1 is a 3-D span from History through a/b.
+    let mut xti = 2u32.to_le_bytes().to_vec();
+    for v in [0u32, 1, 1, 0, 0, 1] {
+        xti.extend(v.to_le_bytes());
+    }
+    wb_records.extend(record(362, &xti));
+    // PtgRef3d ixti 0, $A$1.
+    let mut ref3d = vec![0x3A, 0, 0];
+    ref3d.extend(0u32.to_le_bytes());
+    ref3d.extend(0u16.to_le_bytes());
+    let mut brt_name = 0u32.to_le_bytes().to_vec();
+    brt_name.push(0);
+    brt_name.extend(u32::MAX.to_le_bytes());
+    brt_name.extend(wide("Rate"));
+    brt_name.extend((ref3d.len() as u32).to_le_bytes());
+    brt_name.extend(&ref3d);
+    brt_name.extend(0u32.to_le_bytes());
+    brt_name.extend(u32::MAX.to_le_bytes());
+    wb_records.extend(record(39, &brt_name));
+    wb_records.extend(record(132, &[]));
+    let fmla = |col: u32, ixti: u16| {
+        let mut data = col.to_le_bytes().to_vec();
+        data.extend([0; 4]);
+        data.extend(42.0f64.to_le_bytes());
+        data.extend([0; 2]);
+        data.extend((ref3d.len() as u32).to_le_bytes());
+        data.push(ref3d[0]);
+        data.extend(ixti.to_le_bytes());
+        data.extend(&ref3d[3..]);
+        data.extend(0u32.to_le_bytes());
+        record(9, &data)
+    };
+    let mut data = row(0);
+    data.extend(fmla(0, 0));
+    data.extend(fmla(1, 1));
+
+    let bytes = package(&wb_records, &worksheet(&data, &[]), &sst(), ROOT, RELS, TYPES);
+    let (wb, report) = read_xlsb(&bytes).unwrap();
+    let names: Vec<&str> = wb.sheets.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["History", "ab"]);
+    assert!(report.warnings.iter().any(|w| w == crate::import_rules::RENAMED), "{:?}", report.warnings);
+    assert_eq!((wb.names[0].name.as_str(), wb.names[0].formula.as_str()), ("Rate", "ab!$A$1"));
+    let text = |wb: &gridcraft_model::Workbook| wb.sheets[0].cell(CellRef::new(0, 0)).and_then(|c| c.formula.as_ref()).map(|f| f.text().into_owned());
+    assert_eq!(text(&wb).as_deref(), Some("ab!$A$1"));
+    let span = |wb: &gridcraft_model::Workbook| wb.sheets[0].cell(CellRef::new(0, 1)).and_then(|c| c.formula.as_ref()).map(|f| f.text().into_owned());
+    assert_eq!(span(&wb).as_deref(), Some("History:ab!$A$1"));
+    let (rt, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    assert_eq!(rt.sheets[1].name, "ab");
+    assert_eq!(text(&rt).as_deref(), Some("ab!$A$1"));
+    assert_eq!(span(&rt).as_deref(), Some("History:ab!$A$1"));
+}
+
+#[test]
+fn xlsb_rejects_duplicate_invalid_stored_names() {
+    let mut records = record(131, &[]);
+    records.extend(record(143, &[]));
+    for (id, rel, name) in [(1u32, "one", "a/b"), (2, "two", "A/B")] {
+        let mut data = 0u32.to_le_bytes().to_vec();
+        data.extend(id.to_le_bytes());
+        data.extend(wide(rel));
+        data.extend(wide(name));
+        records.extend(record(156, &data));
+    }
+    records.extend(record(144, &[]));
+    records.extend(record(132, &[]));
+    let bytes = package(&records, &worksheet(&[], &[]), &sst(), ROOT, RELS, TYPES);
+    let err = read_xlsb(&bytes).unwrap_err().to_string();
+    assert!(err.contains("already taken"), "{err}");
+}
+
+#[test]
+fn xlsb_external_book_formulas_and_names_decode_and_roundtrip_through_xlsx() {
+    let (wb, _) = read_xlsb(&xlsb_with_external_book("Hidden")).unwrap();
+    check_xlsb_external_book_roundtrip(wb);
+}
+
+#[test]
+fn xlsb_rejects_a_real_external_reference_that_aliases_a_stored_sheet_name() {
+    let err = read_xlsb(&xlsb_with_external_book("[1]Data")).unwrap_err().to_string();
+    assert!(err.contains("ambiguous sheet qualifier") && err.contains("[1]Data"), "{err}");
+}
+
+fn xlsb_with_external_book(second_name: &str) -> Vec<u8> {
+    let mut wb_records = record(131, &[]);
+    let mut props = 0u32.to_le_bytes().to_vec();
+    props.extend(0u32.to_le_bytes());
+    props.extend(wide(""));
+    wb_records.extend(record(153, &props));
+    wb_records.extend(record(143, &[]));
+    for (id, rel, name, state) in [(1u32, "one", "Data", 0u32), (2, "two", second_name, 1)] {
         let mut data = state.to_le_bytes().to_vec();
         data.extend(id.to_le_bytes());
         data.extend(wide(rel));
@@ -535,7 +636,7 @@ fn xlsb_external_book_formulas_and_names_decode_and_roundtrip_through_xlsx() {
     let types =
         TYPES.replace("</Types>", r#"<Override PartName="/links/externalLink1.bin" ContentType="application/vnd.ms-excel.externalLink"/></Types>"#);
     let link_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath" Target="Book2.xlsx" TargetMode="External"/></Relationships>"#;
-    let bytes = make_zip(&[
+    make_zip(&[
         ("[Content_Types].xml", types.as_bytes()),
         ("_rels/.rels", ROOT.as_bytes()),
         ("records/book.bin", &wb_records),
@@ -545,9 +646,10 @@ fn xlsb_external_book_formulas_and_names_decode_and_roundtrip_through_xlsx() {
         ("text/strings.bin", &sst()),
         ("links/externalLink1.bin", &ext_bin),
         ("links/_rels/externalLink1.bin.rels", link_rels.as_bytes()),
-    ]);
+    ])
+}
 
-    let (wb, _) = read_xlsb(&bytes).unwrap();
+fn check_xlsb_external_book_roundtrip(wb: gridcraft_model::Workbook) {
     let c0 = wb.sheets[0].cell(CellRef::new(0, 0)).unwrap();
     assert_eq!(c0.value, Value::Number(99.0));
     assert_eq!(c0.formula.as_ref().map(|f| f.text().into_owned()), Some("[1]Data!$A$1".to_string()));

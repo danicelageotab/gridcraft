@@ -105,16 +105,20 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
     let styles: Vec<StyleId> = book.formats.iter().map(|f| wb.styles.intern(style_of(f))).collect();
     wb.cell_styles = book.cell_styles.iter().map(|(name, f)| (name.clone(), style_of(f))).collect();
 
-    let mut names: Vec<&str> = Vec::new();
-    for s in &book.sheets {
-        wb.check_sheet_name(&s.name, None).map_err(invalid)?;
-        if names.iter().any(|n| n.eq_ignore_ascii_case(&s.name)) {
-            return Err(invalid("That name is already taken. Try a different one."));
-        }
-        names.push(&s.name);
+    let stored: Vec<(usize, &str)> = book.sheets.iter().map(|s| s.name.as_str()).enumerate().collect();
+    let sheet_names = crate::import_rules::stored_sheet_names(&wb, &stored, &mut report).map_err(invalid)?;
+    let ambiguous = crate::import_rules::AmbiguousQualifiers::new(stored.iter().map(|&(_, name)| name));
+    if !ambiguous.is_empty() {
+        // The pinned reader caps its warning list at 1,000; once full, a skipped sheet may be unreported.
+        let skipped_sheets = read.warnings.len() >= 1000
+            || read
+                .warnings
+                .iter()
+                .any(|w| matches!(w, x::Warning::ChartSheet | x::Warning::MacroSheet | x::Warning::OtherSheet | x::Warning::DialogSheet));
+        check_sheet_qualifiers(&book, &ambiguous, skipped_sheets).map_err(invalid)?;
     }
     let mut unparsed = false;
-    for s in &book.sheets {
+    for (s, name) in book.sheets.iter().zip(&sheet_names) {
         // Report rules craft-xls kept that the adapter cannot represent. craft-xls already warns
         // about records it could not decode.
         for (dropped, skipped) in [
@@ -125,7 +129,7 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
                 report.warn(warning(&skipped));
             }
         }
-        let sheet = sheet_of(s, &styles, &book.names, &mut unparsed);
+        let sheet = sheet_of(s, name, &styles, &book.names, &mut unparsed);
         wb.sheets.push(Arc::new(sheet));
     }
     if unparsed {
@@ -148,6 +152,9 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
             legacy_grid,
         });
     }
+    let renames: Vec<(&str, &str)> =
+        book.sheets.iter().zip(&sheet_names).filter(|(s, name)| s.name != **name).map(|(s, name)| (s.name.as_str(), name.as_str())).collect();
+    crate::import_rules::follow_sheet_renames(&mut wb, &renames);
     // Every .xls formula is a legacy (pre-dynamic-array) one: read with Excel's implicit `@`, like
     // an .xlsx formula without `cm`. Ctrl+Shift+Enter arrays are read as they are.
     let legacy = wb.sheets.iter().enumerate().map(|(si, s)| (si, legacy_cells(s))).collect();
@@ -165,6 +172,84 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
         report.warnings.insert(0, notice);
     }
     Ok((wb, report))
+}
+
+fn check_sheet_qualifiers(book: &x::Workbook, ambiguous: &crate::import_rules::AmbiguousQualifiers<'_>, skipped_sheets: bool) -> Result<(), String> {
+    for n in &book.names {
+        ambiguous.check(&n.formula)?;
+    }
+    for s in &book.sheets {
+        for f in s.cells.values().filter_map(|c| c.formula.as_ref()) {
+            ambiguous.check(&f.text)?;
+        }
+        for rule in &s.validations {
+            ambiguous.check(&rule.formula1)?;
+            ambiguous.check(rule.formula2.as_deref().unwrap_or_default())?;
+        }
+        for rule in &s.conditional_formats {
+            match &rule.rule {
+                x::ConditionRule::CellIs { formula1, formula2, .. } => {
+                    ambiguous.check(formula1)?;
+                    ambiguous.check(formula2.as_deref().unwrap_or_default())?;
+                }
+                x::ConditionRule::Expression { formula } => ambiguous.check(formula)?,
+            }
+        }
+        for f in s.print_area.iter().chain(&s.print_titles) {
+            // The print setting holds coordinates on the Lbl's owner, not formula text.
+            // Only exempt a direct reference (or union) whose qualifier confirms that owner.
+            if !print_refs_owner(f, &s.name, &book.sheets, skipped_sheets) {
+                ambiguous.check(f)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_refs_owner(text: &str, owner: &str, sheets: &[x::Sheet], skipped_sheets: bool) -> bool {
+    use gridcraft_core::{quote_sheet, sheet_needs_quotes};
+    use gridcraft_formula::lexer::{Tok, tokenize};
+    use gridcraft_formula::{BinOp, Expr, SheetSel, parse_name};
+
+    let mut local = String::new();
+    let text = if text.contains('!') {
+        // craft-xls renders named references using the stored spelling and canonical quoting.
+        // A span is quoted when either endpoint needs quotes, and then can render identically
+        // to a single name containing a colon. Don't infer the target if both readings exist.
+        let has_sheet = |name: &str| skipped_sheets || sheets.iter().any(|s| s.name.eq_ignore_ascii_case(name));
+        let could_be_span = owner.match_indices(':').any(|(i, _)| {
+            let (first, last) = (&owner[..i], &owner[i + 1..]);
+            (sheet_needs_quotes(first) || sheet_needs_quotes(last)) && has_sheet(first) && has_sheet(last)
+        });
+        if could_be_span {
+            return false;
+        }
+        let qualifier = quote_sheet(owner) + "!";
+        let Ok(tokens) = tokenize(text) else { return false };
+        let mut start = 0;
+        for t in tokens.into_iter().filter(|t| matches!(t.tok, Tok::Sheet(..))) {
+            if text[t.start..t.end] != qualifier {
+                return false;
+            }
+            local.push_str(&text[start..t.start]);
+            start = t.end;
+        }
+        local.push_str(&text[start..]);
+        &local
+    } else {
+        text
+    };
+    let Ok(expr) = parse_name(text) else { return false };
+    let mut pending = vec![&expr];
+    while let Some(e) = pending.pop() {
+        match e {
+            Expr::Ref(r) if r.sheet == SheetSel::Current => {}
+            Expr::Binary(BinOp::Union, left, right) => pending.extend([left.as_ref(), right.as_ref()]),
+            Expr::Paren(inner) => pending.push(inner),
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// The cells holding a formula that is not a Ctrl+Shift+Enter array.
@@ -246,9 +331,9 @@ fn with_trim_prefixes<'a>(text: &'a str, names: &[x::DefinedName]) -> Cow<'a, st
 
 /// One worksheet. `unparsed` is set when a formula's text is one GridCraft can't parse: the cell
 /// keeps its saved result.
-fn sheet_of(s: &x::Sheet, styles: &[StyleId], names: &[x::DefinedName], unparsed: &mut bool) -> Sheet {
+fn sheet_of(s: &x::Sheet, name: &str, styles: &[StyleId], names: &[x::DefinedName], unparsed: &mut bool) -> Sheet {
     let style = |f: Option<u16>| f.and_then(|i| styles.get(usize::from(i)).copied()).unwrap_or(StyleId::DEFAULT);
-    let mut sheet = Sheet::new(&s.name);
+    let mut sheet = Sheet::new(name);
     sheet.visibility = match s.visibility {
         x::Visibility::Hidden => Visibility::Hidden,
         x::Visibility::VeryHidden => Visibility::VeryHidden,
@@ -519,6 +604,27 @@ fn style_of(f: &x::CellFormat) -> Style {
 mod tests {
     use super::*;
 
+    #[test]
+    fn quoted_print_owner_cannot_shadow_a_real_span() {
+        let mut book = x::Workbook {
+            sheets: ["a a:b", "a a", "b"].into_iter().map(|name| x::Sheet { name: name.into(), ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        book.sheets[0].print_area = Some("'a a:b'!$A$1:$B$2".into());
+        let guard = crate::import_rules::AmbiguousQualifiers::new(std::iter::once("a a:b"));
+        assert!(check_sheet_qualifiers(&book, &guard, false).is_err());
+    }
+
+    #[test]
+    fn print_owner_requires_canonical_qualifiers_on_each_range() {
+        let owner = "a:b";
+        assert!(print_refs_owner("'a:b'!$A$1,'a:b'!$B$1", owner, &[], false));
+        for text in ["a:b!$A$1", "'A:B'!$A$1", "'a:b'!$A$1,Elsewhere!$B$1", "'[1]a:b'!$A$1", "\"'a:b'!\""] {
+            assert!(!print_refs_owner(text, owner, &[], false), "{text}");
+        }
+        assert!(!print_refs_owner("'a a:b'!$A$1", "a a:b", &[], true));
+    }
+
     /// A formatted blank is stored only where its format differs from the one its row (first)
     /// or column would give it.
     #[test]
@@ -530,7 +636,7 @@ mod tests {
             s.cells.insert(x::CellRef::new(row, 1), x::Cell { format: Some(format), ..Default::default() });
         }
         let styles = [StyleId::DEFAULT, StyleId(1), StyleId(2)];
-        let sheet = sheet_of(&s, &styles, &[], &mut false);
+        let sheet = sheet_of(&s, &s.name, &styles, &[], &mut false);
         let stored = |row| sheet.cells.get(CellRef::new(row, 1)).map(|c| c.style);
         assert_eq!(stored(0), None, "the column format already applies");
         assert_eq!(stored(1), Some(StyleId(2)));

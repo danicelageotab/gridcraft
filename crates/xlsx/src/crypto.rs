@@ -27,6 +27,11 @@ impl From<craft_offcrypto::Error> for DecryptError {
     }
 }
 
+/// The password Excel encrypts a workbook with when it is protected against changes and has no
+/// password to open of its own ([MS-XLSB] 2.4.311 and 2.4.312, product behavior notes; [MS-OFFCRYPTO]
+/// 2.4.1, product behavior note, for ECMA-376 documents). Excel opens such a file without asking.
+pub const DEFAULT_PASSWORD: &str = "VelvetSweatshop";
+
 /// The plain OOXML package (a zip) inside an encrypted workbook.
 pub fn decrypt(bytes: &[u8], password: &str) -> Result<Vec<u8>, DecryptError> {
     craft_offcrypto::decrypt(bytes, Some(password)).map_err(DecryptError::from)

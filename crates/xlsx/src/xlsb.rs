@@ -157,6 +157,15 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
     let mut report = ReadReport::default();
     report.warn("XLSB import: formatting, charts, images, macros and other features are not imported; dates, currency and percentages may display as numbers. Save a new .xlsx file; XLSB saving is not supported.");
     let mut file_to_model = Vec::with_capacity(book.sheets.len());
+    let stored: Vec<(usize, &str)> =
+        book.sheets.iter().enumerate().filter(|(_, e)| e.kind == craft_xlsx::SheetKind::Worksheet).map(|(i, e)| (i, e.name.as_str())).collect();
+    let sheet_names = crate::import_rules::stored_sheet_names(&wb, &stored, &mut report).map_err(|e| IoError::Format(format!("XLSB: {e}")))?;
+    let ambiguous = crate::import_rules::AmbiguousQualifiers::new(stored.iter().map(|&(_, name)| name));
+    let qualifier_error = |e| craft_xlsx::Error::Invalid(format!("XLSB: {e}"));
+    for n in &book.defined_names {
+        ambiguous.check(&n.formula).map_err(qualifier_error).map_err(map_error)?;
+    }
+    let mut next_name = sheet_names.iter();
     for entry in &book.sheets {
         if entry.kind != craft_xlsx::SheetKind::Worksheet {
             if !matches!(entry.kind, craft_xlsx::SheetKind::Chartsheet | craft_xlsx::SheetKind::Dialogsheet | craft_xlsx::SheetKind::Macrosheet) {
@@ -166,18 +175,21 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
             file_to_model.push(None);
             continue;
         }
-        wb.check_sheet_name(&entry.name, None).map_err(|e| IoError::Format(format!("XLSB: {e}")))?;
+        let name = next_name.next().map_or(entry.name.as_str(), String::as_str);
         if let Some(ref part_name) = entry.part
             && ct.of(part_name) != Some("application/vnd.ms-excel.worksheet")
         {
             return Err(IoError::Format("XLSB: wrong worksheet content type".into()));
         }
-        let mut sheet = Sheet::new(&entry.name);
+        let mut sheet = Sheet::new(name);
         sheet.visibility = map_visibility(entry.visibility);
         let part = package
             .sheet(entry, |row| {
                 for cell in row.cells {
                     let value = map_value(cell.value.resolve(&strings, book.date_1904));
+                    if let Some(f) = &cell.formula {
+                        ambiguous.check(&f.text).map_err(qualifier_error)?;
+                    }
                     let formula = cell.formula.as_ref().and_then(|f| map_formula(f, cell.at, &mut report));
                     if !value.is_empty() || formula.is_some() {
                         sheet.cells.set(
@@ -195,6 +207,9 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
         wb.sheets.push(Arc::new(sheet));
     }
     import_defined_names(&book, &file_to_model, &mut wb);
+    let renames: Vec<(&str, &str)> =
+        stored.iter().zip(&sheet_names).map(|(&(_, old), new)| (old, new.as_str())).filter(|(old, new)| old != new).collect();
+    crate::import_rules::follow_sheet_renames(&mut wb, &renames);
     let external_links = package.external_links(&book).map_err(map_error)?;
     let (preserved, ordinal_map) = preserve_external_links(&external_links, &mut report);
     if let Some(preserved) = preserved {
