@@ -2276,7 +2276,7 @@ fn strict_and_transitional_relationship_names_are_one_kind() {
 
 #[test]
 fn implicit_tables_only_count_when_referenced_by_a_sheet() {
-    let pkg_with = |rebuilt: bool, made_up: bool, cells: &str, workbook: &str| {
+    let pkg_with = |rebuilt: bool, made_up: bool, sheet: &str, workbook: &str| {
         let mut rels = vec![("rId4", "worksheet", "worksheets/sheet1.xml")];
         if made_up {
             rels.push(("rId1", "madeUp", "madeUp.xml"));
@@ -2287,7 +2287,7 @@ fn implicit_tables_only_count_when_referenced_by_a_sheet() {
         let mut parts = vec![
             part("_rels/.rels", rels_part(&[("rId1", "officeDocument", "xl/workbook.xml")])),
             part("xl/workbook.xml", workbook),
-            part("xl/worksheets/sheet1.xml", format!("<worksheet><sheetData><row>{cells}</row></sheetData></worksheet>")),
+            part("xl/worksheets/sheet1.xml", sheet),
             part("xl/_rels/workbook.xml.rels", rels_part(&rels)),
             part("xl/madeUp.xml", "<madeUp><item/></madeUp>"),
         ];
@@ -2298,21 +2298,33 @@ fn implicit_tables_only_count_when_referenced_by_a_sheet() {
         zip_owned(&parts)
     };
     let listed = r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" r:id="rId4"/></sheets></workbook>"#;
-    let pkg = |rebuilt: bool, made_up: bool, cells: &str| pkg_with(rebuilt, made_up, cells, listed);
+    let pkg = |rebuilt: bool, made_up: bool, cells: &str| {
+        pkg_with(rebuilt, made_up, &format!("<worksheet><sheetData><row>{cells}</row></sheetData></worksheet>"), listed)
+    };
     let losses = ["lost relationship sharedStrings in workbook", "lost relationship sheetMetadata in workbook"];
     let used = r#"<c r="A1" t="s" vm="1"><v>0</v></c>"#;
     let empty = pkg(false, false, "");
     assert_eq!(lost(&pkg(true, false, used), &empty), losses);
     assert!(lost(&pkg(true, false, ""), &empty).is_empty());
     assert_eq!(lost(&pkg(true, true, used), &empty), ["lost relationship madeUp in workbook", losses[0], losses[1]]);
-    for unreadable in [
-        "<workbook><sheets>",
-        r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" r:id="rId4"/>"#,
-        &listed.replace("</sheets>", r#"<sheet name="Lost"/></sheets>"#),
-        &listed.replace("</sheets>", r#"<sheet name="Duplicate" r:id="rId4"/></sheets>"#),
-    ] {
-        assert_eq!(lost(&pkg_with(true, false, "", unreadable), &pkg_with(false, false, "", unreadable)), losses);
-    }
+    let blank = "<worksheet><sheetData/></worksheet>";
+    let unbound = listed.replace("</sheets>", r#"<sheet name="Lost"/></sheets>"#);
+    let duplicate = listed.replace("</sheets>", r#"<sheet name="Duplicate" r:id="rId4"/></sheets>"#);
+    let unproven: Vec<_> = [
+        ("<workbook><sheets>", blank),
+        (
+            r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" r:id="rId4"/>"#,
+            blank,
+        ),
+        (unbound.as_str(), blank),
+        (duplicate.as_str(), blank),
+        // A zero-byte sheet part is no worksheet (a root element is required), so no proof.
+        (listed, ""),
+    ]
+    .into_iter()
+    .filter(|(workbook, sheet)| lost(&pkg_with(true, false, sheet, workbook), &pkg_with(false, false, sheet, workbook)) != losses)
+    .collect();
+    assert!(unproven.is_empty(), "losses hidden for {unproven:?}");
 }
 
 #[test]
