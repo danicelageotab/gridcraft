@@ -36,6 +36,7 @@ report that GridCraft isn't running. `--when-closed launch|headless|error` overr
 one MCP session. A session that went headless stays headless, so workbooks don't move under the
 agent. The settings are kept in `agents.json` in the settings folder; agents can't change them
 (`options.agents` refuses an agent request).
+Specifying `--region` selects a headless session; it cannot be used with `--when-closed` or `--connect`.
 
 Agent requests are confined to the agent folders, in the window as in a headless session: the
 folders set on the Agents page, or `Documents/ArtCraft/Agents/GridCraft` (created when used) for an

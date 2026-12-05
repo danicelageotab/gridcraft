@@ -647,7 +647,10 @@ fn value_filter_items(f: &PivotValueFilter, items: Vec<(u32, Option<f64>)>) -> V
     } else {
         // The fewest first items whose values add up to the target: `value` itself, or `value` %
         // of the group's total. A relative tolerance keeps 10 % of 30 from wanting more than 3.
-        let target = if f.op == Op::Percent { ranked.iter().map(|(_, v)| v).sum::<f64>() * f.value / 100.0 } else { f.value };
+        let target = if f.op == Op::Percent { ranked.iter().map(|(_, v)| v).sum::<f64>() * (f.value / 100.0) } else { f.value };
+        if !target.is_finite() {
+            return Vec::new();
+        }
         let reached = |sum: f64| sum >= target - 1e-9 * target.abs().max(1.0);
         let mut sum = 0.0;
         ranked
@@ -1172,6 +1175,12 @@ mod value_filter_tests {
         assert_eq!(kept(Op::Percent, 60.0, None, false, &[50.0, 25.0, 25.0]), [0, 1, 2]);
         assert_eq!(kept(Op::Sum, 60.0, None, false, &[50.0, 25.0, 25.0]), [0, 1, 2]);
         assert_eq!(kept(Op::Percent, 60.0, None, false, &[50.0, 25.0, 20.0]), [0, 1]);
+    }
+
+    #[test]
+    fn top_percent_does_not_select_all_items_from_an_overflowed_target() {
+        assert!(kept(Op::Percent, 50.0, None, false, &[f64::MAX; 2]).is_empty());
+        assert_eq!(kept(Op::Percent, 50.0, None, false, &[f64::MAX / 2.0, 1.0]), [0]);
     }
 
     #[test]

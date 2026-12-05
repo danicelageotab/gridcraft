@@ -608,7 +608,7 @@ fn resolved_drawing(saved: &[u8]) -> (String, Vec<crate::package::Rel>, Package<
                     let a = a.unwrap();
                     let (ns, local) = reader.resolver().resolve_attribute(a.key);
                     if matches!(ns, ResolveResult::Bound(ns) if matches!(ns.as_ref(),
-                        b"http://schemas.openxmlformats.org/officeDocument/2006/relationships" | b"http://purl.oclc.org/ooxml/officeDocument/relationships"))
+                        "http://schemas.openxmlformats.org/officeDocument/2006/relationships" | "http://purl.oclc.org/ooxml/officeDocument/relationships"))
                     {
                         let id = a.normalized_value(quick_xml::XmlVersion::Explicit1_0).unwrap().into_owned();
                         assert!(

@@ -586,6 +586,10 @@ fn functions(args: &[String]) -> Result<(), String> {
 /// The stderr line `mcp --connect` prints: the flag works for one more release.
 const CONNECT_DEPRECATED: &str = "gridcraft-cli: --connect is deprecated and will be removed in a later release; plain `gridcraft-cli mcp` finds the open GridCraft window while AI agents are on in ArtCraft Launcher › Settings › AI agents";
 
+fn force_headless(a: &Args) -> bool {
+    a.has("headless") || ["in", "sample", "region"].into_iter().any(|opt| a.opt(opt).is_some())
+}
+
 /// Validate MCP arguments without opening files, connecting or starting a server.
 fn mcp_args(args: &[String]) -> Result<Args, String> {
     let a = Args::parse(args, &["connect", "in", "sample", "region", "automation-read-root", "automation-write-root", "when-closed"], &["headless"])?;
@@ -611,8 +615,8 @@ fn mcp_args(args: &[String]) -> Result<Args, String> {
         if craft_control::agents::WhenAppClosed::parse(choice).is_none() {
             return Err(format!("--when-closed must be launch, headless or error, not `{choice}`"));
         }
-        if a.has("headless") || a.opt("in").is_some() || a.opt("sample").is_some() {
-            return Err("--when-closed is for the open window; --headless, --in and --sample never reach it".into());
+        if force_headless(&a) {
+            return Err("--when-closed is for the open window; --headless, --in, --sample and --region never reach it".into());
         }
     }
     Ok(a)
@@ -620,7 +624,7 @@ fn mcp_args(args: &[String]) -> Result<Args, String> {
 
 /// `mcp`: the open GridCraft window while the person lets agents use it, found through its
 /// connection file on every tool call, otherwise a headless session (`gridcraft_mcp::agents`).
-/// `--headless` (or `--in`/`--sample`, which name a headless workbook) always runs headless.
+/// `--headless`, `--in`, `--sample` and `--region` always use a headless session.
 /// `--connect PORT|HOST:PORT` drives an app started with `gridcraft --control PORT` (deprecated).
 /// JSON-RPC on stdin/stdout; logs on stderr.
 fn mcp(args: &[String]) -> Result<(), String> {
@@ -630,7 +634,7 @@ fn mcp(args: &[String]) -> Result<(), String> {
     let read_root = a.opt("automation-read-root");
     let write_root = a.opt("automation-write-root");
     let roots = gridcraft_engine::file_access::AutomationRoots::new(read_root.map(std::path::Path::new), write_root.map(std::path::Path::new))?;
-    let headless_only = a.has("headless") || a.opt("in").is_some() || a.opt("sample").is_some() || a.opt("region").is_some();
+    let headless_only = force_headless(&a);
     let settings_dir = gridcraft_mcp::agents::settings_dir();
     let backend: Box<dyn Backend> = match (a.opt("connect"), settings_dir) {
         (Some(c), _) => {
@@ -795,6 +799,7 @@ mod tests {
             vec!["--when-closed", "later"],
             vec!["--when-closed", "launch", "--headless"],
             vec!["--when-closed", "headless", "--in", "book.xlsx"],
+            vec!["--when-closed", "launch", "--region", "en-CA"],
             vec!["--connect", "7979", "--headless"],
             vec!["--connect", "7979", "--when-closed", "error"],
             vec!["--headless=yes"],
