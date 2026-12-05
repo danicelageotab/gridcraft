@@ -392,9 +392,27 @@ fn pivot_shared_items_describe_normalized_error_and_finite_number() {
     assert_eq!(cached.records.as_ref().unwrap()[0][2], Value::Error(gridcraft_core::CellError::Num));
 }
 
-/// The usual layout of a numeric field: no shared items, the numbers inline in the records. A
-/// record number that becomes `#NUM!` is saved as an error, so the field flags and bounds must
-/// say so too, describing only the numbers left.
+#[test]
+fn pivot_normalized_mixed_field_keeps_date_bounds_without_adding_numeric_bounds() {
+    let date = "2024-01-01T00:00:00";
+    let bytes = replace_part(SCEN_DEF, |s| {
+        s.replace(
+            r#"minValue="30.25" maxValue="151.25" count="2"><n v="30.25"/><n v="151.25"/>"#,
+            &format!(r#"containsDate="1" minDate="{date}" maxDate="{date}" count="3"><n v="INF"/><n v="151.25"/><d v="{date}"/>"#),
+        )
+    });
+    let (wb, _) = read_xlsx(&bytes).unwrap();
+    let saved = write_xlsx(&wb).unwrap();
+    let parts = unzip(&saved);
+    let scenario = parts.values().find(|xml| xml.contains("type=\"scenario\"")).unwrap();
+    let field = scenario.split("res $B$5").nth(1).unwrap();
+    assert!(field.contains(&format!(r#"minDate="{date}" maxDate="{date}""#)), "{field}");
+    assert!(!field.contains("minValue=") && !field.contains("maxValue="), "{field}");
+    assert!(field.contains(r##"<e v="#NUM!"/><n v="151.25"/>"##), "{field}");
+}
+
+/// Inline numeric records contribute to the field type flags, but without a shared numeric
+/// child the cache definition cannot carry numeric bounds (MS-OI29500 §18.10.1.90).
 #[test]
 fn pivot_record_numbers_made_errors_update_the_field_description() {
     let bytes = replace_parts(&mut [
@@ -417,15 +435,39 @@ fn pivot_record_numbers_made_errors_update_the_field_description() {
     let parts = unzip(&saved);
     let def = parts.values().find(|xml| xml.contains("type=\"consolidation\"")).unwrap();
     let field = def.split("<cacheField name=\"Value\"").nth(1).unwrap().split("</cacheField>").next().unwrap();
-    for token in [r#"containsString="1""#, r#"containsSemiMixedTypes="1""#, r#"containsNumber="1""#, r#"minValue="1.21""#, r#"maxValue="17""#] {
+    for token in [r#"containsString="1""#, r#"containsSemiMixedTypes="1""#, r#"containsMixedTypes="1""#, r#"containsNumber="1""#] {
         assert!(field.contains(token), "missing {token}: {field}");
     }
+    assert!(!field.contains("minValue=") && !field.contains("maxValue="), "no shared <n> children: {field}");
     assert!(parts.values().any(|xml| xml.contains("<pivotCacheRecords") && xml.contains(r##"<e v="#NUM!"/>"##)));
     let (back, _) = read_xlsx(&saved).unwrap();
     assert_eq!(
         back.sheet(1).unwrap().pivots[0].cached.as_ref().unwrap().records.as_ref().unwrap()[0][2],
         Value::Error(gridcraft_core::CellError::Num)
     );
+}
+
+#[test]
+fn pivot_records_only_without_shared_metadata_keep_dates_and_errors_distinct() {
+    let bytes = replace_parts(&mut [
+        (CONS_DEF, &mut |s: &str| {
+            s.replace(r#"<sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" minValue="1.21" maxValue="25" count="3"><n v="25"/><n v="17"/><n v="1.21"/></sharedItems>"#, "")
+        }),
+        (CONS_REC, &mut |s: &str| {
+            s.replacen(r#"<x v="0"/><x v="0"/><x v="0"/><x v="0"/></r>"#, r#"<x v="0"/><n v="INF"/><x v="0"/><x v="0"/></r>"#, 1)
+                .replacen(r#"<x v="1"/><x v="0"/><x v="0"/></r>"#, r#"<d v="2024-01-01T00:00:00"/><x v="0"/><x v="0"/></r>"#, 1)
+                .replacen(r#"<x v="2"/><x v="1"/><x v="1"/></r>"#, r#"<n v="NaN"/><x v="1"/><x v="1"/></r>"#, 1)
+        }),
+    ]);
+    let (wb, _) = read_xlsx(&bytes).unwrap();
+    let saved = write_xlsx(&wb).unwrap();
+    let parts = unzip(&saved);
+    let def = parts.values().find(|xml| xml.contains("type=\"consolidation\"")).unwrap();
+    let field = def.split("<cacheField name=\"Value\"").nth(1).unwrap().split("</cacheField>").next().unwrap();
+    for token in [r#"containsDate="1""#, r#"containsString="1""#, r#"containsMixedTypes="1""#, r#"containsNumber="0""#] {
+        assert!(field.contains(token), "missing {token}: {field}");
+    }
+    assert!(!field.contains("containsInteger=") && !field.contains("minValue=") && !field.contains("maxValue="), "{field}");
 }
 
 #[test]

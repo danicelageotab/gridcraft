@@ -572,27 +572,32 @@ fn read_cached_fields(cx: &mut Ctx<'_>, x: &El) -> Option<(Vec<FieldIn>, Vec<Piv
     Some((fields, saved_fields, converted))
 }
 
-/// Excel counts error items as strings. Once a cached number became `#NUM!`, the field's flags
-/// say it holds strings, and its numeric flags and bounds describe only the numbers left, from
-/// its shared items and its records alike, not dates or errors.
+/// Excel counts error items as strings. Once a cached number became `#NUM!`, the field's
+/// type flags describe both its shared items and its records. Numeric bounds also require
+/// a numeric child in `sharedItems` and cannot coexist with date bounds (MS-OI29500 §18.10.1.90).
 fn describe_num_errors(field: &mut PivotCacheField, col: usize, records: &[Vec<Value>], record_dates: &DateItems) {
-    let PivotCacheField { shared: Some(options), items, item_dates, .. } = field else { return };
+    let PivotCacheField { shared, items, item_dates, .. } = field;
+    let options = shared.get_or_insert_with(PivotSharedItems::default);
     let is_record_date = |r: &usize| record_dates.get(r).is_some_and(|d| d.contains_key(&col));
-    let shared_numbers = items.iter().enumerate().filter(|(i, _)| !item_dates.contains_key(i)).map(|(_, v)| v);
-    let record_numbers = records.iter().enumerate().filter(|(r, _)| !is_record_date(r)).filter_map(|(_, rec)| rec.get(col));
-    let mut numbers = shared_numbers.chain(record_numbers).filter_map(Value::as_f64);
+    let mut shared_numbers = items.iter().enumerate().filter(|(i, _)| !item_dates.contains_key(i)).filter_map(|(_, v)| v.as_f64()).peekable();
+    let has_shared_number = shared_numbers.peek().is_some();
+    let record_numbers = records.iter().enumerate().filter(|(r, _)| !is_record_date(r)).filter_map(|(_, rec)| rec.get(col)?.as_f64());
+    let mut numbers = shared_numbers.chain(record_numbers);
     let range = numbers
         .next()
         .map(|first| numbers.fold((first, first, first.fract() == 0.0), |(min, max, int), n| (min.min(n), max.max(n), int && n.fract() == 0.0)));
-    let dates = !item_dates.is_empty() || record_dates.keys().any(is_record_date) || options.date == Some(true);
+    if !item_dates.is_empty() || record_dates.keys().any(is_record_date) {
+        options.date = Some(true);
+    }
     options.semi_mixed = Some(true);
     options.non_date = Some(true);
     options.string = Some(true);
-    options.mixed = Some(range.is_some() || dates);
+    options.mixed = Some(range.is_some() || options.date == Some(true));
     options.number = Some(range.is_some());
     options.integer = range.map(|(_, _, int)| int);
-    options.min_value = range.map(|(min, _, _)| min);
-    options.max_value = range.map(|(_, max, _)| max);
+    let bounds = range.filter(|_| has_shared_number && options.min_date.is_none() && options.max_date.is_none());
+    options.min_value = bounds.map(|(min, _, _)| min);
+    options.max_value = bounds.map(|(_, max, _)| max);
 }
 
 type DateItems = BTreeMap<usize, BTreeMap<usize, Arc<str>>>;
