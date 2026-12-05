@@ -2045,12 +2045,20 @@ fn several_filters_on_a_field(pt: &PivotTable) -> bool {
 /// is its value field's place among `vals`, the written data fields. A filter on a field no longer
 /// in Rows or Columns, or testing a value field no longer there, isn't written: it filters nothing.
 fn write_filters(s: &mut String, pt: &PivotTable, axis_map: &[Option<usize>], vals: &[(usize, &PivotValue)]) {
-    let mut next_id = pt.label_filters.iter().filter_map(|f| f.id).chain(pt.value_filters.iter().filter_map(|f| f.id)).max().unwrap_or(0);
+    let mut used: HashSet<u32> = pt.label_filters.iter().filter_map(|f| f.id).chain(pt.value_filters.iter().filter_map(|f| f.id)).collect();
+    let mut high = used.iter().copied().max().unwrap_or(0);
+    let mut low = 1..=u32::MAX;
     let mut id_of = |id: Option<u32>| {
-        id.unwrap_or_else(|| {
-            next_id += 1;
-            next_id
-        })
+        if id.is_some() {
+            return id;
+        }
+        if let Some(next) = high.checked_add(1) {
+            high = next;
+            used.insert(next);
+            Some(next)
+        } else {
+            low.find(|id| used.insert(*id))
+        }
     };
     let fld_of = |col: &str| {
         let at = pt.rows.iter().chain(&pt.columns).position(|a| a.date_group == PivotDateGroup::None && same(&a.source_col, col));
@@ -2084,7 +2092,8 @@ fn write_filters(s: &mut String, pt: &PivotTable, axis_map: &[Option<usize>], va
     for f in &pt.label_filters {
         let Some(fld) = fld_of(&f.source_col) else { continue };
         let Some((ty, _)) = LABEL_FILTERS.iter().find(|(_, op)| *op == f.op) else { continue };
-        head(s, fld, ty, f.eval_order, id_of(f.id), &f.name, &f.description);
+        let Some(id) = id_of(f.id) else { continue };
+        head(s, fld, ty, f.eval_order, id, &f.name, &f.description);
         let v1 = esc_attr(&f.value);
         let v2 = esc_attr(f.value2.as_deref().unwrap_or_default());
         let _ = write!(s, " stringValue1=\"{v1}\"");
@@ -2113,7 +2122,8 @@ fn write_filters(s: &mut String, pt: &PivotTable, axis_map: &[Option<usize>], va
         let Some(fld) = fld_of(&f.source_col) else { continue };
         let Some(measure) = vals.iter().position(|(_, v)| same(&v.name, &f.value_field)) else { continue };
         let Some((ty, _)) = VALUE_FILTERS.iter().find(|(_, op)| *op == f.op) else { continue };
-        head(s, fld, ty, f.eval_order, id_of(f.id), &f.name, &f.description);
+        let Some(id) = id_of(f.id) else { continue };
+        head(s, fld, ty, f.eval_order, id, &f.name, &f.description);
         let _ = write!(s, " iMeasureFld=\"{measure}\"");
         let v1 = number_to_text(f.value);
         let v2 = number_to_text(f.value2.unwrap_or_default());

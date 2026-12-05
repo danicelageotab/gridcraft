@@ -632,12 +632,15 @@ fn value_filter_items(f: &PivotValueFilter, items: Vec<(u32, Option<f64>)>) -> V
     if !matches!(f.op, Op::Count | Op::Percent | Op::Sum) {
         return items.into_iter().filter(|(_, v)| v.is_some_and(test)).map(|(i, _)| i).collect();
     }
+    if !f.value.is_finite() || f.value <= 0.0 {
+        return Vec::new();
+    }
     let mut ranked: Vec<(u32, f64)> = items.into_iter().filter_map(|(i, v)| Some((i, v?))).collect();
     ranked.sort_by(|a, b| {
         let by_value = a.1.total_cmp(&b.1);
         (if f.bottom { by_value } else { by_value.reverse() }).then(a.0.cmp(&b.0))
     });
-    // How many first items the filter needs (at least one while there are any)…
+    // How many first items the filter needs…
     let needed = if f.op == Op::Count {
         // The `value` first items, or all of them when there are fewer. (A float saturates.)
         (f.value.floor() as usize).min(ranked.len())

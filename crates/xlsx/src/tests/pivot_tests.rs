@@ -4155,6 +4155,43 @@ fn value_and_top_10_filters_are_read_and_written_back() {
     assert_eq!(back.sheet(0).unwrap().pivots[0].value_filters, pt.value_filters);
 }
 
+#[test]
+fn pivot_filter_limit_marks_import_loss_and_prevents_refresh() {
+    let at_limit: String = (1..=256).map(|id| label_filter_xml(id, "captionEqual", "alpha", None)).collect();
+    let (wb, report) = read_xlsx(&filtered_pivot(&at_limit, true)).unwrap();
+    let pt = &wb.sheet(0).unwrap().pivots[0];
+    assert!(pt.import.refresh_on_load && !pt.import.losses, "{:?}", report.warnings);
+    assert_eq!(pt.import.unrefreshable, None);
+    assert_eq!(pt.label_filters.last().unwrap().id, Some(256));
+
+    let over_limit = at_limit + &label_filter_xml(257, "captionEqual", "beta", None);
+    let (wb, report) = read_xlsx(&filtered_pivot(&over_limit, true)).unwrap();
+    let pt = &wb.sheet(0).unwrap().pivots[0];
+    assert!(pt.import.refresh_on_load && pt.import.losses);
+    assert_eq!(pt.import.unrefreshable, Some(PivotUnrefreshable::Filter));
+    assert_eq!(pt.label_filters.len(), 256);
+    assert_eq!(pt.label_filters.last().unwrap().id, Some(256));
+    assert!(report.warnings.iter().any(|w| w.contains("filters past 256 were not imported")), "{:?}", report.warnings);
+}
+
+#[test]
+fn missing_pivot_filter_ids_use_free_positive_ids_after_overflow() {
+    let labels = label_filter_xml(u32::MAX, "captionEqual", "alpha", None)
+        + &label_filter_xml(1, "captionBeginsWith", "a", None)
+        + &label_filter_xml(2, "captionEndsWith", "a", None);
+    let filters = labels + &value_filter_xml(3, "count", r#"<top10 val="2"/>"#);
+    let (mut wb, _) = read_xlsx(&filtered_pivot(&filters, false)).unwrap();
+    let pt = &mut wb.sheet_mut(0).unwrap().pivots[0];
+    pt.label_filters[2].id = None;
+    pt.value_filters[0].id = None;
+
+    let saved = write_xlsx(&wb).unwrap();
+    let (back, _) = read_xlsx(&saved).unwrap();
+    let pt = &back.sheet(0).unwrap().pivots[0];
+    let ids: Vec<_> = pt.label_filters.iter().map(|f| f.id).chain(pt.value_filters.iter().map(|f| f.id)).collect();
+    assert_eq!(ids, [Some(u32::MAX), Some(1), Some(2), Some(3)]);
+}
+
 /// GEOAPP-1850/1875: a filter GridCraft can't apply (a date filter here) still warns and marks the
 /// PivotTable as read with losses; it can't be refreshed, and a save keeps it as the file had it
 /// (its filter goes back), whether or not its cache asks for a refresh on open. One that does also

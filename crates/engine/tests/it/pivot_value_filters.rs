@@ -431,6 +431,18 @@ fn value_and_top_10_filters_keep_the_items_excel_keeps() {
 }
 
 #[test]
+fn nonpositive_or_nonfinite_top_10_thresholds_keep_no_items() {
+    for op in [PivotValueOp::Count, PivotValueOp::Percent, PivotValueOp::Sum] {
+        for value in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for bottom in [false, true] {
+                let (items, _) = filtered(&["Name"], vec![], vec![value_filter("Name", op, value, None, bottom)]);
+                assert!(items.is_empty(), "{op:?} {value} bottom {bottom}: {items:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_label_filter_on_the_same_field_applies_before_the_value_filter() {
     // Names not beginning "al" are beta (40) and gamma (80): the largest of those is gamma, not
     // alpha (the largest of all, which the label filter hides).

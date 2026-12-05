@@ -19,6 +19,9 @@ use gridcraft_model::{
 const MAX_TABLE_STYLES: usize = 512;
 const MAX_TABLE_STYLE_ELEMENTS: usize = 64;
 
+/// Bound the imported filter work for a single PivotTable.
+const MAX_PIVOT_FILTERS: usize = 256;
+
 fn pivot_number_format(e: &El, cx: &Ctx<'_>) -> Option<NumFmt> {
     let id = e.attr_u32("numFmtId").filter(|id| *id != 0)?;
     if let Some(code) = cx.num_fmts.get(&id) {
@@ -995,7 +998,12 @@ fn read_filters(
 ) -> Option<PivotUnrefreshable> {
     let mut unrefreshable = None;
     let table = pt.name.clone();
-    for f in x.child("filters").into_iter().flat_map(|fs| fs.kids("filter")) {
+    let filters = x.child("filters").into_iter().flat_map(|fs| fs.kids("filter"));
+    for (i, f) in filters.enumerate() {
+        if i == MAX_PIVOT_FILTERS {
+            cx.warn(format!("PivotTable \"{table}\": filters past {MAX_PIVOT_FILTERS} were not imported, so the PivotTable can't be refreshed here"));
+            return Some(PivotUnrefreshable::Filter);
+        }
         let ty = f.attr("type").unwrap_or_default();
         let label = LABEL_FILTERS.iter().find(|(t, _)| *t == ty).map(|(_, op)| *op);
         let value = VALUE_FILTERS.iter().find(|(t, _)| *t == ty).map(|(_, op)| *op);
