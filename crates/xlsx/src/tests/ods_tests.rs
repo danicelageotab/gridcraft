@@ -707,3 +707,25 @@ fn ods_names_excel_forbids_are_renamed_before_they_reach_xlsx() {
     }
     assert!(written.contains(&"_my_name") && written.contains(&"_R1C1"), "{written:?}");
 }
+
+/// `office:value` is `xsd:double`: `INF`, `-INF`, `NaN` or an overflow is a number no cell can
+/// hold, so the cell (constant or cached formula result) reads as `#NUM!` instead of an
+/// unsupported-value placeholder. Finite values keep their exact bits, `-0` included.
+#[test]
+fn ods_non_finite_values_read_as_num_errors() {
+    let bytes = row(r#"
+        <table:table-cell office:value-type="float" office:value="INF"><text:p>Inf</text:p></table:table-cell>
+        <table:table-cell office:value-type="currency" office:value="-INF"/>
+        <table:table-cell office:value-type="percentage" office:value="NaN"/>
+        <table:table-cell office:value-type="float" office:value="1E+400" table:formula="of:=1+1"/>
+        <table:table-cell office:value-type="float" office:value="-0"/>
+    "#);
+    let (wb, report) = read_ods(&bytes).unwrap();
+    let s = &wb.sheets[0];
+    for c in 0..4 {
+        assert_eq!(s.value(CellRef::new(0, c)), Value::Error(gridcraft_core::CellError::Num), "column {c}");
+    }
+    assert!(s.cell(CellRef::new(0, 3)).unwrap().formula.is_some());
+    assert_eq!(s.value(CellRef::new(0, 4)).as_f64().map(f64::to_bits), Some((-0.0f64).to_bits()));
+    assert!(!report.warnings.iter().any(|w| w.contains("unsupported or missing")), "{:?}", report.warnings);
+}

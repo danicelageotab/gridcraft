@@ -279,9 +279,10 @@ pub(super) fn item_label_val_el(e: &El, sys: DateSystem) -> (String, Value) {
     let v = e.attr("v").unwrap_or("");
     match e.name.as_str() {
         "m" => ("(blank)".into(), Value::Empty),
-        "n" => match v.trim().parse::<f64>().ok().filter(|n| n.is_finite()) {
-            Some(n) => (number_to_text(n), Value::Number(n)),
-            None => (v.to_string(), Value::text(v)),
+        "n" => match v.trim().parse::<f64>().map(Value::number_exact) {
+            Ok(Value::Number(n)) => (number_to_text(n), Value::Number(n)),
+            Ok(num_error) => (num_error.display(), num_error),
+            Err(_) => (v.to_string(), Value::text(v)),
         },
         "b" => {
             let b = matches!(v.trim(), "1" | "true");
@@ -698,7 +699,7 @@ fn cached_item(e: &El, sys: DateSystem) -> Option<(Value, Option<Arc<str>>)> {
     let value = match e.name.as_str() {
         "m" => Value::Empty,
         "s" => Value::text(decode_xstring(e.attr("v")?)),
-        "n" => Value::Number(e.attr_f64("v")?),
+        "n" => Value::number_exact(e.attr("v")?.trim().parse().ok()?),
         "b" => Value::Bool(e.attr_bool("v")?),
         "e" => Value::Error(CellError::parse(e.attr("v")?)?),
         "d" => {
@@ -2108,5 +2109,30 @@ fn read_style_info(x: &El, pt: &mut PivotTable) {
         };
     } else {
         pt.style.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn el(xml: &str) -> El {
+        crate::xml::parse(xml.as_bytes()).unwrap()
+    }
+
+    /// A cache number whose `xsd:double` text is infinite or NaN is the `#NUM!` it stands for, in
+    /// shared items and records alike; a finite one keeps its exact value, `-0` included.
+    #[test]
+    fn non_finite_cache_numbers_are_num_errors() {
+        let num = Value::Error(CellError::Num);
+        for v in ["INF", "-INF", "NaN", "1E+400"] {
+            let item = el(&format!(r#"<n v="{v}"/>"#));
+            assert_eq!(cached_item(&item, DateSystem::D1900), Some((num.clone(), None)), "{v}");
+            assert_eq!(item_label_val_el(&item, DateSystem::D1900), ("#NUM!".to_string(), num.clone()), "{v}");
+        }
+        let zero = cached_item(&el(r#"<n v="-0"/>"#), DateSystem::D1900).and_then(|(v, _)| v.as_f64());
+        assert_eq!(zero.map(f64::to_bits), Some((-0.0f64).to_bits()));
+        assert_eq!(cached_item(&el(r#"<n v="abc"/>"#), DateSystem::D1900), None);
+        assert_eq!(item_label_val_el(&el(r#"<n v="abc"/>"#), DateSystem::D1900), ("abc".to_string(), Value::text("abc")));
     }
 }

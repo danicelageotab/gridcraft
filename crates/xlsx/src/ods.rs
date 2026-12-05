@@ -1094,11 +1094,11 @@ impl Import {
         let raw = draft.raw.as_deref();
         let mut format = None;
         let value = match draft.kind.as_deref() {
-            Some("float" | "percentage" | "currency") => raw.and_then(|s| s.parse::<f64>().ok()).filter(|n| n.is_finite()).map(|n| {
+            Some("float" | "percentage" | "currency") => raw.and_then(|s| s.parse::<f64>().ok()).map(|n| {
                 if draft.kind.as_deref() == Some("percentage") {
                     format = Some("0.00%");
                 }
-                Value::Number(n)
+                Value::number_exact(n)
             }),
             Some("boolean") => match raw {
                 Some("true" | "1") => Some(Value::Bool(true)),

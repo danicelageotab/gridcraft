@@ -598,8 +598,10 @@ impl CellStore {
         }
         Arc::make_mut(band).get_mut(c)
     }
-    /// Stores an exact record. The sheet decides whether blank formatting is redundant.
-    pub fn set(&mut self, c: CellRef, cell: Cell) {
+    /// Stores an exact record. The sheet decides whether blank formatting is redundant. A NaN or
+    /// infinite number in the value is stored as `#NUM!`: a cell never holds one, whoever sets it.
+    pub fn set(&mut self, c: CellRef, mut cell: Cell) {
+        cell.value = std::mem::take(&mut cell.value).into_finite();
         let band_key = c.row / BAND;
         let band = Arc::make_mut(self.bands.entry(band_key).or_default());
         if band.insert(band_key, c, cell) {
@@ -1338,6 +1340,27 @@ mod tests {
 
     fn c(r: u32, col: u32) -> CellRef {
         CellRef::new(r, col)
+    }
+
+    /// The store is where every value a caller sets lands: a NaN or infinite number, alone or in
+    /// an array, is kept as `#NUM!`, and a finite number keeps its bits (`-0.0` included).
+    #[test]
+    fn non_finite_numbers_are_stored_as_num() {
+        let mut s = CellStore::new();
+        s.set(c(0, 0), Cell::value(Value::Number(f64::INFINITY)));
+        s.set(c(0, 1), Cell::value(Value::Number(f64::NAN)));
+        s.set(c(0, 2), Cell::value(Value::Number(-0.0)));
+        let arr = gridcraft_core::Array::new(1, 2, vec![Value::Number(1.0), Value::Number(f64::NEG_INFINITY)]).unwrap_or_default();
+        s.set(c(0, 3), Cell::value(arr.into()));
+        let value = |col| s.get(c(0, col)).map(|x| x.value.clone());
+        assert_eq!(value(0), Some(Value::Error(gridcraft_core::CellError::Num)));
+        assert_eq!(value(1), Some(Value::Error(gridcraft_core::CellError::Num)));
+        assert_eq!(value(2).and_then(|v| v.as_f64()).map(f64::to_bits), Some((-0.0f64).to_bits()));
+        let want = gridcraft_core::Array::new(1, 2, vec![Value::Number(1.0), Value::Error(gridcraft_core::CellError::Num)]).unwrap_or_default();
+        assert_eq!(value(3), Some(want.into()));
+        let mut sheet = crate::Sheet::new("S");
+        sheet.set_value(c(1, 0), Value::Number(f64::NEG_INFINITY));
+        assert_eq!(sheet.value(c(1, 0)), Value::Error(gridcraft_core::CellError::Num));
     }
 
     #[test]

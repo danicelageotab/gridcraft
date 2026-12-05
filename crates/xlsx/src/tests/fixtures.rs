@@ -2430,3 +2430,27 @@ fn pareto_multi_series_keeps_one_hidden_column_per_extra_series() {
     assert_eq!(chart.series[1].name.as_deref(), Some("_xlchart.v1.5"));
     assert_eq!(chart.series[1].values, "_xlchart.v1.3");
 }
+
+/// A numeric `<v>` is `xsd:double`, whose lexical space has `INF`, `-INF` and `NaN`; Rust's parser
+/// also reads `inf`, `nan` and overflows like `1E+400` as non-finite. No cell holds such a number:
+/// a constant or cached formula result reads as `#NUM!` and is saved as that error. Text that
+/// isn't a number is still unreadable, and a finite number reads as before.
+#[test]
+fn non_finite_cell_values_and_cached_results_read_as_num_errors() {
+    let body = r#"<sheetData><row r="1"><c r="A1"><v>INF</v></c><c r="B1"><v>-INF</v></c><c r="C1"><v>NaN</v></c><c r="D1"><v>1E+400</v></c><c r="E1" t="n"><v>inf</v></c><c r="F1"><f>1+1</f><v>INF</v></c><c r="G1"><v>abc</v></c><c r="H1"><v>-0</v></c></row></sheetData>"#;
+    let (wb, report) = read_xlsx(&minimal(body, &[], "", "")).unwrap();
+    let sh = wb.sheet(0).unwrap();
+    let num = Value::Error(CellError::Num);
+    for a in ["A1", "B1", "C1", "D1", "E1", "F1"] {
+        assert_eq!(sh.value(at(a)), num, "{a}");
+    }
+    assert_eq!(sh.cell(at("F1")).and_then(|c| c.formula.as_ref()).map(|f| f.text().to_string()).as_deref(), Some("1+1"));
+    assert_eq!(sh.value(at("G1")), Value::Empty);
+    assert_eq!(report.warnings.iter().filter(|w| w.contains("numeric cells could not be read")).count(), 1, "{:?}", report.warnings);
+    assert_eq!(sh.value(at("H1")).as_f64().map(f64::to_bits), Some(0.0f64.to_bits()));
+    let saved = crate::write_xlsx(&wb).unwrap();
+    let xml = String::from_utf8(crate::package::Package::open(&saved).unwrap().read("xl/worksheets/sheet1.xml").unwrap().unwrap()).unwrap();
+    assert!(xml.contains(r#"<c r="A1" t="e"><v>#NUM!</v></c>"#), "{xml}");
+    assert!(xml.contains(r#"<c r="F1" t="e"><f>1+1</f><v>#NUM!</v></c>"#), "{xml}");
+    assert!(!xml.contains("INF") && !xml.contains("NaN") && !xml.contains("inf<"), "{xml}");
+}

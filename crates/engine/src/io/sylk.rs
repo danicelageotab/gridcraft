@@ -24,7 +24,7 @@ pub fn read(name: &str, bytes: &[u8]) -> Result<(Workbook, Vec<String>)> {
     let mut styles = HashMap::new();
     for (&(row, col), c) in &file.cells {
         let value = match &c.value {
-            sylk::Value::Number(n) => Value::Number(*n),
+            sylk::Value::Number(n) => Value::number_exact(*n),
             sylk::Value::Text(s) => Value::Text(Arc::from(s.as_str())),
             sylk::Value::Bool(b) => Value::Bool(*b),
             sylk::Value::Error(s) => CellError::parse(s).map_or_else(|| Value::Text(Arc::from(s.as_str())), Value::Error),

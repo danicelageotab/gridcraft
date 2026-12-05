@@ -51,6 +51,7 @@ fn sheet_data_is_written_byte_for_byte_as_pinned() {
     set(sh, "B5", Value::Number(1.5e-7), StyleId::DEFAULT);
     set(sh, "C5", Value::Number(123_456_789_012_345.0), StyleId::DEFAULT);
     set(sh, "D5", Value::Number(-1e15), StyleId::DEFAULT);
+    // No cell holds a NaN: the store keeps it as the `#NUM!` it stands for, and that is written.
     set(sh, "E5", Value::Number(f64::NAN), StyleId::DEFAULT);
     set(sh, "F5", Value::text("Grüße\r\n\u{1}_x0041_ 日本"), StyleId::DEFAULT);
     set(sh, "G5", Value::text("a & <b> \"q\""), StyleId::DEFAULT);
@@ -67,4 +68,20 @@ fn sheet_data_is_written_byte_for_byte_as_pinned() {
     assert_eq!(sheet_data(&wb), EXPECTED);
 }
 
-const EXPECTED: &str = r#"<sheetData><row r="1"><c r="B1" cm="1"><f t="array" ref="B1:B2">_xlfn.SEQUENCE(2)</f><v>1</v></c></row><row r="2" hidden="1"><c r="B2"><v>2</v></c></row><row r="3"><c r="A3" t="s"><v>0</v></c><c r="B3"><v>-5</v></c><c r="C3" s="1"><v>0.1</v></c><c r="D3" t="b"><v>1</v></c><c r="E3" t="e"><v>#N/A</v></c><c r="Z3"><v>0</v></c><c r="AA3"><v>-2.5</v></c></row><row r="5" ht="22.5" customHeight="1"><c r="A5" s="1"><v>1E20</v></c><c r="B5"><v>1.5E-7</v></c><c r="C5"><v>123456789012345</v></c><c r="D5"><v>-1000000000000000.0</v></c><c r="E5"><v>0</v></c><c r="F5" t="s"><v>1</v></c><c r="G5" t="s"><v>0</v></c><c r="H5" s="1"/></row><row r="8" s="1" customFormat="1" outlineLevel="2"/><row r="10000"><c r="AB10000" s="1"><f>SUM($A$1:B2,Sheet2!C:C,3:$5,'My Sheet'!$XFD$1)*2</f><v>0.25</v></c><c r="AC10000" t="str"><f>A1&amp;"&lt;x&gt;"</f><v>t &amp; &lt;u&gt;</v></c><c r="AD10000" t="b"><f>_xlfn.LET(_xlpm.x,1,_xlpm.x+_xlfn.XLOOKUP(1,A:A,B:B))</f><v>0</v></c><c r="AE10000" t="e"><f>1/0</f><v>#DIV/0!</v></c><c r="AF10000"><f>A1</f></c></row><row r="1048576"><c r="XFD1048576"><v>7</v></c></row></sheetData>"#;
+const EXPECTED: &str = r#"<sheetData><row r="1"><c r="B1" cm="1"><f t="array" ref="B1:B2">_xlfn.SEQUENCE(2)</f><v>1</v></c></row><row r="2" hidden="1"><c r="B2"><v>2</v></c></row><row r="3"><c r="A3" t="s"><v>0</v></c><c r="B3"><v>-5</v></c><c r="C3" s="1"><v>0.1</v></c><c r="D3" t="b"><v>1</v></c><c r="E3" t="e"><v>#N/A</v></c><c r="Z3"><v>0</v></c><c r="AA3"><v>-2.5</v></c></row><row r="5" ht="22.5" customHeight="1"><c r="A5" s="1"><v>1E20</v></c><c r="B5"><v>1.5E-7</v></c><c r="C5"><v>123456789012345</v></c><c r="D5"><v>-1000000000000000.0</v></c><c r="E5" t="e"><v>#NUM!</v></c><c r="F5" t="s"><v>1</v></c><c r="G5" t="s"><v>0</v></c><c r="H5" s="1"/></row><row r="8" s="1" customFormat="1" outlineLevel="2"/><row r="10000"><c r="AB10000" s="1"><f>SUM($A$1:B2,Sheet2!C:C,3:$5,'My Sheet'!$XFD$1)*2</f><v>0.25</v></c><c r="AC10000" t="str"><f>A1&amp;"&lt;x&gt;"</f><v>t &amp; &lt;u&gt;</v></c><c r="AD10000" t="b"><f>_xlfn.LET(_xlpm.x,1,_xlpm.x+_xlfn.XLOOKUP(1,A:A,B:B))</f><v>0</v></c><c r="AE10000" t="e"><f>1/0</f><v>#DIV/0!</v></c><c r="AF10000"><f>A1</f></c></row><row r="1048576"><c r="XFD1048576"><v>7</v></c></row></sheetData>"#;
+
+/// A NaN or infinite number put where the store doesn't see it (a cached spill value, a formula's
+/// cached result edited in place) is still written as `#NUM!`, never as a number.
+#[test]
+fn non_finite_numbers_outside_the_store_are_written_as_num_errors() {
+    let mut wb = Workbook::new();
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.cells.set(at("A1"), formula("SEQUENCE(2)", Value::Number(1.0), StyleId::DEFAULT));
+    sh.spill_ranges.insert(at("A1"), RangeRef::parse("A1:A2").unwrap());
+    sh.spill.insert(at("A2"), Value::Number(f64::INFINITY));
+    sh.cells.set(at("B1"), formula("1+1", Value::Number(2.0), StyleId::DEFAULT));
+    sh.cells.get_mut(at("B1")).unwrap().value = Value::Number(f64::NAN);
+    let xml = sheet_data(&wb);
+    assert!(xml.contains(r#"<c r="A2" t="e"><v>#NUM!</v></c>"#), "{xml}");
+    assert!(xml.contains(r#"<c r="B1" t="e"><f>1+1</f><v>#NUM!</v></c>"#), "{xml}");
+}

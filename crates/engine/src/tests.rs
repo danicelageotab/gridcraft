@@ -360,6 +360,24 @@ fn enter_values_and_formulas() {
     assert_eq!(crate::display::cell_text(&d.wb, sh, CellRef::parse("B1").unwrap()), "12%");
 }
 
+/// A host that puts a NaN or infinite number in a cell through the model API gets `#NUM!`, the
+/// value such a number stands for, so the commands and formulas that read the cell see an error.
+#[test]
+fn a_non_finite_number_set_through_the_api_is_num() {
+    let mut s = s();
+    let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.set_value(CellRef::parse("A1").unwrap(), Value::Number(f64::INFINITY));
+    sh.set_cell(CellRef::parse("A2").unwrap(), gridcraft_model::Cell::value(Value::Number(f64::NAN)));
+    s.execute("cell.set", json!({"cell": "B1", "input": "=ISERROR(A1)"})).unwrap();
+    s.execute("cell.set", json!({"cell": "B2", "input": "=ISNUMBER(A2)"})).unwrap();
+    assert_eq!(v(&s, "A1"), Value::Error(gridcraft_core::CellError::Num));
+    assert_eq!(v(&s, "B1"), Value::Bool(true));
+    assert_eq!(v(&s, "B2"), Value::Bool(false));
+    let got = s.execute("cell.get", json!({"cell": "A2"})).unwrap();
+    assert_eq!((&got["type"], &got["value"]), (&json!("error"), &json!({"error": "#NUM!"})), "{got}");
+}
+
 #[test]
 fn a_leading_plus_or_minus_starts_a_formula() {
     // #2023: like Excel (and Lotus 1-2-3 before it), typing `+5+4` enters the formula `=+5+4`.

@@ -71,6 +71,8 @@ impl Stats {
     fn add(&mut self, v: &Value) {
         match v {
             Value::Empty => self.blank = true,
+            // Written as `#NUM!` (`item_xml`).
+            Value::Number(n) if !n.is_finite() => self.error = true,
             Value::Number(n) => {
                 if !self.number {
                     self.min = *n;
@@ -1639,7 +1641,9 @@ fn write_cached_item(s: &mut String, v: &Value, date: Option<&str>, sys: DateSys
         let _ = write!(s, "<d v=\"{}\"/>", esc_attr(date));
     } else if let Value::Text(t) = v {
         let _ = write!(s, "<s v=\"{}\"/>", cached_attr(t));
-    } else if let Value::Number(n) = v {
+    } else if let Value::Number(n) = v
+        && n.is_finite()
+    {
         let _ = write!(s, "<n v=\"{n}\"/>");
     } else {
         s.push_str(&item_xml(v, sys, false));
@@ -1675,6 +1679,7 @@ fn group_items(sys: DateSystem, by: PivotDateGroup, start: f64, end: f64) -> Vec
 fn item_xml(v: &Value, sys: DateSystem, date: bool) -> String {
     match v {
         Value::Empty => "<m/>".into(),
+        Value::Number(n) if !n.is_finite() => item_xml(&Value::Error(gridcraft_core::CellError::Num), sys, date),
         Value::Number(n) => {
             if date && let Some(d) = iso(sys, *n) {
                 return format!("<d v=\"{d}\"/>");

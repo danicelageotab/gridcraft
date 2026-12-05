@@ -1421,6 +1421,8 @@ fn write_streamed_cell(
         v => v,
     };
     let value = match value {
+        // A NaN or infinite number, which no cell should hold, is written as the error it stands for.
+        Value::Number(n) if !n.is_finite() => Value::Error(CellError::Num),
         Value::Error(CellError::Circ) => Value::Number(0.0),
         Value::Error(CellError::Spill | CellError::Calc | CellError::Python | CellError::Busy | CellError::Timeout | CellError::Blocked) => {
             Value::Error(CellError::Value)

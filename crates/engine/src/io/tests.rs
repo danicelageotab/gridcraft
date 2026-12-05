@@ -2471,3 +2471,16 @@ fn workbook_json_has_no_control_group_reference() {
     let error = save_bytes(&wb, "book.json").unwrap_err();
     assert!(error.to_string().contains("cannot be serialized"), "{error}");
 }
+
+/// `serde_json` writes a NaN or infinite number as `null`, so a GridCraft JSON workbook can hold
+/// `{"t":"Number","v":null}`. It opens with that cell as `#NUM!` instead of refusing the file.
+#[test]
+fn json_number_saved_as_null_opens_as_num() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mut saved = Workbook::new();
+    saved.sheet_mut(0).ok_or("no sheet")?.set_value(CellRef::new(0, 0), gridcraft_core::Value::number(42.5));
+    let text = String::from_utf8(save_bytes(&saved, "book.json")?)?;
+    assert_eq!(text.matches("42.5").count(), 1, "{text}");
+    let (wb, _) = open_bytes("book.json", text.replace("42.5", "null").as_bytes())?;
+    assert_eq!(wb.sheet(0).ok_or("no sheet")?.value(CellRef::new(0, 0)), gridcraft_core::Value::Error(gridcraft_core::CellError::Num));
+    Ok(())
+}

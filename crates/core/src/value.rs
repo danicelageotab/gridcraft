@@ -558,9 +558,11 @@ impl Array {
     }
 }
 
-/// A cell value or an intermediate formula result.
+/// A cell value or an intermediate formula result. A number in it is always finite: a cell value,
+/// cached result, spill or array element that outside data would make NaN or infinite is `#NUM!`
+/// ([`Value::number`], [`Value::number_exact`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
-#[serde(tag = "t", content = "v")]
+#[serde(tag = "t", content = "v", from = "StoredValue")]
 pub enum Value {
     #[default]
     Empty,
@@ -569,6 +571,32 @@ pub enum Value {
     Bool(bool),
     Error(CellError),
     Array(Arc<Array>),
+}
+
+/// A [`Value`] as the JSON format reads it: the same shape, except that a number may be `null`,
+/// which is how `serde_json` writes a NaN or infinite `f64`. Such a number reads as `#NUM!`.
+#[derive(Deserialize)]
+#[serde(tag = "t", content = "v")]
+enum StoredValue {
+    Empty,
+    Number(Option<f64>),
+    Text(Arc<str>),
+    Bool(bool),
+    Error(CellError),
+    Array(Arc<Array>),
+}
+
+impl From<StoredValue> for Value {
+    fn from(v: StoredValue) -> Value {
+        match v {
+            StoredValue::Empty => Value::Empty,
+            StoredValue::Number(n) => n.map_or(Value::Error(CellError::Num), Value::number_exact),
+            StoredValue::Text(t) => Value::Text(t),
+            StoredValue::Bool(b) => Value::Bool(b),
+            StoredValue::Error(e) => Value::Error(e),
+            StoredValue::Array(a) => Value::Array(a),
+        }
+    }
 }
 
 impl From<f64> for Value {
@@ -624,6 +652,30 @@ impl Value {
     pub fn number(v: f64) -> Value {
         if v.is_finite() { Value::Number(if v == 0.0 { 0.0 } else { v }) } else { Value::Error(CellError::Num) }
     }
+    /// A number from data the calculator didn't compute (a file, a caller): the number bit for
+    /// bit, `-0.0` included (unlike [`Value::number`]), or `#NUM!` when it is NaN or infinite.
+    pub fn number_exact(v: f64) -> Value {
+        if v.is_finite() { Value::Number(v) } else { Value::Error(CellError::Num) }
+    }
+    /// The value with every NaN or infinite number in it, an array's elements included, made
+    /// `#NUM!` ([`Value::number_exact`]); everything else is kept as it is.
+    pub fn into_finite(self) -> Value {
+        match self {
+            Value::Number(n) => Value::number_exact(n),
+            Value::Array(a) if a.data.iter().any(Value::holds_non_finite) => {
+                let data = a.data.iter().cloned().map(Value::into_finite).collect();
+                Value::Array(Arc::new(Array::with_data(a.rows, a.cols, data)))
+            }
+            v => v,
+        }
+    }
+    fn holds_non_finite(&self) -> bool {
+        match self {
+            Value::Number(n) => !n.is_finite(),
+            Value::Array(a) => a.data.iter().any(Value::holds_non_finite),
+            _ => false,
+        }
+    }
     pub fn text(s: impl Into<Arc<str>>) -> Value {
         Value::Text(s.into())
     }
@@ -661,11 +713,13 @@ impl Value {
     pub fn to_number(&self) -> Result<f64, CellError> {
         self.to_number_in(crate::DateSystem::D1900)
     }
-    /// [`Value::to_number`] with date text read in the given workbook date system.
+    /// [`Value::to_number`] with date text read in the given workbook date system. A NaN or
+    /// infinite number, which no value should hold, is `#NUM!`.
     pub fn to_number_in(&self, sys: crate::DateSystem) -> Result<f64, CellError> {
         match self {
             Value::Empty => Ok(0.0),
-            Value::Number(n) => Ok(*n),
+            Value::Number(n) if n.is_finite() => Ok(*n),
+            Value::Number(_) => Err(CellError::Num),
             Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
             Value::Text(t) => crate::parse::parse_number_text_in(t, sys).ok_or(CellError::Value),
             Value::Error(e) => Err(*e),
@@ -1006,6 +1060,53 @@ pub fn cap_value(v: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A NaN or infinite number, which no value should hold, coerces to `#NUM!` rather than
+    /// carrying into arithmetic; finite numbers coerce as they are.
+    #[test]
+    fn non_finite_numbers_coerce_to_num() {
+        for n in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(Value::Number(n).to_number(), Err(CellError::Num), "{n}");
+            let arr = Value::from(Array::new(1, 1, vec![Value::Number(n)]).unwrap_or_default());
+            assert_eq!(arr.to_number(), Err(CellError::Num), "{n} in an array");
+        }
+        assert_eq!(Value::Number(-0.0).to_number().map(f64::to_bits), Ok((-0.0f64).to_bits()));
+    }
+
+    /// `number_exact` and `into_finite` turn only NaN and infinities into `#NUM!`; a finite
+    /// number, `-0.0` included, keeps its bits, and an array is rebuilt only when it must be.
+    #[test]
+    fn outside_numbers_are_kept_exactly_unless_non_finite() {
+        assert_eq!(Value::number_exact(f64::INFINITY), Value::Error(CellError::Num));
+        assert_eq!(Value::number_exact(f64::NAN), Value::Error(CellError::Num));
+        assert_eq!(Value::number_exact(-0.0).as_f64().map(f64::to_bits), Some((-0.0f64).to_bits()));
+        assert_eq!(Value::Number(-0.0).into_finite().as_f64().map(f64::to_bits), Some((-0.0f64).to_bits()));
+        let mixed = Value::from(Array::new(1, 3, vec![Value::Number(1.0), Value::Number(f64::NEG_INFINITY), Value::text("t")]).unwrap_or_default());
+        let want = Value::from(Array::new(1, 3, vec![Value::Number(1.0), Value::Error(CellError::Num), Value::text("t")]).unwrap_or_default());
+        assert_eq!(mixed.into_finite(), want);
+        let finite = Value::from(Array::new(1, 1, vec![Value::Number(2.0)]).unwrap_or_default());
+        let Value::Array(before) = &finite else { unreachable!() };
+        let before = Arc::clone(before);
+        let Value::Array(after) = finite.into_finite() else { unreachable!() };
+        assert!(Arc::ptr_eq(&before, &after), "a finite array is kept, not copied");
+    }
+
+    /// `serde_json` writes a NaN or infinite number as `null`; the JSON format reads such a number
+    /// back as `#NUM!` instead of refusing the file, and keeps every finite number exactly.
+    #[test]
+    fn json_numbers_written_as_null_read_as_num() -> Result<(), serde_json::Error> {
+        let written = serde_json::to_string(&Value::Number(f64::NAN))?;
+        assert_eq!(written, r#"{"t":"Number","v":null}"#);
+        assert_eq!(serde_json::from_str::<Value>(&written)?, Value::Error(CellError::Num));
+        let arr: Value = serde_json::from_str(r#"{"t":"Array","v":{"rows":1,"cols":2,"data":[{"t":"Number","v":null},{"t":"Number","v":-0.0}]}}"#)?;
+        let Value::Array(a) = &arr else { panic!("{arr:?}") };
+        assert_eq!(a.data[0], Value::Error(CellError::Num));
+        assert_eq!(a.data[1].as_f64().map(f64::to_bits), Some((-0.0f64).to_bits()));
+        for v in [Value::Empty, Value::Number(2.5), Value::text("x"), Value::Bool(true), Value::Error(CellError::Div0)] {
+            assert_eq!(serde_json::from_str::<Value>(&serde_json::to_string(&v)?)?, v);
+        }
+        Ok(())
+    }
 
     /// Excel's text order: space and punctuation/symbols, then digits, then letters, case folded.
     #[test]

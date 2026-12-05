@@ -496,8 +496,10 @@ fn decode_cell_value(
             if t.is_empty() {
                 return Value::Empty;
             }
+            // `xsd:double` text: `INF`, `-INF`, `NaN` or an overflow is a number no cell can
+            // hold, so it reads as `#NUM!`, as a calculated overflow does.
             match t.parse::<f64>() {
-                Ok(n) if n.is_finite() => Value::Number(if n == 0.0 { 0.0 } else { n }),
+                Ok(n) => Value::number(n),
                 _ => {
                     cx.warn("some numeric cells could not be read");
                     Value::Empty

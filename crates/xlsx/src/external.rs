@@ -99,8 +99,8 @@ fn dde_value(v: &El) -> Value {
         "b" => Value::Bool(matches!(text.trim(), "1" | "true" | "TRUE")),
         "e" => Value::Error(CellError::parse(text.trim()).unwrap_or(CellError::Value)),
         _ => match text.trim().parse::<f64>() {
-            Ok(n) if n.is_finite() => Value::Number(if n == 0.0 { 0.0 } else { n }),
-            _ => Value::Error(CellError::Value),
+            Ok(n) => Value::number(n),
+            Err(_) => Value::Error(CellError::Value),
         },
     }
 }
@@ -155,8 +155,8 @@ fn value(c: &El) -> Value {
         "b" => Value::Bool(matches!(v.trim(), "1" | "true" | "TRUE")),
         "e" => Value::Error(CellError::parse(v.trim()).unwrap_or(CellError::Value)),
         _ => match v.trim().parse::<f64>() {
-            Ok(n) if n.is_finite() => Value::Number(if n == 0.0 { 0.0 } else { n }),
-            _ => Value::Empty,
+            Ok(n) => Value::number(n),
+            Err(_) => Value::Empty,
         },
     }
 }
@@ -273,5 +273,23 @@ mod tests {
         assert!(wb.name("Quote", 0).is_some());
         let cell = wb.sheet(0).unwrap().cell(gridcraft_core::CellRef::new(0, 0)).unwrap();
         assert_eq!(cell.formula.as_ref().unwrap().text(), "@[1]!Quote");
+    }
+
+    /// A linked cell or DDE value whose `xsd:double` text is infinite or NaN is the `#NUM!` it
+    /// stands for; text that isn't a number is read as before.
+    #[test]
+    fn non_finite_linked_values_are_num_errors() {
+        use gridcraft_core::{CellError, CellRef, Value};
+        let num = Value::Error(CellError::Num);
+        let x = br#"<externalBook><sheetNames><sheetName val="S"/></sheetNames><sheetDataSet><sheetData sheetId="0"><row r="1"><cell r="A1"><v>INF</v></cell><cell r="B1"><v>NaN</v></cell><cell r="C1"><v>1E+400</v></cell><cell r="D1"><v>abc</v></cell></row></sheetData></sheetDataSet></externalBook>"#;
+        let book = super::book(&crate::xml::parse(x).unwrap());
+        let s = book.sheet("S").unwrap();
+        let at = |a: &str| CellRef::parse(a).unwrap();
+        assert_eq!(
+            [s.value(at("A1")), s.value(at("B1")), s.value(at("C1")), s.value(at("D1"))],
+            [num.clone(), num.clone(), num.clone(), Value::Empty]
+        );
+        let dde = |t: &str| super::dde_value(&crate::xml::parse(format!("<value><val>{t}</val></value>").as_bytes()).unwrap());
+        assert_eq!([dde("-INF"), dde("NaN"), dde("x")], [num.clone(), num, Value::Error(CellError::Value)]);
     }
 }
