@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
 use gridcraft_formula::adjust::{Axis, Edit};
-use gridcraft_model::{Anchor, AnchorMode, PivotDataCell, PivotLookup, Sheet, Visibility};
+use gridcraft_model::{Anchor, AnchorMode, DrawingRef, PivotDataCell, PivotLookup, Sheet, Visibility};
 use serde_json::{Value as Json, json};
 
 use super::{
@@ -144,6 +144,10 @@ fn shift_sheet_features(sh: &mut Sheet, axis: Axis, at: u32, count: u32, insert:
     let obj_corners: Vec<(u32, u32, f32, f32)> = sh.object_anchors().map(|a| anchor_corner(sh, a)).collect();
     let mut drawing_files = std::mem::take(&mut sh.drawing_files);
     drawing_files.retain(|&r, file| {
+        if matches!(r, DrawingRef::Control(_)) {
+            // Worksheet control markers are checked after the editable anchors shift, not remapped.
+            return true;
+        }
         let rows = axis == Axis::Rows;
         sh.drawing_file_span(r, file, rows).is_some_and(|span| file.placement.shift_lines(rows, at, count, insert, file.anchor.mode, span))
     });
@@ -222,13 +226,12 @@ fn shift_sheet_features(sh: &mut Sheet, axis: Axis, at: u32, count: u32, insert:
     for (a, n) in sh.object_anchors_mut().zip(new_anchors) {
         *a = n;
     }
-    sh.discard_stale_control_files();
-    drawing_files.retain(|&r, file| {
-        let Some(anchor) = sh.raw_drawing_anchor(r) else { return false };
+    sh.drawing_files = drawing_files;
+    sh.retain_drawing_placements(|sheet, r, file| {
+        let Some(anchor) = sheet.raw_drawing_anchor(r) else { return false };
         file.anchor = anchor;
         true
     });
-    sh.drawing_files = drawing_files;
     for reference in groups_to_refresh {
         let gridcraft_model::DrawingRef::Group(id) = reference else { continue };
         let Some(i) = sh.groups.iter().position(|g| g.id == id) else { continue };
@@ -377,7 +380,12 @@ pub(super) struct ShiftedDrawingFit {
 
 impl ShiftedDrawingFit {
     pub(super) fn new(sh: &Sheet) -> Self {
-        let spans = sh.drawing_files.iter().map(|(&r, file)| (r, drawing_line_dependency(sh, r, file, true))).collect();
+        let spans = sh
+            .drawing_files
+            .iter()
+            .filter(|(r, _)| !matches!(r, DrawingRef::Control(_)))
+            .map(|(&r, file)| (r, drawing_line_dependency(sh, r, file, true)))
+            .collect();
         Self { spans, rows: Vec::new() }
     }
 
@@ -444,7 +452,7 @@ pub(crate) fn follow_line_changes(
 /// box the user sees has moved.
 pub(crate) fn discard_placement_after_line_changes(old: &gridcraft_model::Workbook, wb: &mut gridcraft_model::Workbook, shifted: &[u64]) {
     for si in 0..wb.sheets.len() {
-        let Some(after) = wb.sheets.get(si).filter(|sh| !sh.drawing_files.is_empty() || !sh.control_files.is_empty()) else { continue };
+        let Some(after) = wb.sheets.get(si).filter(|sh| !sh.drawing_files.is_empty()) else { continue };
         let uid = after.uid.get();
         let Some(before) = old.sheets.get(si).filter(|sh| sh.uid.get() == uid).or_else(|| old.sheets.iter().find(|sh| sh.uid.get() == uid)) else {
             continue;
@@ -453,8 +461,12 @@ pub(crate) fn discard_placement_after_line_changes(old: &gridcraft_model::Workbo
             continue;
         }
         if shifted.contains(&uid) {
-            let stale: Vec<_> =
-                after.drawing_files.iter().filter(|(r, file)| file.is_fixed() && drawn_box_moved(before, after, **r)).map(|(&r, _)| r).collect();
+            let stale: Vec<_> = after
+                .drawing_files
+                .iter()
+                .filter(|&(&r, file)| !matches!(r, DrawingRef::Control(_)) && file.is_fixed() && drawn_box_moved(before, after, r))
+                .map(|(&r, _)| r)
+                .collect();
             if !stale.is_empty()
                 && let Some(sh) = wb.sheet_mut(si)
             {
@@ -464,14 +476,6 @@ pub(crate) fn discard_placement_after_line_changes(old: &gridcraft_model::Workbo
         }
         let rows = changed_lines(&before.rows, &after.rows, (before.default_row_height, after.default_row_height), MAX_ROWS);
         let cols = changed_lines(&before.cols, &after.cols, (before.default_col_width, after.default_col_width), MAX_COLS);
-        if !after.control_files.is_empty() && (!rows.is_empty() || !cols.is_empty()) {
-            // A fixed control can still depend on the original grid even when its own cell and
-            // offsets compare equal. Do not reuse imported markers after a grid edit.
-            if let Some(sh) = wb.sheet_mut(si) {
-                sh.control_files.clear();
-            }
-        }
-        let Some(after) = wb.sheets.get(si) else { continue };
         if rows.is_empty() && cols.is_empty() {
             continue;
         }
@@ -479,6 +483,10 @@ pub(crate) fn discard_placement_after_line_changes(old: &gridcraft_model::Workbo
             .drawing_files
             .iter()
             .filter(|&(&r, file)| {
+                // Even equal editable offsets don't make imported control markers reusable after a grid edit.
+                if matches!(r, DrawingRef::Control(_)) {
+                    return true;
+                }
                 [(true, &rows), (false, &cols)].into_iter().any(|(axis, changed)| drawing_placement_hits(before, r, file, axis, changed))
             })
             .map(|(&r, _)| r)

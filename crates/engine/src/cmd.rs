@@ -523,8 +523,13 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         .filter(|(_, e)| matches!(e, gridcraft_formula::adjust::Edit::Insert { .. } | gridcraft_formula::adjust::Edit::Delete { .. }))
         .filter_map(|(s, _)| wb.sheet_index(s).and_then(|i| wb.sheet(i)).map(|sh| sh.uid.get()))
         .collect();
-    let shifted: Vec<u64> =
-        restructured.iter().copied().filter(|&uid| wb.sheets.iter().any(|sh| sh.uid.get() == uid && !sh.drawing_files.is_empty())).collect();
+    let shifted: Vec<u64> = restructured
+        .iter()
+        .copied()
+        .filter(|&uid| {
+            wb.sheets.iter().any(|sh| sh.uid.get() == uid && sh.drawing_files.keys().any(|r| !matches!(r, gridcraft_model::DrawingRef::Control(_))))
+        })
+        .collect();
     if let Some(log) = d.edits.as_mut() {
         log.extend(edits);
     }

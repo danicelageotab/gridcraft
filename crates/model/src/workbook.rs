@@ -1405,6 +1405,7 @@ impl Workbook {
                             | crate::DrawingRef::Shape(id)
                             | crate::DrawingRef::Slicer(id)
                             | crate::DrawingRef::Opaque(id)
+                            | crate::DrawingRef::Control(id)
                             | crate::DrawingRef::Group(id)) = *r;
                             id
                         }))
@@ -1418,6 +1419,7 @@ impl Workbook {
                         | crate::DrawingRef::Shape(id)
                         | crate::DrawingRef::Slicer(id)
                         | crate::DrawingRef::Opaque(id)
+                        | crate::DrawingRef::Control(id)
                         | crate::DrawingRef::Group(id)) = l.object;
                         id
                     }))

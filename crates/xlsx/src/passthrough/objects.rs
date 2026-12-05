@@ -115,8 +115,17 @@ impl DrawingKept<'_> {
         let mut blips: HashMap<u32, String> = HashMap::new();
         let Some(kept) = self.links else { return (found, blips) };
         let objects: HashSet<DrawingRef> = objects.collect();
-        let mut live: Vec<(&PreservedObjectLink, Vec<String>)> = vec![];
+        let mut live: Vec<(&PreservedObjectLink, u32, Vec<String>)> = vec![];
         for link in kept.links.iter().filter(|l| objects.contains(&l.object)) {
+            let id = match link.object {
+                DrawingRef::Image(id)
+                | DrawingRef::Shape(id)
+                | DrawingRef::Chart(id)
+                | DrawingRef::Slicer(id)
+                | DrawingRef::Group(id)
+                | DrawingRef::Opaque(id) => id,
+                DrawingRef::Control(_) => continue,
+            };
             let mut used = Vec::new();
             let _ = map_rel_ids(&link.xml, &mut |id| {
                 used.push(id.to_string());
@@ -134,7 +143,7 @@ impl DrawingKept<'_> {
                 ));
                 continue;
             }
-            live.push((link, used));
+            live.push((link, id, used));
         }
         if live.is_empty() {
             return (found, blips);
@@ -142,13 +151,13 @@ impl DrawingKept<'_> {
         let names: NameMap = if kept.parts.is_empty() {
             NameMap::new()
         } else {
-            let used: HashSet<&str> = live.iter().flat_map(|(_, ids)| ids.iter().map(String::as_str)).collect();
+            let used: HashSet<&str> = live.iter().flat_map(|(_, _, ids)| ids.iter().map(String::as_str)).collect();
             let roots = kept.rels.iter().filter(|r| !r.external && !r.target.starts_with('#') && used.contains(r.id.as_str()));
             let needed = reachable_in(&kept.parts, roots);
             write_parts(out, kept.parts.iter().filter(|p| needed.contains(&normalize(&p.name))))
         };
         let mut ids: HashMap<String, String> = HashMap::new();
-        for (link, used) in live {
+        for (link, id, used) in live {
             for old in used {
                 if ids.contains_key(&old) {
                     continue;
@@ -163,12 +172,6 @@ impl DrawingKept<'_> {
                     ids.insert(old, drawing_rels.add_raw(&r.rel_type, &target, r.external));
                 }
             }
-            let (DrawingRef::Image(id)
-            | DrawingRef::Shape(id)
-            | DrawingRef::Chart(id)
-            | DrawingRef::Slicer(id)
-            | DrawingRef::Group(id)
-            | DrawingRef::Opaque(id)) = link.object;
             if let Some(xml) = remap(&link.xml, &ids) {
                 let slot = if link.xml.starts_with("<a:ext ") { &mut blips } else { &mut found };
                 slot.entry(id).or_default().push_str(&xml);

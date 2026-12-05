@@ -188,12 +188,9 @@ pub struct Sheet {
     /// Kept drawings that are not shown or selectable but still follow the sheet geometry.
     #[serde(skip)]
     pub opaque_drawings: Vec<crate::OpaqueDrawing>,
-    /// Source DrawingML placements, keyed by the imported object's model identity.
+    /// Source DrawingML and worksheet control placements, keyed by model identity.
     #[serde(skip)]
     pub drawing_files: std::collections::HashMap<crate::DrawingRef, crate::DrawingFile>,
-    /// Source worksheet control placements, separate from the DrawingML group namespace.
-    #[serde(skip)]
-    pub control_files: std::collections::HashMap<u32, crate::DrawingFile>,
     /// DrawingML nonvisual IDs and names, independent of editable geometry.
     #[serde(skip)]
     pub drawing_names: std::collections::HashMap<crate::DrawingRef, (usize, String)>,
@@ -297,7 +294,6 @@ impl Sheet {
             groups: vec![],
             opaque_drawings: vec![],
             drawing_files: std::collections::HashMap::new(),
-            control_files: std::collections::HashMap::new(),
             drawing_names: std::collections::HashMap::new(),
             drawing_order: std::collections::HashMap::new(),
             controls: vec![],
@@ -410,7 +406,7 @@ impl Sheet {
             ObjKind::Equation => self.shapes.iter_mut().find(|c| c.id == o.id && c.kind == ShapeKind::Equation).map(|c| &mut c.anchor),
             ObjKind::Group => self.groups.iter_mut().find(|g| g.id == o.id).map(|g| &mut g.anchor),
             ObjKind::Control => {
-                self.control_files.remove(&o.id);
+                self.drawing_files.remove(&crate::DrawingRef::Control(o.id));
                 self.controls.iter_mut().find(|c| c.id == o.id).map(|c| &mut c.anchor)
             }
         }
@@ -442,7 +438,7 @@ impl Sheet {
                 had
             }
             ObjKind::Control => {
-                self.control_files.remove(&o.id);
+                self.drawing_files.remove(&crate::DrawingRef::Control(o.id));
                 take(&mut self.controls, |c| c.id == o.id)
             }
         }

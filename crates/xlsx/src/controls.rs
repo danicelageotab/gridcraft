@@ -32,7 +32,7 @@ use std::fmt::Write as _;
 use gridcraft_core::CellRef;
 use gridcraft_model::{
     Anchor, AnchorMode, CONTROL_MAX, CaptionMarkup, CheckSheetAutoFlags, CheckState, CheckVmlLook, ControlAction, ControlKind, DROP_LINES_DEFAULT,
-    DrawingFile, DrawingMarker, DrawingPlacement, DropDisplay, DropStyle, FormControl, MacroInput, Sheet,
+    DrawingFile, DrawingMarker, DrawingPlacement, DrawingRef, DropDisplay, DropStyle, FormControl, MacroInput, Sheet,
 };
 
 use crate::package::Rel;
@@ -1180,7 +1180,7 @@ pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels
         let Some(placement) = placement else { continue };
         let id = cx.next_object_id();
         let anchor = Sheet::control_anchor(&placement, sheet);
-        sheet.control_files.insert(id, DrawingFile { anchor, placement });
+        sheet.drawing_files.insert(DrawingRef::Control(id), DrawingFile { anchor, placement });
         let name = ctl.attr("name").or_else(|| if kind == ControlKind::Check { shape.and_then(vml_name) } else { None });
         sheet.controls.push(build(p, kind, anchor, name, id));
         read.insert(n);
@@ -1210,7 +1210,7 @@ pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels
             let placement = vml_placement(s)?;
             let anchor = Sheet::control_anchor(&placement, sheet);
             let id = cx.next_object_id();
-            sheet.control_files.insert(id, DrawingFile { anchor, placement });
+            sheet.drawing_files.insert(DrawingRef::Control(id), DrawingFile { anchor, placement });
             let name = vml_name(s);
             sheet.controls.push(build(p, kind, anchor, name, id));
             known.insert(n, name.map(str::to_string));

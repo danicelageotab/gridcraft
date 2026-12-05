@@ -358,18 +358,21 @@ impl Sheet {
     }
 
     pub fn control_placement(&self, id: u32, anchor: Anchor) -> Option<&DrawingPlacement> {
-        let file = self.control_files.get(&id)?;
+        let file = self.drawing_files.get(&DrawingRef::Control(id))?;
         (file.anchor == anchor && Self::control_anchor(&file.placement, self) == anchor).then_some(&file.placement)
     }
 
-    pub fn discard_stale_control_files(&mut self) {
-        if self.control_files.is_empty() {
-            return;
-        }
-        let mut files = std::mem::take(&mut self.control_files);
-        let anchors: HashMap<_, _> = self.controls.iter().map(|c| (c.id, c.anchor)).collect();
-        files.retain(|id, file| anchors.get(id) == Some(&file.anchor) && Self::control_anchor(&file.placement, self) == file.anchor);
-        self.control_files = files;
+    /// Retain worksheet controls by their own marker rule, and delegate DrawingML placements
+    /// to the caller. The map is detached so both checks can read the sheet's current grid.
+    pub fn retain_drawing_placements(&mut self, mut retain_drawingml: impl FnMut(&Self, DrawingRef, &mut crate::DrawingFile) -> bool) {
+        let mut files = std::mem::take(&mut self.drawing_files);
+        let mut anchors = None;
+        files.retain(|&r, file| {
+            let DrawingRef::Control(id) = r else { return retain_drawingml(self, r, file) };
+            let anchors = anchors.get_or_insert_with(|| self.controls.iter().map(|c| (c.id, c.anchor)).collect::<HashMap<_, _>>());
+            anchors.get(&id) == Some(&file.anchor) && Self::control_anchor(&file.placement, self) == file.anchor
+        });
+        self.drawing_files = files;
     }
 
     /// Re-places floating objects after row heights or column widths changed from `before`'s
@@ -463,14 +466,15 @@ impl Sheet {
             }
         }
         let mut placed_controls = HashSet::new();
-        if !self.control_files.is_empty() {
+        if !self.drawing_files.is_empty() {
             for i in 0..self.controls.len() {
                 let c = &self.controls[i];
                 let id = c.id;
-                if let Some(file) = self.control_files.get(&id).filter(|f| f.anchor == c.anchor) {
+                let r = DrawingRef::Control(id);
+                if let Some(file) = self.drawing_files.get(&r).filter(|f| f.anchor == c.anchor) {
                     let anchor = Self::control_anchor(&file.placement, self);
                     self.controls[i].anchor = anchor;
-                    if let Some(file) = self.control_files.get_mut(&id) {
+                    if let Some(file) = self.drawing_files.get_mut(&r) {
                         file.anchor = anchor;
                     }
                     placed_controls.insert(id);

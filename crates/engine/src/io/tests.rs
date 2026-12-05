@@ -294,7 +294,7 @@ fn open_places_drawings_over_the_rows_it_fits_on_both_profiles() {
 #[test]
 fn x101_control_uses_saved_markers_after_open_fit_and_projected_markers_after_grid_edits() {
     use crate::{DocState, Session, Trust};
-    use gridcraft_model::{AnchorMode, ControlKind, FormControl};
+    use gridcraft_model::{AnchorMode, ControlKind, DrawingRef, FormControl};
     use serde_json::json;
 
     // An insert re-anchors the sheet's objects as it shifts the rows, with or without an ordinary
@@ -322,6 +322,7 @@ fn x101_control_uses_saved_markers_after_open_fit_and_projected_markers_after_gr
         let (opened, _) = open_bytes("controls.xlsx", &save(&wb)).unwrap();
         let sh = opened.sheet(0).unwrap();
         let original = &sh.controls[0];
+        let control_key = DrawingRef::Control(original.id);
         assert!(original.anchor.height > anchor.height + 1.0, "the far marker follows the rows fitted on open");
         let (back, _) = open_bytes("controls.xlsx", &save(&opened)).unwrap();
         assert_eq!(back.sheet(0).unwrap().controls[0].anchor, original.anchor);
@@ -329,19 +330,52 @@ fn x101_control_uses_saved_markers_after_open_fit_and_projected_markers_after_gr
         let mut session = Session::new();
         session.add_document(DocState::from_saved(opened, None, "Control".into(), Trust::FromFile));
         let held = session.doc().unwrap().wb.sheet(0).unwrap();
-        assert_eq!(held.control_files.len(), 1, "the opened document holds the control's file markers");
-        assert_eq!(held.drawing_files.is_empty(), !with_shape);
+        assert!(held.drawing_files.contains_key(&control_key), "the opened document holds the control's file markers");
+        assert_eq!(held.drawing_files.len(), 1 + usize::from(with_shape));
         let edit = if insert { ("home.insertRows", json!({"rows": "1:1"})) } else { ("home.rowHeight", json!({"rows": "3:3", "height": 60})) };
         session.execute(edit.0, edit.1).unwrap();
         let edited = &session.doc().unwrap().wb;
         let sh = edited.sheet(0).unwrap();
         let moved = &sh.controls[0];
         assert_eq!(moved.anchor.cell.row, anchor.cell.row + u32::from(insert));
-        assert!(!sh.control_files.contains_key(&moved.id), "with_shape {with_shape}, insert {insert}");
+        assert!(!sh.drawing_files.contains_key(&DrawingRef::Control(moved.id)), "with_shape {with_shape}, insert {insert}");
         let (reopened, _) = open_bytes("controls.xlsx", &save(edited)).unwrap();
         let reopened = reopened.sheet(0).unwrap().controls[0].anchor;
         assert_eq!((reopened.cell, reopened.height.round()), (moved.anchor.cell, moved.anchor.height.round()));
     }
+}
+
+#[test]
+fn undo_control_delete_restores_its_file_placement() {
+    use crate::{DocState, Session, Trust};
+    use gridcraft_model::{ControlKind, DrawingFile, DrawingMarker, DrawingPlacement, DrawingRef, FormControl, Sheet};
+    use serde_json::json;
+
+    let mut wb = Workbook::new();
+    let sh = wb.sheet_mut(0).unwrap();
+    let placement = DrawingPlacement::TwoCell {
+        from: DrawingMarker { cell: CellRef::new(1, 1), dx: 28_575, dy: 38_100 },
+        to: DrawingMarker { cell: CellRef::new(3, 2), dx: 2_000_000, dy: 38_100 },
+        edit_as: Some("oneCell".into()),
+    };
+    let anchor = Sheet::control_anchor(&placement, sh);
+    let key = DrawingRef::Control(1);
+    sh.controls.push(FormControl { id: 1, kind: ControlKind::Button, anchor, ..Default::default() });
+    let file = DrawingFile { anchor, placement };
+    sh.drawing_files.insert(key, file.clone());
+
+    let mut s = Session::new();
+    s.add_document(DocState::from_saved(wb, None, "Control".into(), Trust::FromFile));
+    s.execute("object.delete", json!({"kind": "control", "id": 1})).unwrap();
+    let sh = s.doc().unwrap().wb.sheet(0).unwrap();
+    assert!(sh.controls.is_empty());
+    assert!(!sh.drawing_files.contains_key(&key), "delete clears the placement key");
+    s.execute("edit.undo", json!({})).unwrap();
+    let sh = s.doc().unwrap().wb.sheet(0).unwrap();
+    let [control] = sh.controls.as_slice() else { panic!("undo did not restore the deleted control") };
+    assert_eq!(control.id, 1);
+    assert_eq!(sh.drawing_files.get(&key), Some(&file));
+    assert_eq!(sh.control_placement(control.id, control.anchor), Some(&file.placement));
 }
 
 /// A group read with its placement moves and sizes with it on open, members included, and its
@@ -2401,4 +2435,39 @@ fn pivot_item_number_format_uses_display_parsed_for_overlong_codes() {
     // Positive control: normal format code is preserved.
     let normal = pivot_item_number_format("0.00");
     assert_eq!(normal.code(), "0.00");
+}
+
+#[test]
+fn workbook_json_has_no_control_group_reference() {
+    use gridcraft_model::{DrawingGroup, DrawingRef, FormControl};
+    use serde_json::json;
+
+    let mut wb = Workbook::new();
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.controls.push(FormControl { id: 1, ..Default::default() });
+    sh.groups.push(DrawingGroup {
+        id: 2,
+        name: "Group 2".into(),
+        anchor: Default::default(),
+        child_offset: (0, 0),
+        child_extent: (1, 1),
+        flip: (false, false),
+        rotation: 0,
+        member_rotations: Vec::new(),
+        file: None,
+        members: vec![DrawingRef::Shape(3)],
+    });
+    let bytes = save_bytes(&wb, "book.json").unwrap();
+    let mut wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(wire["sheets"][0]["groups"][0]["members"], json!([{"shape": 3}]));
+    let (back, _) = open_bytes("book.json", &bytes).unwrap();
+    assert_eq!(back.sheet(0).unwrap().controls[0].id, 1);
+
+    wire["sheets"][0]["groups"][0]["members"][0] = json!({"control": 1});
+    let error = open_bytes("book.json", &serde_json::to_vec(&wire).unwrap()).err().expect("a control group member is not valid JSON input");
+    assert!(error.to_string().contains("unknown variant `control`"), "{error}");
+
+    wb.sheet_mut(0).unwrap().groups[0].members[0] = DrawingRef::Control(1);
+    let error = save_bytes(&wb, "book.json").unwrap_err();
+    assert!(error.to_string().contains("cannot be serialized"), "{error}");
 }

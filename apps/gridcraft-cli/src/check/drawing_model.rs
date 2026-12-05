@@ -25,14 +25,19 @@ fn ordinal(r: DrawingRef, i: u32) -> DrawingRef {
         DrawingRef::Group(_) => DrawingRef::Group(i),
         DrawingRef::Slicer(_) => DrawingRef::Slicer(i),
         DrawingRef::Opaque(_) => DrawingRef::Opaque(i),
+        DrawingRef::Control(_) => DrawingRef::Control(i),
     }
 }
 
 fn index(r: DrawingRef) -> u32 {
     match r {
-        DrawingRef::Chart(i) | DrawingRef::Image(i) | DrawingRef::Shape(i) | DrawingRef::Group(i) | DrawingRef::Slicer(i) | DrawingRef::Opaque(i) => {
-            i
-        }
+        DrawingRef::Chart(i)
+        | DrawingRef::Image(i)
+        | DrawingRef::Shape(i)
+        | DrawingRef::Group(i)
+        | DrawingRef::Slicer(i)
+        | DrawingRef::Opaque(i)
+        | DrawingRef::Control(i) => i,
     }
 }
 

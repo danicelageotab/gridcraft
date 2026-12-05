@@ -14,7 +14,7 @@ use crate::{Anchor, AnchorMode, Sheet};
 /// JSON can't recurse forever).
 pub const MAX_GROUP_DEPTH: usize = 64;
 
-/// A floating object by kind and id: what a group holds.
+/// A floating object by kind and ID. Controls are placement keys only, not group members.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DrawingRef {
@@ -24,6 +24,8 @@ pub enum DrawingRef {
     Group(u32),
     Slicer(u32),
     Opaque(u32),
+    #[serde(skip)]
+    Control(u32),
 }
 /// The original DrawingML transform and member anchors, retained for a lossless write when the
 /// group has not been edited. This is transient import metadata, not part of the model's JSON.
@@ -180,7 +182,7 @@ impl Sheet {
             DrawingRef::Shape(id) => self.shapes.iter().find(|o| o.id == id).map(|o| o.anchor),
             DrawingRef::Slicer(id) => self.slicers.iter().find(|o| o.id == id).map(|o| o.anchor),
             DrawingRef::Opaque(id) => self.opaque_drawings.iter().find(|o| o.id == id).map(|o| o.anchor),
-            DrawingRef::Group(_) => None,
+            DrawingRef::Group(_) | DrawingRef::Control(_) => None,
         }
     }
 
@@ -275,6 +277,10 @@ impl Sheet {
 
     /// Discard placement for `r` and any enclosing groups.
     pub fn invalidate_drawing_file(&mut self, mut r: DrawingRef) {
+        if matches!(r, DrawingRef::Control(_)) {
+            self.drawing_files.remove(&r);
+            return;
+        }
         for _ in 0..=MAX_GROUP_DEPTH {
             self.drawing_files.remove(&r);
             if let DrawingRef::Group(id) = r
@@ -299,10 +305,7 @@ impl Sheet {
 
     /// Forget file placement after a bulk operation changes the anchors directly.
     pub fn discard_changed_drawing_files(&mut self) {
-        let mut files = std::mem::take(&mut self.drawing_files);
-        files.retain(|&r, f| self.raw_drawing_anchor(r) == Some(f.anchor));
-        self.drawing_files = files;
-        self.discard_stale_control_files();
+        self.retain_drawing_placements(|sheet, r, f| sheet.raw_drawing_anchor(r) == Some(f.anchor));
         let changed: Vec<_> =
             self.groups.iter().filter(|g| g.file.as_ref().is_some_and(|f| !f.edited) && !self.source_layout_group(g)).map(|g| g.id).collect();
         for id in changed {
@@ -445,7 +448,7 @@ impl Sheet {
             DrawingRef::Shape(id) => self.shapes.iter_mut().find(|o| o.id == id).map(|o| &mut o.anchor),
             DrawingRef::Slicer(id) => self.slicers.iter_mut().find(|o| o.id == id).map(|o| &mut o.anchor),
             DrawingRef::Opaque(id) => self.opaque_drawings.iter_mut().find(|o| o.id == id).map(|o| &mut o.anchor),
-            DrawingRef::Group(_) => None,
+            DrawingRef::Group(_) | DrawingRef::Control(_) => None,
         }
     }
 }

@@ -304,7 +304,6 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                 slicer.imported_cache = Default::default();
                 remap.insert(DrawingRef::Slicer(old), DrawingRef::Slicer(slicer.id));
             }
-            sh.drawing_files = sh.drawing_files.drain().filter_map(|(r, f)| remap.get(&r).map(|&new| (new, f))).collect();
             sh.drawing_names = sh.drawing_names.drain().filter_map(|(r, name)| remap.get(&r).map(|&new| (new, name))).collect();
             sh.drawing_order = sh.drawing_order.drain().filter_map(|(r, order)| remap.get(&r).map(|&new| (new, order))).collect();
             // Tables of their own: nothing bound to the original's (a PivotTable's source) is bound to them.
@@ -315,14 +314,12 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                 t.xlsx_name = None;
                 retargets.push((std::mem::replace(&mut t.name, name), t.name.clone()));
             }
-            let mut control_files = std::mem::take(&mut sh.control_files);
             for c in &mut sh.controls {
-                let old = c.id;
+                let old = DrawingRef::Control(c.id);
                 c.id = fresh();
-                if let Some(file) = control_files.remove(&old) {
-                    sh.control_files.insert(c.id, file);
-                }
+                remap.insert(old, DrawingRef::Control(c.id));
             }
+            sh.drawing_files = sh.drawing_files.drain().filter_map(|(r, f)| remap.get(&r).map(|&new| (new, f))).collect();
             let at = to.min(n);
             // The copy gets its own copies of the sheet's names, referring to the copy, and of
             // the workbook's names that refer to the sheet (`Data (2)!Global` beside workbook
