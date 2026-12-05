@@ -2081,6 +2081,25 @@ fn check_audits_relationships_inside_default_password_workbooks() {
     assert_eq!(rt.categories.iter().find(|c| c.name == "package").unwrap().examples, ["lost relationship madeUp in workbook"]);
 }
 
+#[test]
+fn check_reads_calc_settings_and_producer_inside_default_password_workbooks() {
+    let plain = wrong_cache_with(r#"calcId="191029" calcMode="manual" calcCompleted="0""#);
+    let clear = check_bytes("t.xlsx", &plain, &Options::default());
+    assert_eq!(clear.calc.calc_props.mode, CalcMode::Manual);
+    assert_ne!(clear.producer, Producer::default());
+    let password = gridcraft_xlsx::DEFAULT_PASSWORD;
+    for encrypted in
+        [gridcraft_xlsx::testing::encrypt_workbook(&plain, password), gridcraft_xlsx::testing::encrypt_workbook_standard(&plain, password)]
+    {
+        let report = check_bytes("t.xlsx", &encrypted, &Options::default());
+        assert_eq!(report.error, None);
+        assert_eq!(report.producer, clear.producer);
+        assert_eq!(report.calc.calc_props, clear.calc.calc_props);
+        assert_eq!(report.calc.cache_trust, clear.calc.cache_trust);
+        assert_eq!((report.calc.checked, report.calc.mismatched), (clear.calc.checked, clear.calc.mismatched));
+    }
+}
+
 // In the three tests below the made-up kind stays lost, so the comparison is known to run.
 
 #[test]

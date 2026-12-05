@@ -615,6 +615,12 @@ fn check_inner(path: &str, bytes: &[u8], opts: &Options) -> FileReport {
                 return report;
             }
         };
+    // An encrypted workbook's package is the one inside the encryption: every look at the source
+    // (producer, `<calcPr>`, kept text, the locale reread, the round trip) reads that.
+    let source = decrypted.as_deref().unwrap_or(bytes);
+    if decrypted.is_some() {
+        report.producer = producer::detect(source);
+    }
     wb.region = opts.region;
     report.warnings = warnings;
     let saved = snapshot_formula_values(&wb);
@@ -622,7 +628,7 @@ fn check_inner(path: &str, bytes: &[u8], opts: &Options) -> FileReport {
     let mut calc = Calc::new();
     calc.recalc_all(&mut wb);
     let pinned = unpin_volatile(&mut wb, pinned);
-    let mut props = calc_props(bytes);
+    let mut props = calc_props(source);
     // An XLS says it saved with formulas pending recalculation in an `Uncalced` record.
     if xls.is_some_and(|x| x.uncalced) {
         props.completed = Some(false);
@@ -641,19 +647,19 @@ fn check_inner(path: &str, bytes: &[u8], opts: &Options) -> FileReport {
     let mut opened: Option<Option<Workbook>> = None;
     let mut relocalized = |loc| {
         let base = opened.get_or_insert_with(|| {
-            gridcraft_engine::io::open_bytes(path, bytes).ok().map(|(mut wb, _)| {
+            gridcraft_engine::io::open_bytes(path, source).ok().map(|(mut wb, _)| {
                 wb.region = opts.region;
                 wb
             })
         });
         base.as_ref().map(|base| locale::recalculated_under(base, &saved, loc))
     };
-    report.calc = oracle(&saved, &wb, &calc, cache, &pinned, opts, bytes, &mut relocalized);
+    report.calc = oracle(&saved, &wb, &calc, cache, &pinned, opts, source, &mut relocalized);
     drop(opened);
     report.calc.calc_props = props;
     drop(saved);
     drop(calc);
-    report.round_trip = round_trip_owned(wb, decrypted.as_deref().unwrap_or(bytes), output_name(path), opts);
+    report.round_trip = round_trip_owned(wb, source, output_name(path), opts);
     report
 }
 
