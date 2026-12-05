@@ -1085,10 +1085,10 @@ mod tests {
         let want = Value::from(Array::new(1, 3, vec![Value::Number(1.0), Value::Error(CellError::Num), Value::text("t")]).unwrap_or_default());
         assert_eq!(mixed.into_finite(), want);
         let finite = Value::from(Array::new(1, 1, vec![Value::Number(2.0)]).unwrap_or_default());
-        let Value::Array(before) = &finite else { unreachable!() };
-        let before = Arc::clone(before);
-        let Value::Array(after) = finite.into_finite() else { unreachable!() };
-        assert!(Arc::ptr_eq(&before, &after), "a finite array is kept, not copied");
+        let arc = |v: &Value| if let Value::Array(a) = v { Some(Arc::clone(a)) } else { None };
+        let before = arc(&finite);
+        let after = arc(&finite.into_finite());
+        assert!(before.zip(after).is_some_and(|(b, a)| Arc::ptr_eq(&b, &a)), "a finite array is kept, not copied");
     }
 
     /// `serde_json` writes a NaN or infinite number as `null`; the JSON format reads such a number
@@ -1099,7 +1099,7 @@ mod tests {
         assert_eq!(written, r#"{"t":"Number","v":null}"#);
         assert_eq!(serde_json::from_str::<Value>(&written)?, Value::Error(CellError::Num));
         let arr: Value = serde_json::from_str(r#"{"t":"Array","v":{"rows":1,"cols":2,"data":[{"t":"Number","v":null},{"t":"Number","v":-0.0}]}}"#)?;
-        let Value::Array(a) = &arr else { panic!("{arr:?}") };
+        let Value::Array(a) = &arr else { return Err(serde::de::Error::custom(format!("not an array: {arr:?}"))) };
         assert_eq!(a.data[0], Value::Error(CellError::Num));
         assert_eq!(a.data[1].as_f64().map(f64::to_bits), Some((-0.0f64).to_bits()));
         for v in [Value::Empty, Value::Number(2.5), Value::text("x"), Value::Bool(true), Value::Error(CellError::Div0)] {
