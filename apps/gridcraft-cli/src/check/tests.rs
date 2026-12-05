@@ -2056,6 +2056,31 @@ fn package_reports_relationship_kinds_the_output_lost() {
     assert!(check_bytes("t.xlsx", &plain(), &Options::default()).round_trip.is_clean());
 }
 
+#[test]
+fn check_audits_relationships_inside_default_password_workbooks() {
+    let plain = with_rels(&plain(), &[(WB_RELS, MADE_UP)], &[MADE_UP_PART, MADE_UP_RELS]);
+    let password = gridcraft_xlsx::DEFAULT_PASSWORD;
+    for encrypted in
+        [gridcraft_xlsx::testing::encrypt_workbook(&plain, password), gridcraft_xlsx::testing::encrypt_workbook_standard(&plain, password)]
+    {
+        let report = check_bytes("t.xlsx", &encrypted, &Options::default());
+        assert_eq!(report.error, None);
+        assert_eq!(report.warnings.first().map(String::as_str), Some(gridcraft_engine::io::DEFAULT_PASSWORD_NOTICE));
+        let package = report.round_trip.categories.iter().find(|c| c.name == "package").unwrap();
+        assert_eq!(package.examples, ["lost relationship madeUp in workbook"]);
+    }
+
+    // `check` takes no password. Programmatic opens with a supplied password expose the
+    // very same source bytes, without retrying decryption or dropping the notice.
+    let supplied = "synthetic-check-password";
+    let encrypted = gridcraft_xlsx::testing::encrypt_workbook(&plain, supplied);
+    let opened = gridcraft_engine::io::open_bytes_with_source("t.xlsx", &encrypted, Some(supplied)).unwrap();
+    assert_eq!(opened.decrypted.as_deref(), Some(plain.as_slice()));
+    assert_eq!(opened.warnings.first().map(String::as_str), Some(gridcraft_engine::io::DECRYPTED_NOTICE));
+    let rt = fidelity::round_trip_owned(opened.workbook, opened.decrypted.as_deref().unwrap(), "t.xlsx", &Options::default());
+    assert_eq!(rt.categories.iter().find(|c| c.name == "package").unwrap().examples, ["lost relationship madeUp in workbook"]);
+}
+
 // In the three tests below the made-up kind stays lost, so the comparison is known to run.
 
 #[test]

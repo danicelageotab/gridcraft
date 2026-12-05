@@ -607,13 +607,14 @@ fn check_inner(path: &str, bytes: &[u8], opts: &Options) -> FileReport {
     let xls = xls_meta::read(bytes);
     let producer = xls.as_ref().map_or_else(|| producer::detect(bytes), |x| x.producer.clone());
     let mut report = FileReport { path: path.to_string(), producer, ..Default::default() };
-    let (mut wb, warnings) = match gridcraft_engine::io::open_bytes(path, bytes) {
-        Ok(x) => x,
-        Err(e) => {
-            report.error = Some(e.to_string());
-            return report;
-        }
-    };
+    let gridcraft_engine::io::OpenedWorkbook { workbook: mut wb, warnings, decrypted } =
+        match gridcraft_engine::io::open_bytes_with_source(path, bytes, None) {
+            Ok(x) => x,
+            Err(e) => {
+                report.error = Some(e.to_string());
+                return report;
+            }
+        };
     wb.region = opts.region;
     report.warnings = warnings;
     let saved = snapshot_formula_values(&wb);
@@ -652,7 +653,7 @@ fn check_inner(path: &str, bytes: &[u8], opts: &Options) -> FileReport {
     report.calc.calc_props = props;
     drop(saved);
     drop(calc);
-    report.round_trip = round_trip_owned(wb, bytes, output_name(path), opts);
+    report.round_trip = round_trip_owned(wb, decrypted.as_deref().unwrap_or(bytes), output_name(path), opts);
     report
 }
 

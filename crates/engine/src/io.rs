@@ -82,10 +82,28 @@ pub fn open_bytes_with_password(name: &str, bytes: &[u8], password: Option<&str>
 /// the text it holds, with no number, date or boolean conversion (identifiers such as GTINs, SKUs
 /// and ZIP codes survive). It does not apply to other formats.
 pub fn open_bytes_with(name: &str, bytes: &[u8], password: Option<&str>, csv_as_text: bool) -> Result<(Workbook, Vec<String>)> {
+    let OpenedWorkbook { workbook, warnings, .. } = open_with_source(name, bytes, password, csv_as_text)?;
+    Ok((workbook, warnings))
+}
+
+/// The workbook and the decrypted package, when the input was encrypted. A caller that needs to
+/// inspect the source package should use `decrypted` in place of the original bytes when present.
+pub struct OpenedWorkbook {
+    pub workbook: Workbook,
+    pub warnings: Vec<String>,
+    pub decrypted: Option<Vec<u8>>,
+}
+
+/// Like [`open_bytes_with_password`], also returning the bytes inside an encrypted workbook.
+pub fn open_bytes_with_source(name: &str, bytes: &[u8], password: Option<&str>) -> Result<OpenedWorkbook> {
+    open_with_source(name, bytes, password, false)
+}
+
+fn open_with_source(name: &str, bytes: &[u8], password: Option<&str>, csv_as_text: bool) -> Result<OpenedWorkbook> {
     if gridcraft_xlsx::sniff(bytes) != gridcraft_xlsx::Format::Encrypted {
         let (mut wb, warnings) = open_plain(name, bytes, csv_as_text)?;
         fit_imported_rows(&mut wb);
-        return Ok((wb, warnings));
+        return Ok(OpenedWorkbook { workbook: wb, warnings, decrypted: None });
     }
     // A scheme no password opens is said straight away, rather than after asking for one.
     let decrypt_error = |e: gridcraft_xlsx::DecryptError| EngineError::Other(decrypt_message(name, e));
@@ -108,7 +126,7 @@ pub fn open_bytes_with(name: &str, bytes: &[u8], password: Option<&str>, csv_as_
     let (mut wb, mut warnings) = open_plain(name, &plain, csv_as_text)?;
     fit_imported_rows(&mut wb);
     warnings.insert(0, notice.into());
-    Ok((wb, warnings))
+    Ok(OpenedWorkbook { workbook: wb, warnings, decrypted: Some(plain) })
 }
 
 /// Fit automatic rows on open. The Mac XLSX profile recomputes automatic heights without

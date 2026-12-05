@@ -1521,3 +1521,7 @@ Behaviour reference: [MS-XLS] 2.4.28 BoundSheet8, [MS-XLSB] 2.4.316 BrtBundleSh,
 - **Explained, unchanged (encryption and damaged records).** All six public `.xls` RC4 v1.1 FilePass verifiers reject the default password, cross-checked with a synthetic positive and wrong-password control. The CryptoAPI sample has a different password and the XOR sample's verifier is not the default's. Encrypted ODS packages remain unsupported. The other binary refusals include oversized compound streams, BoundSheet8 offsets without a BOF, and truncated records.
 - **Reader-cause candidate, unmeasured.** A public `.xlsb` test workbook has three 40-byte BrtBundleSh records whose `iTabID` fields read as zero. [MS-XLSB] 2.4.316 requires 1–65535; its relationship and sheet-name fields are variable length, so 40 bytes alone is not wrong. Reading the later fields from the spec offsets does not produce valid strings either. The pinned reader's refusal is consistent with the published format. Measure whether Excel opens, repairs or refuses the file before routing it as a compatibility cause.
 - No visual gate: `display` output changes only for files that failed to open before.
+
+### Integration audit
+
+`gridcraft-cli check` compares relationships against the decrypted SpreadsheetML package when a workbook opens with the default password. The encryption wrapper is not a ZIP package and previously caused this part of the check to be skipped. A decrypted XLSB is still a format conversion, not a SpreadsheetML relationship comparison.
