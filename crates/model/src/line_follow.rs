@@ -12,10 +12,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use gridcraft_core::{MAX_COLS, MAX_ROWS};
 
 use crate::group::map_rect;
-use crate::sheet::drawing_reference;
 use crate::{
-    Anchor, AnchorMode, ChildTransform, DrawingGroup, DrawingPlacement, DrawingRef, GroupProjection, LineInfo, MAX_GROUP_DEPTH, ObjKind, ObjRef,
-    ObjectRect, Sheet, group_child_box, group_unturned_box,
+    Anchor, AnchorMode, ChildTransform, DrawingGroup, DrawingPlacement, DrawingRef, GroupProjection, LineInfo, MAX_GROUP_DEPTH, ObjectRect, Sheet,
+    group_child_box, group_unturned_box,
 };
 
 /// Pixels per EMU, for the half-EMU a stored marker can't resolve.
@@ -27,30 +26,11 @@ fn same_rect(a: ObjectRect, b: ObjectRect) -> bool {
     [a.x - b.x, a.y - b.y, a.w - b.w, a.h - b.h].iter().all(|d| d.abs() <= PX_PER_EMU / 2.0)
 }
 
-/// A top-level floating object: one that isn't inside a group.
-#[derive(Clone, Copy)]
-enum Floating {
+/// Geometry identity for placements and structural edits, not a selectable object reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatingRef {
     Drawing(DrawingRef),
     Control(u32),
-}
-
-impl Floating {
-    fn obj_ref(self) -> ObjRef {
-        match self {
-            Floating::Drawing(r) => drawing_obj(r),
-            Floating::Control(id) => ObjRef::new(ObjKind::Control, id),
-        }
-    }
-}
-
-fn drawing_obj(r: DrawingRef) -> ObjRef {
-    match r {
-        DrawingRef::Chart(id) => ObjRef::new(ObjKind::Chart, id),
-        DrawingRef::Image(id) => ObjRef::new(ObjKind::Image, id),
-        DrawingRef::Shape(id) => ObjRef::new(ObjKind::Shape, id),
-        DrawingRef::Group(id) => ObjRef::new(ObjKind::Group, id),
-        DrawingRef::Slicer(id) => ObjRef::new(ObjKind::Slicer, id),
-    }
 }
 
 /// One axis of a sheet's grid.
@@ -171,35 +151,34 @@ impl Sheet {
     /// whether its outermost group overlaps `area`: that group's own box or the box around its
     /// members does (a box without extent counts where it starts; an `area` without extent
     /// overlaps nothing).
-    pub fn grouped_objects(&self, area: ObjectRect) -> HashMap<ObjRef, bool> {
+    pub fn grouped_objects(&self, area: ObjectRect) -> HashMap<FloatingRef, bool> {
         let overlaps = |lo: f64, len: f64, a_lo: f64, a_len: f64| a_len > 0.0 && lo < a_lo + a_len && (lo >= a_lo || lo + len > a_lo);
         let overlap = |r: ObjectRect| overlaps(r.x, r.w, area.x, area.w) && overlaps(r.y, r.h, area.y, area.h);
-        let mut out: HashMap<_, _> = self.groups.iter().flat_map(|g| g.members.iter().copied()).map(|m| (drawing_obj(m), false)).collect();
+        let mut out: HashMap<_, _> = self.groups.iter().flat_map(|g| g.members.iter().copied()).map(|m| (FloatingRef::Drawing(m), false)).collect();
         for g in &self.groups {
             let group = DrawingRef::Group(g.id);
             // A group in the member map has a parent. Cycles without a root stay false.
-            if out.contains_key(&drawing_obj(group)) {
+            if out.contains_key(&FloatingRef::Drawing(group)) {
                 continue;
             }
             let held = overlap(self.anchor_rect(&g.anchor)) || self.drawing_rect(group).is_some_and(overlap);
             for m in std::iter::once(group).chain(self.group_contents(g.id)) {
-                out.insert(drawing_obj(m), held);
+                out.insert(FloatingRef::Drawing(m), held);
             }
         }
         out
     }
 
     /// Floating objects outside any group, then each one's anchor.
-    fn floating(&self) -> Vec<(Floating, Anchor)> {
+    fn floating(&self) -> Vec<(FloatingRef, Anchor)> {
         let grouped: HashSet<DrawingRef> = self.groups.iter().flat_map(|g| g.members.iter().copied()).collect();
-        let drawings = (self.charts.iter().map(|o| (DrawingRef::Chart(o.id), o.anchor)))
-            .chain(self.images.iter().map(|o| (DrawingRef::Image(o.id), o.anchor)))
-            .chain(self.shapes.iter().map(|o| (DrawingRef::Shape(o.id), o.anchor)))
-            .chain(self.slicers.iter().map(|o| (DrawingRef::Slicer(o.id), o.anchor)))
-            .chain(self.groups.iter().map(|g| (DrawingRef::Group(g.id), g.anchor)))
-            .filter(|(r, _)| !grouped.contains(r))
-            .map(|(r, a)| (Floating::Drawing(r), a));
-        drawings.chain(self.controls.iter().map(|c| (Floating::Control(c.id), c.anchor))).collect()
+        self.object_refs()
+            .zip(self.object_anchors().copied())
+            .filter(|(r, _)| match r {
+                FloatingRef::Drawing(r) => !grouped.contains(r),
+                FloatingRef::Control(_) => true,
+            })
+            .collect()
     }
 
     /// Reproject source coordinates instead of scaling sheet boxes that lost an axis. The
@@ -369,6 +348,30 @@ impl Sheet {
         self.drawing_files.get(&r).filter(|file| file.anchor == anchor).map(|file| &file.placement)
     }
 
+    /// Control anchors impose the same nonnegative marker bounds as ordinary drawings, and
+    /// keep the editable control size within the range the control UI can handle.
+    pub fn control_anchor(placement: &DrawingPlacement, sheet: &Self) -> Anchor {
+        let mut a = placement.anchor(sheet);
+        a.width = a.width.clamp(1.0, 10_000.0);
+        a.height = a.height.clamp(1.0, 10_000.0);
+        a
+    }
+
+    pub fn control_placement(&self, id: u32, anchor: Anchor) -> Option<&DrawingPlacement> {
+        let file = self.control_files.get(&id)?;
+        (file.anchor == anchor && Self::control_anchor(&file.placement, self) == anchor).then_some(&file.placement)
+    }
+
+    pub fn discard_stale_control_files(&mut self) {
+        if self.control_files.is_empty() {
+            return;
+        }
+        let mut files = std::mem::take(&mut self.control_files);
+        let anchors: HashMap<_, _> = self.controls.iter().map(|c| (c.id, c.anchor)).collect();
+        files.retain(|id, file| anchors.get(id) == Some(&file.anchor) && Self::control_anchor(&file.placement, self) == file.anchor);
+        self.control_files = files;
+    }
+
     /// Re-places floating objects after row heights or column widths changed from `before`'s
     /// (any sheet holding the old lines), each by its anchor mode: "move and size with cells"
     /// keeps both corners on their cells, "move but don't size" keeps its size, "don't move or
@@ -376,10 +379,9 @@ impl Sheet {
     /// Lines hidden or shown are left out (an object keeps the size it had over them), as only
     /// the size, not the cell, of a collapsed line is known afterwards.
     ///
-    /// `settled` names objects to leave alone: ones the change itself already placed (every
-    /// shape as an [`ObjKind::Shape`]). A group is left alone when it or anything in it is
-    /// settled.
-    pub fn follow_line_sizes(&mut self, before: &Sheet, settled: &dyn Fn(ObjRef) -> bool) {
+    /// `settled` names objects to leave alone: ones the change itself already placed. A group
+    /// is left alone when it or anything in it is settled.
+    pub fn follow_line_sizes(&mut self, before: &Sheet, settled: &dyn Fn(FloatingRef) -> bool) {
         if !self.lines_differ(before) {
             return;
         }
@@ -387,13 +389,13 @@ impl Sheet {
         keep_visibility(&mut new.rows, &before.rows);
         keep_visibility(&mut new.cols, &before.cols);
         for (object, a) in self.floating() {
-            if settled(object.obj_ref()) {
+            if settled(object) {
                 continue;
             }
             match object {
-                Floating::Drawing(DrawingRef::Group(id)) => {
+                FloatingRef::Drawing(DrawingRef::Group(id)) => {
                     let contents = self.group_contents(id);
-                    if contents.iter().any(|&m| settled(drawing_obj(m))) {
+                    if contents.iter().any(|&m| settled(FloatingRef::Drawing(m))) {
                         continue;
                     }
                     let held = self.held_group_resize(before, &new, id, a);
@@ -406,13 +408,13 @@ impl Sheet {
                         self.invalidate_drawing_file(DrawingRef::Group(id));
                     }
                 }
-                Floating::Drawing(r) => {
+                FloatingRef::Drawing(r) => {
                     let next = follow(before, &new, &a, self.live_drawing_placement(r, a));
                     if let (Some(next), Some(slot)) = (next, self.drawing_anchor_mut(r)) {
                         *slot = next;
                     }
                 }
-                Floating::Control(id) => {
+                FloatingRef::Control(id) => {
                     if let (Some(next), Some(c)) = (follow(before, &new, &a, None), self.controls.iter_mut().find(|c| c.id == id)) {
                         c.anchor = next;
                     }
@@ -437,8 +439,8 @@ impl Sheet {
             .floating()
             .into_iter()
             .filter_map(|(object, a)| match object {
-                Floating::Drawing(r) => self.drawing_files.get(&r).filter(|f| f.anchor == a).map(|f| (r, opened_anchor(&f.placement, self))),
-                Floating::Control(_) => None,
+                FloatingRef::Drawing(r) => self.drawing_files.get(&r).filter(|f| f.anchor == a).map(|f| (r, opened_anchor(&f.placement, self))),
+                FloatingRef::Control(_) => None,
             })
             .collect();
         let files: HashSet<DrawingRef> = placed.iter().map(|(r, _)| *r).collect();
@@ -460,7 +462,25 @@ impl Sheet {
                 file.anchor = next;
             }
         }
-        self.follow_line_sizes(before, &|o| drawing_reference(o).is_some_and(|r| files.contains(&r)));
+        let mut placed_controls = HashSet::new();
+        if !self.control_files.is_empty() {
+            for i in 0..self.controls.len() {
+                let c = &self.controls[i];
+                let id = c.id;
+                if let Some(file) = self.control_files.get(&id).filter(|f| f.anchor == c.anchor) {
+                    let anchor = Self::control_anchor(&file.placement, self);
+                    self.controls[i].anchor = anchor;
+                    if let Some(file) = self.control_files.get_mut(&id) {
+                        file.anchor = anchor;
+                    }
+                    placed_controls.insert(id);
+                }
+            }
+        }
+        self.follow_line_sizes(before, &|o| match o {
+            FloatingRef::Drawing(r) => files.contains(&r),
+            FloatingRef::Control(id) => placed_controls.contains(&id),
+        });
     }
 
     /// Records group `id`'s current anchors, and those of the groups inside it, as their file

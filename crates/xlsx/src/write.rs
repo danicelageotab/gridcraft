@@ -35,12 +35,30 @@ pub const NS_THREADED: &str = "http://schemas.microsoft.com/office/spreadsheetml
 #[derive(Default)]
 pub struct Rels {
     items: Vec<(String, String, String, bool)>,
+    kept_ids: std::collections::HashSet<String>,
+    next: usize,
 }
 
 impl Rels {
+    fn next_id(&mut self) -> String {
+        loop {
+            self.next += 1;
+            let id = format!("rId{}", self.next);
+            if !self.kept_ids.contains(&id) {
+                return id;
+            }
+        }
+    }
+
+    /// Reserve and emit a relationship named by retained XML before generating other IDs.
+    pub fn add_kept(&mut self, id: &str, ty: &str, target: String, external: bool) {
+        self.kept_ids.insert(id.to_string());
+        self.items.push((id.to_string(), esc_attr(ty), target, external));
+    }
+
     /// Adds a relationship of type `kind` (last segment, e.g. `worksheet`); returns its id.
     pub fn add(&mut self, kind: &str, target: &str) -> String {
-        let id = format!("rId{}", self.items.len() + 1);
+        let id = self.next_id();
         let ty = match kind {
             "core-properties" => "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties".to_string(),
             // The VBA project relationship lives in the Microsoft-documented namespace, not the
@@ -52,19 +70,19 @@ impl Rels {
         id
     }
     pub fn add_external(&mut self, kind: &str, target: &str) -> String {
-        let id = format!("rId{}", self.items.len() + 1);
+        let id = self.next_id();
         self.items.push((id.clone(), format!("{NS_REL}/{kind}"), target.to_string(), true));
         id
     }
     /// Adds a Microsoft extension relationship with its complete namespace URI.
     pub fn add_uri(&mut self, ty: &str, target: &str) -> String {
-        let id = format!("rId{}", self.items.len() + 1);
+        let id = self.next_id();
         self.items.push((id.clone(), ty.to_string(), target.to_string(), false));
         id
     }
     /// Adds a relationship with its complete type URI, internal or external (kept content).
     pub fn add_raw(&mut self, ty: &str, target: &str, external: bool) -> String {
-        let id = format!("rId{}", self.items.len() + 1);
+        let id = self.next_id();
         self.items.push((id.clone(), crate::xml::esc_attr(ty), target.to_string(), external));
         id
     }
@@ -76,7 +94,8 @@ impl Rels {
         for (id, ty, target, ext) in &self.items {
             let _ = write!(
                 s,
-                "<Relationship Id=\"{id}\" Type=\"{ty}\" Target=\"{}\"{}/>",
+                "<Relationship Id=\"{}\" Type=\"{ty}\" Target=\"{}\"{}/>",
+                esc_attr(id),
                 esc_attr(target),
                 if *ext { " TargetMode=\"External\"" } else { "" }
             );
@@ -251,9 +270,6 @@ impl Out {
     pub fn default_type(&mut self, ext: &str, ct: &str) {
         self.defaults.entry(ext.to_string()).or_insert_with(|| ct.to_string());
     }
-    pub fn part_mut(&mut self, name: &str) -> Option<&mut Vec<u8>> {
-        self.parts.iter_mut().find(|(n, _)| n == name).map(|(_, data)| data)
-    }
 }
 
 /// Id of the i-th person of `xl/persons/person.xml`: a GUID-shaped, deterministic id (the
@@ -283,25 +299,19 @@ pub fn abs_range(r: &RangeRef) -> String {
     format!("${}${}:${}${}", c(r.start.col), r.start.row + 1, c(r.end.col), r.end.row + 1)
 }
 
-/// Refuses sheet names XLSX cannot hold. The reader repairs such names (cuts, strips, renames
-/// duplicates) but formulas keep the old spelling, so the saved file would turn into `#REF!`.
+/// Refuses sheet names the model rule cannot safely represent ([`gridcraft_model::sheet_name_fault`])
+/// and names another worksheet already has (ASCII case folded, [MS-OI29500] §18.2.19 d).
+/// A workbook built outside the readers and commands fails here rather than saving a file
+/// whose references would turn into `#REF!` or silently point at another sheet.
 fn check_sheet_names(wb: &Workbook) -> Result<(), IoError> {
-    let mut seen = std::collections::HashSet::new();
-    for sheet in &wb.sheets {
-        let name = &sheet.name;
-        let bad = if name.is_empty() {
-            Some("is blank")
-        } else if name.chars().count() > 31 {
-            Some("is longer than 31 characters")
-        } else if name.chars().any(|c| matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')) {
-            Some("contains one of : \\ / ? * [ ]")
-        } else if !seen.insert(name.to_ascii_lowercase()) {
-            Some("is used by another sheet")
-        } else {
-            None
-        };
-        if let Some(why) = bad {
-            return Err(IoError::Format(format!("sheet name \"{name}\" {why}; rename the sheet before saving as XLSX")));
+    let mut seen = std::collections::HashSet::with_capacity(wb.sheets.len());
+    let worksheets = wb.sheets.iter().map(|s| &s.name);
+    let kept = wb.preserved.iter().flat_map(|p| &p.sheets).map(|s| &s.name);
+    for (name, worksheet) in worksheets.map(|n| (n, true)).chain(kept.map(|n| (n, false))) {
+        let fault = gridcraft_model::sheet_name_fault(name)
+            .or_else(|| (worksheet && !seen.insert(name.to_ascii_lowercase())).then_some("Another sheet already has that name."));
+        if let Some(fault) = fault {
+            return Err(IoError::Format(format!("sheet name {name:?}: {fault} Rename the sheet before saving as XLSX.")));
         }
     }
     Ok(())
@@ -794,7 +804,9 @@ fn write_sheets(
             Visibility::Hidden => " state=\"hidden\"",
             Visibility::VeryHidden => " state=\"veryHidden\"",
         };
-        let name: String = sheet.name.chars().take(31).collect();
+        // An `ST_Xstring` (ECMA-376 Part 1 §18.2.19): a literal `_xHHHH_` is escaped, as the
+        // reader decodes one.
+        let name = crate::xml::encode_xstring(&sheet.name);
         let sheet_id = ids.take(sheet.file_id);
         sheet_ids.push(sheet_id as usize);
         let _ = write!(sheets_xml, "<sheet name=\"{}\" sheetId=\"{sheet_id}\"{state} r:id=\"{rid}\"/>", esc_attr(&name));
@@ -887,7 +899,7 @@ fn write_defined_names(
     // Defined names, then print areas and titles.
     let mut names = String::new();
     for n in defined_names {
-        let _ = write!(names, "<definedName name=\"{}\"", esc_attr(&n.name));
+        let _ = write!(names, "<definedName name=\"{}\"", esc_attr(&crate::xml::encode_xstring(&n.name)));
         if let Some(sc) = n.scope {
             let _ = write!(names, " localSheetId=\"{}\"", kept.file_index(sc));
         }

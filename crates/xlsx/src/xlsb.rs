@@ -2,7 +2,7 @@
 //! Cell values, formulas, defined names, and merged cells are imported; formatting, charts,
 //! images, macros and other workbook features are not imported.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -64,6 +64,73 @@ pub(super) fn import_limits() -> craft_xlsx::Limits {
     let limits = craft_xlsx::Limits::default();
     // Keep the lower decoded-text budget in the browser's WebAssembly heap.
     if cfg!(target_arch = "wasm32") { craft_xlsx::Limits { binary_text: 64 << 20, ..limits } } else { limits }
+}
+
+/// The pinned BIFF decoder exposes text, not PtgName identities. Mask XML-forbidden characters
+/// with a word character so the lexer can see the token boundaries, then match the original
+/// spelling of name tokens, not occurrences in a string, sheet qualifier or table reference.
+fn references_xml_forbidden_name(text: &str, names: &HashSet<&str>) -> bool {
+    use gridcraft_formula::lexer::{Tok, tokenize};
+
+    if names.is_empty() || text.chars().all(craft_xml::is_xml_char) {
+        return false;
+    }
+    let mut masked = text.as_bytes().to_vec();
+    for (i, c) in text.char_indices().filter(|&(_, c)| !craft_xml::is_xml_char(c)) {
+        // Keep byte offsets aligned with the original text, including for U+FFFE/U+FFFF.
+        masked[i..i + c.len_utf8()].fill(b'?');
+    }
+    let Ok(masked) = std::str::from_utf8(&masked) else { return false };
+    let Ok(tokens) = tokenize(masked) else { return false };
+    tokens.iter().enumerate().any(|(i, token)| {
+        let end = match token.tok {
+            Tok::Word(_) if !tokens.get(i + 1).is_some_and(|next| matches!(next.tok, Tok::Struct(_))) => token.end,
+            Tok::Func(_) => token.end - 1, // The token includes the opening parenthesis.
+            _ => return false,
+        };
+        if matches!(i.checked_sub(1).and_then(|j| tokens.get(j)).map(|t| &t.tok), Some(Tok::Sheet(sheet, _)) if sheet.starts_with('[')) {
+            return false;
+        }
+        text.get(token.start..end).is_some_and(|raw| names.contains(raw))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn xml_forbidden_name_references_are_name_tokens_only() {
+    let names: HashSet<&str> = ["Rate\u{1}Flag", "A?\u{1}", "Bad\u{FFFE}", "Ünï\u{1}", "A1\u{1}"].into_iter().collect();
+    let found = |text: &str| references_xml_forbidden_name(text, &names);
+    for text in [
+        "Rate\u{1}Flag",
+        "Sheet1!Rate\u{1}Flag+1",
+        "'My\u{1}Sheet'!Rate\u{1}Flag",
+        "SUM(Rate\u{1}Flag, 1)",
+        "Rate\u{1}Flag(2)",
+        "A?\u{1}*2",
+        "Bad\u{FFFE}&\"x\"",
+        "Ünï\u{1}-1",
+        "A1\u{1}+A1",
+    ] {
+        assert!(found(text), "{text:?}");
+    }
+    for text in [
+        "\"Rate\u{1}Flag\"",
+        "LEN(\"Rate\u{1}Flag\")&A1",
+        "'Rate\u{1}Flag'!A1",
+        "'My\u{1}Sheet'!A1",
+        "Table1[Rate\u{1}Flag]",
+        "Table1[[#This Row],[Rate\u{1}Flag]]",
+        "[1]!Rate\u{1}Flag",
+        "[1]Sheet1!Rate\u{1}Flag",
+        "A?\u{1}x+1",
+        "Rate\u{1}Flag?",
+        "Rate\u{1}",
+        "SUM(A1)",
+        // Text the lexer refuses stays a formula: it never evaluated, so saving can't break it.
+        "Rate\u{1}Flag+\"open",
+    ] {
+        assert!(!found(text), "{text:?}");
+    }
 }
 
 fn map_formula(f: &craft_xlsx::CellFormula, at: craft_xlsx::CellRef, report: &mut ReadReport) -> Option<Formula> {
@@ -157,6 +224,20 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
     let mut report = ReadReport::default();
     report.warn("XLSB import: formatting, charts, images, macros and other features are not imported; dates, currency and percentages may display as numbers. Save a new .xlsx file; XLSB saving is not supported.");
     let mut file_to_model = Vec::with_capacity(book.sheets.len());
+    let stored: Vec<(usize, &str)> =
+        book.sheets.iter().enumerate().filter(|(_, e)| e.kind == craft_xlsx::SheetKind::Worksheet).map(|(i, e)| (i, e.name.as_str())).collect();
+    let skipped = book.sheets.iter().filter(|s| s.kind != craft_xlsx::SheetKind::Worksheet).map(|s| s.name.as_str());
+    let sheet_names = crate::import_rules::stored_sheet_names_reserving(&stored, crate::import_rules::Duplicates::Refuse, &mut report, skipped)
+        .map_err(|e| IoError::Format(format!("XLSB: {e}")))?
+        .unwrap_or_else(|| stored.iter().map(|&(_, name)| name.to_owned()).collect());
+    let xml_forbidden_names: HashSet<&str> =
+        book.defined_names.iter().filter_map(|n| (!n.name.chars().all(craft_xml::is_xml_char)).then_some(n.name.as_str())).collect();
+    let ambiguous = crate::import_rules::AmbiguousQualifiers::new(stored.iter().map(|&(_, name)| name));
+    let qualifier_error = |e| craft_xlsx::Error::Invalid(format!("XLSB: {e}"));
+    for n in &book.defined_names {
+        ambiguous.check(&n.formula).map_err(qualifier_error).map_err(map_error)?;
+    }
+    let mut next_name = sheet_names.iter();
     for entry in &book.sheets {
         if entry.kind != craft_xlsx::SheetKind::Worksheet {
             if !matches!(entry.kind, craft_xlsx::SheetKind::Chartsheet | craft_xlsx::SheetKind::Dialogsheet | craft_xlsx::SheetKind::Macrosheet) {
@@ -166,19 +247,29 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
             file_to_model.push(None);
             continue;
         }
-        wb.check_sheet_name(&entry.name, None).map_err(|e| IoError::Format(format!("XLSB: {e}")))?;
+        let name = next_name.next().map_or(entry.name.as_str(), String::as_str);
         if let Some(ref part_name) = entry.part
             && ct.of(part_name) != Some("application/vnd.ms-excel.worksheet")
         {
             return Err(IoError::Format("XLSB: wrong worksheet content type".into()));
         }
-        let mut sheet = Sheet::new(&entry.name);
+        let mut sheet = Sheet::new(name);
         sheet.visibility = map_visibility(entry.visibility);
         let part = package
             .sheet(entry, |row| {
                 for cell in row.cells {
                     let value = map_value(cell.value.resolve(&strings, book.date_1904));
-                    let formula = cell.formula.as_ref().and_then(|f| map_formula(f, cell.at, &mut report));
+                    if let Some(f) = &cell.formula {
+                        ambiguous.check(&f.text).map_err(qualifier_error)?;
+                    }
+                    let formula = cell.formula.as_ref().and_then(|f| {
+                        if references_xml_forbidden_name(&f.text, &xml_forbidden_names) {
+                            report.warn("XLSB: some formulas were kept as their saved results (defined names with XML-forbidden characters)");
+                            None
+                        } else {
+                            map_formula(f, cell.at, &mut report)
+                        }
+                    });
                     if !value.is_empty() || formula.is_some() {
                         sheet.cells.set(
                             CellRef::new(cell.at.row, cell.at.col),
@@ -195,6 +286,9 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
         wb.sheets.push(Arc::new(sheet));
     }
     import_defined_names(&book, &file_to_model, &mut wb);
+    if crate::import_rules::follow_sheet_renames(&mut wb, &stored, &sheet_names) {
+        report.warn(crate::import_rules::REPAIRED_ONLY);
+    }
     let external_links = package.external_links(&book).map_err(map_error)?;
     let (preserved, ordinal_map) = preserve_external_links(&external_links, &mut report);
     if let Some(preserved) = preserved {

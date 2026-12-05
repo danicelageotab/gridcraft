@@ -1,5 +1,6 @@
 use super::descriptive::{kth, median, percentile_exc, percentile_inc, sorted};
 use super::{MAX_REGRESSORS, aggregate_values, aggregate_values_k, check_regression_size};
+use crate::Arg;
 use crate::util::R;
 use crate::util::testutil::*;
 use gridcraft_core::{CellError, Value};
@@ -200,6 +201,37 @@ fn min_max_order() {
     close(ev("RANK.EQ", vec![n(7.0), r2.clone(), n(1.0)]), 5.0);
     close(ev("RANK.EQ", vec![n(3.5), r2.clone(), n(1.0)]), 3.0);
     close(ev("RANK.AVG", vec![n(3.5), r2, n(1.0)]), 3.5);
+}
+
+/// Excel's cached results in a public test workbook.
+#[test]
+fn omitted_extremum_arguments_and_one_cell_kth_data() {
+    // An omitted argument counts as 0; a blank cell doesn't.
+    close(ev("MAX", vec![empty(), n(-1.0)]), 0.0);
+    close(ev("MIN", vec![n(5.0), empty()]), 0.0);
+    close(ev("MIN", vec![n(5.0), rf(Value::Empty)]), 5.0);
+    // A one-cell reference to a logical or text is no data, like a range holding it.
+    for cell in [Value::Bool(true), tv("Hello"), tv("13")] {
+        is_err(ev("SMALL", vec![rf(cell.clone()), n(1.0)]), CellError::Num);
+        is_err(ev("LARGE", vec![rf(cell), n(1.0)]), CellError::Num);
+    }
+    close(ev("SMALL", vec![b(true), n(1.0)]), 1.0);
+    close(ev("SMALL", vec![t("3.4"), n(1.0)]), 3.4);
+    close(ev("SMALL", vec![rf(nv(2.0)), n(1.0)]), 2.0);
+}
+
+/// SUBTOTAL / AGGREGATE codes 2 and 3 (COUNT, COUNTA) count over errors: Excel's cached results
+/// in a public test workbook give 3 and 4 over four cells of which one is #DIV/0! and the rest
+/// numbers. Other codes still return the error.
+#[test]
+fn subtotal_counts_over_errors() {
+    let vals = [nv(1.0), Value::Error(CellError::Div0), nv(3.0), nv(4.0)];
+    close(aggregate_values(2, &vals), 3.0);
+    close(aggregate_values(3, &vals), 4.0);
+    close(aggregate_values(102, &vals), 3.0);
+    close(aggregate_values(103, &vals), 4.0);
+    is_err(aggregate_values(9, &vals), CellError::Div0);
+    is_err(aggregate_values(1, &vals), CellError::Div0);
 }
 
 // Reference implementations: the previous full-sort versions, as the oracle for the selection ones.
@@ -542,8 +574,8 @@ fn linest_noisy_fits_match_exact_rational_least_squares() {
 
 #[test]
 fn linest_drops_collinear_columns() {
-    // x2 = 2·x1: the later column is dropped (coefficient and standard error 0), the fit is the
-    // one on x1 alone, and the degrees of freedom count only the kept column.
+    // x2 = 2·x1: GridCraft keeps the first predictor. The later column is dropped (coefficient
+    // and standard error 0), and the degrees of freedom count only the kept column.
     let x1 = [1.0, 2.0, 3.0, 4.0, 5.0];
     let y = [2.0, 4.0, 5.0, 4.0, 5.0];
     let x2: Vec<f64> = x1.iter().map(|v| 2.0 * v).collect();
@@ -557,6 +589,12 @@ fn linest_drops_collinear_columns() {
     assert_eq!(r[3][1], Some(3.0));
     rel_close(r[4][0], 3.6, 1e-12, "ssreg");
     rel_close(r[4][1], 2.4, 1e-12, "ssresid");
+    // Columns that are identical after centring: the first is kept (Microsoft's GROWTH article:
+    // LOGEST over columns B and C = B + 1 removes C).
+    let x3: Vec<f64> = x1.iter().map(|v| v + 1.0).collect();
+    let r = linest_rows(&y, &[x1.to_vec(), x3], true);
+    assert_eq!(r[0][0], Some(0.0), "the later of two identical centred columns is dropped");
+    rel_close(r[0][1], 0.6, 1e-12, "slope on the first column");
     // A constant column is collinear with the intercept and dropped as well.
     let r = linest_rows(&y, &[vec![7.0; 5], x1.to_vec()], true);
     assert_eq!(r[0][1], Some(0.0));
@@ -597,6 +635,31 @@ fn linest_drops_collinear_columns() {
     // More predictors than observations: the surplus columns drop, no panic.
     let r = linest_rows(&[1.0, 2.0], &[vec![1.0, 2.0], vec![2.0, 1.0], vec![0.0, 5.0]], true);
     assert_eq!(r[0].len(), 4);
+}
+
+#[test]
+fn trend_single_known_y_takes_each_x_row_as_a_variable() {
+    // Excel's cached results in a public test workbook: one known y (12) with nine known x's in a
+    // column is one observation of nine variables. The choice of predictor with distinct new x
+    // is not established, so test the shape independently of that choice.
+    let x = [24.0, 24.0, 654.0, 234.0, 567.0, 57.0, 324.0, 234.0, 234.0];
+    // At the known x's themselves the single observation is fitted exactly, with or without a
+    // constant (TREND(F2,G2:G10), TREND(F2,G2:G10,,FALSE) cache 12).
+    assert_eq!(rows_of(&ev("TREND", vec![n(12.0), c(&x)])), vec![vec![nv(12.0)]]);
+    assert_eq!(rows_of(&ev("TREND", vec![n(12.0), c(&x), empty(), b(false)])), vec![vec![nv(12.0)]]);
+    // New x's laid out like the known x's predict the same 12, whichever predictor is kept; a row
+    // of known x's beside the single y is already one observation of nine variables.
+    assert_eq!(rows_of(&ev("TREND", vec![n(12.0), c(&x), c(&x), b(false)])), vec![vec![nv(12.0)]]);
+    assert_eq!(rows_of(&ev("TREND", vec![n(12.0), av(row(&x)), av(row(&x)), b(false)])), vec![vec![nv(12.0)]]);
+    // One variable per row gives nine coefficients and an intercept, even in LINEST.
+    let l = rows_of(&ev("LINEST", vec![n(12.0), c(&x), b(false)]));
+    assert_eq!(l[0].len(), 10);
+    assert_eq!(l[0].iter().filter(|v| **v == nv(0.0)).count(), 9);
+    // New x's that are not one value per variable, and known x's whose rows and columns both
+    // differ from y's, are #REF! (TREND(F2,G2:G10,0,FALSE) and TREND(F2,G2:H10) cache #REF!).
+    is_err(ev("TREND", vec![n(12.0), c(&x), n(0.0), b(false)]), CellError::Ref);
+    let wide = av(arr(x.iter().map(|v| vec![nv(*v), nv(*v + 1.0)]).collect()));
+    is_err(ev("TREND", vec![n(12.0), wide]), CellError::Ref);
 }
 
 #[test]
@@ -649,6 +712,18 @@ fn frequency_prob() {
     // Excel: any probability <= 0 is #NUM!, even when it sums to one and lies outside the limits.
     is_err(ev("PROB", vec![x.clone(), c(&[0.5, 0.0, 0.25, 0.25]), n(0.0), n(3.0)]), CellError::Num);
     is_err(ev("PROB", vec![x, c(&[0.5, 0.0, 0.25, 0.25]), n(2.0), n(3.0)]), CellError::Num);
+}
+
+#[test]
+fn frequency_counts_a_blank_bin_as_zero() {
+    let bins = rf(arr(vec![vec![Value::text("label")], vec![Value::Empty], vec![Value::Empty]]));
+    let frequency = ev("FREQUENCY", vec![c(&[-2.0, 0.0, 3.0]), bins]);
+    assert_eq!(rows_of(&frequency), vec![vec![nv(2.0)], vec![nv(0.0)], vec![nv(1.0)]]);
+}
+
+#[test]
+fn average_distinguishes_omitted_arguments_from_blank_cells() {
+    close(ev("AVERAGE", vec![n(4.0), n(2.0), empty(), rf(Value::Empty)]), 2.0);
 }
 
 #[test]
@@ -764,14 +839,147 @@ fn t_density_is_stable_for_large_degrees() {
 }
 
 #[test]
-fn t_inv_zero_probability_returns_div0() {
+fn t_inv_zero_probability_returns_num() {
     is_err(ev("T.INV", vec![n(-0.1), n(1.0)]), CellError::Num);
-    is_err(ev("T.INV", vec![n(0.0), n(1.0)]), CellError::Div0);
+    is_err(ev("T.INV", vec![n(0.0), n(1.0)]), CellError::Num);
     close_tol(ev("T.INV", vec![n(0.75), n(2.0)]), 0.8164966, D7);
     is_err(ev("T.INV", vec![n(1.0), n(1.0)]), CellError::Num);
     is_err(ev("T.INV", vec![n(1.1), n(1.0)]), CellError::Num);
     is_err(ev("T.INV", vec![n(0.0), n(0.0)]), CellError::Num);
     is_err(ev("T.INV.2T", vec![n(0.0), n(1.0)]), CellError::Num);
+}
+
+#[test]
+fn statistical_cached_boundaries_and_tails() {
+    // Excel's cached results in public test workbooks.
+    for name in ["BINOM.INV", "CRITBINOM"] {
+        is_err(ev(name, vec![n(10.0), n(0.0), n(0.8)]), CellError::Num);
+        is_err(ev(name, vec![n(10.0), n(1.0), n(0.8)]), CellError::Num);
+        is_err(ev(name, vec![n(10.0), n(0.7), Arg::val(Value::Empty)]), CellError::Num);
+        is_err(ev(name, vec![n(10.0), n(0.7), n(1.0)]), CellError::Num);
+    }
+    for p in [0.0, 1.0] {
+        is_err(ev("NEGBINOM.DIST", vec![n(2.0), n(10.0), n(p), b(true)]), CellError::Num);
+        is_err(ev("BETA.INV", vec![n(p), n(2.0), n(2.5), n(0.234), n(1.2)]), CellError::Num);
+    }
+    close_tol(ev("BETA.INV", vec![n(0.999_999_999_999_996_2), n(2.0), n(2.5), n(0.234), n(1.2)]), 1.199_999_004_352_299, 1e-12);
+    close_tol(ev("T.INV.2T", vec![n(0.999_999_9), n(10.0)]), 1.284_989_016_788_888_4e-7, 1e-13 * 1.284_989_016_788_888_4e-7);
+    close_tol(ev("LOGNORM.INV", vec![n(0.499_999_999_999_156_73), n(3.5), n(1e12)]), 3.999_765_880_934_408, 1e-12);
+    is_err(ev("POISSON.DIST", vec![n(-1e-6), n(5.0), b(true)]), CellError::Num);
+    is_err(ev("SKEW.P", vec![n(1.0), n(2.0)]), CellError::Div0);
+    is_err(ev("PROB", vec![rf(arr(vec![vec![tv("Hi"), tv("ho")]])), rf(arr(vec![vec![tv("hi"), tv("ho")]])), n(1.0)]), CellError::Div0);
+    for (name, rank) in [("PERCENTRANK.INC", 0.939), ("PERCENTRANK.EXC", 0.829)] {
+        close(ev(name, vec![c(&[12.0, -1.0, 7.5, 56.0, 12.0, -4.0, 3.0]), n(40.0)]), rank);
+    }
+}
+
+#[test]
+fn t_inverse_is_continuous_near_the_centre() {
+    // T.INV(p, 1) is tan(π(p − 1/2)); for large degrees the density at 0 is (1 − 1/(4v))/√(2π).
+    // The upper tail near 1/2 cannot place t this small, so these need the centre mass.
+    for p in [0.499_999_99, 0.499_999_9, 0.499_999, 0.499_99, 0.4] {
+        let cauchy = -(std::f64::consts::PI * (0.5 - p)).tan();
+        close_tol(ev("T.INV", vec![n(p), n(1.0)]), cauchy, 1e-12 * cauchy.abs());
+        let upper = 1.0 - p;
+        let cauchy = (std::f64::consts::PI * (upper - 0.5)).tan();
+        close_tol(ev("T.INV", vec![n(upper), n(1.0)]), cauchy, 1e-12 * cauchy.abs());
+    }
+    for p in [0.499_999_99, 0.499_999_9, 0.499_999] {
+        let d = 0.5 - p;
+        let v: f64 = 1e6;
+        let normalish = -d * (2.0 * std::f64::consts::PI).sqrt() / (1.0 - 0.25 / v);
+        close_tol(ev("T.INV", vec![n(p), n(v)]), normalish, 1e-9 * normalish.abs());
+        close_tol(ev("T.INV.2T", vec![n(1.0 - 2.0 * d), n(v)]), -normalish, 1e-9 * normalish.abs());
+    }
+}
+
+#[test]
+fn t_inverse_keeps_precision_at_large_degrees() {
+    let d = f64::EPSILON / 4.0;
+    let near_centre = d * (2.0 * std::f64::consts::PI).sqrt();
+    close_tol(ev("T.INV", vec![n(0.5 - d), n(1e16)]), -near_centre, 1e-13 * near_centre);
+    // At 10^16 degrees the difference from the normal limit is less than one ulp here.
+    for p in [0.25, 0.25_f64.next_up()] {
+        close_tol(ev("T.INV", vec![n(p), n(1e16)]), -0.674_489_750_196_081_7, 2e-15);
+    }
+    close_tol(ev("T.INV.2T", vec![n(0.05), n(1e16)]), 1.959_963_984_540_054, 3e-15);
+    // T.INV truncates fractional degrees of freedom, including in the central branch.
+    assert_eq!(ev("T.INV", vec![n(0.4), n(2.9)]), ev("T.INV", vec![n(0.4), n(2.0)]));
+}
+
+#[test]
+fn t_inverse_tails_stay_accurate_across_degree_regimes() {
+    // Quantiles from the regularized incomplete beta at 40 digits: below, at and above the
+    // switch to the large-degree expansion, and far in the tail of a small-degree case.
+    for (p, v, expected) in [
+        (1e-300, 10.0, -2.564_525_718_948_198e30),
+        (1e-300, 999_999.0, -37.059_820_885_502_62),
+        (1e-300, 1e6, -37.059_820_872_774_39),
+        (1e-300, 1_000_001.9, -37.059_820_860_046_19),
+        (f64::from_bits(1), 1e6, -38.481_650_083_567_73),
+        (0.01, 1e7, -2.326_348_246_948_322_5),
+        (0.001, 99_999_999.0, -3.090_232_387_669_106_5),
+        (1e-6, 99_999_999.0, -4.753_424_589_216_039),
+    ] {
+        close_tol(ev("T.INV", vec![n(p), n(v)]), expected, 1e-13);
+    }
+}
+
+#[test]
+fn t_inverse_keeps_subnormal_probabilities_on_both_paths() {
+    // 40-digit references. The beta path below 10⁶ degrees and the large-degree path agree in
+    // accuracy at the smallest probability; the two-tailed form halves it below binary64.
+    let tiny = f64::from_bits(1);
+    for (name, v, expected) in [
+        ("T.INV", 10.0, -5.490_711_096_791_307e32),
+        ("T.INV", 999_999.0, -38.481_650_097_816_605),
+        ("T.INV.2T", 100.0, 16_675.183_414_853_465),
+        ("T.INV.2T", 1e6, 38.499_672_805_659_27),
+    ] {
+        close_tol(ev(name, vec![n(tiny), n(v)]), expected, 1e-13);
+    }
+    // Reference quantiles for 100 df, also reached by a fractional df that truncates to 100.
+    for alpha in [tiny, 2e-310_f64.next_down(), 2e-310, 2e-310_f64.next_up()] {
+        let (one_tail, two_tail) =
+            if alpha == tiny { (16_559.999_468_166_71, 16_675.183_414_853_465) } else { (12_105.641_175_361_64, 12_189.842_625_222_84) };
+        close_tol(ev("T.INV", vec![n(alpha), n(100.9)]), -one_tail, 1e-13);
+        for name in ["T.INV.2T", "TINV"] {
+            close_tol(ev(name, vec![n(alpha), n(100.9)]), two_tail, 1e-13);
+        }
+        close_tol(ev("CONFIDENCE.T", vec![n(alpha), n(1.0), n(101.0)]), two_tail / 101.0_f64.sqrt(), 1e-13);
+    }
+}
+
+#[test]
+fn t_inverse_beyond_the_search_bound_is_an_error() {
+    // Quantiles from the tail's power law c·t^(-v)/v, exact to binary64 this far out.
+    close_tol(ev("T.INV", vec![n(1e-170), n(3.0)]), -4.795_275_720_469_224e56, 1e-13);
+    close_tol(ev("T.INV", vec![n(1e-290), n(5.0)]), -1.568_392_559_099_337_7e58, 1e-13);
+    // Beyond 1E+60 the same-sign residuals at the bracket ends no longer pass for a root.
+    for (name, p, v) in [("T.INV", 1e-200, 3.0), ("T.INV.2T", 1e-200, 3.0), ("T.INV", 1e-250, 4.0), ("T.INV", 1e-305, 5.0)] {
+        is_err(ev(name, vec![n(p), n(v)]), CellError::Num);
+    }
+    is_err(ev("TINV", vec![n(1e-200), n(3.0)]), CellError::Num);
+    is_err(ev("CONFIDENCE.T", vec![n(1e-200), n(1.0), n(4.0)]), CellError::Num);
+}
+
+#[test]
+fn f_inverse_right_tail_rejects_unbracketed_root() {
+    // F(2,10) has survival (1 + x/5)^(-5). The first root fits in the search bound;
+    // the second exceeds it, although both positive bracket residuals are tiny.
+    close_tol(ev("F.INV.RT", vec![n(1e-290), n(2.0), n(10.0)]), 5e58, 1e-13);
+    is_err(ev("F.INV.RT", vec![n(1e-310), n(2.0), n(10.0)]), CellError::Num);
+}
+
+#[test]
+fn student_t_inverse_matches_cached_callers() {
+    // Excel's cached results in public test workbooks for the direct and scaled inverse.
+    close_tol(ev("T.INV.2T", vec![n(0.5), n(10.0)]), 0.699_812_061_312_431_7, 1e-12);
+    for (alpha, sd, size, expected) in
+        [(0.05, 1.0, 50.0, 0.284_196_855_495_729_8), (0.3, 0.5, 2.0, 0.693_887_598_635_324_9), (1e-6, 1.0, 50.0, 0.790_368_877_130_345_5)]
+    {
+        close_tol(ev("CONFIDENCE.T", vec![n(alpha), n(sd), n(size)]), expected, 1e-9);
+    }
 }
 
 #[test]

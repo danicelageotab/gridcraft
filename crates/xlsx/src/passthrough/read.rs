@@ -1,14 +1,180 @@
 use super::*;
 
+/// Repair chart formulas (ECMA-376 Part 1 §21.2.2.65) behind kept tabs. Walk each graph and
+/// patch each shared chart part once. A failed patch leaves that whole part unchanged.
+/// A resolved empty prefix means the source sheet never existed: replace the formula with #REF!.
+pub(crate) fn repair_kept_chart_refs(
+    kept: &mut Preserved,
+    resolve: impl Fn(&str, Option<&str>) -> Result<Option<String>, ()>,
+) -> (bool, Vec<String>) {
+    let mut graphs = HashMap::new();
+    for sheet in &kept.sheets {
+        if let Some(root) = kept.rels.iter().find(|r| r.id == sheet.rel_id && !r.external) {
+            graphs.entry(normalize(&root.target)).or_insert_with(|| super::write::reachable_in(&kept.parts, std::iter::once(root)));
+        }
+    }
+    let reachable: HashSet<_> = graphs.values().flat_map(|parts| parts.iter()).collect();
+    let mut changed = false;
+    let mut failed = HashSet::new();
+    for part in kept.parts.iter_mut().filter(|p| p.content_type.contains("chart") && reachable.contains(&normalize(&p.name))) {
+        match patch_chart_refs(&part.data, &resolve) {
+            Ok(Some(bytes)) => {
+                changed = true;
+                part.data = bytes.into();
+            }
+            Ok(None) => {}
+            Err(()) => {
+                failed.insert(normalize(&part.name));
+            }
+        }
+    }
+    let omitted = kept
+        .sheets
+        .iter()
+        .filter(|s| {
+            kept.rels
+                .iter()
+                .find(|r| r.id == s.rel_id)
+                .and_then(|r| graphs.get(&normalize(&r.target)))
+                .is_some_and(|parts| !parts.is_disjoint(&failed))
+        })
+        .map(|s| s.name.clone())
+        .collect();
+    (changed, omitted)
+}
+
+fn patch_chart_refs(bytes: &[u8], resolve: &impl Fn(&str, Option<&str>) -> Result<Option<String>, ()>) -> Result<Option<Vec<u8>>, ()> {
+    use gridcraft_formula::lexer::{Tok, tokenize};
+    use quick_xml::name::ResolveResult;
+    let text = std::str::from_utf8(bytes).map_err(|_| ())?;
+    let mut reader = quick_xml::NsReader::from_str(text);
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    loop {
+        let (ns, event) = reader.read_resolved_event().map_err(|_| ())?;
+        match event {
+            Event::Eof => break,
+            Event::Start(e)
+                if e.local_name().as_ref() == b"f"
+                    && matches!(ns, ResolveResult::Bound(uri) if uri.as_ref() == b"http://schemas.openxmlformats.org/drawingml/2006/chart") =>
+            {
+                let span = reader.read_to_end(e.name()).map_err(|_| ())?;
+                let start = usize::try_from(span.start).map_err(|_| ())?;
+                let end = usize::try_from(span.end).map_err(|_| ())?;
+                let raw = text.get(start..end).ok_or(())?;
+                let (raw, start) = if let Some(body) = raw.strip_prefix("<![CDATA[").and_then(|s| s.strip_suffix("]]>")) {
+                    (body, start + "<![CDATA[".len())
+                } else {
+                    (raw, start)
+                };
+                let cdata = start != usize::try_from(span.start).map_err(|_| ())?;
+                let decoded = if cdata { std::borrow::Cow::Borrowed(raw) } else { quick_xml::escape::unescape(raw).map_err(|_| ())? };
+                let eq = usize::from(decoded.starts_with('='));
+                let body = &decoded[eq..];
+                let fallback = || -> Result<(), ()> {
+                    for name in super::write::sheet_names_in(body) {
+                        let (a, b) = name.split_once(':').map_or((name.as_str(), None), |(a, b)| (a, Some(b)));
+                        if resolve(a, b)?.is_some() {
+                            return Err(());
+                        }
+                    }
+                    Ok(())
+                };
+                let Ok(tokens) = tokenize(body) else {
+                    fallback()?;
+                    continue;
+                };
+                let mut patches = Vec::new();
+                let mut missing = false;
+                for token in tokens {
+                    let Tok::Sheet(a, b) = token.tok else { continue };
+                    let Some(replacement) = resolve(&a, b.as_deref())? else { continue };
+                    if replacement.is_empty() {
+                        missing = true;
+                        break;
+                    }
+                    patches.push((token.start, token.end, replacement));
+                }
+                if missing {
+                    let end = start + raw.len();
+                    let first = start + if cdata { eq } else { xml_text_offset(raw, eq)? };
+                    out.extend_from_slice(bytes.get(cursor..first).ok_or(())?);
+                    out.extend_from_slice(b"#REF!");
+                    cursor = end;
+                    continue;
+                }
+                if !patches.is_empty() {
+                    gridcraft_formula::parse(body).map_err(|_| ())?;
+                }
+                let offset = |at| if cdata { Ok(at) } else { xml_text_offset(raw, at) };
+                for (first, last, replacement) in patches {
+                    let from = start + offset(eq + first)?;
+                    let to = start + offset(eq + last)?;
+                    out.extend_from_slice(bytes.get(cursor..from).ok_or(())?);
+                    if cdata {
+                        if replacement.contains("]]>") {
+                            return Err(());
+                        }
+                        out.extend_from_slice(replacement.as_bytes());
+                    } else {
+                        out.extend_from_slice(xml::esc(&replacement).as_bytes());
+                    }
+                    cursor = to;
+                }
+            }
+            _ => {}
+        }
+    }
+    if cursor == 0 {
+        return Ok(None);
+    }
+    out.extend_from_slice(&bytes[cursor..]);
+    Ok(Some(out))
+}
+
+/// A chart formula's sheet qualifier with its `!`: `Data!`, `'My Data'!`, or for a 3-D span
+/// `Jan:Mar!` (quoted as a whole when either end needs quotes).
+pub(crate) fn sheet_prefix(first: &str, last: Option<&str>) -> String {
+    let Some(last) = last else { return format!("{}!", gridcraft_formula::quote_sheet(first)) };
+    let span = format!("{first}:{last}");
+    if gridcraft_core::sheet_needs_quotes(first) || gridcraft_core::sheet_needs_quotes(last) {
+        format!("'{}'!", span.replace('\'', "''"))
+    } else {
+        format!("{span}!")
+    }
+}
+
+/// Map a byte boundary in XML character data back across a character/entity reference.
+fn xml_text_offset(mut raw: &str, mut decoded: usize) -> Result<usize, ()> {
+    let mut offset = 0;
+    while let Some(amp) = raw.find('&') {
+        if decoded <= amp {
+            return Ok(offset + decoded);
+        }
+        let end = raw[amp..].find(';').ok_or(())? + amp + 1;
+        decoded = decoded.checked_sub(amp + quick_xml::escape::unescape(&raw[amp..end]).map_err(|_| ())?.len()).ok_or(())?;
+        offset += end;
+        raw = &raw[end..];
+    }
+    Ok(offset + decoded)
+}
+
 /// A part's relationships with full type URIs, in their Transitional spelling (a Strict package's
 /// are renamed, so that one rule decides what each kind is). `Ok(vec![])` when it has none; an
 /// error when the rels part is damaged or too large (its part then can't be kept faithfully).
 pub(super) fn raw_rels(cx: &mut Ctx<'_>, part: &str) -> Result<Vec<PreservedRel>, String> {
-    raw_rels_marked(cx, part).map(|(rels, _)| rels)
+    raw_rels_marked(cx, part, false).map(|(rels, _)| rels)
 }
 
-/// [`raw_rels`], and whether any of the types was a Strict one.
-fn raw_rels_marked(cx: &mut Ctx<'_>, part: &str) -> Result<(Vec<PreservedRel>, bool), String> {
+/// Drawing objects preserve fragment-only hyperlinks as internal, local targets, not ZIP parts.
+pub(crate) fn raw_drawing_rels(cx: &mut Ctx<'_>, part: &str) -> Result<Vec<PreservedRel>, String> {
+    raw_rels_marked(cx, part, true).map(|(rels, _)| rels)
+}
+
+/// [`raw_rels`], and whether any of the types was a Strict one. With `local_links`, a hyperlink
+/// to a place in the workbook (`#Sheet1!A1`) keeps its fragment target instead of resolving it
+/// as a part name.
+fn raw_rels_marked(cx: &mut Ctx<'_>, part: &str, local_links: bool) -> Result<(Vec<PreservedRel>, bool), String> {
     let name = rels_part_name(part);
     let bytes = match cx.pkg.read_limited(&name, MAX_META) {
         Ok(Some(b)) => b,
@@ -25,12 +191,14 @@ fn raw_rels_marked(cx: &mut Ctx<'_>, part: &str) -> Result<(Vec<PreservedRel>, b
         }
         let (Some(id), Some(target)) = (r.attr("Id").filter(|s| !s.is_empty()), r.attr("Target").filter(|s| !s.is_empty())) else { continue };
         let external = r.attr("TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
-        let rel_type = strict::rel_type(r.attr("Type").unwrap_or(""));
+        let original_type = r.attr("Type").unwrap_or("");
+        let rel_type = strict::rel_type(original_type);
         strict |= matches!(rel_type, Cow::Owned(_));
+        let local_link = local_links && target.starts_with('#') && kind(original_type) == "hyperlink";
         out.push(PreservedRel {
             id: id.to_string(),
             rel_type: rel_type.into_owned(),
-            target: if external { target.to_string() } else { package::resolve(dir, target) },
+            target: if external || local_link { target.to_string() } else { package::resolve(dir, target) },
             external,
         });
     }
@@ -123,7 +291,7 @@ enum RawIndex {
 /// The attributes of the start tag `tag` (`<c r="A1" s="2">`): each one's name as written, the
 /// byte range of its value (quotes excluded) and of the whole attribute with the white space before
 /// it. Stops at the first one that isn't well formed.
-pub(super) fn attribute_spans(tag: &str) -> Vec<(&str, std::ops::Range<usize>, std::ops::Range<usize>)> {
+pub(crate) fn attribute_spans(tag: &str) -> Vec<(&str, std::ops::Range<usize>, std::ops::Range<usize>)> {
     let b = tag.as_bytes();
     let at = |i: usize| b.get(i).copied();
     let name_end = |c: u8| c.is_ascii_whitespace() || matches!(c, b'=' | b'>' | b'/');
@@ -263,7 +431,7 @@ pub struct KeptReader {
     strict: bool,
     defaults: HashMap<String, String>,
     overrides: HashMap<String, String>,
-    budget: usize,
+    pub(super) budget: usize,
     parts_left: usize,
     /// Whether a VML drawing draws more than notes, by part name: many sheets can point at one.
     vml_objects: HashMap<String, Result<bool, String>>,
@@ -297,7 +465,7 @@ impl KeptReader {
             pivot_caches: vec![],
         };
         // A Strict package's kept parts are written as Transitional, like the rest.
-        k.strict = raw_rels_marked(cx, "").is_ok_and(|(_, strict)| strict);
+        k.strict = raw_rels_marked(cx, "", false).is_ok_and(|(_, strict)| strict);
         match cx.pkg.read_limited("[Content_Types].xml", MAX_META).ok().flatten().and_then(|b| xml::parse(&b).ok()) {
             Some(types) => {
                 for d in types.kids("Default") {
@@ -316,7 +484,7 @@ impl KeptReader {
         k
     }
 
-    fn content_type(&self, part: &str) -> Option<String> {
+    pub(crate) fn content_type(&self, part: &str) -> Option<String> {
         let key = normalize(part);
         if let Some(t) = self.overrides.get(&key) {
             return Some(t.clone());
@@ -333,14 +501,26 @@ impl KeptReader {
     }
 
     /// XML cut out of a part, as it is kept.
-    pub(super) fn kept_xml(&self, x: String) -> String {
+    pub(crate) fn kept_xml(&self, x: String) -> String {
         if self.strict { strict::xml(&x).into_owned() } else { x }
     }
 
     /// The parts reachable from `root` that aren't in `seen` yet. Fails (and keeps nothing) when the
     /// graph reaches rewritten content, a missing or damaged part, or a size limit.
     fn closure(&mut self, cx: &mut Ctx<'_>, root: &PreservedRel, seen: &HashSet<String>, through: &[&str]) -> Result<Vec<PreservedPart>, String> {
-        if root.external {
+        self.closure_with(cx, root, seen, through, None)
+    }
+
+    fn closure_with(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        root: &PreservedRel,
+        seen: &HashSet<String>,
+        through: &[&str],
+        drawing: Option<&str>,
+    ) -> Result<Vec<PreservedPart>, String> {
+        let terminal = |r: &PreservedRel| r.external || (drawing.is_some() && r.target.starts_with('#') && kind(&r.rel_type) == "hyperlink");
+        if terminal(root) {
             return Ok(vec![]);
         }
         let blocked = |r: &PreservedRel| rewritten(r) && !through.iter().any(|k| k.eq_ignore_ascii_case(kind(&r.rel_type)));
@@ -353,6 +533,9 @@ impl KeptReader {
         let mut queue = VecDeque::from([(root.target.clone(), 0usize)]);
         while let Some((name, depth)) = queue.pop_front() {
             let key = normalize(&name);
+            if drawing.is_some_and(|owner| key.eq_ignore_ascii_case(owner)) {
+                return Err("it refers to its rewritten drawing".into());
+            }
             if seen.contains(&key) || !local.insert(key) {
                 continue;
             }
@@ -372,19 +555,26 @@ impl KeptReader {
                 Err(IoError::Zip(why)) => return Err(format!("it can't be read ({why})")),
                 Err(e) => return Err(e.to_string()),
             };
+            // A Strict package's kept parts are renamed to Transitional, opaque drawings' too.
             let data = self.kept_bytes(&name, &content_type, data)?;
             bytes = bytes.saturating_add(data.len());
             if bytes > self.budget {
                 return Err("it is too large".into());
             }
-            let rels = raw_rels(cx, &name)?;
-            for r in rels.iter().filter(|r| !r.external) {
+            let rels = if drawing.is_some() { raw_drawing_rels(cx, &name)? } else { raw_rels(cx, &name)? };
+            if drawing.is_some() {
+                bytes = bytes.saturating_add(rels.iter().map(|r| r.id.len() + r.rel_type.len() + r.target.len()).sum::<usize>());
+                if bytes > self.budget {
+                    return Err("it is too large".into());
+                }
+            }
+            for r in rels.iter().filter(|r| !terminal(r)) {
                 if blocked(r) {
                     return Err(format!("it refers to {}", kind(&r.rel_type)));
                 }
                 queue.push_back((r.target.clone(), depth + 1));
             }
-            let (dxfs, num_fmts) = if content_type == CT_PIVOT_TABLE || content_type == CT_PIVOT_CACHE_DEF {
+            let (dxfs, num_fmts) = if drawing.is_none() && (content_type == CT_PIVOT_TABLE || content_type == CT_PIVOT_CACHE_DEF) {
                 style_refs(cx, &data).ok_or_else(|| format!("{name} is damaged"))?
             } else {
                 (vec![], vec![])
@@ -394,6 +584,35 @@ impl KeptReader {
         self.budget = self.budget.saturating_sub(bytes);
         self.parts_left = self.parts_left.saturating_sub(parts.len());
         Ok(parts)
+    }
+
+    pub(crate) fn opaque_drawing_part(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        drawing: &str,
+        root: &PreservedRel,
+        seen: &HashSet<String>,
+    ) -> Result<Vec<PreservedPart>, String> {
+        self.closure_with(cx, root, seen, &["image"], Some(drawing))
+    }
+
+    pub(crate) fn opaque_drawing_budget(&self) -> usize {
+        self.budget
+    }
+
+    pub(crate) fn charge_opaque_drawing(&mut self, bytes: usize) -> Result<(), String> {
+        self.budget = self.budget.checked_sub(bytes).ok_or("it is too large")?;
+        Ok(())
+    }
+
+    /// The byte budget and part count left, so a dropped drawing object can give back its charge.
+    pub(crate) fn opaque_drawing_allowance(&self) -> (usize, usize) {
+        (self.budget, self.parts_left)
+    }
+
+    pub(crate) fn refund_opaque_drawing(&mut self, (budget, parts_left): (usize, usize)) {
+        self.budget = budget;
+        self.parts_left = parts_left;
     }
 
     /// Keeps a set of relationships (all or nothing) and the parts behind them.
@@ -443,7 +662,14 @@ impl KeptReader {
     }
 
     /// Package-root and workbook-level content.
-    pub fn workbook(&mut self, cx: &mut Ctx<'_>, wb_part: &str, wb_xml: &xml::El, file_to_model: &[Option<usize>]) -> Option<Arc<Preserved>> {
+    pub fn workbook(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        wb_part: &str,
+        wb_xml: &xml::El,
+        file_to_model: &[Option<usize>],
+        names_by_file: &[Option<&str>],
+    ) -> Option<Arc<Preserved>> {
         if !self.on {
             let wb_rels = raw_rels(cx, wb_part).unwrap_or_default();
             for KeptEntry { se, kind, .. } in kept_sheet_entries(wb_xml, &wb_rels, file_to_model) {
@@ -504,7 +730,7 @@ impl KeptReader {
         // Chart, dialog and macro sheets: the sheet entry (name, state, position) plus the sheet part
         // and the drawing, chart, VML, style and colour parts behind it, and the names scoped to it.
         for KeptEntry { file_index, before, se, kind: what } in kept_sheet_entries(wb_xml, &wb_rels, file_to_model) {
-            let name = se.attr("name").unwrap_or("").to_string();
+            let name = names_by_file.get(file_index).copied().flatten().unwrap_or_else(|| se.attr("name").unwrap_or("")).to_owned();
             let entry = |rel_id: String, indexes: Vec<PreservedIndex>| PreservedSheet {
                 name: name.clone(),
                 kind: what,

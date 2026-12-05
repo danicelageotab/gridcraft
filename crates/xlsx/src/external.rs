@@ -47,10 +47,12 @@ pub(crate) fn read(cx: &mut Ctx<'_>, wb_xml: &El, wb_rels: &[Rel]) -> Result<Vec
 /// linked range in it spills here, would change what Excel shows. Formulas typed over a linked
 /// workbook are saved like any other.
 pub(crate) fn saved_as_read(formula: &gridcraft_model::Formula) -> bool {
+    formula.legacy && formula.array.is_none() && reads_linked(formula)
+}
+
+/// Whether a formula reads a linked workbook: `[1]Data!B:B`, `[1]!Rates`, `[1]Data!#REF!`.
+pub(crate) fn reads_linked(formula: &gridcraft_model::Formula) -> bool {
     use gridcraft_formula::{Expr, SheetSel};
-    if !formula.legacy || formula.array.is_some() {
-        return false;
-    }
     let check = |expr: &Expr| {
         let mut linked = false;
         expr.walk(&mut |e| {

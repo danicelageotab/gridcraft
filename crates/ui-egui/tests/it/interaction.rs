@@ -1582,6 +1582,33 @@ fn opening_a_macro_workbook_shows_a_notice() {
 }
 
 #[test]
+fn opening_a_default_password_macro_workbook_shows_both_disclosures() {
+    let mut h = harness(blank());
+    let file = gridcraft_xlsx::testing::encrypt_workbook(&macro_workbook_bytes(), gridcraft_xlsx::DEFAULT_PASSWORD);
+    let base64 = gridcraft_engine::io::base64_encode(&file);
+    let res = h.state_mut().session.run("file.open", json!({"name": "macros.xlsm", "base64": base64})).unwrap();
+    h.state_mut().show_open_warnings(&res);
+    let notice = h.state().notice.as_ref().expect("an open warning was shown");
+    assert!(notice.text.contains("VBA macros"), "{}", notice.text);
+    assert!(notice.text.contains(gridcraft_engine::io::DEFAULT_PASSWORD_NOTICE), "{}", notice.text);
+    assert_eq!(notice.action.as_ref().map(|a| a.1.as_str()), Some("macros"));
+}
+
+#[test]
+fn opening_a_typed_password_macro_workbook_shows_both_disclosures() {
+    let mut h = harness(blank());
+    let password = "synthetic-x96-macro-password";
+    let file = gridcraft_xlsx::testing::encrypt_workbook(&macro_workbook_bytes(), password);
+    let base64 = gridcraft_engine::io::base64_encode(&file);
+    let res = h.state_mut().session.run("file.open", json!({"name": "macros.xlsm", "base64": base64, "password": password})).unwrap();
+    h.state_mut().show_open_warnings(&res);
+    let notice = h.state().notice.as_ref().expect("an open warning was shown");
+    assert!(notice.text.contains("VBA macros"), "{}", notice.text);
+    assert!(notice.text.contains(gridcraft_engine::io::DECRYPTED_NOTICE), "{}", notice.text);
+    assert_eq!(notice.action.as_ref().map(|a| a.1.as_str()), Some("macros"));
+}
+
+#[test]
 fn dropped_macro_warning_never_promises_to_keep_macros() {
     let mut h = harness(blank());
     for w in ["macros (VBA project) reference a missing part and were dropped", "macros (VBA project) could not be read and were dropped: bad zip"] {

@@ -4,7 +4,7 @@ use super::{
 };
 use crate::cmd::sheet::{changed_lines, drawing_placement_hits};
 use gridcraft_core::MAX_ROWS;
-use gridcraft_model::{DrawingRef, ObjKind, ObjRef, ObjectRect};
+use gridcraft_model::{DrawingRef, FloatingRef, ObjectRect};
 
 enum SortGeometry {
     /// In a group overlapping the sorted block: keeps its place on the sheet.
@@ -292,7 +292,7 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
             .collect();
         let before = (!by_cols
             && sh.groups.iter().any(|g| {
-                grouped.get(&ObjRef::new(ObjKind::Group, g.id)) == Some(&true)
+                grouped.get(&FloatingRef::Drawing(DrawingRef::Group(g.id))) == Some(&true)
                     && g.file.as_ref().is_some_and(|f| !f.edited)
                     && g.anchor.mode == AnchorMode::MoveAndSize
                     && (g.anchor.width == 0.0 || g.anchor.height == 0.0)
@@ -371,10 +371,11 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
                 lo >= hi || dst_of[(lo - b0) as usize..(hi - b0) as usize].iter().all(|&d| (start..end).contains(&(b0 + d)))
             };
             for &(o, _) in &new_anchors {
-                if o.kind == ObjKind::Group && grouped.get(&o) == Some(&true) {
-                    let r = DrawingRef::Group(o.id);
+                if let FloatingRef::Drawing(r @ DrawingRef::Group(id)) = o
+                    && grouped.get(&o) == Some(&true)
+                {
                     let affected = before.drawing_files.get(&r).is_some_and(|file| drawing_placement_hits(&before, r, file, true, &changed));
-                    shm.keep_sorted_group_collapse(&before, o.id, affected, &rows_stay);
+                    shm.keep_sorted_group_collapse(&before, id, affected, &rows_stay);
                 }
             }
         }
@@ -383,7 +384,9 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
         let uid = shm.uid.get();
         for (o, anchor) in new_anchors {
             if let Some(anchor) = anchor {
-                shm.discard_stale_drawing_placement(o, anchor);
+                if let FloatingRef::Drawing(r) = o {
+                    shm.discard_stale_drawing_placement(r, anchor);
+                }
                 cx.placed.push((uid, o));
             }
         }

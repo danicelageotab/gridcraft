@@ -115,7 +115,7 @@ pub fn parse_tokens(toks: Vec<Token>) -> Result<Expr, ParseError> {
         return Err(ParseError { msg: "name directly before `(`".into(), pos: w.first().map_or(0, |t| t.start) });
     }
     let toks = significant_spaces(toks);
-    let mut p = Parser { toks, i: 0, depth: 0, locale: crate::FormulaLocale::En, table_on_sheet: None, bound: Vec::new() };
+    let mut p = Parser { toks, i: 0, depth: 0, locale: crate::FormulaLocale::En, table_on_sheet: None, bound: Vec::new(), in_name: false };
     let e = p.expr(0, false)?;
     let e = finish(&mut p, e)?;
     prints_back(e)
@@ -193,7 +193,7 @@ pub(crate) fn parse_top(src: &str, locale: crate::FormulaLocale, allow_union: bo
     }
     let toks = tokenize_locale(body, locale).map_err(|e| ParseError { msg: e.msg, pos: e.pos })?;
     let toks = significant_spaces(toks);
-    let mut p = Parser { toks, i: 0, depth: 0, locale, table_on_sheet, bound: Vec::new() };
+    let mut p = Parser { toks, i: 0, depth: 0, locale, table_on_sheet, bound: Vec::new(), in_name: allow_union };
     let e = p.expr(0, allow_union)?;
     finish(&mut p, e)
 }
@@ -269,6 +269,9 @@ struct Parser<'a> {
     table_on_sheet: TableOnSheet<'a>,
     /// LET and LAMBDA variables in scope at the current token, without `_xlpm.`.
     bound: Vec<String>,
+    /// Parsing a defined name's formula, where `!A1` (no sheet name) is the sheet of the formula
+    /// that uses the name.
+    in_name: bool,
 }
 
 /// What a call's arguments declare: LET names (each in scope after its value) or LAMBDA
@@ -527,7 +530,9 @@ impl Parser<'_> {
             // its value, so when the value has been read.
             if more {
                 match (binder, &a) {
-                    (Some(Binder::Lambda), Expr::Name(n)) => self.bound.push(variable_name(n).to_string()),
+                    (Some(Binder::Lambda), Expr::Name(n)) => {
+                        self.bound.push(crate::optional_lambda_parameter(n).unwrap_or_else(|| variable_name(n)).to_string());
+                    }
                     (Some(Binder::Let), _) if args.len() % 2 == 1 => {
                         if let Some(Expr::Name(n)) = args.last() {
                             self.bound.push(variable_name(n).to_string());
@@ -612,6 +617,7 @@ impl Parser<'_> {
                 }
                 Ok(Expr::Call(name, args))
             }
+            Tok::Sheet(a, None) if a.is_empty() && !self.in_name => Err(self.err("unexpected character `!`")),
             Tok::Sheet(a, b) => {
                 // `[0]` is this workbook (MS-XLSX): `[0]Sheet1!A1` is `Sheet1!A1`, so structural
                 // edits and evaluation see the same sheet.

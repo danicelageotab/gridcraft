@@ -7,8 +7,8 @@ use gridcraft_core::{CellError, Value, number_to_text};
 
 use crate::criteria::wildcard_find;
 use crate::util::{
-    A, MAX_CELLS, MAX_TEXT, R, S, arg, array_val, as_array, boolean, has, int, num, num_val, opt_bool, opt_int, opt_num, round_half_away, scalar,
-    text, text_val,
+    A, MAX_CELLS, MAX_TEXT, R, S, arg, array_val, as_array, boolean, has, num, num_val, opt_bool, opt_int, opt_num, round_half_away, scalar, text,
+    text_val, to_int,
 };
 use crate::{Arg, Ctx, FnSpec, VAR};
 
@@ -375,6 +375,11 @@ fn value(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     }
 }
 
+/// NUMBERVALUE. Microsoft's documentation: spaces are ignored, even in the middle of the text.
+/// Excel's cached results in a public test workbook show that tab and line feed are ignored like
+/// spaces while a no-break space (CHAR(160)) is not (`#VALUE!`), and that text of percent signs
+/// alone is 0 (`NUMBERVALUE("%")`), like empty text. Carriage return, vertical tab and form feed
+/// are taken to be ignored with the other ASCII spacing characters (not measured).
 fn numbervalue(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     let s = text(a, 0)?;
     let dec = if a.len() > 1 { text(a, 1)?.chars().next().ok_or(CellError::Value)? } else { '.' };
@@ -382,15 +387,15 @@ fn numbervalue(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     if dec == grp {
         return Err(CellError::Value);
     }
-    let mut body: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    if body.is_empty() {
-        return num_val(0.0);
-    }
+    let mut body: String = s.chars().filter(|c| !matches!(c, ' ' | '\t'..='\r')).collect();
     // Count the trailing percent signs and cut them off in place: copying the rest once per sign
     // made a long run of them quadratic.
     let kept = body.trim_end_matches('%').len();
     let pct = body.len() - kept;
     body.truncate(kept);
+    if body.is_empty() {
+        return num_val(0.0);
+    }
     let mut seen_dec = false;
     let mut out = String::new();
     for c in body.chars() {
@@ -658,31 +663,53 @@ fn find_matches(text: &[char], delims: &[Vec<char>], insensitive: bool, from_end
     Ok(out)
 }
 
+/// TEXTBEFORE / TEXTAFTER. Beyond Microsoft's documentation, Excel's cached results in a public
+/// test workbook show:
+/// - `instance_num` rounds down like INT: `TEXTAFTER("123 the 456 the 891","the",-1.2)` and
+///   `-1.6` are the text after the second "the" from the end.
+/// - An empty delimiter matches without moving on, so every instance is the start (from the end:
+///   the end) of the text: `TEXTAFTER("a-b-c","",2)` and `TEXTAFTER("a-b-c","",100)` are
+///   "a-b-c", `TEXTBEFORE("a-b-c","",-100)` is "a-b-c".
+/// - With `match_end` off, a given `instance_num` with every delimiter longer than the text is
+///   `#VALUE!` (`TEXTAFTER("del","deli",1)`), while `TEXTAFTER("del","deli")` is `#N/A`.
+/// - `match_end` other than 0 or 1 is `#VALUE!` (2 and -12 were saved as such).
+/// - An `if_not_found` read from an empty cell gives "", not a blank.
 fn text_before_after(a: &[Arg], before: bool) -> R<Value> {
     let s = chars(&text(a, 0)?);
     let delims = delimiters(&arg(a, 1)?.value)?;
-    let inst = if has(a, 2) { int(a, 2)? } else { 1 };
+    let inst_given = has(a, 2);
+    let inst = if inst_given { to_int(num(a, 2)?.floor())? } else { 1 };
     let mode = opt_int(a, 3, 0)?;
-    let match_end = opt_bool(a, 4, false)?;
-    if !(0..=1).contains(&mode) || inst == 0 || inst.unsigned_abs() as usize > s.len().max(1) {
+    let match_end = opt_int(a, 4, 0)?;
+    if !(0..=1).contains(&mode) || !(0..=1).contains(&match_end) || inst == 0 {
+        return Err(CellError::Value);
+    }
+    let (s_len, k) = (s.len(), inst.unsigned_abs() as usize);
+    if delims.iter().all(Vec::is_empty) {
+        let at = if inst > 0 { 0 } else { s_len };
+        return text_val(if before { s[..at].iter().collect::<String>() } else { s[at..].iter().collect::<String>() });
+    }
+    if k > s_len.max(1) || inst_given && match_end == 0 && delims.iter().filter(|d| !d.is_empty()).all(|d| d.len() > s_len) {
         return Err(CellError::Value);
     }
     let mut m = find_matches(&s, &delims, mode == 1, inst < 0)?;
-    if match_end {
+    if match_end == 1 {
         if inst > 0 {
-            if m.last().is_none_or(|x| x.0 != s.len()) {
-                m.push((s.len(), s.len()));
+            if m.last().is_none_or(|x| x.0 != s_len) {
+                m.push((s_len, s_len));
             }
         } else if m.first().is_none_or(|x| x.0 != 0) {
             m.insert(0, (0, 0));
         }
     }
-    let k = inst.unsigned_abs() as usize;
     let hit = if inst > 0 { m.get(k - 1) } else { m.len().checked_sub(k).and_then(|i| m.get(i)) };
     match hit {
         Some(&(st, en)) => text_val(if before { s[..st].iter().collect::<String>() } else { s[en..].iter().collect::<String>() }),
         None => match a.get(5) {
-            Some(x) => Ok(scalar(x)),
+            Some(x) => Ok(match scalar(x) {
+                Value::Empty => Value::text(""),
+                v => v,
+            }),
             None => Err(CellError::NA),
         },
     }
@@ -798,7 +825,7 @@ fn arraytotext(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     check_len(out)
 }
 
-fn build_regex(pattern: &str, insensitive: bool) -> R<regex::Regex> {
+pub(crate) fn build_regex(pattern: &str, insensitive: bool) -> R<regex::Regex> {
     if pattern.len() > MAX_TEXT {
         return Err(CellError::Value);
     }
@@ -1179,6 +1206,11 @@ mod tests {
         close(ev("NUMBERVALUE", vec![t("1,5%"), t(","), t(".")]), 0.015);
         let many = format!("1{}", "%".repeat(32_000));
         close(ev("NUMBERVALUE", vec![t(&many)]), 0.0);
+        // Excel's cached results in a public test workbook.
+        close(ev("NUMBERVALUE", vec![t("%")]), 0.0);
+        close(ev("NUMBERVALUE", vec![t("3\t000")]), 3000.0);
+        close(ev("NUMBERVALUE", vec![t("3\n000")]), 3000.0);
+        is_err(ev("NUMBERVALUE", vec![t("3\u{a0}000")]), CellError::Value);
     }
 
     #[test]
@@ -1348,6 +1380,13 @@ mod tests {
             close(ev(f, vec![t(""), t("abc"), n(3.0)]), 3.0);
             is_err(ev(f, vec![t(""), t("abc"), n(4.0)]), CellError::Value);
         }
+        // Excel's cached results in a public test workbook: a leading `*` matches from the start
+        // position, and a lone trailing `~` is dropped.
+        close(ev("SEARCH", vec![t("*~?"), t("Late?"), n(1.0)]), 1.0);
+        close(ev("SEARCH", vec![t("~?"), t("Late?"), n(1.0)]), 5.0);
+        close(ev("SEARCH", vec![t("~"), t("Hi ~Bang!"), n(1.0)]), 1.0);
+        close(ev("SEARCH", vec![t("~"), t("Hello"), n(1.0)]), 1.0);
+        close(ev("SEARCH", vec![t("~~"), t("Hi ~Bang!"), n(1.0)]), 4.0);
         assert_eq!(ev("EXACT", vec![t("a"), t("A")]), Value::Bool(false));
         assert_eq!(ev("EXACT", vec![t("a"), t("a")]), Value::Bool(true));
     }
@@ -1492,12 +1531,35 @@ mod tests {
         is_err(ev("TEXTBEFORE", vec![t("abc"), t("b"), n(0.0)]), CellError::Value);
         is_text(ev("TEXTBEFORE", vec![t("abc"), t("")]), "");
         is_text(ev("TEXTAFTER", vec![t("abc"), t("")]), "abc");
+        // Excel's cached results in a public test workbook.
+        for inst in [-1.2, -1.6] {
+            is_text(ev("TEXTAFTER", vec![t("123 the 456 the 891"), t("the"), n(inst)]), " 456 the 891");
+            is_text(ev("TEXTBEFORE", vec![t("123 the 456 the 891"), t("the"), n(inst)]), "123 ");
+        }
+        is_text(ev("TEXTAFTER", vec![t("a-b-c"), t(""), n(2.0)]), "a-b-c");
+        is_text(ev("TEXTAFTER", vec![t("a-b-c"), t(""), n(100.0)]), "a-b-c");
+        is_text(ev("TEXTBEFORE", vec![t("a-b-c"), t(""), n(-100.0)]), "a-b-c");
+        is_err(ev("TEXTAFTER", vec![t("del"), t("deli"), n(1.0)]), CellError::Value);
+        is_err(ev("TEXTBEFORE", vec![t("hi"), t("Hello Good Morning"), n(1.0), n(1.0), n(0.0), t("@")]), CellError::Value);
+        is_err(ev("TEXTAFTER", vec![t("del"), t("deli")]), CellError::NA);
+        for match_end in [2.0, -12.0] {
+            is_err(ev("TEXTAFTER", vec![t("123 the 456 the 891"), t("Hello"), n(-1.0), n(1.0), n(match_end), t("Failed")]), CellError::Value);
+        }
+        let blank_cell = crate::Arg { value: Value::Empty, from_ref: true, blank_value: false, full_shape: None };
+        is_text(ev("TEXTAFTER", vec![b(true), t("r"), n(1.0), n(0.0), n(0.0), blank_cell]), "");
         // Negative instances search from the end, so overlapping delimiters match differently.
         is_text(ev("TEXTBEFORE", vec![t("aaa"), t("aa"), n(-1.0)]), "a");
         is_text(ev("TEXTAFTER", vec![t("aaa"), t("aa"), n(-1.0)]), "");
         is_text(ev("TEXTBEFORE", vec![t("aaaa"), t("aa"), n(-2.0)]), "");
         is_text(ev("TEXTBEFORE", vec![t("AaA"), t("aa"), n(-1.0), n(1.0)]), "A");
         is_text(ev("TEXTAFTER", vec![t("aaa"), t("aa"), n(1.0)]), "a");
+    }
+
+    #[test]
+    fn explicit_first_instance_can_match_end_with_a_long_delimiter() {
+        // Match the virtual delimiter documented by Microsoft even if the literal cannot fit.
+        is_text(ev("TEXTBEFORE", vec![t("a"), t("long"), n(1.0), n(0.0), n(1.0)]), "a");
+        is_text(ev("TEXTAFTER", vec![t("a"), t("long"), n(-1.0), n(0.0), n(1.0)]), "a");
     }
 
     /// Thousands of copies of one delimiter are tried once; delimiters that can't start where the

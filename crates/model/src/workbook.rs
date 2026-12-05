@@ -823,13 +823,64 @@ fn rewrite_text(t: &mut String, f: &dyn Fn(Expr) -> Expr) -> bool {
     rewrite_with(t, f, gridcraft_formula::parse)
 }
 
+/// Sheet-name budget in UTF-16 code units: [MS-XLS] §2.4.28 BoundSheet8 `stName` and its
+/// `ShortXLUnicodeString.cch`; [MS-XLSB] §§2.4.316 and 2.5.169 (`XLWideString.cchCharacters`).
+/// Use the same budget for XLSX ([MS-OI29500] §18.2.19 a).
+pub const MAX_SHEET_NAME_UNITS: usize = 31;
+
+/// Longest prefix of `name` that fits `units` UTF-16 code units without splitting a scalar.
+pub fn sheet_name_prefix(name: &str, mut units: usize) -> &str {
+    for (i, c) in name.char_indices() {
+        let Some(remaining) = units.checked_sub(c.len_utf16()) else { return &name[..i] };
+        units = remaining;
+    }
+    name
+}
+
+/// Whether a sheet name contains a character that cannot safely be written. BoundSheet8 and
+/// BrtBundleSh forbid U+0000, U+0003 and `: \ / * ? [ ]`; the latter are also excluded by
+/// ISO/IEC 29500-1 §18.17 (as applied by [MS-OI29500] §18.2.19 a). GridCraft additionally
+/// rejects characters outside XML 1.0 §2.2 `Char` (Rust strings cannot hold surrogates), plus
+/// TAB, LF and CR: XML normalizes line endings (§2.11) and attribute whitespace (§3.3.3).
+pub fn forbidden_in_sheet_name(c: char) -> bool {
+    unsafe_xml_sheet_char(c) || matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')
+}
+
+fn unsafe_xml_sheet_char(c: char) -> bool {
+    matches!(c, '\0'..='\u{1f}' | '\u{fffe}' | '\u{ffff}')
+}
+
+/// Why `name` can't be a sheet's name in any of the file formats, as one sentence, or `None`
+/// when it can: it is blank or longer than [`MAX_SHEET_NAME_UNITS`] UTF-16 code units, holds a
+/// character [`forbidden_in_sheet_name`] refuses, or begins or ends with an apostrophe (the
+/// sheet-name grammar of ISO/IEC 29500-1 §18.17, which [MS-OI29500] §18.2.19 a applies to XLSX;
+/// Microsoft's "Rename a worksheet"). Uniqueness and the reserved `History` depend on the
+/// workbook and on who gives the name: [`Workbook::check_sheet_name`],
+/// [`Workbook::check_read_sheet_name`]. The fold for uniqueness is ASCII only.
+pub fn sheet_name_fault(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        Some("A sheet name can't be blank.")
+    } else if name.encode_utf16().count() > MAX_SHEET_NAME_UNITS {
+        Some("A sheet name can't be longer than 31 characters. Some emoji and symbols count as 2.")
+    } else if name.chars().any(unsafe_xml_sheet_char) {
+        Some("A sheet name can't contain line breaks, tabs or other control characters.")
+    } else if name.chars().any(forbidden_in_sheet_name) {
+        Some("A sheet name can't contain any of these characters: : \\ / ? * [ ]")
+    } else if name.starts_with('\'') || name.ends_with('\'') {
+        Some("A sheet name can't begin or end with an apostrophe.")
+    } else {
+        None
+    }
+}
+
 impl Workbook {
     /// Rewrites every reference the workbook holds with `f`, given where each is held, in one
     /// place: cell formulas (keeping their array and spill kind), defined names, conditional
     /// formats and data validation (written for their range's top-left cell, so they move as
     /// a cell formula there does), chart series (a chart's source block
     /// the edit breaks is dropped; one already broken is kept), sparklines, PivotTable sources
-    /// (not one that is a table's name alone, which reads the table first) and form controls'
+    /// and consolidation ranges (not one that is a table's name alone, which reads the table
+    /// first) and form controls'
     /// linked cells. The engine's reference-moving edits (renaming sheets and names, deleting sheets,
     /// renaming tables, inserting and deleting lines and cells, cut-moves) go through it. Not
     /// visited: table calculated-column and totals formulas, a PivotChart's link to its
@@ -941,13 +992,29 @@ impl Workbook {
                 });
                 v
             });
-            let pivots = sh.pivots.iter().any(|pt| !table_source(&pt.source) && changes(&pt.source)).then(|| {
-                let mut v = sh.pivots.clone();
-                v.iter_mut().filter(|pt| !table_source(&pt.source)).for_each(|pt| {
-                    rewrite_text(&mut pt.source, &f);
+            let pivots = sh
+                .pivots
+                .iter()
+                .any(|pt| {
+                    // A consolidation range is held like a worksheet source.
+                    std::iter::once(pt.source.as_str())
+                        .chain(pt.consolidation_ranges().iter().map(|r| r.source.as_str()))
+                        .any(|t| !table_source(t) && changes(t))
+                })
+                .then(|| {
+                    let mut v = sh.pivots.clone();
+                    for pt in &mut v {
+                        if !table_source(&pt.source) {
+                            rewrite_text(&mut pt.source, &f);
+                        }
+                        if let Some(crate::PivotCacheKind::Consolidation(c)) = pt.cached.as_mut().map(|c| &mut c.kind) {
+                            for r in c.ranges.iter_mut().filter(|r| !table_source(&r.source)) {
+                                rewrite_text(&mut r.source, &f);
+                            }
+                        }
+                    }
+                    v
                 });
-                v
-            });
             // A form control's linked cell.
             let controls = sh.controls.iter().any(|c| c.link.as_deref().is_some_and(changes)).then(|| {
                 let mut v = sh.controls.clone();
@@ -1065,32 +1132,41 @@ impl Workbook {
         let Value::Text(text) = &cell.value else { return None };
         self.rich_texts.get(cell.rich).filter(|rich| rich.text_matches(text))
     }
-    /// A fresh sheet name `SheetN` not in use.
+    /// A fresh sheet name `SheetN` no tab holds ([`Workbook::tab_name_taken`]).
     pub fn next_sheet_name(&self) -> String {
-        (1..).map(|n| format!("Sheet{n}")).find(|n| self.sheet_index(n).is_none()).unwrap_or_else(|| "Sheet".into())
+        (1..).map(|n| format!("Sheet{n}")).find(|n| !self.tab_name_taken(n, None)).unwrap_or_else(|| "Sheet".into())
     }
-    /// Validates a sheet name like Excel: 1–31 chars, none of `: \ / ? * [ ]`, not starting or
-    /// ending with `'`, unique (case-insensitive) unless it is `except`'s own name.
+    /// Whether a tab holds `name` (ASCII case-insensitive), other than worksheet `except`: a
+    /// worksheet, or a chart, dialog, macro or module sheet kept from the file
+    /// ([`crate::Preserved::sheets`]). Kept tabs are absent from `sheets` but share their names
+    /// (ISO/IEC 29500-1 §18.2.19, [MS-OI29500] §18.2.19 d), so every name GridCraft gives a new or
+    /// renamed sheet is checked against both; the writer leaves out a kept tab whose name a
+    /// worksheet took.
+    pub fn tab_name_taken(&self, name: &str, except: Option<usize>) -> bool {
+        self.sheet_index(name).is_some_and(|i| Some(i) != except)
+            || self.preserved.as_deref().is_some_and(|p| p.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(name)))
+    }
+    /// Validates a name a person gives a sheet (create, rename, a new sheet a command makes):
+    /// [`sheet_name_fault`]'s rules, not `History` ("a reserved word Excel uses internally",
+    /// Microsoft's "Rename a worksheet"), and no other tab's name, kept tabs included
+    /// ([`Workbook::tab_name_taken`]).
     pub fn check_sheet_name(&self, name: &str, except: Option<usize>) -> Result<(), String> {
-        let n = name.chars().count();
-        if n == 0 {
-            return Err("A sheet name can't be blank.".into());
+        self.sheet_name_rules(name, except, true)
+    }
+    /// [`Workbook::check_sheet_name`] for a name a file holds: the rules of the file formats
+    /// ([`sheet_name_fault`]), which don't reserve `History`. Excel refuses that name when a
+    /// person types it; a sheet a file stores under it opens with its name as stored.
+    pub fn check_read_sheet_name(&self, name: &str, except: Option<usize>) -> Result<(), String> {
+        self.sheet_name_rules(name, except, false)
+    }
+    fn sheet_name_rules(&self, name: &str, except: Option<usize>, reserve_history: bool) -> Result<(), String> {
+        if let Some(fault) = sheet_name_fault(name) {
+            return Err(fault.into());
         }
-        if n > 31 {
-            return Err("A sheet name can't be longer than 31 characters.".into());
-        }
-        if name.chars().any(|c| matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')) {
-            return Err("A sheet name can't contain any of these characters: : \\ / ? * [ ]".into());
-        }
-        if name.starts_with('\'') || name.ends_with('\'') {
-            return Err("A sheet name can't begin or end with an apostrophe.".into());
-        }
-        if name.eq_ignore_ascii_case("History") {
+        if reserve_history && name.eq_ignore_ascii_case("History") {
             return Err("\"History\" is a reserved name.".into());
         }
-        if let Some(i) = self.sheet_index(name)
-            && Some(i) != except
-        {
+        if self.tab_name_taken(name, except) {
             return Err("That name is already taken. Try a different one.".into());
         }
         Ok(())
@@ -1320,6 +1396,7 @@ impl Workbook {
                     .chain(s.shapes.iter().map(|o| o.id))
                     .chain(s.tables.iter().map(|o| o.id))
                     .chain(s.slicers.iter().map(|o| o.id))
+                    .chain(s.opaque_drawings.iter().map(|o| o.id))
                     // Members too: an id a group still lists (its object deleted) isn't handed out again.
                     .chain(s.groups.iter().flat_map(|g| {
                         std::iter::once(g.id).chain(g.members.iter().map(|r| {
@@ -1327,6 +1404,7 @@ impl Workbook {
                             | crate::DrawingRef::Image(id)
                             | crate::DrawingRef::Shape(id)
                             | crate::DrawingRef::Slicer(id)
+                            | crate::DrawingRef::Opaque(id)
                             | crate::DrawingRef::Group(id)) = *r;
                             id
                         }))
@@ -1339,6 +1417,7 @@ impl Workbook {
                         | crate::DrawingRef::Image(id)
                         | crate::DrawingRef::Shape(id)
                         | crate::DrawingRef::Slicer(id)
+                        | crate::DrawingRef::Opaque(id)
                         | crate::DrawingRef::Group(id)) = l.object;
                         id
                     }))
@@ -1663,6 +1742,48 @@ mod tests {
         assert!(wb.check_sheet_name("a/b", None).is_err());
         assert!(wb.check_sheet_name(&"x".repeat(32), None).is_err());
         assert!(wb.check_sheet_name("Budget 2026", None).is_ok());
+    }
+
+    /// A kept tab's name (a chart, dialog or macro sheet GridCraft keeps as read) is taken: a
+    /// person can't give it to a worksheet, and a made-up name skips it. The worksheet being
+    /// renamed keeps its own name.
+    #[test]
+    fn kept_tab_names_are_taken() {
+        let mut wb = Workbook::new();
+        wb.preserved = Some(Arc::new(crate::Preserved {
+            sheets: vec![crate::PreservedSheet { name: "Sheet2".into(), kind: crate::PreservedSheetKind::Chart, ..Default::default() }],
+            ..Default::default()
+        }));
+        assert_eq!(wb.next_sheet_name(), "Sheet3");
+        assert!(wb.tab_name_taken("SHEET2", None) && wb.tab_name_taken("sheet1", None));
+        assert!(!wb.tab_name_taken("Sheet1", Some(0)) && !wb.tab_name_taken("Sheet3", None));
+        assert_eq!(wb.check_sheet_name("sheet2", Some(0)), Err("That name is already taken. Try a different one.".into()));
+        assert!(wb.check_sheet_name("Sheet1", Some(0)).is_ok());
+    }
+
+    /// One rule for every path: what the formats forbid is refused both for a typed name and
+    /// for a stored one; only `History` differs, reserved when a person names a sheet.
+    #[test]
+    fn the_sheet_name_rule_covers_what_the_formats_forbid() {
+        let wb = Workbook::new();
+        let long = "x".repeat(32);
+        for bad in ["", long.as_str(), "a\0b", "a\u{3}b", "a:b", "a\\b", "a/b", "a?b", "a*b", "a[b", "a]b", "'a", "a'"] {
+            let fault = sheet_name_fault(bad);
+            assert!(fault.is_some(), "{bad:?}");
+            assert_eq!(wb.check_sheet_name(bad, None).err().as_deref(), fault, "{bad:?}");
+            assert_eq!(wb.check_read_sheet_name(bad, None).err().as_deref(), fault, "{bad:?}");
+        }
+        for good in ["x".repeat(31).as_str(), " ", "it's", "Ä"] {
+            assert_eq!(sheet_name_fault(good), None, "{good:?}");
+        }
+        for c in ('\0'..='\u{1f}').chain(['\u{fffe}', '\u{ffff}']) {
+            assert!(forbidden_in_sheet_name(c), "{c:?}");
+            assert!(sheet_name_fault(&format!("a{c}b")).is_some(), "{c:?}");
+        }
+        assert!(!forbidden_in_sheet_name('\''));
+        assert!(wb.check_sheet_name("history", None).is_err());
+        assert!(wb.check_read_sheet_name("History", None).is_ok());
+        assert!(wb.check_read_sheet_name("SHEET1", None).is_err());
     }
 
     #[test]

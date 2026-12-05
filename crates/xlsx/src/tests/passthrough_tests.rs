@@ -20,7 +20,7 @@ mod drawing_objects;
 mod kept_pivots;
 mod kept_sheets;
 mod rich_values;
-mod strict_kept;
+pub(super) mod strict_kept;
 mod table_children;
 mod theme_kept;
 mod vml_objects;
@@ -924,6 +924,41 @@ fn chartsheet_package_with(first: &str, last: &str) -> Vec<u8> {
         ("xl/charts/chart1.xml", c1.as_bytes()),
         ("xl/charts/chart2.xml", c2.as_bytes()),
     ])
+}
+
+fn chart_sheet_repair_fixture(formula: &str) -> Vec<u8> {
+    let mut u = Unpacked::new(&chartsheet_package_with(formula, "'More'!$A$1"));
+    let wb = u.text("xl/workbook.xml").replace("name=\"Data\"", "name=\"D_x0001_ata\"");
+    u.parts.insert("xl/workbook.xml".into(), wb.into_bytes());
+    let refs: Vec<_> = u.parts.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
+    make_zip(&refs)
+}
+
+#[test]
+fn kept_chart_sheet_repair_only_patches_qualifier_bytes() {
+    let bytes = chart_sheet_repair_fixture(" &#39;D_x0001_ata&#39;!$A$1:$A$3 ");
+    let (mut wb, report) = read_xlsx(&bytes).unwrap();
+    assert!(report.warnings.iter().any(|w| w.contains("kept chart parts followed")), "{:?}", report.warnings);
+    assert!(!report.warnings.iter().any(|w| w.contains("will be left out")), "{:?}", report.warnings);
+    for _ in 0..2 {
+        let bytes = write_xlsx(&wb).unwrap();
+        let u = Unpacked::new(&bytes);
+        u.assert_valid();
+        assert_eq!(u.text(&chart_sheet_chain(&u, "Chart1").2), chart_xml(" Data!$A$1:$A$3 "));
+        (wb, _) = read_xlsx(&bytes).unwrap();
+    }
+}
+
+#[test]
+fn kept_chart_sheet_repair_warns_and_drops_unparseable_reference() {
+    let formula = "D_x0001_ata!$A$1+";
+    let (wb, report) = read_xlsx(&chart_sheet_repair_fixture(formula)).unwrap();
+    assert!(report.warnings.iter().any(|w| w.starts_with(crate::import_rules::RENAMED) && w.contains("Chart1") && w.contains("left out")));
+    assert!(wb.preserved.as_ref().unwrap().parts.iter().any(|p| p.data.as_ref() == chart_xml(formula).as_bytes()));
+    let u = Unpacked::new(&write_xlsx(&wb).unwrap());
+    u.assert_valid();
+    assert!(!written_sheets(&u).iter().any(|(name, _)| name == "Chart1"));
+    assert!(u.find(chart_xml(formula).as_bytes()).is_empty());
 }
 
 /// Thousands of chart-sheet entries naming one chart sheet's relationship: its graph is walked
@@ -2022,6 +2057,46 @@ fn sheet_document_tasks_survive_a_save() {
     u.assert_valid();
     let sheet = sheet_part(&u, "TasksSheet");
     assert!(u.rels(&sheet).iter().any(|r| r.1.ends_with("/documenttask") && u.parts.get(&r.2).is_some_and(|b| b == task_xml.as_bytes())));
+}
+
+#[test]
+fn x101_picture_uses_opc_override_for_nonstandard_part_suffix() {
+    x101_image_mime("image/x-emf", b"emf", "image/x-emf");
+}
+
+#[test]
+fn x101_picture_with_generic_type_uses_its_jpeg_signature() {
+    x101_image_mime("image/unknown", b"\xff\xd8\xff\xe0\x00\x10JFIF\0", "image/jpeg");
+}
+
+fn x101_image_mime(declared: &str, payload: &[u8], mime: &str) {
+    use gridcraft_model::{Anchor, Image, Workbook};
+    let mut wb = Workbook::default();
+    wb.sheet_mut(0).unwrap().images.push(Image {
+        id: 1,
+        anchor: Anchor { width: 20.0, height: 20.0, ..Default::default() },
+        data: payload.to_vec().into(),
+        mime: "image/png".into(),
+        alt: String::new(),
+    });
+    let mut u = Unpacked::new(&write_xlsx(&wb).unwrap());
+    let data = u.parts.remove("xl/media/image1.png").unwrap();
+    u.parts.insert("xl/media/image1.img".into(), data);
+    let rels = u.parts.get_mut("xl/drawings/_rels/drawing1.xml.rels").unwrap();
+    *rels = String::from_utf8_lossy(rels).replace("image1.png", "image1.img").into_bytes();
+    let ct = u.parts.get_mut("[Content_Types].xml").unwrap();
+    *ct = String::from_utf8_lossy(ct).replace("</Types>", &format!("<Default Extension=\"img\" ContentType=\"image/png\"/><Override PartName=\"/xl/media/image1.img\" ContentType=\"{declared}\"/></Types>")).into_bytes();
+    if declared == "image/unknown" {
+        *ct = String::from_utf8_lossy(ct).replace("<Default Extension=\"img\" ContentType=\"image/png\"/>", "").into_bytes();
+    }
+    let bytes = make_zip(&u.parts.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect::<Vec<_>>());
+    let (wb, _) = read_xlsx(&bytes).unwrap();
+    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    for book in [&wb, &back] {
+        let pic = &book.sheet(0).unwrap().images[0];
+        assert_eq!(pic.mime, mime);
+        assert_eq!(pic.data.as_slice(), payload);
+    }
 }
 
 #[test]

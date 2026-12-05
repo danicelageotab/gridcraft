@@ -313,6 +313,8 @@ pub(super) fn holds_something(
         "comments" => "comment",
         "vmldrawing" => "shape",
         "refreshonload" => "refreshonload",
+        "uses-shared-strings" => "uses-shared-strings",
+        "uses-cell-metadata" => "uses-cell-metadata",
         _ => "any",
     };
     if let Some(v) = verdicts.get(&(index, marker)) {
@@ -329,7 +331,7 @@ fn holds_something_uncached(zip: &mut Zip<'_>, index: usize, marker: &'static st
     // compressed stream looks like. Some producers write an empty file as a deflate entry with no
     // stream at all, which can't be decoded and must not be mistaken for an unreadable part.
     if f.size() == 0 {
-        return Some(false);
+        return Some(matches!(marker, "uses-shared-strings" | "uses-cell-metadata"));
     }
     // One byte past what is allowed shows that the answer isn't within it. Only what the scan
     // reads is charged, not the size of the part: it stops at the first element that decides.
@@ -359,15 +361,48 @@ fn has_content(mut input: impl std::io::BufRead, marker: &str) -> bool {
         return marker != "refreshonload";
     }
     let mut reader = quick_xml::Reader::from_reader(input);
+    let uses_sheet_indexes = matches!(marker, "uses-shared-strings" | "uses-cell-metadata");
+    let mut depth = 0usize;
+    let mut buf = Vec::new();
     let wanted = match marker {
         "comment" => Some("comment"),
         "shape" => Some("shape"),
         _ => None,
     };
-    let mut buf = Vec::new();
     let mut in_root = false;
     loop {
         match reader.read_event_into(&mut buf) {
+            Ok(event @ (Event::Start(_) | Event::Empty(_))) if uses_sheet_indexes => {
+                let e = match event {
+                    Event::Start(e) => {
+                        depth += 1;
+                        e
+                    }
+                    Event::Empty(e) => e,
+                    _ => return true,
+                };
+                let name = e.name();
+                let name = local_name(name.as_ref());
+                if !in_root {
+                    if !matches!(name, "worksheet" | "chartsheet" | "dialogsheet" | "macrosheet") {
+                        return true;
+                    }
+                    in_root = true;
+                }
+                if name == "c" {
+                    for attr in e.attributes() {
+                        let Ok(attr) = attr else { return true };
+                        let key = attr.key.as_ref();
+                        if (marker == "uses-shared-strings"
+                            && key == "t"
+                            && attr.normalized_value(quick_xml::XmlVersion::Explicit1_0).map_or(true, |v| v == "s"))
+                            || (marker == "uses-cell-metadata" && matches!(key, "cm" | "vm"))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
                 if marker == "refreshonload" {
                     return e
@@ -385,7 +420,11 @@ fn has_content(mut input: impl std::io::BufRead, marker: &str) -> bool {
                 }
                 in_root = true;
             }
-            Ok(Event::Eof) => return false,
+            Ok(Event::End(_)) if uses_sheet_indexes => {
+                let Some(next) = depth.checked_sub(1) else { return true };
+                depth = next;
+            }
+            Ok(Event::Eof) => return uses_sheet_indexes && (!in_root || depth != 0),
             Ok(_) => {}
             Err(_) => return marker != "refreshonload",
         }

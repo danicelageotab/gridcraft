@@ -33,13 +33,14 @@ pub use features::*;
 pub use geometry::{Geometry, SavedSheetGeometry};
 pub use group::{DrawingGroup, DrawingRef, GroupFile, GroupFileMember, MAX_GROUP_DEPTH, ObjectRect, rotates};
 pub use group_projection::{ChildTransform, GroupProjection, group_child_box, group_quarter_turn, group_unturned_box};
+pub use line_follow::FloatingRef;
 pub use macros::*;
 pub use password::PasswordHash;
 pub use pivot_source::{FoundSource, PivotSource, SavedSource};
 pub use preserved::{
-    Preserved, PreservedCellMeta, PreservedChart, PreservedControlProxies, PreservedIndex, PreservedIndexed, PreservedMetadata, PreservedName,
-    PreservedNoteFill, PreservedNoteFills, PreservedObjectLink, PreservedObjectLinks, PreservedPart, PreservedPivot, PreservedRel, PreservedSheet,
-    PreservedSheetKind, PreservedTable, PreservedTableColumn, PreservedTheme, PreservedXml,
+    OpaqueDrawing, OpaqueDrawingParts, Preserved, PreservedCellMeta, PreservedChart, PreservedControlProxies, PreservedIndex, PreservedIndexed,
+    PreservedMetadata, PreservedName, PreservedNoteFill, PreservedNoteFills, PreservedObjectLink, PreservedObjectLinks, PreservedPart,
+    PreservedPivot, PreservedRel, PreservedSheet, PreservedSheetKind, PreservedTable, PreservedTableColumn, PreservedTheme, PreservedXml,
 };
 pub use python::{PyCode, PyOutput};
 pub use rich::{FontScheme, RichId, RichText, RichTexts, RunColor, RunColorSource, RunFont, TextRun};
@@ -52,8 +53,8 @@ pub use style::{
 };
 pub use workbook::{
     CalcMode, CalcSettings, DefinedName, DefinitionUid, DocProps, EQUATION_BUDGET_MESSAGE, ExternalBook, ExternalName, ExternalSheet,
-    MAX_EQUATION_LAYOUT_BYTES, PhoneticProps, PhoneticRun, PhoneticString, RefHost, ScriptDefault, ShowObjects, TextDefaults, Workbook, WorkbookView,
-    WriteReservation,
+    MAX_EQUATION_LAYOUT_BYTES, MAX_SHEET_NAME_UNITS, PhoneticProps, PhoneticRun, PhoneticString, RefHost, ScriptDefault, ShowObjects, TextDefaults,
+    Workbook, WorkbookView, WriteReservation, forbidden_in_sheet_name, sheet_name_fault, sheet_name_prefix,
 };
 
 /// Font used for new workbooks. Only a name: renderers substitute an available open font

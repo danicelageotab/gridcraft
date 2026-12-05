@@ -516,12 +516,17 @@ fn match_from(p: &[Tok], t: &[char], whole: bool, budget: &mut u64) -> Option<us
 }
 
 /// SEARCH-style find: the char index (0-based) of the first position at or after `start` where
-/// the wildcard pattern matches, case-insensitively.
+/// the wildcard pattern matches, case-insensitively. Excel's cached results in a public test
+/// workbook show two rules of its own: a leading `*` matches from `start` itself
+/// (`SEARCH("*~?","Late?")` is 1), and a `~` that ends the pattern escapes nothing and is dropped
+/// (`SEARCH("~","Hi ~Bang!")` and `SEARCH("~","Hello")` are 1, while `SEARCH("~~","Hi ~Bang!")`
+/// is 4).
 pub(crate) fn wildcard_find(pattern: &str, text: &str, start: usize) -> Option<usize> {
-    let p = tokenize(pattern);
+    let lone_tilde = pattern.bytes().rev().take_while(|&b| b == b'~').count() % 2 == 1;
+    let p = tokenize(if lone_tilde { &pattern[..pattern.len() - 1] } else { pattern });
     let t = lower_chars(text);
-    // A leading run of stars never matters for a prefix match (it consumes nothing), so
-    // dropping it lets the anchor below skip linearly through the text (#2382).
+    // A leading run of stars matches from `start` whenever the rest matches somewhere at or after
+    // it; dropping the run lets the anchor below skip linearly through the text (#2382).
     let skip = p.iter().take_while(|tk| matches!(tk, Tok::Star)).count();
     let p = &p[skip.min(p.len())..];
     if p.is_empty() {
@@ -541,7 +546,7 @@ pub(crate) fn wildcard_find(pattern: &str, text: &str, start: usize) -> Option<u
             _ => match_from(p, &t[i..], false, &mut budget).is_some(),
         };
         if hit {
-            return Some(i);
+            return Some(if skip > 0 { start } else { i });
         }
         i += 1;
     }

@@ -1,4 +1,4 @@
-use super::array::{Acc, Agg, zip2, zip3};
+use super::array::{Agg, RangeSum, zip2, zip3};
 use super::format::same_kind;
 use super::special::{ev_shape, linked_parts, resized_sum_range, resizes_sum_range, takes_reference};
 use super::{Area, Arg, Array, CellError, Ev, Evaluator, Expr, FnCtx, Lambda, OneCellReading, Pipe, Value, compare, err};
@@ -110,6 +110,12 @@ impl<'h> Evaluator<'h> {
             }
             "SHEET" | "SHEETS" => self.sheet_call(name, args),
             "OFFSET" => self.offset(args),
+            // Non-cell `#` operands stay ANCHORARRAY calls in the tree. Unqualified lexical
+            // LAMBDAs have already taken precedence, as for other future functions.
+            "ANCHORARRAY" => match args {
+                [anchor] => self.unary(gridcraft_formula::UnOp::Spill, anchor),
+                _ => err(CellError::Name),
+            },
             "INDIRECT" => self.indirect(args),
             "INDEX" => self.index(args),
             "FILTER" => self.filter_call(args),
@@ -148,15 +154,19 @@ impl<'h> Evaluator<'h> {
                 if args.is_empty() {
                     return err(CellError::Value);
                 }
-                let mut params = Vec::new();
+                let mut params = Vec::with_capacity(args.len() - 1);
+                let mut required = 0;
                 for p in &args[..args.len() - 1] {
-                    match p {
-                        Expr::Name(n) => params.push(n.trim_start_matches('[').trim_end_matches(']').to_string()),
-                        _ => return err(CellError::Value),
+                    let Expr::Name(n) = p else { return err(CellError::Value) };
+                    if let Some(optional) = gridcraft_formula::optional_lambda_parameter(n) {
+                        params.push(optional.to_string());
+                    } else {
+                        params.push(n.trim_start_matches('[').trim_end_matches(']').to_string());
+                        required = params.len();
                     }
                 }
                 let Some(body) = args.last() else { return err(CellError::Value) };
-                Ev::L(Arc::new(Lambda { params, body: body.clone(), env: self.env.clone(), shift: self.shift }))
+                Ev::L(Arc::new(Lambda { params, required, body: body.clone(), env: self.env.clone(), shift: self.shift }))
             }
             "ISOMITTED" => {
                 let r = matches!(args.first(), Some(Expr::Name(n)) if self.env.iter().rev().find(|(k, _)| gridcraft_formula::same_name(k, n)).is_some_and(|(_, v)| matches!(v, Ev::V(Value::Empty))));
@@ -226,9 +236,7 @@ impl<'h> Evaluator<'h> {
             Ev::V(Value::Error(error)) if catches(*error) => self.eval(&args[1]),
             Ev::V(Value::Array(array)) if array.data.iter().any(|item| item.as_error().is_some_and(catches)) => {
                 let alternate = self.arg_val(args, 1).unwrap_or_default();
-                let data =
-                    array.data.iter().map(|item| if item.as_error().is_some_and(catches) { alternate.scalar() } else { item.clone() }).collect();
-                Ev::V(Array::new(array.rows, array.cols, data).map(Value::from).unwrap_or(Value::Error(CellError::Value)))
+                Ev::V(replace_errors(array, &alternate, catches))
             }
             Ev::R(_) => self.if_error_reference(value.clone(), args, catches),
             _ => value,
@@ -240,14 +248,35 @@ impl<'h> Evaluator<'h> {
             Value::Error(error) if catches(error) => self.eval(&args[1]),
             Value::Array(ref array) if array.data.iter().any(|item| item.as_error().is_some_and(catches)) => {
                 let alternate = self.arg_val(args, 1).unwrap_or_default();
-                let data =
-                    array.data.iter().map(|item| if item.as_error().is_some_and(catches) { alternate.scalar() } else { item.clone() }).collect();
-                Ev::V(Array::new(array.rows, array.cols, data).map(Value::from).unwrap_or(Value::Error(CellError::Value)))
+                Ev::V(replace_errors(array, &alternate, catches))
             }
             _ => value,
         }
     }
+}
 
+/// IFERROR's (IFNA's) result over an array: each error it catches gives way to the alternate's
+/// value at the same position, an array alternate broadcast over the array as an operator's
+/// operands are (Excel's cached result in a public test workbook: `{=IFERROR(G5:G8/0,F5:F8)}`
+/// over four rows shows F5, F6, F7 and F8).
+fn replace_errors(array: &Array, alternate: &Value, catches: impl Fn(CellError) -> bool) -> Value {
+    let cols = array.cols.max(1);
+    let data = array
+        .data
+        .iter()
+        .enumerate()
+        .map(|(i, item)| match item.as_error() {
+            Some(e) if catches(e) => match alternate {
+                Value::Array(a) => a.get_broadcast(i / cols, i % cols),
+                v => v.clone(),
+            },
+            _ => item.clone(),
+        })
+        .collect();
+    Array::new(array.rows, array.cols, data).map(Value::from).unwrap_or(Value::Error(CellError::Value))
+}
+
+impl Evaluator<'_> {
     fn choose_call(&mut self, args: &[Expr]) -> Ev {
         if args.len() < 2 {
             return err(CellError::Value);
@@ -303,10 +332,18 @@ impl<'h> Evaluator<'h> {
         let areas = match self.eval(&args[0]) {
             Ev::R(areas) => areas,
             Ev::V(Value::Error(error)) => return err(error),
+            // An array of values (not a reference) gives an array of the same shape: each error
+            // passes through and every other value is #VALUE! (Excel's cached results in a public
+            // test workbook: `MATCH(3,ERROR.TYPE(COLUMN(IF(A3:C3<>"~N/A",A3:C3))),0)` with
+            // A3:C3 holding #N/A, a number and #N/A is 2).
+            Ev::V(Value::Array(array)) => {
+                let data = array.data.iter().map(|v| Value::Error(v.as_error().unwrap_or(CellError::Value))).collect();
+                return Ev::V(Array::new(array.rows, array.cols, data).map(Value::from).unwrap_or(Value::Error(CellError::Value)));
+            }
             _ => return err(CellError::Value),
         };
         let Some(area) = areas.first() else { return err(CellError::Ref) };
-        let range = self.trim_lines(area);
+        let range = self.trim_lines(area, is_row);
         if is_row {
             let values: Vec<Value> = (range.start.row..=range.end.row).map(|row| Value::number(row as f64 + 1.0)).collect();
             if values.len() == 1 { Ev::V(values.into_iter().next().unwrap_or_default()) } else { Ev::V(Array::column(values).into()) }
@@ -337,6 +374,9 @@ impl<'h> Evaluator<'h> {
             Ev::V(Value::Text(name)) if is_sheet => {
                 self.host.workbook().sheet_index(&name).map_or(err(CellError::NA), |index| Ev::V(Value::number(index as f64 + 1.0)))
             }
+            // An error argument is returned as it is (Excel's cached result in a public test
+            // workbook: `SHEET(1/0)` is #DIV/0!).
+            Ev::V(Value::Error(e)) if is_sheet => err(e),
             _ => err(CellError::NA),
         }
     }
@@ -479,11 +519,12 @@ impl<'h> Evaluator<'h> {
     /// after another, as the array path does, so volatile formulas (like `RAND`) see the same order.
     /// Only `SUM`, `COUNT` and `AVG` are supported currently.
     fn aggregate(&mut self, kind: Agg, args: &[Expr]) -> Ev {
-        let mut acc = Acc::default();
+        let mut acc = RangeSum::default();
         let mut direct_error = None;
         let mut first_error = None;
         for a in args {
-            let mut ev = self.eval(a);
+            // An omitted argument is a 0 that counts (see AVERAGE in gridcraft-functions).
+            let mut ev = if kind == Agg::Average && matches!(a, Expr::Missing) { Ev::V(Value::Number(0.0)) } else { self.eval(a) };
             // A literal text argument contributes zero on transition sheets.
             if self.transition && kind == Agg::Average && matches!(ev, Ev::V(Value::Text(_))) {
                 let mut literal = a;
@@ -515,14 +556,19 @@ impl<'h> Evaluator<'h> {
     }
 
     /// Adds one area to `acc`; `Err` is the result the function ends with.
-    fn aggregate_area(&mut self, kind: Agg, a: &Area, acc: &mut Acc) -> Result<(), Ev> {
+    fn aggregate_area(&mut self, kind: Agg, a: &Area, acc: &mut RangeSum) -> Result<(), Ev> {
         if !a.range.is_single() && linked_parts(a.sheet).is_none() {
-            // Only COUNT reuses a remembered block count. SUM walks to retain its last
-            // addend for snapping; AVERAGE walks to keep the unsnapped addition order.
-            if kind == Agg::Count
-                && let Some((_, count)) = self.host.range_sum(a.sheet, a.range)
+            // Adding a cached block to any other starting sum would change the addition
+            // order. Its last numeric addition is retained, even when extended by blanks.
+            if (kind == Agg::Count || acc.plain_sum().to_bits() == 0)
+                && let Some(mut block) = self.host.range_sum(a.sheet, a.range)
             {
-                acc.add_range_sum(0.0, count);
+                if kind == Agg::Count {
+                    acc.count = acc.count.saturating_add(block.count);
+                } else if block.count != 0 {
+                    block.count = block.count.saturating_add(acc.count);
+                    *acc = block;
+                }
                 return Ok(());
             }
             // Folded without building an array, but still walked: the part inside the used
@@ -547,30 +593,30 @@ impl<'h> Evaluator<'h> {
         self.aggregate_value(kind, value, true, acc)
     }
 
-    /// Adds one argument's value with `SUM`'s numbers and a call to `COUNT`, so coercion and error
-    /// rules stay in one place (`AVERAGE` of an argument is its `SUM` over its `COUNT`). The numbers
-    /// are added one by one so `SUM` can snap only its last addition.
-    fn aggregate_value(&mut self, kind: Agg, value: Value, from_ref: bool, acc: &mut Acc) -> Result<(), Ev> {
+    /// Folds the numbers of a single argument in order, without grouping arrays into a sum of
+    /// their own. Only direct scalars need the worksheet functions' coercion rules.
+    fn aggregate_value(&mut self, kind: Agg, value: Value, from_ref: bool, acc: &mut RangeSum) -> Result<(), Ev> {
         if !from_ref && !self.spend_on(&value) {
             return Err(err(CellError::Calc));
         }
-        let Some(count) = gridcraft_functions::lookup("COUNT") else {
-            return Err(err(CellError::Name));
-        };
-        let args = [Arg { value, from_ref, blank_value: false, full_shape: None }];
-        if kind != Agg::Count {
-            match gridcraft_functions::numbers(&args) {
-                Ok(ns) => ns.into_iter().for_each(|n| acc.add(n)),
-                Err(e) => return Err(err(e)),
+        match value {
+            Value::Array(a) => a.iter().try_for_each(|v| acc.add_cell(kind, v)).map_err(err),
+            v @ (Value::Number(_) | Value::Error(_)) => acc.add_cell(kind, &v).map_err(err),
+            Value::Empty => Ok(()),
+            _ if from_ref => Ok(()),
+            value if kind == Agg::Count => {
+                let Some(count) = gridcraft_functions::lookup("COUNT") else { return Err(err(CellError::Name)) };
+                match gridcraft_functions::call(count, &[Arg::val(value)], &mut FnCtx { ev: self, criteria: None, lambda: None }) {
+                    Value::Number(n) => acc.count = acc.count.saturating_add(n as u64),
+                    other => return Err(Ev::V(other)),
+                }
+                Ok(())
+            }
+            v => {
+                acc.push(v.to_number().map_err(err)?);
+                Ok(())
             }
         }
-        if kind != Agg::Sum {
-            match gridcraft_functions::call(count, &args, &mut FnCtx { ev: self, criteria: None, lambda: None }) {
-                Value::Number(n) => acc.count = acc.count.saturating_add(n as u64),
-                other => return Err(Ev::V(other)),
-            }
-        }
-        Ok(())
     }
 
     /// A worksheet function given by name where a function is expected (`BYROW(A1:C3,SUM)`,

@@ -306,6 +306,11 @@ fn false_fn(_a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
 // Web and cube
 
 fn hyperlink(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
+    // An error for the link is the result, friendly name or not (Excel's cached results in a
+    // public test workbook: `HYPERLINK(L8,"See on Google Maps")` with L8 #N/A is #N/A).
+    if let Some(Value::Error(e)) = a.first().map(scalar) {
+        return Err(e);
+    }
     if has(a, 1) {
         let v = a.get(1).map(scalar).unwrap_or(Value::Empty);
         return Ok(empty_to_zero(v));
@@ -314,14 +319,23 @@ fn hyperlink(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     Ok(Value::Text(text(a, 0)?.into()))
 }
 
+/// The longest ENCODEURL result: one character short of the cell limit. Empirical, from Excel's
+/// cached results in a public test workbook: `LEN(ENCODEURL(REPT(" ",10922)))` is 32,766 while
+/// `ENCODEURL(REPT("a",32767))` (32,767 characters out) is `#VALUE!`.
+const MAX_ENCODED: usize = 32_766;
+
 fn encodeurl(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let s = text(a, 0)?;
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(char::from(b));
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.extend(['%', char::from(HEX[usize::from(b >> 4)]), char::from(HEX[usize::from(b & 15)])]);
+        }
+        if out.len() > MAX_ENCODED {
+            return Err(CellError::Value);
         }
     }
     Ok(Value::from(out))
@@ -614,7 +628,12 @@ mod tests {
         is_text(ev("HYPERLINK", vec![b(true)]), "TRUE");
         is_text(ev("HYPERLINK", vec![rf(Value::Empty)]), "");
         is_err(ev("HYPERLINK", vec![e(CellError::Div0)]), CellError::Div0);
+        is_err(ev("HYPERLINK", vec![e(CellError::NA), t("Click")]), CellError::NA);
         is_text(ev("ENCODEURL", vec![t("a b&c/é")]), "a%20b%26c%2F%C3%A9");
+        // Excel's cached results in a public test workbook: 32,766 characters out is the most.
+        let spaces = ev("ENCODEURL", vec![t(&" ".repeat(10_922))]);
+        assert!(matches!(&spaces, Value::Text(s) if s.len() == 32_766), "{spaces:?}");
+        is_err(ev("ENCODEURL", vec![t(&"a".repeat(32_767))]), CellError::Value);
         is_err(ev("WEBSERVICE", vec![t("http://x")]), CellError::Value);
         is_err(ev("FILTERXML", vec![t("<a/>"), t("//a")]), CellError::Value);
         is_err(ev("CUBEVALUE", vec![t("conn")]), CellError::NA);

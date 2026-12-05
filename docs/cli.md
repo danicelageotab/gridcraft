@@ -28,7 +28,7 @@ cargo install --path apps/gridcraft-cli     # or: cargo run -p gridcraft-cli -- 
 | `convert <in> <out> [--sheet NAME]` | `gridcraft-cli convert book.xlsx data.csv --sheet Sales` — output format from the extension: `.xlsx`, `.csv`, `.tsv`, `.json`, `.html`. |
 | `eval <formula> [--in FILE] [--sheet S] [--cell A1] [--json]` | `gridcraft-cli eval '=PMT(5%/12,360,-300000)'`; `gridcraft-cli eval '=SUM(B2:B9)' --in book.xlsx` — formulas in English with `,` between arguments. A formula that couldn't be entered in a cell (it doesn't parse, or a function gets the wrong number of arguments) is an error saying why; an unknown function is `#NAME?`, as in Excel. |
 | `cat <file> [--range R] [--sheet S] [--formulas] [--csv]` | `gridcraft-cli cat book.xlsx --range A1:F20` — aligned table of displayed values. |
-| `display <file> --json [--sheet S] [--range R]` | `gridcraft-cli display book.xlsx --json --sheet Sales --range A1:Z99` — read-only display and geometry dump. |
+| `display <file> --json [--sheet S] [--range R] [--max-cells N]` | `gridcraft-cli display book.xlsx --json --sheet Sales --range A1:Z99` — read-only display and geometry dump. |
 | `check <file-or-dir>... [--json] [--tolerance 1e-9] [--max-report N] [--cells]` | `gridcraft-cli check corpus/` — calc oracle and XLSX round-trip fidelity, see below. |
 | `run …` | see below |
 | `commands [--json] [--search X]` | `gridcraft-cli commands --search border` — every command with its parameter docs. |
@@ -64,13 +64,16 @@ These fields do not set the default print or export bounds.
 
 ## `display`
 
-`gridcraft-cli display book.xlsx --json [--sheet NAME] [--range A1:Z99]` opens the workbook without saving it. Import warnings go to stderr. Output is a single streamed JSON object; `--json` is required. Sheet names match exactly, and the optional inclusive A1 range applies independently to each selected sheet. Without `--sheet`, sheets (including hidden sheets) appear in workbook order.
+`gridcraft-cli display book.xlsx --json [--sheet NAME] [--range A1:Z99] [--max-cells N]` opens the workbook without saving it. Import warnings go to stderr. Output is a single streamed JSON object; `--json` is required. Sheet names match exactly, and the optional inclusive A1 range applies independently to each selected sheet. Without `--sheet`, sheets (including hidden sheets) appear in workbook order.
+
+`--max-cells N` (a positive integer) bounds each sheet by the rule the Excel oracle's dump uses. A sheet's dump covers a rectangle: the selection (the whole sheet without `--range`) within the stored-cell and spill extent. When that rectangle has more than N positions, only its first max(1, ⌊N / columns⌋) rows are dumped. Cells, styled blanks, spill results, `rows` entries and `merges` below the last kept row are omitted, and positions below it are never enumerated; a merge that crosses the last kept row is kept whole. `drawings` and the `columns` entries of stored column metadata are not cut, because the Excel dump reads every column of its used range and the whole shape collection; a column listed only for an emitted cell appears only when a kept cell is in it. A kept row can exceed N positions when the rectangle is more than N columns wide. Without `--max-cells` nothing is cut and no sheet has `limits`.
 
 Version 1 has these fields:
 
 - `version`: `1`; `normal_font`: the named Normal style's font, falling back to the workbook's default style; `sheets`: an array of sheet records.
 - Each sheet has `name`, `view` (zero-based `index`, `visibility`, `mode`, `zoom_percent`, `gridlines`, `right_to_left`, `show_zeros`, `show_formulas`, `tab_color`, `freeze` with counts of frozen `rows` and `columns`, and selected `range` or `null`), and `standard_dimensions` (`width_pt`, `width_px`, `width_chars`, `height_pt`, `height_px`, `digit_width_px`, `padding_px`, `geometry_profile`).
 - `columns` and `rows` list each axis entry containing an emitted cell or explicit line metadata in ascending order. Column entries have `column` (letters), `width_pt`, `width_px`, `width_chars`, `configured_width_pt`, `configured_width_px`, `hidden`, and `custom`. Row entries have one-based `row`, `height_pt`, `height_px`, `configured_height_pt`, `configured_height_px`, `hidden`, and `custom`. Hidden entries have zero visible size; configured sizes are before hiding. Column `custom` means a stored width, and row `custom` means a manual height.
+- `limits` is present only on a sheet cut by `--max-cells`: `{"max_cells": {"first_row": S, "used_rows": R, "read_rows": K}}`, the covered rectangle's first absolute row (one-based; GridCraft only), its row count, and the number of rows kept from its top.
 - `merges` contains complete A1 ranges intersecting the selection. `drawings` lists floating charts, images, shapes, slicers, controls, groups and visible notes whose model rectangles intersect it, with `kind` (`chart`, `image`, `shape`, `slicer`, `control`, `group` or `note`), `id`, `title`, and `anchor`: `cell`, `dx_pt`, `dy_pt`, `width_pt`, `height_pt`, `mode`. `title` carries the stored title, alternate text, shape text or caption as appropriate (possibly empty), or `null` if absent. Group members and drawings inside a chart still appear by their own kind. Their `parent` is an object with the immediate container's `kind` (`group` or `chart`) and `id`, matching that drawing's identity on the same sheet. Top-level drawings omit `parent`. A slicer read from inside a group has no `parent`: the workbook model keeps grouped slicers outside their group. A range selection can include a child without its parent. This field is additive: readers that ignore it see the same drawing inventory and geometry. Rendered pixels and image bytes are not included.
   Group records report modeled member bounds, not an XLSX group's source markers or Excel's unturned frame. An exact 90° or 270° root group is laid out using the worksheet anchor as its on-screen box.
   A `note` record is a note (not a threaded comment) shown permanently (`<x:Visible/>` in its VML); hidden notes are not listed, as in Excel's shape collection. It has `id` and `title` `null`. The `anchor.cell` contains the note box's top-left corner, even if the offset in the VML `<x:Anchor>` carries it beyond the starting cell. `dx_pt`/`dy_pt` are relative to that cell; `width_pt`/`height_pt` measure the distance between the box corners, not the VML style's `width`/`height`. With the Mac worksheet geometry profile, note offsets count as points, for imported and default boxes alike (a default box is saved with the same anchor numbers); other profiles use model pixels converted to points. `mode` is `Absolute`.
@@ -536,10 +539,31 @@ series counts), `comments`, `hyperlinks`, `pivots`. Sheets are paired by name (t
 sides, in order), so one dropped sheet doesn't shift the comparison of the rest. `#SPILL!`/`#CALC!` compare equal to
 `#VALUE!` and `#CIRC!` to 0, as that's what the file format stores. `formulas` compares canonical formula text.
 
-One category is listed but doesn't gate (it is not in `differing`, doesn't make the round trip differ and doesn't
-change the exit code): `formulaSpelling`, a formula that came back the same but lost, changed or gained a
-formula-bar spelling (`=A2 * 2` saved as `=A2*2`, for example). If neither side stores a separate spelling,
-the check does not print or allocate formula text for this category.
+Four categories are listed but don't gate (they are not in `differing`, don't make the round trip differ and don't
+change the exit code). Every completed round trip lists all four with their count, 0 included, so "nothing lost"
+reads apart from "not checked":
+
+- `formulaSpelling`: a formula that came back the same but lost, changed or gained a formula-bar spelling (`=A2 * 2`
+  saved as `=A2*2`, for example). If neither side stores a separate spelling, the check does not print or allocate
+  formula text for this category.
+- `filters`: the sheet's AutoFilter (its range and each column's criterion) and the filter criteria of each table,
+  tables paired by name. A criterion is reported at the header cell of the column it filters, a table's with the
+  table's name: `Sheet1!E1: values ["x"] → (none)`, `Sheet1!B1 (Table1): (none) → above average`,
+  `Sheet1!D1: AutoFilter D1:E5 → AutoFilter E1:F5`.
+- `slicers`: each slicer, paired by name: what it filters and what is selected. PivotTable slicer selections are
+  compared at the slicer field's cache grouping for each connected PivotTable. Item order doesn't matter. Selection
+  labels match as in the slicer: table items ignore surrounding spaces and Unicode case, and PivotTable items
+  ignore ASCII case for display labels but match the plain-number fallback exactly. A connection reorder can change
+  the selection shown when its PivotTables disagree.
+  Example: `Sheet1!A1 (slicer Region selection): Sheet1!PT ["East"] → Sheet1!PT all`.
+- `hiddenLines`: hidden rows and columns, with their outline level and collapsed state. Only the rows and columns the
+  workbook stores are compared (the grid is not expanded), and consecutive lines with the same change are one range,
+  so unhiding every row of a sheet is one line: `Sheet1!1:1048576: hidden → visible`,
+  `Sheet1!B:D: hidden, outline 1 → visible`.
+
+`filters`, `slicers` and `hiddenLines` compare the imported model with the model read back after saving, for every
+input format. Details GridCraft never imports are absent from both models, so a zero count does not prove that
+all details in the original file were preserved.
 
 `package` compares the relationships *owner by owner*. The owners are the package, the workbook, each sheet and every
 part reached from them (a sheet's drawing, a drawing's charts…), found by following relationships from the package
@@ -638,7 +662,10 @@ added, a changed meaning bumps the version: in version 2, `staleCache` means tha
       "error": null,                   // write or read-back failure
       "differing": ["values"],
       "categories": {"values": {"equal": false, "diffs": 1, "examples": ["Sheet1!A1: 2 → 3"]}, "...": {}},
-      "nonGating": {"formulaSpelling": {"equal": false, "diffs": 1, "examples": ["Sheet1!B1: =A2 * 2 → =A2*2"]}}
+      "nonGating": {"formulaSpelling": {"equal": false, "diffs": 1, "examples": ["Sheet1!B1: =A2 * 2 → =A2*2"]},
+                    "filters": {"equal": true, "diffs": 0, "examples": []},
+                    "slicers": {"equal": true, "diffs": 0, "examples": []},
+                    "hiddenLines": {"equal": true, "diffs": 0, "examples": []}}
     }
   }],
   "totals": {"files": 1, "opened": 1, "failedToOpen": 0, "formulaCells": 3, "checked": 2, "matched": 1,
@@ -664,3 +691,4 @@ Values use the same JSON shapes as `eval --json`: numbers, strings, booleans, `n
 | 2026-11-11 | patch | `check`, older Excel versions: a legacy error cache is only a call's documented older answer for the inputs it is documented for (PMT with no periods `#DIV/0!`; IRR `#DIV/0!` before Excel 2003 per KB 30567 and `#NUM!` where its 20 tries give up; NORMSINV/NORMINV `#N/A` in the tails before Excel 2003; MOD `#NUM!` from 2^27 times the divisor, Excel 2003 and older); no other error is put in a call's place and the other inverse distributions and XIRR are not substituted. The formula must give the cache back with the older answer, differ from GridCraft's own value there, and give GridCraft's value with the calls held (`MATCH(…)+MOD(5,0)` and `+NORMSINV(0.5)` cached `#N/A` were excused by a made-up error and gate again) |
 | 2026-11-12 | patch | `check`, older Excel versions: every old-answer entry is backed by real older-Excel evidence. IRR's `#NUM!` give-up (Newton on the rate) is replaced by the flows an Excel 2007 cache shows giving up (Excel iterates on the discount factor, so the old model excused `{-5,1}`, `{-100,50}`, a workbook's Ret!K12/K24 flows, and contradicted Excel 2002's own 0.45188 for -85, 120, 100, -138 at 22%); the NORMSINV/NORMINV tail `#N/A` is removed (Excel XP and 97 tables are numbers: KB 826772, McCullough and Wilson 2005, Knüsel); a call is replaced by its older answer only when its arguments are verified (literals, or references to cells whose cache GridCraft matches), so `NORMSINV(MATCH(…)*1E-7)` cached `#N/A` gates with the bare MATCH; the human-report reason names the evidenced answers. PMT with no periods, IRR `#DIV/0!` before Excel 2003 and MOD 2^27 are unchanged. |
 | 2026-11-29 | additive | `check --json`: `roundTrip.nonGating` lists round-trip categories that don't gate, with the same shape as `categories`; `totals.nonGatingDiffering` counts their files. The first is `formulaSpelling`: a formula read back the same whose formula-bar spelling was lost, changed or gained. `differing`, the exit code and every existing category are unchanged |
+| 2026-12-03 | additive | `check --json`: `roundTrip.nonGating` adds `filters` (sheet AutoFilter and table filter criteria), `slicers` (each slicer's binding and selection) and `hiddenLines` (hidden rows and columns with outline level and collapsed state, consecutive lines with the same change as one range). They are listed on every completed round trip, 0 included, and counted in `totals.nonGatingDiffering`; `differing`, the exit code and every gating category are unchanged |

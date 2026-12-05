@@ -534,7 +534,7 @@ fn stream(xml: &[u8], how: Streaming<'_>, cb: &mut dyn FnMut(El) -> Result<(), I
                     }
                     // Preserve a boundary when a shared string loses text at the cap.
                     // The next retained child carries it; consecutive losses need one boundary.
-                    if direct && parent.name == "si" && listed.is_some() && matches!(el.name.as_str(), "t" | "r") {
+                    if direct && matches!(parent.name.as_str(), "si" | "sstItem") && listed.is_some() && matches!(el.name.as_str(), "t" | "r") {
                         parent.pending_text_gap = true;
                     }
                     // A direct child of a name the caller doesn't list is nothing it reads: losing

@@ -79,6 +79,18 @@ pub(super) fn delete_sheet(s: &mut Session, p: &Json) -> Result<Json> {
         // Every reference into the deleted sheet becomes #REF!.
         cx.wb.rewrite_references(&|_, e| gridcraft_formula::adjust::delete_sheet(e, &name, &order));
         crate::cmd::edit::rewrite_python_refs(&mut cx.wb, &|_, e| gridcraft_formula::adjust::delete_sheet(e, &name, &order))?;
+        // A PivotTable source naming the deleted sheet's name (`Data!rData`), which the formula
+        // rewrite leaves as a name, can't be found either: it becomes #REF! like a range source.
+        let on_deleted = |pt: &gridcraft_model::PivotTable| gridcraft_core::split_sheet(&pt.source).0.is_some_and(|s| s.eq_ignore_ascii_case(&name));
+        for si in 0..cx.wb.sheets.len() {
+            if !cx.wb.sheets[si].pivots.iter().any(on_deleted) {
+                continue;
+            }
+            let Some(sh) = cx.wb.sheet_mut(si) else { continue };
+            for pt in sh.pivots.iter_mut().filter(|pt| on_deleted(pt)) {
+                pt.source = gridcraft_core::CellError::Ref.as_str().to_owned();
+            }
+        }
         for &(si, c) in &forgotten {
             if let Some(cell) = cx.wb.sheet_mut(si).and_then(|sh| sh.cells.get_mut(c)) {
                 super::edit::forget_value(cell);
@@ -111,18 +123,32 @@ pub(super) fn rename_sheet(s: &mut Session, p: &Json) -> Result<Json> {
         return Err(EngineError::Other("The workbook is protected and cannot be changed.".into()));
     }
     let i = target_sheet(s, p)?;
-    let Some(name) = str_param(p, "name").map(|n| n.trim().to_string()) else { return Err(bad("sheet.rename", "missing `name`")) };
+    let Some(name) = str_param(p, "name").map(|n| n.trim_matches(|c: char| c.is_whitespace() && !c.is_ascii_control()).to_string()) else {
+        return Err(bad("sheet.rename", "missing `name`"));
+    };
     s.doc()?.wb.check_sheet_name(&name, Some(i)).map_err(EngineError::Other)?;
     edit(s, |cx| {
         let old = cx.wb.sheet(i).map(|s| s.name.clone()).unwrap_or_default();
         cx.sheet_mut(i)?.name = name.clone();
         // Every reference the workbook holds follows the sheet.
         cx.wb.rewrite_references(&|_, e| gridcraft_formula::adjust::rename_sheet(e, &old, &name));
-        // A PivotChart follows its PivotTable's sheet. Only a sheet holding such a chart is
-        // copied, so the others stay shared with undo snapshots.
-        let on_old = |link: Option<&str>| link.and_then(crate::pivot::parse_chart_link).is_some_and(|(sheet, _)| sheet.eq_ignore_ascii_case(&old));
+        let on_old = |sheet: Option<String>| sheet.is_some_and(|s| s.eq_ignore_ascii_case(&old));
+        // A PivotTable source that names the sheet (`Data!$A$1:$C$9`, `Data!rData`) was rewritten
+        // above; one bound to a definition stays bound to it under the new text. A PivotChart and
+        // a slicer follow their PivotTable's sheet. Only a sheet holding one of these is copied,
+        // so the others stay shared with undo snapshots.
+        let stale_binding = |pt: &gridcraft_model::PivotTable| {
+            pt.binding.0.as_ref().is_some_and(|b| {
+                let (sheet, body) = gridcraft_core::split_sheet(&b.text);
+                b.text != pt.source && on_old(sheet) && pt.source == format!("{}!{body}", gridcraft_core::quote_sheet(&name))
+            })
+        };
+        let reaches = |sh: &Sheet| {
+            sh.pivots.iter().any(stale_binding)
+                || sh.charts.iter().any(|ch| on_old(ch.pivot.as_deref().and_then(crate::pivot::parse_chart_link).map(|(sheet, _)| sheet)))
+        };
         for si in 0..cx.wb.sheets.len() {
-            if !cx.wb.sheets.get(si).is_some_and(|sh| sh.charts.iter().any(|ch| on_old(ch.pivot.as_deref()))) {
+            if !cx.wb.sheets.get(si).is_some_and(|sh| reaches(sh)) {
                 continue;
             }
             let Some(sh) = cx.wb.sheet_mut(si) else { continue };
@@ -136,16 +162,19 @@ pub(super) fn rename_sheet(s: &mut Session, p: &Json) -> Result<Json> {
             // A PivotTable's source names the sheet (`Data!$A$1:$C$9`, `Data!rData`): it follows,
             // still bound to what it was.
             for pt in sh.pivots.iter_mut() {
-                let (sheet, body) = gridcraft_core::split_sheet(&pt.source);
-                if sheet.is_some_and(|s| s.eq_ignore_ascii_case(&old)) {
-                    let source = format!("{}!{body}", gridcraft_core::quote_sheet(&name));
-                    if let Some(b) = pt.binding.0.as_mut().filter(|b| b.text == pt.source) {
-                        b.text.clone_from(&source);
-                    }
-                    pt.source = source;
+                if stale_binding(pt)
+                    && let Some(b) = pt.binding.0.as_mut()
+                {
+                    b.text.clone_from(&pt.source);
                 }
             }
         }
+        // Kept content: PivotTables kept as read whose source was renamed above, kept tabs'
+        // sheet-scoped names, and the chart formulas behind kept tabs (patched in place; one that
+        // can't be is left as read, and the save leaves that tab out).
+        gridcraft_xlsx::rename_kept_pivot_sources(&mut cx.wb, &old, &name);
+        gridcraft_xlsx::rewrite_kept_names(&mut cx.wb, |e| gridcraft_formula::adjust::rename_sheet(e, &old, &name));
+        gridcraft_xlsx::rename_kept_chart_refs(&mut cx.wb, &old, &name);
         crate::cmd::edit::rewrite_cell_links(&mut cx.wb, None, |_, e| gridcraft_formula::adjust::rename_sheet(e, &old, &name));
         for n in &cx.wb.names {
             if gridcraft_formula::parse_name(&n.formula).is_ok() {
@@ -217,8 +246,14 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
             // Object ids are unique across the workbook (selection and the `{kind, id}` commands
             // rely on it), so the copied objects get fresh ones (free ones, even when a file used
             // the largest id).
-            let count =
-                sh.charts.len() + sh.images.len() + sh.shapes.len() + sh.tables.len() + sh.slicers.len() + sh.controls.len() + sh.groups.len();
+            let count = sh.charts.len()
+                + sh.images.len()
+                + sh.shapes.len()
+                + sh.tables.len()
+                + sh.slicers.len()
+                + sh.controls.len()
+                + sh.groups.len()
+                + sh.opaque_drawings.len();
             let ids = cx.wb.free_object_ids(count);
             if ids.len() < count {
                 return Err(bad("sheet.move", "no free object ids are left for the copied objects"));
@@ -235,6 +270,7 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
             sh.charts.iter_mut().for_each(|o| reassign(&mut o.id, DrawingRef::Chart));
             sh.images.iter_mut().for_each(|o| reassign(&mut o.id, DrawingRef::Image));
             sh.shapes.iter_mut().for_each(|o| reassign(&mut o.id, DrawingRef::Shape));
+            sh.opaque_drawings.iter_mut().for_each(|o| reassign(&mut o.id, DrawingRef::Opaque));
             sh.groups.iter_mut().for_each(|g| reassign(&mut g.id, DrawingRef::Group));
             for g in &mut sh.groups {
                 g.members.retain_mut(|r| {
@@ -279,7 +315,14 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                 t.xlsx_name = None;
                 retargets.push((std::mem::replace(&mut t.name, name), t.name.clone()));
             }
-            sh.controls.iter_mut().for_each(|o| o.id = fresh());
+            let mut control_files = std::mem::take(&mut sh.control_files);
+            for c in &mut sh.controls {
+                let old = c.id;
+                c.id = fresh();
+                if let Some(file) = control_files.remove(&old) {
+                    sh.control_files.insert(c.id, file);
+                }
+            }
             let at = to.min(n);
             // The copy gets its own copies of the sheet's names, referring to the copy, and of
             // the workbook's names that refer to the sheet (`Data (2)!Global` beside workbook
@@ -381,13 +424,14 @@ fn copied_sheet_name(wb: &gridcraft_model::Workbook, source: &str) -> String {
     let (mut base, mut separator, mut k) = copy_number(source);
     let mut candidate = String::new();
     loop {
-        let keep = 31usize.saturating_sub(k.ilog10() as usize + " (1)".len());
-        let mut chars = base.char_indices();
-        let (prefix, suffix_separator) = match chars.nth(keep) {
-            // With a glued suffix, one more base character fits without shortening.
-            Some((end, _)) if separator == " " || chars.next().is_some() => (base[..end].trim_end(), " "),
-            _ => (base, separator),
-        };
+        let keep = gridcraft_model::MAX_SHEET_NAME_UNITS.saturating_sub(k.ilog10() as usize + " (1)".len());
+        let prefix = gridcraft_model::sheet_name_prefix(base, keep);
+        let (prefix, suffix_separator) =
+            if prefix.len() == base.len() || (separator.is_empty() && gridcraft_model::sheet_name_prefix(base, keep + 1).len() == base.len()) {
+                (base, separator)
+            } else {
+                (prefix.trim_end(), " ")
+            };
         candidate.clear();
         candidate.push_str(if prefix.trim_start().is_empty() { "Sheet" } else { prefix });
         let tail = candidate.len();
@@ -395,12 +439,7 @@ fn copied_sheet_name(wb: &gridcraft_model::Workbook, source: &str) -> String {
         let collides = |name: &str| name.ends_with(&candidate[tail..]) && gridcraft_formula::same_name(name, &candidate);
         // Kept chart, dialog and macro tabs are absent from `wb.sheets`. A worksheet with the
         // same name would displace the kept tab on export.
-        let kept_collision = wb.preserved.as_deref().is_some_and(|p| {
-            p.sheets.iter().any(|s| {
-                let end = s.name.char_indices().nth(31).map_or(s.name.len(), |(i, _)| i);
-                collides(&s.name[..end])
-            })
-        });
+        let kept_collision = wb.preserved.as_deref().is_some_and(|p| p.sheets.iter().any(|s| collides(&s.name)));
         if !wb.sheets.iter().any(|sh| collides(&sh.name)) && !kept_collision {
             break;
         }

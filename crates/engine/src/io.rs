@@ -61,6 +61,10 @@ pub const MODIFY_PASSWORD_REQUIRED: &str = "is reserved by its author. Enter the
 pub const WRONG_PASSWORD: &str = "The password is incorrect.";
 /// The first open warning of a workbook decrypted with its password.
 pub const DECRYPTED_NOTICE: &str = "This workbook was password-protected. GridCraft saves it without the password.";
+/// The first open warning of a workbook decrypted with Excel's default password
+/// ([`gridcraft_xlsx::DEFAULT_PASSWORD`]), which opens without asking for one.
+pub const DEFAULT_PASSWORD_NOTICE: &str =
+    "This workbook was encrypted with Excel's default password, so it opened without asking for one. GridCraft saves it without encryption.";
 
 /// Parses a file's bytes into a workbook. `name` picks the format by extension when the bytes
 /// don't say. An encrypted workbook needs [`open_bytes_with_password`].
@@ -78,25 +82,51 @@ pub fn open_bytes_with_password(name: &str, bytes: &[u8], password: Option<&str>
 /// the text it holds, with no number, date or boolean conversion (identifiers such as GTINs, SKUs
 /// and ZIP codes survive). It does not apply to other formats.
 pub fn open_bytes_with(name: &str, bytes: &[u8], password: Option<&str>, csv_as_text: bool) -> Result<(Workbook, Vec<String>)> {
+    let OpenedWorkbook { workbook, warnings, .. } = open_with_source(name, bytes, password, csv_as_text)?;
+    Ok((workbook, warnings))
+}
+
+/// The workbook and the decrypted package, when the input was encrypted. A caller that needs to
+/// inspect the source package should use `decrypted` in place of the original bytes when present.
+pub struct OpenedWorkbook {
+    pub workbook: Workbook,
+    pub warnings: Vec<String>,
+    pub decrypted: Option<Vec<u8>>,
+}
+
+/// Like [`open_bytes_with_password`], also returning the bytes inside an encrypted workbook.
+pub fn open_bytes_with_source(name: &str, bytes: &[u8], password: Option<&str>) -> Result<OpenedWorkbook> {
+    open_with_source(name, bytes, password, false)
+}
+
+fn open_with_source(name: &str, bytes: &[u8], password: Option<&str>, csv_as_text: bool) -> Result<OpenedWorkbook> {
     if gridcraft_xlsx::sniff(bytes) != gridcraft_xlsx::Format::Encrypted {
         let (mut wb, warnings) = open_plain(name, bytes, csv_as_text)?;
         fit_imported_rows(&mut wb);
-        return Ok((wb, warnings));
+        return Ok(OpenedWorkbook { workbook: wb, warnings, decrypted: None });
     }
     // A scheme no password opens is said straight away, rather than after asking for one.
     let decrypt_error = |e: gridcraft_xlsx::DecryptError| EngineError::Other(decrypt_message(name, e));
-    let Some(password) = password else {
-        gridcraft_xlsx::check_encryption(bytes).map_err(decrypt_error)?;
-        return Err(EngineError::Other(format!("'{name}' {PASSWORD_REQUIRED}")));
+    let (plain, notice) = match password {
+        Some(password) => (gridcraft_xlsx::decrypt(bytes, password).map_err(decrypt_error)?, DECRYPTED_NOTICE),
+        None => {
+            gridcraft_xlsx::check_encryption(bytes).map_err(decrypt_error)?;
+            // A workbook Excel encrypted with its default password (one protected against changes
+            // with no password to open) opens without asking, as in Excel; any other is asked for.
+            match gridcraft_xlsx::decrypt(bytes, gridcraft_xlsx::DEFAULT_PASSWORD) {
+                Ok(plain) => (plain, DEFAULT_PASSWORD_NOTICE),
+                Err(gridcraft_xlsx::DecryptError::WrongPassword) => return Err(EngineError::Other(format!("'{name}' {PASSWORD_REQUIRED}"))),
+                Err(e) => return Err(decrypt_error(e)),
+            }
+        }
     };
-    let plain = gridcraft_xlsx::decrypt(bytes, password).map_err(decrypt_error)?;
     if gridcraft_xlsx::sniff(&plain) == gridcraft_xlsx::Format::Encrypted {
         return Err(EngineError::Other(format!("We can't open '{name}': the encrypted file is damaged (it holds another encrypted file).")));
     }
     let (mut wb, mut warnings) = open_plain(name, &plain, csv_as_text)?;
     fit_imported_rows(&mut wb);
-    warnings.insert(0, DECRYPTED_NOTICE.into());
-    Ok((wb, warnings))
+    warnings.insert(0, notice.into());
+    Ok(OpenedWorkbook { workbook: wb, warnings, decrypted: Some(plain) })
 }
 
 /// Fit automatic rows on open. The Mac XLSX profile recomputes automatic heights without
@@ -428,6 +458,8 @@ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, 
                 warnings.push(format!("{name}: {dropped} cells outside the 1,048,576 × 16,384 grid were dropped"));
             }
             warnings.extend(drop_damaged_values(&mut wb));
+            // A name the file formats forbid is repaired as every other reader repairs one.
+            warnings.extend(gridcraft_xlsx::repair_sheet_names(&mut wb).into_iter().map(str::to_owned));
             Ok((wb, warnings))
         }
         Some(FileKind::Sylk) => {
@@ -574,17 +606,17 @@ fn rename_first_sheet(wb: &mut Workbook, path: &str) {
     set_first_sheet_name(wb, stem);
 }
 
-/// Names the first sheet `name`, without the characters a sheet name can't hold and cut to 31
-/// characters; an empty or reserved result keeps the default name.
+/// Names the first sheet `name`, without the characters a sheet name can't hold
+/// ([`gridcraft_model::forbidden_in_sheet_name`]) and cut to 31 UTF-16 code units; a result a person
+/// couldn't type ([`Workbook::check_sheet_name`]: blank, or the reserved `History`) keeps the
+/// default name.
 fn set_first_sheet_name(wb: &mut Workbook, stem: &str) {
-    let clean: String = stem.chars().filter(|c| !matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')).take(31).collect();
-    let clean = clean.trim_matches('\'').to_string();
-    // "History" is reserved (see `Workbook::check_sheet_name`): keep the default name instead.
-    if !clean.is_empty()
-        && !clean.eq_ignore_ascii_case("History")
+    let clean: String = stem.chars().filter(|c| !gridcraft_model::forbidden_in_sheet_name(*c)).collect();
+    let clean = gridcraft_model::sheet_name_prefix(&clean, gridcraft_model::MAX_SHEET_NAME_UNITS).trim_matches('\'');
+    if wb.check_sheet_name(clean, Some(0)).is_ok()
         && let Some(sh) = wb.sheet_mut(0)
     {
-        sh.name = clean;
+        sh.name = clean.to_owned();
     }
 }
 

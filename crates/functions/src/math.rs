@@ -7,7 +7,8 @@ use gridcraft_core::{Array, CellError, Value};
 
 use crate::criteria::Criterion;
 use crate::util::{
-    A, MAX_CELLS, R, S, array_val, as_array, check_size, has, num, num_val, numbers, opt_num, round_half_away, text, text_val, to_sig_digits,
+    A, MAX_CELLS, R, S, array_val, as_array, check_size, has, num, num_val, num_without_bool, numbers, opt_num, round_half_away, text, text_val,
+    to_sig_digits,
 };
 use crate::{Arg, Ctx, FnSpec, VAR};
 
@@ -208,7 +209,10 @@ fn int_fn(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
 }
 
 fn mround(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let (x, m) = (num(a, 0)?, num(a, 1)?);
+    if !has(a, 0) || !has(a, 1) {
+        return Err(CellError::NA);
+    }
+    let (x, m) = (num_without_bool(a, 0)?, num_without_bool(a, 1)?);
     if m == 0.0 || x == 0.0 {
         return Ok(Value::Number(0.0));
     }
@@ -332,7 +336,7 @@ fn mod_fn(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     num_val(modulo(num(a, 0)?, num(a, 1)?)?)
 }
 fn quotient(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let (x, d) = (num(a, 0)?, num(a, 1)?);
+    let (x, d) = (num_without_bool(a, 0)?, num_without_bool(a, 1)?);
     num_val(clean(x / nonzero(d)?).trunc())
 }
 fn abs(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
@@ -356,6 +360,21 @@ fn sqrtpi(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     unary(a, |x| if x < 0.0 { Err(CellError::Num) } else { Ok((x * PI).sqrt()) })
 }
 
+/// Excel numeric exponentiation, shared by POWER and the `^` operator.
+pub fn pow(x: f64, y: f64) -> Value {
+    crate::util::finish(power_result(x, y).and_then(num_val))
+}
+
+fn power_result(x: f64, y: f64) -> R<f64> {
+    if x < 0.0 && y.fract() != 0.0 {
+        let denominator = (1.0 / y).abs().round();
+        if denominator % 2.0 == 1.0 && y.abs() == 1.0 / denominator {
+            return Ok(-(-x).powf(y));
+        }
+    }
+    power_of(x, y)
+}
+
 fn power_of(x: f64, y: f64) -> R<f64> {
     if x == 0.0 {
         if y == 0.0 {
@@ -373,7 +392,7 @@ fn power_of(x: f64, y: f64) -> R<f64> {
     if r.is_finite() { Ok(r) } else { Err(CellError::Num) }
 }
 fn power(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    num_val(power_of(num(a, 0)?, num(a, 1)?)?)
+    power_result(num(a, 0)?, num(a, 1)?).and_then(num_val)
 }
 fn exp(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     unary(a, |x| Ok(x.exp()))
@@ -568,11 +587,22 @@ fn lcm(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     fold_integers(a, c, 1, |acc, x| if acc == 0 || x == 0 { 0 } else { (acc / gcd2(acc, x)).saturating_mul(x) })
 }
 fn multinomial(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let v = numbers(a)?;
+    let mut values = a.iter().flat_map(|arg| {
+        let (values, nested) = match &arg.value {
+            Value::Array(arr) => (arr.data.as_slice(), true),
+            value => (std::slice::from_ref(value), arg.from_ref),
+        };
+        values.iter().map(move |value| (value, nested))
+    });
     let mut total = 0.0;
     let mut r = 1.0f64;
-    for x in v {
-        let k = x.trunc();
+    values.try_for_each(|(value, nested)| {
+        let k = match value {
+            Value::Empty => return Ok(()),
+            Value::Bool(_) => return Err(CellError::Value),
+            Value::Text(_) if nested => return Ok(()),
+            value => value.to_number()?.trunc(),
+        };
         if k < 0.0 {
             return Err(CellError::Num);
         }
@@ -581,21 +611,80 @@ fn multinomial(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
         if !r.is_finite() {
             return Err(CellError::Num);
         }
-    }
+        Ok(())
+    })?;
     num_val(r)
 }
 
 // ---------------------------------------------------------------------------------------------
 // Trigonometry
 
+/// Reduce small residuals near a nonzero multiple of π/2 with the low part of Excel's effective
+/// π/2. Excel's cached SIN, COS, TAN, SEC, CSC and COT results at multiples 1, 2 and 4 follow this
+/// reduction. The 1e-7 window is not a measured Excel threshold; the low-part term grows with the
+/// multiple, so far from the origin its effect beyond the window is unmeasured.
+fn near_quadrant(x: f64) -> Option<(i32, f64)> {
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    let quadrant = (x / half_pi).round();
+    if quadrant == 0.0 {
+        return None;
+    }
+    let residual = quadrant.mul_add(-half_pi, x);
+    if residual.abs() > 1e-7 {
+        return None;
+    }
+    // π/2 rounded to a 64-bit significand, minus the binary64 high part.
+    const HALF_PI_LO: f64 = 6.125_742_274_543_1e-17;
+    Some((quadrant as i32, quadrant.mul_add(-HALF_PI_LO, residual)))
+}
+
+fn excel_sin(x: f64) -> f64 {
+    match near_quadrant(x) {
+        Some((q, r)) if q % 2 == 0 => {
+            if q % 4 == 0 {
+                r.sin()
+            } else {
+                -r.sin()
+            }
+        }
+        _ => x.sin(),
+    }
+}
+
+fn excel_cos(x: f64) -> f64 {
+    match near_quadrant(x) {
+        Some((q, r)) if q % 2 != 0 => {
+            if q.rem_euclid(4) == 1 {
+                -r.sin()
+            } else {
+                r.sin()
+            }
+        }
+        _ => x.cos(),
+    }
+}
+
+fn excel_tan(x: f64) -> f64 {
+    match near_quadrant(x) {
+        Some((q, r)) => {
+            if q % 2 == 0 {
+                r.tan()
+            } else {
+                -1.0 / r.tan()
+            }
+        }
+        None => x.tan(),
+    }
+}
+
 fn sin(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    unary(a, |x| Ok(trig_arg(x)?.sin()))
+    unary(a, |x| Ok(excel_sin(trig_arg(x)?)))
 }
 fn cos(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    unary(a, |x| Ok(trig_arg(x)?.cos()))
+    unary(a, |x| Ok(excel_cos(trig_arg(x)?)))
 }
 fn tan(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    unary(a, |x| Ok(trig_arg(x)?.tan()))
+    unary(a, |x| Ok(excel_tan(trig_arg(x)?)))
 }
 fn asin(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     unary(a, |x| if x.abs() > 1.0 { Err(CellError::Num) } else { Ok(x.asin()) })
@@ -632,22 +721,22 @@ fn atanh(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     unary(a, |x| if x.abs() >= 1.0 { Err(CellError::Num) } else { Ok(x.atanh()) })
 }
 fn cot(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    unary(a, |x| Ok(1.0 / nonzero(trig_arg(x)?)?.tan()))
+    unary(a, |x| Ok(1.0 / nonzero(excel_tan(trig_arg(x)?))?))
 }
 fn coth(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    unary(a, |x| Ok(1.0 / nonzero(trig_arg(x)?)?.tanh()))
+    unary(a, |x| Ok(1.0 / nonzero(x)?.tanh()))
 }
 fn csc(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    unary(a, |x| Ok(1.0 / nonzero(trig_arg(x)?)?.sin()))
+    unary(a, |x| Ok(1.0 / nonzero(excel_sin(trig_arg(x)?))?))
 }
 fn csch(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    unary(a, |x| Ok(1.0 / nonzero(trig_arg(x)?)?.sinh()))
+    unary(a, |x| Ok(1.0 / nonzero(x)?.sinh()))
 }
 fn sec(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    unary(a, |x| Ok(1.0 / trig_arg(x)?.cos()))
+    unary(a, |x| Ok(1.0 / excel_cos(trig_arg(x)?)))
 }
 fn sech(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    unary(a, |x| Ok(1.0 / trig_arg(x)?.cosh()))
+    unary(a, |x| Ok(1.0 / x.cosh()))
 }
 fn acot(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     unary(a, |x| Ok(PI / 2.0 - x.atan()))
@@ -663,7 +752,7 @@ fn radians(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
 }
 
 fn seriessum(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let (x, n, m) = (num(a, 0)?, num(a, 1)?, num(a, 2)?);
+    let (x, n, m) = (num_without_bool(a, 0)?, num_without_bool(a, 1)?, num_without_bool(a, 2)?);
     let coeffs = as_array(&crate::util::arg(a, 3)?.value);
     let mut total = 0.0;
     for (i, c) in coeffs.iter().enumerate() {

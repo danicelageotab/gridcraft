@@ -157,7 +157,11 @@ pub fn finish_style_ids(out: &mut Out, fmt_id: &dyn Fn(&str) -> Option<u32>) {
 pub(super) type NameMap = HashMap<String, String>;
 
 fn rel_target(r: &PreservedRel, names: &NameMap) -> Option<String> {
-    if r.external { Some(r.target.clone()) } else { names.get(&normalize(&r.target)).map(|n| format!("/{n}")) }
+    if r.external || (r.target.starts_with('#') && kind(&r.rel_type) == "hyperlink") {
+        Some(r.target.clone())
+    } else {
+        names.get(&normalize(&r.target)).map(|n| format!("/{n}"))
+    }
 }
 
 /// A kept part's relationships, ids unchanged, targets renamed.
@@ -205,6 +209,24 @@ fn write_parts_named<'a>(out: &mut Out, parts: impl IntoIterator<Item = &'a Pres
         }
     }
     names
+}
+
+/// The parts are written once per sheet, even when several objects share them. Explicit root
+/// relationship IDs are reserved before the model's drawing objects allocate theirs.
+pub(crate) fn write_opaque_drawing_parts(sheet: &Sheet, rels: &mut Rels, out: &mut Out) {
+    if sheet.opaque_drawings.is_empty() {
+        return;
+    }
+    let packages = || sheet.opaque_drawings.iter().map(|o| &o.package);
+    let names = write_parts(out, packages().flat_map(|p| &p.parts));
+    let mut roots = HashSet::new();
+    for r in packages().flat_map(|p| &p.roots) {
+        if roots.insert(r.id.as_str())
+            && let Some(target) = rel_target(r, &names)
+        {
+            rels.add_kept(&r.id, &r.rel_type, target, r.external);
+        }
+    }
 }
 
 /// Adds the owner's relationships; returns old id → new id.
@@ -301,7 +323,7 @@ impl WorkbookKept {
                 Visibility::Hidden => " state=\"hidden\"",
                 Visibility::VeryHidden => " state=\"veryHidden\"",
             };
-            let name: String = s.name.chars().take(31).collect();
+            let name = xml::encode_xstring(&s.name);
             let id = ids.take(s.sheet_id);
             let _ = write!(x, "<sheet name=\"{}\" sheetId=\"{id}\"{state} r:id=\"{}\"/>", esc_attr(&name), esc_attr(&s.rid));
         }
@@ -332,7 +354,7 @@ pub(super) fn reachable_in<'a>(parts: &[PreservedPart], roots: impl Iterator<Ite
 
 /// The sheet names the formulas of a kept chart-kind part refer to; `None` when its XML doesn't
 /// parse. Parts without formulas (styles, colours) give none.
-fn plotted_sheets(q: &PreservedPart) -> Option<Vec<String>> {
+pub(super) fn plotted_sheets(q: &PreservedPart) -> Option<Vec<String>> {
     if !q.content_type.contains("chart") {
         return Some(vec![]);
     }
@@ -342,9 +364,9 @@ fn plotted_sheets(q: &PreservedPart) -> Option<Vec<String>> {
     Some(formulas.iter().flat_map(|f| sheet_names_in(f)).collect())
 }
 
-/// Sheet names as Excel compares them: the first 31 characters, ignoring ASCII case.
+/// GridCraft's sheet-name comparison (validated length, ASCII case only).
 fn same_sheet(a: &str, b: &str) -> bool {
-    a.chars().take(31).collect::<String>().eq_ignore_ascii_case(&b.chars().take(31).collect::<String>())
+    a.eq_ignore_ascii_case(b)
 }
 
 /// Every formula (`<c:f>`) of a chart part, depth first.
@@ -363,7 +385,7 @@ fn chart_formulas(el: &xml::El, out: &mut Vec<String>) {
 /// unquoted sheet name never starts with `#`.
 pub(crate) fn sheet_names_in(formula: &str) -> Vec<String> {
     let mut names = vec![];
-    let chars: Vec<char> = formula.chars().collect();
+    let chars: Vec<char> = formula.trim_start_matches('=').chars().collect();
     let at = |i: usize| chars.get(i).copied();
     let mut i = 0;
     while let Some(c) = at(i) {
@@ -1075,39 +1097,6 @@ pub(super) fn sheet_owned_parts(p: &Preserved) -> Vec<PreservedPart> {
     p.parts.iter().filter(|q| keep.contains(&normalize(&q.name))).cloned().collect()
 }
 
-fn parse_rels_bytes(bytes: &[u8]) -> Vec<(String, String, String, bool)> {
-    let Ok(root) = xml::parse(bytes) else { return Vec::new() };
-    root.kids("Relationship")
-        .filter_map(|r| {
-            let id = r.attr("Id")?.to_string();
-            let ty = r.attr("Type")?.to_string();
-            let target = r.attr("Target")?.to_string();
-            let ext = r.attr("TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("external"));
-            Some((id, ty, target, ext))
-        })
-        .collect()
-}
-
-fn format_rels_xml(items: &[(String, String, String, bool)]) -> String {
-    let mut s = format!("{XML_DECL}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
-    for (id, ty, target, ext) in items {
-        let _ = write!(
-            s,
-            "<Relationship Id=\"{}\" Type=\"{}\" Target=\"{}\"{}/>",
-            esc_attr(id),
-            esc_attr(ty),
-            esc_attr(target),
-            if *ext { " TargetMode=\"External\"" } else { "" }
-        );
-    }
-    s.push_str("</Relationships>");
-    s
-}
-
-fn next_rid_num(items: &[(String, String, String, bool)]) -> u32 {
-    items.iter().filter_map(|(id, _, _, _)| id.strip_prefix("rId").and_then(|n| n.parse::<u32>().ok())).max().unwrap_or(0).saturating_add(1)
-}
-
 fn write_user_shapes_subparts(parts: &[&PreservedPart], out: &mut Out) -> NameMap {
     let mut names = NameMap::new();
     let mut non_media = Vec::new();
@@ -1137,55 +1126,25 @@ fn write_user_shapes_subparts(parts: &[&PreservedPart], out: &mut Out) -> NameMa
     names
 }
 
-/// Adds the kept SVG companions of the pictures written in drawing `drawing_num`; `images` gives
-/// each written picture's id with the relationship id its `<a:blip>` was written with.
-pub(crate) fn attach_svg_blips<'r>(sheet: &Sheet, drawing_num: u32, images: impl Iterator<Item = (u32, &'r str)>, out: &mut Out) {
+/// Adds a kept SVG fallback to the same blip extension list as any editing layers.
+pub(crate) fn attach_svg_blips(sheet: &Sheet, images: impl Iterator<Item = u32>, rels: &mut Rels, blips: &mut HashMap<u32, String>, out: &mut Out) {
     let Some(p) = sheet.preserved.as_deref() else { return };
     let svg_map: HashMap<u32, &str> =
         p.elements.iter().filter(|e| e.slot == SLOT_DRAWING_SVG_BLIP).filter_map(|e| parse_svg_blip_meta(&e.xml)).collect();
     if svg_map.is_empty() {
         return;
     }
-    let drawing_part = format!("xl/drawings/drawing{drawing_num}.xml");
-    let drels_part = format!("xl/drawings/_rels/drawing{drawing_num}.xml.rels");
-    let mut rel_items = out.part_mut(&drels_part).map(|b| parse_rels_bytes(b)).unwrap_or_default();
-    let mut next_rid = next_rid_num(&rel_items);
-    let mut rels_changed = false;
-    let mut svg_patches: Vec<(String, String)> = Vec::new();
-    for (img_id, img_rid) in images {
+    for img_id in images {
         let Some(&target) = svg_map.get(&img_id) else { continue };
         let key = normalize(target);
         let Some(svg_part) = p.parts.iter().find(|q| normalize(&q.name) == key) else { continue };
         out.default_type("svg", "image/svg+xml");
         let file = out.image_part("svg", &svg_part.data);
-        let svg_rid = format!("rId{next_rid}");
-        next_rid = next_rid.saturating_add(1);
-        rel_items.push((svg_rid.clone(), format!("{NS_REL}/image"), format!("../media/{file}"), false));
-        svg_patches.push((img_rid.to_string(), svg_rid));
-        rels_changed = true;
-    }
-    if rels_changed {
-        let xml_bytes = format_rels_xml(&rel_items).into_bytes();
-        if let Some(slot) = out.part_mut(&drels_part) {
-            *slot = xml_bytes;
-        } else if !rel_items.is_empty() {
-            out.part(&drels_part, None, xml_bytes);
-        }
-    }
-    if !svg_patches.is_empty()
-        && let Some(bytes) = out.part_mut(&drawing_part)
-        && let Ok(mut xml) = String::from_utf8(std::mem::take(bytes))
-    {
-        for (img_rid, svg_rid) in svg_patches {
-            let needle = format!("<a:blip r:embed=\"{img_rid}\"/>");
-            let replacement = format!(
-                "<a:blip r:embed=\"{img_rid}\"><a:extLst><a:ext uri=\"{SVG_BLIP_EXT_URI}\"><asvg:svgBlip xmlns:asvg=\"{NS_ASVG}\" r:embed=\"{svg_rid}\"/></a:ext></a:extLst></a:blip>"
-            );
-            if let Some(pos) = xml.find(&needle) {
-                xml.replace_range(pos..pos + needle.len(), &replacement);
-            }
-        }
-        *bytes = xml.into_bytes();
+        let rid = rels.add("image", &format!("../media/{file}"));
+        let _ = write!(
+            blips.entry(img_id).or_default(),
+            "<a:ext uri=\"{SVG_BLIP_EXT_URI}\"><asvg:svgBlip xmlns:asvg=\"{NS_ASVG}\" r:embed=\"{rid}\"/></a:ext>"
+        );
     }
 }
 

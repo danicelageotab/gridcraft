@@ -32,12 +32,87 @@ fn t_pdf(t: f64, v: f64) -> f64 {
     (log_gamma_ratio - 0.5 * (v.ln() + std::f64::consts::PI.ln()) - (v + 1.0) / 2.0 * (t * t / v).ln_1p()).exp()
 }
 
-/// t ≥ 0 with P(T > t) = q, q in (0, 0.5].
-fn t_inv_upper(q: f64, v: f64) -> f64 {
+/// Student-t probability for t ≥ 0, using the exact small beta argument and stable
+/// prefactor. In upper-tail mode choose the beta orientation at its fraction's pivot;
+/// this avoids subtracting from 1 to recover a small argument inside the fraction.
+fn t_inverse_mass(t: f64, v: f64, density_at_zero: f64, central: bool) -> f64 {
+    let t2 = t * t;
+    // Combined in logs: far in the tail the power factor alone can underflow while the product is normal.
+    let front = (density_at_zero.ln() + t.ln() - 0.5 * (v + 1.0) * (t2 / v).ln_1p()).exp();
+    if central || t2 < 3.0 * v / (v + 2.0) {
+        let mass = 0.5 * reg_inc_beta_front(t2 / (v + t2), 0.5, v / 2.0, front);
+        if central { mass } else { 0.5 - mass }
+    } else {
+        0.5 * reg_inc_beta_front(v / (v + t2), v / 2.0, 0.5, front)
+    }
+}
+
+/// ln P(T > t) for t ≥ 2 and 1 ≤ v < 10⁶. Here the beta argument is below its
+/// fraction's pivot and the tail is linear in the prefactor, which stays in logs.
+fn t_upper_ln(t: f64, v: f64, ln_density_at_zero: f64) -> f64 {
+    let t2 = t * t;
+    let x = v / (v + t2);
+    let a = v / 2.0;
+    let ln_front = ln_density_at_zero + t.ln() - 0.5 * (v + 1.0) * (t2 / v).ln_1p();
+    ln_front + (0.5 * reg_inc_beta_front(x, a, 0.5, 1.0)).ln()
+}
+
+/// t ≥ 0 with P(T > t) = q = p / tails. Keeping `p` and `tails` separate avoids
+/// rounding q to zero before taking its logarithm.
+fn t_inv_upper(p: f64, tails: f64, v: f64) -> f64 {
+    let q = p / tails;
     if q >= 0.5 {
         return 0.0;
     }
-    invert(|t| t_upper(t, v), q, 0.0, 1.0, 1e60)
+    let delta = 0.5 - q;
+    if v >= 1e6 {
+        // Abramowitz & Stegun 26.7.5: t = z + g₁/v + g₂/v² + g₃/v³ + g₄/v⁴. At |z| ≈ 38.5 (the
+        // smallest binary64 tail) the next term is below 1e-17 absolute from 10⁶ degrees on,
+        // where the beta continued fraction, with a = v/2 and its argument near 1, has
+        // already lost about 1e-12 relative in the tails.
+        let z = if q > 0.25 {
+            invert(|x| 0.5 * erf(x / std::f64::consts::SQRT_2), delta, 0.0, 1.0, 1.0)
+        } else if q < 1e-300 {
+            // Invert Q(1/2, x)/(2q), not the rounded subnormal normal tail. At x=600
+            // this ratio is greater than one, and at x=800 it is less than one.
+            let ln_q = p.ln() - tails.ln();
+            let x = invert(
+                |x| {
+                    let front = (-x - ln_q + 0.5 * (x.ln() - std::f64::consts::PI.ln())).exp();
+                    0.5 * reg_gamma_q_front(0.5, x, front)
+                },
+                1.0,
+                600.0,
+                800.0,
+                800.0,
+            );
+            (2.0 * x).sqrt()
+        } else {
+            -norm_inv(q)
+        };
+        let z2 = z * z;
+        let g1 = (z2 + 1.0) / 4.0;
+        let g2 = ((5.0 * z2 + 16.0) * z2 + 3.0) / 96.0;
+        let g3 = (((3.0 * z2 + 19.0) * z2 + 17.0) * z2 - 15.0) / 384.0;
+        let g4 = ((((79.0 * z2 + 776.0) * z2 + 1482.0) * z2 - 1920.0) * z2 - 945.0) / 92_160.0;
+        let inv_v = 1.0 / v;
+        return z + z * inv_v * (g1 + inv_v * (g2 + inv_v * (g3 + inv_v * g4)));
+    }
+    let density_at_zero = t_pdf(0.0, v);
+    if q > 0.25 {
+        // Sterbenz: 1/2 − q is exact, unlike the spacing of upper-tail values near 1/2.
+        return invert(|t| t_inverse_mass(t, v, density_at_zero, true), delta, 0.0, 1.0, 1e60);
+    }
+    if q < 1e-310 {
+        // Compare in logs: below about 1e-310 a subnormal tail's rounding (5e-324 absolute)
+        // exceeds the rounding of ln q.
+        let ln_q = p.ln() - tails.ln();
+        let ln_density_at_zero = density_at_zero.ln();
+        // The tail at t = 2 is far larger than q for every supported v, and
+        // t² ≥ 4 stays safely above the beta switch at 3v/(v+2) < 3.
+        return invert(|t| t_upper_ln(t, v, ln_density_at_zero) - ln_q, 0.0, 2.0, 4.0, 1e60);
+    }
+    invert(|t| t_inverse_mass(t, v, density_at_zero, false), q, 0.0, 1.0, 1e60)
 }
 
 fn chi_inv(p: f64, v: f64) -> f64 {
@@ -400,13 +475,10 @@ pub(super) fn tdist_legacy(a: &[Arg], _: C) -> R<Value> {
 pub(super) fn t_inv(a: &[Arg], _: C) -> R<Value> {
     let p = num(a, 0)?;
     let v = df_arg(a, 1)?;
-    if p == 0.0 {
-        return Err(CellError::Div0);
-    }
     if !(p > 0.0 && p < 1.0) {
         return Err(CellError::Num);
     }
-    num_val(if p < 0.5 { -t_inv_upper(p, v) } else { t_inv_upper(1.0 - p, v) })
+    num_val(if p < 0.5 { -t_inv_upper(p, 1.0, v) } else { t_inv_upper(1.0 - p, 1.0, v) })
 }
 
 pub(super) fn t_inv_2t(a: &[Arg], _: C) -> R<Value> {
@@ -415,7 +487,7 @@ pub(super) fn t_inv_2t(a: &[Arg], _: C) -> R<Value> {
     if !(p > 0.0 && p <= 1.0) {
         return Err(CellError::Num);
     }
-    num_val(t_inv_upper(p / 2.0, v))
+    num_val(t_inv_upper(p, 2.0, v))
 }
 
 pub(super) fn t_test(a: &[Arg], _: C) -> R<Value> {
@@ -635,7 +707,7 @@ pub(super) fn binom_inv(a: &[Arg], _: C) -> R<Value> {
     let n = num(a, 0)?.trunc();
     let p = num(a, 1)?;
     let alpha = num(a, 2)?;
-    if n < 0.0 || !(0.0..=1.0).contains(&p) || !(0.0..=1.0).contains(&alpha) {
+    if n < 0.0 || !(p > 0.0 && p < 1.0 && alpha > 0.0 && alpha < 1.0) {
         return Err(CellError::Num);
     }
     // Smallest k with cdf(k) ≥ alpha, by bisection on the integer k.
@@ -659,12 +731,13 @@ pub(super) fn binom_inv(a: &[Arg], _: C) -> R<Value> {
 }
 
 pub(super) fn poisson_dist(a: &[Arg], _: C) -> R<Value> {
-    let x = num(a, 0)?.trunc();
+    let x = num(a, 0)?;
     let m = num(a, 1)?;
     let cum = boolean(a, 2)?;
     if x < 0.0 || m < 0.0 {
         return Err(CellError::Num);
     }
+    let x = x.trunc();
     num_val(if cum { poisson_cdf(x, m) } else { poisson_pmf(x, m) })
 }
 
@@ -761,17 +834,17 @@ pub(super) fn betadist_legacy(a: &[Arg], _: C) -> R<Value> {
 pub(super) fn beta_inv(a: &[Arg], _: C) -> R<Value> {
     let (p, al, be) = (num(a, 0)?, num(a, 1)?, num(a, 2)?);
     let (lo, hi) = beta_bounds(a, 3)?;
-    if al <= 0.0 || be <= 0.0 || !(0.0..=1.0).contains(&p) {
+    if al <= 0.0 || be <= 0.0 || !(p > 0.0 && p < 1.0) {
         return Err(CellError::Num);
     }
-    let z = if p == 0.0 {
-        0.0
-    } else if p == 1.0 {
-        1.0
+    if p > 0.5 {
+        // Invert the complementary tail directly rather than root-find on a CDF rounded near 1.
+        let z = invert(|x| reg_inc_beta(x, be, al), 1.0 - p, 0.0, 1.0, 1.0);
+        num_val(hi - z * (hi - lo))
     } else {
-        invert(|x| reg_inc_beta(x, al, be), p, 0.0, 1.0, 1.0)
-    };
-    num_val(lo + z * (hi - lo))
+        let z = invert(|x| reg_inc_beta(x, al, be), p, 0.0, 1.0, 1.0);
+        num_val(lo + z * (hi - lo))
+    }
 }
 
 pub(super) fn lognorm_dist(a: &[Arg], _: C) -> R<Value> {
@@ -789,7 +862,11 @@ pub(super) fn lognorm_inv(a: &[Arg], _: C) -> R<Value> {
     if !(p > 0.0 && p < 1.0) || sd <= 0.0 {
         return Err(CellError::Num);
     }
-    num_val((m + sd * norm_inv(p)).exp())
+    // Φ⁻¹(1/2 + d) = √(2π) d + O(d³). At this scale the nonlinear term rounds away;
+    // forming Φ(x) during refinement would discard bits of d before scaling by sd.
+    let d = p - 0.5;
+    let z = if d.abs() < 1e-9 { d * (2.0 * std::f64::consts::PI).sqrt() } else { norm_inv(p) };
+    num_val((m + sd * z).exp())
 }
 
 pub(super) fn weibull_dist(a: &[Arg], _: C) -> R<Value> {
@@ -858,8 +935,9 @@ pub(super) fn negbinom_dist(a: &[Arg], _: C) -> R<Value> {
         return Err(CellError::Num);
     }
     if cum {
-        if p == 0.0 {
-            return num_val(0.0);
+        // The cumulative path rejects the degenerate probabilities in Excel's cached results.
+        if !(p > 0.0 && p < 1.0) {
+            return Err(CellError::Num);
         }
         return num_val(reg_inc_beta(p, s, f + 1.0));
     }
@@ -885,7 +963,7 @@ pub(super) fn confidence_t(a: &[Arg], _: C) -> R<Value> {
     if n == 1.0 {
         return Err(CellError::Div0);
     }
-    num_val(t_inv_upper(al / 2.0, n - 1.0) * sd / n.sqrt())
+    num_val(t_inv_upper(al, 2.0, n - 1.0) * sd / n.sqrt())
 }
 
 pub(super) fn z_test(a: &[Arg], _: C) -> R<Value> {

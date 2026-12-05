@@ -6783,6 +6783,321 @@ fn source_drawing_placement_shifts_or_drops_by_anchor_mode() {
 }
 
 #[test]
+fn opaque_group_member_moves_and_its_parts_follow_sheet_copy_and_delete() {
+    use gridcraft_model::{AnchorMode, DrawingRef, OpaqueDrawing, OpaqueDrawingParts, PreservedPart, PreservedRel};
+    use std::sync::Arc;
+
+    let mut s = s();
+    let image = add_image(&mut s, "B5", AnchorMode::MoveOnly);
+    // Synthetic source payload; the XLSX reader/namespace/graph construction is tested separately.
+    let source = r#"<xdr:graphicFrame xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:d="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><xdr:nvGraphicFramePr><xdr:cNvPr id="3" name="Opaque"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="381000" cy="381000"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><d:relIds r:dm="rId1" r:lo="rId2" r:qs="rId3" r:cs="rId4"/></a:graphicData></a:graphic></xdr:graphicFrame>"#;
+    let types = ["diagramData", "diagramLayout", "diagramQuickStyle", "diagramColors"];
+    let roots: Vec<_> = types
+        .iter()
+        .enumerate()
+        .map(|(i, k)| PreservedRel {
+            id: format!("rId{}", i + 1),
+            rel_type: format!("http://schemas.openxmlformats.org/officeDocument/2006/relationships/{k}"),
+            target: format!("xl/diagrams/{k}.xml"),
+            external: false,
+        })
+        .collect();
+    let parts = roots
+        .iter()
+        .zip(types)
+        .map(|(r, k)| PreservedPart {
+            name: r.target.clone(),
+            content_type: "application/xml".into(),
+            data: format!("<{k}/>").into_bytes().into(),
+            ..Default::default()
+        })
+        .collect();
+    let (id, group) = {
+        let wb = Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+        let id = wb.next_object_id();
+        let group = id + 1;
+        let sh = wb.sheet_mut(0).unwrap();
+        let anchor = sh.images[0].anchor;
+        sh.opaque_drawings.push(OpaqueDrawing { id, anchor, xml: Arc::from(source), package: Arc::new(OpaqueDrawingParts { roots, parts }) });
+        sh.groups.push(gridcraft_model::DrawingGroup {
+            id: group,
+            name: "Mixed".into(),
+            anchor,
+            child_offset: (0, 0),
+            child_extent: (381000, 381000),
+            flip: (false, false),
+            rotation: 0,
+            members: vec![DrawingRef::Opaque(id), DrawingRef::Image(image)],
+            member_rotations: vec![],
+            file: None,
+        });
+        sh.drawing_order.insert(DrawingRef::Group(group), 1);
+        (id, group)
+    };
+    s.execute("home.insertRows", json!({"sheet": 0, "rows": "1:1"})).unwrap();
+    s.execute("sheet.move", json!({"sheet": 0, "to": 1, "copy": true})).unwrap();
+    let wb = &s.doc().unwrap().wb;
+    let first = wb.sheet(0).unwrap();
+    let copy = wb.sheet(1).unwrap();
+    let kept = &copy.opaque_drawings[0];
+    assert_eq!(first.opaque_drawings[0].anchor.cell.a1(), "B6");
+    assert_eq!(kept.anchor, first.opaque_drawings[0].anchor);
+    assert_ne!(kept.id, id);
+    assert_ne!(copy.groups[0].id, group);
+    assert_eq!(copy.groups[0].members[0], DrawingRef::Opaque(kept.id));
+    assert_eq!(copy.drawing_order[&DrawingRef::Group(copy.groups[0].id)], 1);
+    assert!(copy.object_ref(kept.id).is_none());
+    let saved = gridcraft_xlsx::write_xlsx(wb).unwrap();
+    let (reopened, _) = gridcraft_xlsx::read_xlsx(&saved).unwrap();
+    let names = |wb: &gridcraft_model::Workbook, sheet| -> Vec<String> {
+        let sh = wb.sheet(sheet).unwrap();
+        let o = &sh.opaque_drawings[0];
+        assert_eq!(o.anchor.cell.a1(), "B6");
+        assert_eq!(sh.groups[0].members[0], DrawingRef::Opaque(o.id));
+        o.package
+            .roots
+            .iter()
+            .map(|r| {
+                assert!(o.package.parts.iter().any(|p| p.name == r.target));
+                r.target.clone()
+            })
+            .collect()
+    };
+    let original = names(&reopened, 0);
+    let copied = names(&reopened, 1);
+    assert_eq!((original.len(), copied.len()), (4, 4));
+    assert!(original.iter().all(|n| !copied.contains(n)));
+    s.execute("home.deleteSheet", json!({"sheet": 0})).unwrap();
+    let saved = gridcraft_xlsx::write_xlsx(&s.doc().unwrap().wb).unwrap();
+    let (only, _) = gridcraft_xlsx::read_xlsx(&saved).unwrap();
+    assert_eq!(only.sheets.len(), 1);
+    let kept = names(&only, 0);
+    let zip = zip::ZipArchive::new(std::io::Cursor::new(saved)).unwrap();
+    for part in original.iter().chain(&copied).filter(|p| !kept.contains(p)) {
+        assert!(!zip.file_names().any(|n| n.is_ok_and(|n| n.as_ref() == part)), "stale closure part {part}");
+    }
+}
+
+#[test]
+fn json_drops_opaque_payloads_and_the_surviving_group_still_moves_and_saves() {
+    use gridcraft_model::{AnchorMode, DrawingGroup, DrawingRef, OpaqueDrawing, OpaqueDrawingParts, PreservedPart};
+    use std::sync::Arc;
+
+    let mut session = s();
+    let image = add_image(&mut session, "B5", AnchorMode::MoveOnly);
+    let wb = Arc::make_mut(&mut session.doc_mut().unwrap().wb);
+    let id = wb.next_object_id();
+    let group = id + 1;
+    let sh = wb.sheet_mut(0).unwrap();
+    let anchor = sh.images[0].anchor;
+    sh.opaque_drawings.push(OpaqueDrawing {
+        id,
+        anchor,
+        xml: Arc::from("<opaque-test-payload/>"),
+        package: Arc::new(OpaqueDrawingParts {
+            roots: vec![],
+            parts: vec![PreservedPart { name: "xl/opaque-test-part.xml".into(), ..Default::default() }],
+        }),
+    });
+    sh.groups.push(DrawingGroup {
+        id: group,
+        name: "Mixed".into(),
+        anchor,
+        child_offset: (0, 0),
+        child_extent: (381000, 381000),
+        flip: (false, false),
+        rotation: 0,
+        member_rotations: vec![],
+        members: vec![DrawingRef::Opaque(id), DrawingRef::Image(image)],
+        file: None,
+    });
+
+    let saved = crate::io::save_bytes(wb, "book.json").unwrap();
+    let text = std::str::from_utf8(&saved).unwrap();
+    assert!(!text.contains("opaque_drawings") && !text.contains("opaque-test-"));
+    let (mut opened, _) = crate::io::open_bytes("book.json", &saved).unwrap();
+    let sh = opened.sheet_mut(0).unwrap();
+    assert!(sh.opaque_drawings.is_empty());
+    assert_eq!(sh.groups[0].members, [DrawingRef::Opaque(id), DrawingRef::Image(image)]);
+    let from = sh.drawing_rect(DrawingRef::Group(group)).unwrap();
+    sh.transform_group(group, from, gridcraft_model::ObjectRect { x: from.x + 64.0, ..from });
+    let moved = sh.images[0].anchor;
+    assert_ne!(moved.cell, anchor.cell);
+
+    let saved = crate::io::save_bytes(&opened, "book.xlsx").unwrap();
+    let (back, report) = gridcraft_xlsx::read_xlsx(&saved).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let sh = back.sheet(0).unwrap();
+    assert!(sh.opaque_drawings.is_empty());
+    assert_eq!(sh.images[0].anchor.cell, moved.cell);
+    assert_eq!(sh.groups[0].members, [DrawingRef::Image(sh.images[0].id)]);
+}
+
+const SMARTART_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const SMARTART_DATA: &str = r#"<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram"><dgm:extLst><dgm:ext uri="{C1}"><dsp:dataModelExt relId="rId6"/></dgm:ext></dgm:extLst></dgm:dataModel>"#;
+
+/// A one-sheet package whose drawing groups a SmartArt diagram (`rId1`–`rId4`, cache backlink
+/// `rId6`) with an editable rectangle.
+fn smartart_package() -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let r = SMARTART_REL;
+    let drawing = format!(
+        r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="{r}"><xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>11</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="2" name="Mixed"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2438400" cy="1905000"/><a:chOff x="0" y="0"/><a:chExt cx="2438400" cy="1905000"/></a:xfrm></xdr:grpSpPr><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="3" name="Diagram 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="1219200" cy="1905000"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" r:dm="rId1" r:lo="rId2" r:qs="rId3" r:cs="rId4"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="4" name="Box"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="1219200" y="0"/><a:ext cx="1219200" cy="1905000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr><xdr:txBody><a:bodyPr/><a:p><a:r><a:t>Box</a:t></a:r></a:p></xdr:txBody></xdr:sp></xdr:grpSp><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#
+    );
+    let rel = |id: &str, ty: &str, target: &str| format!(r#"<Relationship Id="{id}" Type="{ty}" Target="{target}"/>"#);
+    let rels = |items: &[String]| {
+        format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{}</Relationships>"#, items.concat())
+    };
+    let parts = [
+        (
+            "[Content_Types].xml",
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>"#.to_string(),
+        ),
+        ("_rels/.rels", rels(&[rel("rId1", &format!("{r}/officeDocument"), "xl/workbook.xml")])),
+        ("xl/workbook.xml", format!(r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{r}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#)),
+        ("xl/_rels/workbook.xml.rels", rels(&[rel("rId1", &format!("{r}/worksheet"), "worksheets/sheet1.xml")])),
+        ("xl/worksheets/sheet1.xml", format!(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{r}"><sheetData/><drawing r:id="rId1"/></worksheet>"#)),
+        ("xl/worksheets/_rels/sheet1.xml.rels", rels(&[rel("rId1", &format!("{r}/drawing"), "../drawings/drawing1.xml")])),
+        ("xl/drawings/drawing1.xml", drawing),
+        (
+            "xl/drawings/_rels/drawing1.xml.rels",
+            rels(&[
+                rel("rId1", &format!("{r}/diagramData"), "../diagrams/data1.xml"),
+                rel("rId2", &format!("{r}/diagramLayout"), "../diagrams/layout1.xml"),
+                rel("rId3", &format!("{r}/diagramQuickStyle"), "../diagrams/quickStyle1.xml"),
+                rel("rId4", &format!("{r}/diagramColors"), "../diagrams/colors1.xml"),
+                rel("rId6", "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing", "../diagrams/drawing1.xml"),
+            ]),
+        ),
+        ("xl/diagrams/data1.xml", SMARTART_DATA.to_string()),
+        ("xl/diagrams/layout1.xml", "<layout-bytes/>".into()),
+        ("xl/diagrams/quickStyle1.xml", "<style-bytes/>".into()),
+        ("xl/diagrams/colors1.xml", "<colors-bytes/>".into()),
+        ("xl/diagrams/drawing1.xml", format!(r#"<dsp:drawing xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:r="{r}"><dsp:spTree><dsp:pic r:embed="rId1"/></dsp:spTree></dsp:drawing>"#)),
+        ("xl/diagrams/_rels/drawing1.xml.rels", rels(&[rel("rId1", &format!("{r}/image"), "../media/cached.png")])),
+        ("xl/media/cached.png", "cached png bytes".into()),
+    ];
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, data) in parts {
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(data.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// The parts of a saved package, by name.
+fn package_parts(bytes: &[u8]) -> std::collections::HashMap<String, Vec<u8>> {
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    (0..zip.len())
+        .map(|i| {
+            let mut f = zip.by_index(i).unwrap();
+            let mut data = Vec::new();
+            f.read_to_end(&mut data).unwrap();
+            (f.name().unwrap().to_string(), data)
+        })
+        .collect()
+}
+
+/// A part's relationships as (id, type, resolved target or external target, external).
+type PartRels = Vec<(String, String, String, bool)>;
+
+/// The relationships of `part`.
+fn part_rels(parts: &std::collections::HashMap<String, Vec<u8>>, part: &str) -> PartRels {
+    let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
+    let Some(xml) = parts.get(&format!("{dir}/_rels/{file}.rels")) else { return vec![] };
+    let xml = std::str::from_utf8(xml).unwrap();
+    let attr = |el: &str, name: &str| el.split_once(&format!(" {name}=\"")).map(|(_, v)| v[..v.find('"').unwrap()].replace("&amp;", "&"));
+    xml.split("<Relationship ")
+        .skip(1)
+        .map(|el| {
+            let el = &format!(" {el}");
+            let external = attr(el, "TargetMode").as_deref() == Some("External");
+            let target = attr(el, "Target").unwrap();
+            let resolved = if external || target.starts_with('#') {
+                target
+            } else {
+                let mut path: Vec<&str> = if target.starts_with('/') { vec![] } else { dir.split('/').filter(|s| !s.is_empty()).collect() };
+                for seg in target.trim_start_matches('/').split('/') {
+                    if seg == ".." {
+                        path.pop();
+                    } else {
+                        path.push(seg);
+                    }
+                }
+                path.join("/")
+            };
+            (attr(el, "Id").unwrap(), attr(el, "Type").unwrap(), resolved, external)
+        })
+        .collect()
+}
+
+/// Each sheet's drawing: every `r:` reference resolves, every internal target exists, and no
+/// relationship ID repeats. Returns (drawing part, its XML, its relationships) per sheet.
+fn resolved_drawings(bytes: &[u8]) -> Vec<(String, String, PartRels)> {
+    let parts = package_parts(bytes);
+    let mut sheets: Vec<_> = parts.keys().filter(|n| n.starts_with("xl/worksheets/sheet") && n.ends_with(".xml")).cloned().collect();
+    sheets.sort();
+    let mut out = vec![];
+    for sheet in sheets {
+        let Some((_, _, drawing, _)) = part_rels(&parts, &sheet).into_iter().find(|r| r.1.ends_with("/drawing")) else { continue };
+        let xml = String::from_utf8(parts[&drawing].clone()).unwrap();
+        let rels = part_rels(&parts, &drawing);
+        let mut ids = std::collections::HashSet::new();
+        for (id, _, target, external) in &rels {
+            assert!(ids.insert(id.clone()), "{drawing}: duplicate {id}");
+            assert!(*external || target.starts_with('#') || parts.contains_key(target), "{drawing}: dangling {id} -> {target}");
+        }
+        let mut rest = xml.as_str();
+        while let Some(i) = rest.find(" r:") {
+            rest = &rest[i + 3..];
+            let (_, tail) = rest.split_once("=\"").unwrap();
+            let id = &tail[..tail.find('"').unwrap()];
+            assert!(ids.contains(id), "{drawing}: {id} names no relationship");
+        }
+        out.push((drawing, xml, rels));
+    }
+    out
+}
+
+/// A copied sheet's kept SmartArt has its own diagram parts, and the cached layout its data part
+/// names by `dsp:dataModelExt/@relId` is a relationship of the copy's own drawing.
+#[test]
+fn a_copied_smartart_keeps_its_cache_backlink_on_its_own_drawing() {
+    let mut s = Session::new();
+    s.execute("file.open", json!({"name": "smart.xlsx", "base64": crate::io::base64_encode(&smartart_package())})).unwrap();
+    s.execute("sheet.move", json!({"sheet": 0, "to": 1, "copy": true})).unwrap();
+    let wb = &s.doc().unwrap().wb;
+    assert_eq!((wb.sheet(0).unwrap().opaque_drawings.len(), wb.sheet(1).unwrap().opaque_drawings.len()), (1, 1));
+    let saved = crate::io::save_bytes(wb, "smart.xlsx").unwrap();
+    let parts = package_parts(&saved);
+    let drawings = resolved_drawings(&saved);
+    assert_eq!(drawings.len(), 2);
+    let mut caches = vec![];
+    let mut data_parts = vec![];
+    for (drawing, xml, rels) in &drawings {
+        assert!(xml.contains(r#"r:dm="rId1" r:lo="rId2" r:qs="rId3" r:cs="rId4""#), "{drawing}: {xml}");
+        let find = |id: &str| rels.iter().find(|r| r.0 == id).unwrap_or_else(|| panic!("{drawing}: no {id} in {rels:?}"));
+        let data = &find("rId1").2;
+        assert_eq!(parts[data], SMARTART_DATA.as_bytes(), "{drawing}");
+        let cache = find("rId6");
+        assert!(cache.1.ends_with("/diagramDrawing") && !cache.3, "{drawing}: {cache:?}");
+        let cached = part_rels(&parts, &cache.2);
+        assert_eq!(parts[&cached[0].2], b"cached png bytes");
+        caches.push(cache.2.clone());
+        data_parts.push(data.clone());
+    }
+    assert_ne!(caches[0], caches[1], "each sheet's drawing has its own cache part");
+    assert_ne!(data_parts[0], data_parts[1], "each sheet's drawing has its own data part");
+    // Reopened, both sheets still keep their diagram, grouped with the rectangle.
+    let (back, warnings) = crate::io::open_bytes("smart.xlsx", &saved).unwrap();
+    for sh in &back.sheets {
+        assert_eq!(sh.opaque_drawings.len(), 1, "{warnings:?}");
+        assert_eq!(sh.groups[0].members[0], gridcraft_model::DrawingRef::Opaque(sh.opaque_drawings[0].id));
+    }
+}
+
+#[test]
 fn source_group_placement_survives_copy_and_only_safe_line_edits() {
     use gridcraft_model::{AnchorMode, DrawingFile, DrawingGroup, DrawingMarker, DrawingPlacement, DrawingRef, GroupFile, GroupFileMember};
     let mut s = s();
@@ -8339,6 +8654,27 @@ fn encrypted_workbooks_open_with_their_password() {
     assert!(!s.take_ui_requests().iter().any(|r| matches!(r, crate::UiRequest::Message(_))));
     let journal = serde_json::to_string(&s.journal).unwrap();
     assert!(!journal.contains(PW), "the password never reaches the journal");
+}
+
+/// A workbook Excel encrypted with its default password ([MS-XLSB] 2.4.311 notes; [MS-OFFCRYPTO]
+/// 2.4.1 note) opens without asking, Agile and Standard alike; another password is still asked for.
+#[test]
+fn workbooks_encrypted_with_the_default_password_open_without_asking() {
+    let mut src = s();
+    src.execute("cell.set", json!({"cell": "A1", "input": "42"})).unwrap();
+    let xlsx = crate::io::save_bytes(&src.doc().unwrap().wb, "book.xlsx").unwrap();
+    let default = gridcraft_xlsx::DEFAULT_PASSWORD;
+    for file in [gridcraft_xlsx::testing::encrypt_workbook(&xlsx, default), gridcraft_xlsx::testing::encrypt_workbook_standard(&xlsx, default)] {
+        let mut s = Session::new();
+        let r = s.execute("file.open", json!({"name": "Protected.xlsx", "base64": crate::io::base64_encode(&file)})).unwrap();
+        assert_eq!(r["warnings"][0], crate::io::DEFAULT_PASSWORD_NOTICE);
+        assert_eq!(v(&s, "A1"), Value::Number(42.0));
+        // Save never replaces the encrypted original, and the notice stays out of message boxes.
+        assert_eq!(s.doc().unwrap().path, None);
+        assert!(!s.take_ui_requests().iter().any(|r| matches!(r, crate::UiRequest::Message(_))));
+    }
+    let err = crate::io::open_bytes("Secret.xlsx", &encrypted_book("synthetic-pw-5523")).unwrap_err().to_string();
+    assert!(err.contains(crate::io::PASSWORD_REQUIRED), "{err}");
 }
 
 #[test]
@@ -11384,9 +11720,11 @@ fn text_to_columns_keeps_a_mid_field_quote() {
     assert_eq!(v(&s, "B1"), Value::text("abc"));
 }
 
+mod kept_tab_names;
 mod seams;
 mod sheet_copy_names;
 mod sheet_copy_tables;
+mod sheet_name_rule;
 
 #[test]
 fn a_saved_workbook_keeps_its_values_until_an_edit_reaches_them() {
@@ -11858,13 +12196,14 @@ fn sheet_rename_renames_a_pivot_source() {
 }
 
 /// A defined name's references are on no sheet, whatever a sheet is called: inserting rows on
-/// a sheet named with a control character leaves a name's unqualified reference alone.
+/// a sheet named with a control character (which no command or reader gives a sheet any more,
+/// but a workbook built in code can hold) leaves a name's unqualified reference alone.
 #[test]
 fn names_are_on_no_sheet_whatever_the_sheet_is_called() {
     let mut s = s();
     s.execute("formulas.defineName", json!({"name": "Nm", "refersTo": "=$A$1"})).unwrap();
     let before = s.doc().unwrap().wb.names.iter().find(|n| n.name == "Nm").map(|n| n.formula.clone());
-    s.execute("sheet.rename", json!({"sheet": 0, "name": "\u{0}"})).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap().name = "\u{0}".into();
     s.execute("home.insertRows", json!({"rows": "1:1"})).unwrap();
     let after = s.doc().unwrap().wb.names.iter().find(|n| n.name == "Nm").map(|n| n.formula.clone());
     assert!(before.is_some());

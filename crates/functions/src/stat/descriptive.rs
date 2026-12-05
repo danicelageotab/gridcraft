@@ -364,12 +364,24 @@ pub(super) fn mode_mult(a: &[Arg], _: C) -> R<Value> {
     col_value(m)
 }
 
+/// The data of SMALL / LARGE: as [`arg_nums`], except that a one-cell reference counts only a
+/// number, like a range does. Excel's cached results in a public test workbook: `SMALL(I9,1)` is
+/// `#NUM!` with TRUE, "Hello" or the formula text "13" in I9, while `SMALL(TRUE,1)` is 1 and
+/// `SMALL("3.4",1)` is 3.4.
+fn kth_data(a: &[Arg]) -> R<Vec<f64>> {
+    let x = arg(a, 0)?;
+    match &x.value {
+        Value::Bool(_) | Value::Text(_) if x.from_ref => Ok(Vec::new()),
+        v => array_numbers(v),
+    }
+}
+
 pub(super) fn large(a: &[Arg], _: C) -> R<Value> {
-    num_val(kth(arg_nums(a, 0)?, num(a, 1)?, true)?)
+    num_val(kth(kth_data(a)?, num(a, 1)?, true)?)
 }
 
 pub(super) fn small(a: &[Arg], _: C) -> R<Value> {
-    num_val(kth(arg_nums(a, 0)?, num(a, 1)?, false)?)
+    num_val(kth(kth_data(a)?, num(a, 1)?, false)?)
 }
 
 pub(super) fn rank_impl(a: &[Arg], avg: bool) -> R<Value> {
@@ -401,22 +413,24 @@ pub(super) fn percentrank_impl(a: &[Arg], exc: bool) -> R<Value> {
         return Err(CellError::NA);
     }
     let n = s.len() as f64;
-    let rank_of = |v: f64| -> f64 {
-        let less = s.iter().filter(|&&y| y < v).count() as f64;
+    let rank = |i: usize| -> f64 {
         if exc {
-            (less + 1.0) / (n + 1.0)
-        } else if n <= 1.0 {
+            (i as f64 + 1.0) / (n + 1.0)
+        } else if n == 1.0 {
             1.0
         } else {
-            less / (n - 1.0)
+            i as f64 / (n - 1.0)
         }
     };
-    let r = if s.contains(&x) {
-        rank_of(x)
+    let i = s.partition_point(|&y| y < x);
+    let hi = s.get(i).copied().ok_or(CellError::NA)?;
+    let r = if x == hi {
+        rank(i)
     } else {
-        let lo = s.iter().copied().filter(|&y| y < x).fold(f64::NEG_INFINITY, f64::max);
-        let hi = s.iter().copied().filter(|&y| y > x).fold(f64::INFINITY, f64::min);
-        let (rl, rh) = (rank_of(lo), rank_of(hi));
+        // Between distinct values, interpolate from the last copy of the smaller
+        // value to the first copy of the larger one. Exact hits use the first copy.
+        let lo = s.get(i.wrapping_sub(1)).copied().ok_or(CellError::NA)?;
+        let (rl, rh) = (rank(i - 1), rank(i));
         rl + (x - lo) / (hi - lo) * (rh - rl)
     };
     // From significance 15 up Excel returns 15 significant digits, rounded.
@@ -468,6 +482,9 @@ pub(super) fn skew(v: &[f64]) -> R<f64> {
 }
 
 pub(super) fn skew_p(v: &[f64]) -> R<f64> {
+    if v.len() < 3 {
+        return Err(CellError::Div0);
+    }
     let m = mean(v)?;
     let s = var_p(v)?.sqrt();
     if s == 0.0 {
@@ -501,9 +518,25 @@ pub(super) fn avedev(v: &[f64]) -> R<f64> {
     Ok(v.iter().map(|x| (x - m).abs()).sum::<f64>() / v.len() as f64)
 }
 
+/// Blank cells among the bins count as zero (Excel's cached FREQUENCY in two public workbooks).
+/// Blank cells and text among the data are ignored, and so is text among the bins.
 pub(super) fn frequency(a: &[Arg], _: C) -> R<Value> {
     let data = arg_nums(a, 0)?;
-    let bins = arg_nums(a, 1)?;
+    let bins = match &arg(a, 1)?.value {
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.data.len());
+            for v in arr.iter() {
+                match v {
+                    Value::Number(n) => out.push(*n),
+                    Value::Empty => out.push(0.0),
+                    Value::Error(e) => return Err(*e),
+                    _ => {}
+                }
+            }
+            out
+        }
+        v => array_numbers(v)?,
+    };
     if bins.is_empty() {
         return col_value(vec![data.len() as f64]);
     }
@@ -527,6 +560,9 @@ pub(super) fn prob(a: &[Arg], _: C) -> R<Value> {
     let (xs, ps) = arg_pairs(a, 0, 1)?;
     let lo = num(a, 2)?;
     let hi = if has(a, 3) { num(a, 3)? } else { lo };
+    if ps.is_empty() {
+        return Err(CellError::Div0);
+    }
     if ps.iter().any(|&p| p <= 0.0 || p > 1.0) {
         return Err(CellError::Num);
     }
@@ -568,12 +604,16 @@ pub fn aggregate_values_k(function_num: u32, values: &[Value], k: &Value) -> Val
 
 fn aggregate_impl(function_num: u32, values: &[Value], k: Option<&Value>) -> R<Value> {
     let code = if (101..=111).contains(&function_num) { function_num - 100 } else { function_num };
+    // COUNT and COUNTA count over error values as their worksheet functions do: COUNT skips
+    // them, COUNTA counts them (Excel's cached results in a public test workbook:
+    // `SUBTOTAL(2,B1:B4)` is 3 and `SUBTOTAL(3,B1:B4)` is 4 with `#DIV/0!` in B2).
+    let counting = matches!(code, 2 | 3);
     let mut xs = Vec::new();
     let mut nonempty = 0usize;
     let mut push = |v: &Value| -> R<()> {
         match v {
             Value::Number(n) => xs.push(*n),
-            Value::Error(e) => return Err(*e),
+            Value::Error(e) if !counting => return Err(*e),
             _ => {}
         }
         if !v.is_empty() {

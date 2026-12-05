@@ -1,4 +1,4 @@
-use super::array::{operator_compare, operator_number};
+use super::array::{Agg, RangeSum, operator_compare, operator_number};
 use super::format::{cell_format_code, r1c1_to_a1};
 use super::{Area, Arg, Array, CellError, Ev, Evaluator, Expr, FnCtx, MAX_CELLS, Value, err, linked_parts};
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
@@ -13,9 +13,13 @@ fn search_len(area: &Area, keys: &Area, vertical: bool) -> usize {
 }
 
 impl<'h> Evaluator<'h> {
-    /// Whole rows/columns trimmed for ROW()/COLUMN() arrays.
-    pub(super) fn trim_lines(&mut self, a: &Area) -> RangeRef {
-        if a.range.is_full_cols() || a.range.is_full_rows() { self.trim(a) } else { a.range }
+    /// Whole-line coordinates follow value reads only when the requested axis reaches the grid
+    /// edge, so `(7:7<>"")*COLUMN(7:7)` lines up. A bounded axis such as `ROW(1:175)` has
+    /// exactly the requested coordinates regardless of the perpendicular used extent.
+    pub(super) fn trim_lines(&mut self, a: &Area, is_row: bool) -> RangeRef {
+        let line = a.range.is_full_cols() || a.range.is_full_rows();
+        let axis_at_edge = if is_row { a.range.end.row == MAX_ROWS - 1 } else { a.range.end.col == MAX_COLS - 1 };
+        if line && axis_at_edge { self.read_range(a) } else { a.range }
     }
     pub(super) fn offset(&mut self, args: &[Expr]) -> Ev {
         self.host.note_volatile();
@@ -732,6 +736,14 @@ impl<'h> Evaluator<'h> {
         let skip_errors = matches!(options, 2 | 3 | 6 | 7);
         // SUBTOTAL always leaves out nested SUBTOTAL/AGGREGATE cells (101-111 too); AGGREGATE does so for options 0-3.
         let skip_nested = name == "SUBTOTAL" || options <= 3;
+        let sum = name == "SUBTOTAL" && func == 9;
+        let mut total = RangeSum::default();
+        let mut sum_error = None;
+        let mut add = |v: &Value| {
+            if sum_error.is_none() {
+                sum_error = total.add_cell(Agg::Sum, v).err();
+            }
+        };
         let mut values = Vec::new();
         let mut k = None;
         let refs = if aggregate_array_form { &rest[..1] } else { rest };
@@ -807,12 +819,21 @@ impl<'h> Evaluator<'h> {
                         if skip_errors && v.is_error() {
                             continue;
                         }
-                        values.push(v);
+                        if sum {
+                            add(&v);
+                        } else {
+                            values.push(v);
+                        }
                     }
                 }
+                Input::Values(Value::Array(a)) if sum => a.iter().for_each(&mut add),
+                Input::Values(v) if sum => add(&v),
                 Input::Values(Value::Array(a)) => values.extend(a.data.iter().filter(|v| !(skip_errors && v.is_error())).cloned()),
                 Input::Values(v) => values.push(v),
             }
+        }
+        if sum {
+            return sum_error.map_or_else(|| Ev::V(total.sum_value()), err);
         }
         if let Some(k) = k {
             return Ev::V(gridcraft_functions::aggregate_values_k(func, &values, &k));

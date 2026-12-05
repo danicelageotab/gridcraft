@@ -1,6 +1,6 @@
 //! Date and time functions.
 
-use gridcraft_core::date::{DateTime, datetime_from_serial, days_in_month, is_leap, serial_from_ymd, serial_in_system};
+use gridcraft_core::date::{DateTime, datetime_from_serial, days_in_month, days_in_month_in, is_leap, max_serial, serial_from_ymd, serial_in_system};
 use gridcraft_core::parse::parse_date_time_text;
 use gridcraft_core::{CellError, DateSystem, Value};
 
@@ -12,13 +12,34 @@ const MAX_SERIAL: f64 = 2_958_465.0;
 const ND: &[bool] = &[true, true, false];
 const NDI: &[bool] = &[true, true, true, false];
 
-/// A date serial argument (truncated to whole days when `whole`). Out of range → `#NUM!`.
-fn serial_arg(a: &[Arg], i: usize, sys: DateSystem) -> R<f64> {
-    let n = scalar(arg(a, i)?).to_number_in(sys)?;
-    if !(0.0..MAX_SERIAL + 1.0).contains(&n) {
+/// Checks the serial before a function truncates it or rounds its time component.
+fn checked_serial(n: f64, max: f64) -> R<f64> {
+    if !(0.0..max + 1.0).contains(&n) {
         return Err(CellError::Num);
     }
     Ok(n)
+}
+
+fn serial_arg(a: &[Arg], i: usize, sys: DateSystem) -> R<f64> {
+    checked_serial(scalar(arg(a, i)?).to_number_in(sys)?, MAX_SERIAL)
+}
+
+fn number_without_logical(v: &Value, sys: DateSystem) -> R<f64> {
+    match v {
+        Value::Bool(_) => Err(CellError::Value),
+        _ => v.to_number_in(sys),
+    }
+}
+
+fn required_number(a: &[Arg], i: usize, sys: DateSystem) -> R<f64> {
+    if !has(a, i) {
+        return Err(CellError::NA);
+    }
+    number_without_logical(&scalar(arg(a, i)?), sys)
+}
+
+fn required_day(a: &[Arg], i: usize, sys: DateSystem) -> R<i64> {
+    Ok(checked_serial(required_number(a, i, sys)?, MAX_SERIAL)?.floor() as i64)
 }
 
 fn day_arg(a: &[Arg], i: usize, sys: DateSystem) -> R<i64> {
@@ -44,8 +65,12 @@ fn weekday0(sys: DateSystem, serial: i64) -> usize {
 fn date(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     let y = to_int(num(a, 0)?)?;
     let m = to_int(num(a, 1)?)?;
-    let d = to_int(num(a, 2)?)?;
-    if !(0..10000).contains(&y) || m.abs() > 1_000_000 || d.abs() > 100_000_000 {
+    // Excel caps a positive day before applying month/day overflow (measured at 32767 and 1e15;
+    // capping every day in between is inferred, see INTEGRATION_NOTES).
+    let day = num(a, 2)?;
+    let d = to_int(if day.is_finite() { day.min(f64::from(i16::MAX)) } else { day })?;
+    // Unlike the day, an excessive month is rejected instead of capped.
+    if !(0..10000).contains(&y) || !(-1_000_000..i64::from(i16::MAX)).contains(&m) || d.abs() > 100_000_000 {
         return Err(CellError::Num);
     }
     num_val(ymd_serial(c.date_system(), y, m, d)? as f64)
@@ -82,11 +107,23 @@ fn day(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     part(a, c, |d| d.day as f64)
 }
 
-/// Seconds into the day, rounded to the nearest second.
+/// Split a serial after rounding the clock to the nearest second, including a midnight carry.
+/// The upper bound is the date system's last date (2957003 in the 1904 system).
+fn rounded_day_and_seconds(a: &[Arg], i: usize, sys: DateSystem) -> R<(i64, i64)> {
+    const SECONDS_PER_DAY: i64 = 86400;
+    let max = max_serial(sys);
+    let s = checked_serial(scalar(arg(a, i)?).to_number_in(sys)?, max as f64)?;
+    let whole = s.floor();
+    let secs = ((s - whole) * SECONDS_PER_DAY as f64).round() as i64;
+    let day = whole as i64 + secs / SECONDS_PER_DAY;
+    if day > max {
+        return Err(CellError::Num);
+    }
+    Ok((day, secs % SECONDS_PER_DAY))
+}
+
 fn day_seconds(a: &[Arg], sys: DateSystem) -> R<i64> {
-    let s = serial_arg(a, 0, sys)?;
-    let secs = ((s - s.floor()) * 86400.0).round() as i64;
-    Ok(if secs >= 86400 { 0 } else { secs })
+    Ok(rounded_day_and_seconds(a, 0, sys)?.1)
 }
 
 fn hour(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
@@ -108,8 +145,9 @@ fn today(_a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
 
 fn weekday(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     let sys = c.date_system();
-    let s = day_arg(a, 0, sys)?;
+    let serial = scalar(arg(a, 0)?).to_number_in(sys)?;
     let t = to_int(opt_num(a, 1, 1.0)?)?;
+    let s = checked_serial(serial, MAX_SERIAL)?.floor() as i64;
     let wd = weekday0(sys, s) as i64;
     let r = match t {
         1 | 17 => wd + 1,
@@ -167,7 +205,7 @@ fn isoweeknum(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
 }
 
 fn months_arg(a: &[Arg], i: usize) -> R<i64> {
-    let m = to_int(num(a, i)?)?;
+    let m = to_int(required_number(a, i, DateSystem::D1900)?)?;
     if m.abs() > 200_000 {
         return Err(CellError::Num);
     }
@@ -176,7 +214,7 @@ fn months_arg(a: &[Arg], i: usize) -> R<i64> {
 
 fn edate(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     let sys = c.date_system();
-    let d = dt(sys, day_arg(a, 0, sys)? as f64)?;
+    let d = dt(sys, required_day(a, 0, sys)? as f64)?;
     let m = months_arg(a, 1)?;
     let total = d.year as i64 * 12 + d.month as i64 - 1 + m;
     let (y, mo) = (total.div_euclid(12), total.rem_euclid(12) + 1);
@@ -191,7 +229,7 @@ fn edate(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
 
 fn eomonth(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     let sys = c.date_system();
-    let d = dt(sys, day_arg(a, 0, sys)? as f64)?;
+    let d = dt(sys, required_day(a, 0, sys)? as f64)?;
     let m = months_arg(a, 1)?;
     let total = d.year as i64 * 12 + d.month as i64 - 1 + m;
     let (y, mo) = (total.div_euclid(12), total.rem_euclid(12) + 1);
@@ -281,19 +319,19 @@ fn last_of_feb(d: &DateTime) -> bool {
 
 fn days360(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     let sys = c.date_system();
-    let d1 = dt(sys, day_arg(a, 0, sys)? as f64)?;
-    let d2 = dt(sys, day_arg(a, 1, sys)? as f64)?;
+    let d1 = dt(sys, rounded_day_and_seconds(a, 0, sys)?.0 as f64)?;
+    let d2 = dt(sys, rounded_day_and_seconds(a, 1, sys)?.0 as f64)?;
     let european = opt_bool(a, 2, false)?;
-    num_val(days360_core(&d1, &d2, european) as f64)
+    num_val(days360_core(sys, &d1, &d2, european) as f64)
 }
 
-fn days360_core(d1: &DateTime, d2: &DateTime, european: bool) -> i64 {
+fn days360_core(sys: DateSystem, d1: &DateTime, d2: &DateTime, european: bool) -> i64 {
     let (mut a, mut b) = (d1.day as i64, d2.day as i64);
     if european {
         a = a.min(30);
         b = b.min(30);
     } else {
-        if a == 31 || last_of_feb(d1) {
+        if a == 31 || (d1.month == 2 && d1.day == days_in_month_in(sys, d1.year, 2)) {
             a = 30;
         }
         if b == 31 && a >= 30 {
@@ -346,12 +384,8 @@ fn holidays(v: Option<&Arg>, sys: DateSystem) -> R<Vec<i64>> {
         for x in as_array(&a.value).iter() {
             match x {
                 Value::Empty => {}
-                Value::Error(e) => return Err(*e),
                 other => {
-                    let n = other.to_number_in(sys)?;
-                    if !(0.0..MAX_SERIAL + 1.0).contains(&n) {
-                        return Err(CellError::Num);
-                    }
+                    let n = checked_serial(number_without_logical(other, sys)?, MAX_SERIAL)?;
                     out.push(n.floor() as i64);
                 }
             }
@@ -380,8 +414,8 @@ fn count_workdays(sys: DateSystem, a: i64, b: i64, mask: &[bool; 7]) -> i64 {
 
 fn networkdays_core(a: &[Arg], c: &mut dyn Ctx, mask: [bool; 7], hol: Option<&Arg>) -> R<Value> {
     let sys = c.date_system();
-    let s = day_arg(a, 0, sys)?;
-    let e = day_arg(a, 1, sys)?;
+    let s = required_day(a, 0, sys)?;
+    let e = required_day(a, 1, sys)?;
     let hs = holidays(hol, sys)?;
     let (lo, hi, sign) = if s <= e { (s, e, 1) } else { (e, s, -1) };
     let mut n = count_workdays(sys, lo, hi, &mask);
@@ -414,13 +448,13 @@ fn advance(sys: DateSystem, start: i64, n: i64, dir: i64, mask: &[bool; 7], per_
 
 fn workday_core(a: &[Arg], c: &mut dyn Ctx, mask: [bool; 7], hol: Option<&Arg>) -> R<Value> {
     let sys = c.date_system();
-    let start = day_arg(a, 0, sys)?;
-    let days = num(a, 1)?.trunc();
+    let start = required_day(a, 0, sys)?;
+    let days = required_number(a, 1, DateSystem::D1900)?.floor();
     if days.abs() > 1e7 {
         return Err(CellError::Num);
     }
     let days = days as i64;
-    let hs = holidays(hol, sys)?;
+    let mut hs = holidays(hol, sys)?;
     let per_week = mask.iter().filter(|w| !**w).count() as i64;
     if per_week == 0 {
         return Err(CellError::Value);
@@ -431,7 +465,7 @@ fn workday_core(a: &[Arg], c: &mut dyn Ctx, mask: [bool; 7], hol: Option<&Arg>) 
     // The holidays on working days, still sorted (`holidays` sorts them), so each step counts
     // the ones it passed with two binary searches rather than a scan of every holiday: a run of
     // consecutive holidays takes one step per holiday.
-    let hs: Vec<i64> = hs.into_iter().filter(|&h| !mask[weekday0(sys, h)]).collect();
+    hs.retain(|&h| !mask[weekday0(sys, h)]);
     let dir = days.signum();
     let mut cur = start;
     let mut rem = days.abs();
@@ -495,7 +529,7 @@ pub(crate) fn yearfrac_core(sys: DateSystem, s: i64, e: i64, basis: i64) -> R<f6
         }
         2 => days / 360.0,
         3 => days / 365.0,
-        4 => days360_core(&d1, &d2, true) as f64 / 360.0,
+        4 => days360_core(sys, &d1, &d2, true) as f64 / 360.0,
         _ => return Err(CellError::Num),
     })
 }
@@ -506,10 +540,11 @@ fn feb29_between(sys: DateSystem, s: i64, e: i64, d1: &DateTime, d2: &DateTime) 
 
 fn yearfrac(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     let sys = c.date_system();
-    let s = day_arg(a, 0, sys)?;
-    let e = day_arg(a, 1, sys)?;
+    let day = |i| -> R<i64> { Ok(checked_serial(number_without_logical(&scalar(arg(a, i)?), sys)?, MAX_SERIAL)?.floor() as i64) };
+    let s = day(0)?;
+    let e = day(1)?;
     let basis = if has(a, 2) {
-        let raw = num(a, 2)?;
+        let raw = number_without_logical(&scalar(arg(a, 2)?), DateSystem::D1900)?;
         // Excel rejects any negative basis before truncation: -0.9 would truncate to 0 and slip through.
         if raw < 0.0 {
             return Err(CellError::Num);
@@ -932,6 +967,125 @@ mod tests {
             v => panic!("YEARFRAC basis 0 gave {v:?}"),
         };
         close_tol(ev("YEARFRAC", vec![s, e, n(0.9)]), whole, 1e-12);
+    }
+
+    #[test]
+    fn required_business_date_arguments_distinguish_omission_and_blank() {
+        // Excel's cached result in a public test workbook: WORKDAY(,65) and
+        // NETWORKDAYS(,) return #N/A; cells left blank supply serial or offset zero.
+        for name in ["WORKDAY", "WORKDAY.INTL", "NETWORKDAYS", "NETWORKDAYS.INTL"] {
+            is_err(ev(name, vec![empty(), n(65.0)]), CellError::NA);
+            is_err(ev(name, vec![n(1.0), empty()]), CellError::NA);
+            is_err(ev(name, vec![empty(), empty()]), CellError::NA);
+            assert_eq!(ev(name, vec![rf(Value::Empty), n(65.0)]), ev(name, vec![n(0.0), n(65.0)]));
+            assert_eq!(ev(name, vec![n(1.0), rf(Value::Empty)]), ev(name, vec![n(1.0), n(0.0)]));
+        }
+    }
+
+    #[test]
+    fn business_calendar_rejects_logicals() {
+        // Excel's cached result in a public test workbook: WORKDAY(TRUE,10),
+        // NETWORKDAYS(61,FALSE), and a TRUE cell used as a holiday return #VALUE!.
+        for name in ["WORKDAY", "WORKDAY.INTL", "NETWORKDAYS", "NETWORKDAYS.INTL"] {
+            is_err(ev(name, vec![rf(Value::Bool(true)), n(10.0)]), CellError::Value);
+            is_err(ev(name, vec![n(61.0), rf(Value::Bool(false))]), CellError::Value);
+            let mut args = vec![n(61.0), n(70.0)];
+            if name.ends_with(".INTL") {
+                args.push(n(1.0));
+            }
+            args.push(rf(Value::Bool(true)));
+            is_err(ev(name, args), CellError::Value);
+        }
+    }
+
+    #[test]
+    fn workday_fractional_offsets_round_down() {
+        // Excel's cached result in a public test workbook: WORKDAY(45667,-0.9999999)
+        // and WORKDAY.INTL(45667,-1e-9) equal a -1 offset; +1e-9 equals a zero offset.
+        let friday = d(2025.0, 1.0, 10.0);
+        for name in ["WORKDAY", "WORKDAY.INTL"] {
+            assert_eq!(ev(name, vec![n(friday), n(-0.999_999_9)]), ev(name, vec![n(friday), n(-1.0)]));
+            assert_eq!(ev(name, vec![n(friday), n(-1e-9)]), ev(name, vec![n(friday), n(-1.0)]));
+            assert_eq!(ev(name, vec![n(friday), n(1e-9)]), ev(name, vec![n(friday), n(0.0)]));
+        }
+    }
+
+    #[test]
+    fn month_offsets_distinguish_omission_blank_and_logical() {
+        // Excel's cached result in a public test workbook: EDATE(,5) and EOMONTH(,9)
+        // return #N/A, while EDATE(TRUE,1) and EOMONTH(44987,FALSE) return #VALUE!.
+        for name in ["EDATE", "EOMONTH"] {
+            is_err(ev(name, vec![empty(), n(9.0)]), CellError::NA);
+            is_err(ev(name, vec![empty(), empty()]), CellError::NA);
+            assert_eq!(ev(name, vec![rf(Value::Empty), n(9.0)]), ev(name, vec![n(0.0), n(9.0)]));
+            is_err(ev(name, vec![b(true), n(1.0)]), CellError::Value);
+            is_err(ev(name, vec![n(44987.0), b(false)]), CellError::Value);
+        }
+    }
+
+    #[test]
+    fn yearfrac_rejects_logicals_in_any_position() {
+        // Excel's cached result in a public test workbook: YEARFRAC(blank,TRUE)
+        // and YEARFRAC(45292,45657,TRUE) return #VALUE!.
+        is_err(ev("YEARFRAC", vec![rf(Value::Empty), b(true)]), CellError::Value);
+        is_err(ev("YEARFRAC", vec![b(false), rf(Value::Empty)]), CellError::Value);
+        is_err(ev("YEARFRAC", vec![n(45292.0), n(45657.0), b(true)]), CellError::Value);
+    }
+
+    #[test]
+    fn weekday_coerces_return_type_before_checking_serial_bounds() {
+        // Excel's cached result in a public test workbook: WEEKDAY(-1,"abc"),
+        // WEEKDAY(-1,#DIV/0!) and WEEKDAY(-1,#N/A) propagate the second argument's error.
+        for (return_type, err) in [(t("abc"), CellError::Value), (e(CellError::Div0), CellError::Div0), (e(CellError::NA), CellError::NA)] {
+            is_err(ev("WEEKDAY", vec![n(-1.0), return_type]), err);
+        }
+        is_err(ev("WEEKDAY", vec![e(CellError::Div0), e(CellError::NA)]), CellError::Div0);
+    }
+
+    #[test]
+    fn clock_rounding_cannot_roll_past_the_last_date() {
+        // Excel's cached result in a public test workbook: HOUR, MINUTE and SECOND of
+        // DATE(9999,12,31)+0.9999999 return #NUM!, not midnight of the next day.
+        let last = d(9999.0, 12.0, 31.0);
+        for (name, part) in [("HOUR", 23.0), ("MINUTE", 59.0), ("SECOND", 59.0)] {
+            is_err(ev(name, vec![n(last + 0.999_999_9)]), CellError::Num);
+            close(ev(name, vec![n(last + 86399.0 / 86400.0)]), part);
+            close(ev(name, vec![n(last - 1.0 + 0.999_999_9)]), 0.0);
+        }
+    }
+
+    #[test]
+    fn days360_rolls_rounded_midnight_and_recognizes_fictitious_month_end() {
+        // Excel's cached result in a public test workbook: DAYS360(45658,45658.9999999) = 1
+        // and DAYS360(60,61) = 1, treating 1900-02-29 as February's last day.
+        let jan1 = d(2025.0, 1.0, 1.0);
+        close(ev("DAYS360", vec![n(jan1), n(jan1 + 0.999_999_9)]), 1.0);
+        close(ev("DAYS360", vec![n(jan1 + 0.999_999_9), n(jan1 + 1.0)]), 0.0);
+        close(ev("DAYS360", vec![n(jan1 + 0.9999), n(jan1)]), 0.0);
+        close(ev("DAYS360", vec![n(60.0), n(61.0)]), 1.0);
+        close(ev("DAYS360", vec![n(60.0), n(61.0), b(true)]), 2.0);
+    }
+
+    #[test]
+    fn date_caps_excessive_positive_day_at_signed_word_limit() {
+        // Excel's cached result in a public test workbook: DATE(2025,1,1e15)
+        // equals DATE(2025,1,32767), while DATE(2025,32767,1) is #NUM!.
+        assert_eq!(d(2025.0, 1.0, 1e15), d(2025.0, 1.0, f64::from(i16::MAX)));
+        is_err(ev("DATE", vec![n(2025.0), n(f64::from(i16::MAX)), n(1.0)]), CellError::Num);
+    }
+
+    #[test]
+    fn inferred_date_and_time_bounds() {
+        // Inferences documented in INTEGRATION_NOTES, not measured: 1900-02-28 is not February's
+        // last day once 1900-02-29 is; the day cap covers every day above 32767; the clock
+        // functions stop at the 1904 system's last date (2957003).
+        close(ev("DAYS360", vec![n(59.0), n(61.0)]), 3.0);
+        close(ev("DAYS360", vec![n(59.0), n(59.0)]), 0.0);
+        close(ev("DATE", vec![n(1900.0), n(1.0), n(45000.0)]), f64::from(i16::MAX));
+        let mut ctx = TestCtx { sys: gridcraft_core::DateSystem::D1904, ..TestCtx::default() };
+        let hour = crate::lookup("HOUR").unwrap();
+        close(crate::call(hour, &[n(2_957_003.5)], &mut ctx), 12.0);
+        is_err(crate::call(hour, &[n(2_957_004.5)], &mut ctx), CellError::Num);
     }
 
     #[test]

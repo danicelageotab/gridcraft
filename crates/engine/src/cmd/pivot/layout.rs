@@ -215,7 +215,12 @@ pub(super) fn grand_totals(s: &mut Session, p: &Json) -> Result<Json> {
 }
 
 pub(super) fn refresh(s: &mut Session, p: &Json) -> Result<Json> {
-    update(s, p, |_, src, _| Ok(json!({"records": src.rows.len()})))
+    let (si, pi) = find_pivot(s, p)?;
+    let replace = bool_param(p, "replace").unwrap_or(false);
+    edit(s, |cx| {
+        let records = cx.reload_pivot_report(si, pi, replace).map_err(other)?;
+        Ok(json!({"records": records}))
+    })
 }
 
 pub(super) fn refresh_all(s: &mut Session, p: &Json) -> Result<Json> {
@@ -227,7 +232,7 @@ pub(super) fn refresh_all(s: &mut Session, p: &Json) -> Result<Json> {
             let count = cx.wb.sheet(si).map(|sh| sh.pivots.len()).unwrap_or(0);
             for pi in 0..count {
                 let name = cx.wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).map(|p| p.name.clone()).unwrap_or_default();
-                match cx.refresh_pivot_report(si, pi, replace) {
+                match cx.reload_pivot_report(si, pi, replace) {
                     Ok(_) => n += 1,
                     Err(e) => errors.push(json!({"pivot": name, "error": e})),
                 }
@@ -246,6 +251,9 @@ pub(super) fn change_source(s: &mut Session, p: &Json) -> Result<Json> {
     let (si, pi) = find_pivot(s, p)?;
     let replace = bool_param(p, "replace").unwrap_or(false);
     edit(s, |cx| {
+        if cx.wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).is_some_and(|pt| pt.cached.is_some()) {
+            return Err(other("The data source of a PivotTable made from consolidation ranges or scenarios can't be changed here."));
+        }
         // Bind and read only the replacement: the old source may be missing or invalid.
         let binding = cx.wb.bind_pivot_source(&source, si);
         let probe = gridcraft_model::PivotTable { source: source.clone(), binding: binding.clone(), ..Default::default() };

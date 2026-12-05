@@ -403,10 +403,10 @@ pub struct Ctx<'a> {
     pub entry: bool,
     /// Structural edits recorded for macro range following (sheet name, edit), in rewrite order.
     pub edits: Vec<(String, gridcraft_formula::adjust::Edit)>,
-    /// Floating objects the command placed itself on the lines it leaves (sheet uid, object,
-    /// every shape as an `ObjKind::Shape`): following the command's own line changes leaves
-    /// them alone, but the row fit after the command still moves them.
-    pub placed: Vec<(u64, gridcraft_model::ObjRef)>,
+    /// Floating objects the command placed itself on the lines it leaves (sheet uid, object).
+    /// Following the command's own line changes leaves them alone, but the row fit after it
+    /// still moves them.
+    pub placed: Vec<(u64, gridcraft_model::FloatingRef)>,
 }
 
 pub(crate) fn edit<R>(s: &mut Session, f: impl FnOnce(&mut Ctx) -> Result<R>) -> Result<R> {
@@ -1203,9 +1203,19 @@ impl Ctx<'_> {
     /// Render a PivotTable before authorizing its report writes at commit time.
     fn refresh_pivot_report(&mut self, sheet: usize, pivot: usize, replace: bool) -> std::result::Result<RangeRef, String> {
         let area = crate::pivot::refresh(&mut self.wb, sheet, pivot, replace)?;
+        self.allow_pivot_report_writes();
+        Ok(area)
+    }
+
+    fn reload_pivot_report(&mut self, sheet: usize, pivot: usize, replace: bool) -> std::result::Result<usize, String> {
+        let records = crate::pivot::reload(&mut self.wb, sheet, pivot, replace)?;
+        self.allow_pivot_report_writes();
+        Ok(records)
+    }
+
+    fn allow_pivot_report_writes(&mut self) {
         self.pivot_write_allowed = true;
         self.structural = true;
-        Ok(area)
     }
 }
 

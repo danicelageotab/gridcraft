@@ -248,6 +248,12 @@ fn spill_operator_under_an_anchorarray_variable() {
     }
 }
 
+#[test]
+fn optional_parameter_preserves_qualified_future_function_binding() {
+    let formula = "LAMBDA(_xlop.vstack,_xlfn.VSTACK(1))";
+    assert_eq!(rt(formula), formula);
+}
+
 /// Files spell `@x` as `_xlfn.SINGLE(x)`; an operation inside keeps its parentheses.
 #[test]
 fn single_is_the_implicit_intersection_operator() {

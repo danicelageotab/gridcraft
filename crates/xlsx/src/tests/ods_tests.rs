@@ -125,6 +125,26 @@ fn ods_tables_are_the_only_sheets_with_unique_valid_names() {
     assert!(report.warnings.iter().any(|w| w.contains("renamed")));
 }
 
+/// A formula naming a table the document doesn't have isn't bound to the table repair gives that
+/// name (the second `Sheet1` becomes `Sheet1 (2)`): it isn't translated, and its saved result is
+/// kept, while a reference to `Sheet1` still reads the first.
+#[test]
+fn ods_reference_to_a_name_only_repair_gave_is_not_bound() {
+    let cell = r#"<table:table-row><table:table-cell office:value-type="float" office:value="1"/></table:table-row>"#;
+    let bytes = ods(&format!(
+        r#"<table:table table:name="Main"><table:table-row><table:table-cell table:formula="of:=['Sheet1 (2)'.A1]" office:value-type="float" office:value="5"/><table:table-cell table:formula="of:=[Sheet1.A1]" office:value-type="float" office:value="1"/><table:table-cell table:formula="msoxl:='Sheet1 (2)'!A1" office:value-type="float" office:value="6"/></table:table-row></table:table><table:table table:name="Sheet1">{cell}</table:table><table:table table:name="Sheet1">{cell}</table:table>"#
+    ));
+    let (wb, report) = read_ods(&bytes).unwrap();
+    assert_eq!(wb.sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Main", "Sheet1", "Sheet1 (2)"]);
+    let main = &wb.sheets[0];
+    assert!(main.cell(CellRef::new(0, 0)).is_none_or(|c| c.formula.is_none()), "not bound to the repaired sheet");
+    assert_eq!(main.value(CellRef::new(0, 0)), Value::Number(5.0));
+    assert_eq!(main.cell(CellRef::new(0, 1)).and_then(|c| c.formula.as_ref()).map(|f| f.text().into_owned()).as_deref(), Some("Sheet1!A1"));
+    assert!(main.cell(CellRef::new(0, 2)).is_none_or(|c| c.formula.is_none()), "Excel syntax must not bind either");
+    assert_eq!(main.value(CellRef::new(0, 2)), Value::Number(6.0));
+    assert_eq!(report.warnings.iter().filter(|w| w.contains("whose name repair gave another sheet")).count(), 1, "{:?}", report.warnings);
+}
+
 #[test]
 fn ods_dates_and_durations_use_formats_and_unsupported_values_stay_text() {
     let bytes = row(r#"
@@ -332,6 +352,8 @@ fn flat_ods_document_reads_like_a_package() {
     assert_eq!(sniff(b"<html><body>a</body></html>"), Format::Csv);
 }
 
+/// Names the file formats forbid are repaired with one warning; `History`, which they allow, is
+/// kept as the XLSX, `.xls` and XLSB readers keep it.
 #[test]
 fn ods_invalid_sheet_names_are_made_safe_for_xlsx() {
     let long = "A".repeat(50);
@@ -340,14 +362,42 @@ fn ods_invalid_sheet_names_are_made_safe_for_xlsx() {
     ));
     let (wb, report) = read_ods(&bytes).unwrap();
     for (i, sheet) in wb.sheets.iter().enumerate() {
-        assert!(wb.check_sheet_name(&sheet.name, Some(i)).is_ok());
+        assert!(wb.check_read_sheet_name(&sheet.name, Some(i)).is_ok());
     }
     assert_eq!(
         wb.sheets.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
-        ["A".repeat(31), format!("{} (2)", "A".repeat(25)), "History (2)".to_owned(), "Sheet4".to_owned()]
+        ["A".repeat(31), format!("{} (2)", "A".repeat(25)), "History".to_owned(), "Sheet4".to_owned()]
     );
-    assert!(report.warnings.iter().any(|w| w.contains("sheet names")));
+    assert_eq!(report.warnings.iter().filter(|w| *w == crate::import_rules::RENAMED).count(), 1, "{:?}", report.warnings);
     assert_eq!(read_xlsx(&write_xlsx(&wb).unwrap()).unwrap().0.sheets.len(), 4);
+}
+
+/// A character reference can put U+0003 in an ODS table name ([MS-XLS] 2.4.28 and [MS-XLSB]
+/// 2.4.316 forbid it in a sheet name); the repair drops it, and a formula naming the table
+/// follows the repaired name.
+#[test]
+fn ods_control_characters_in_a_table_name_are_dropped_and_formulas_follow() {
+    let bytes = ods(
+        r#"<table:table table:name="Main"><table:table-row><table:table-cell table:formula="of:=[$'a&#3;b'.A1]" office:value-type="float" office:value="7"/></table:table-row></table:table><table:table table:name="a&#3;b"><table:table-row><table:table-cell office:value-type="float" office:value="7"/></table:table-row></table:table>"#,
+    );
+    let (wb, report) = read_ods(&bytes).unwrap();
+    assert_eq!(wb.sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Main", "ab"]);
+    assert_eq!(report.warnings.iter().filter(|w| *w == crate::import_rules::RENAMED).count(), 1, "{:?}", report.warnings);
+    let f = wb.sheets[0].cell(CellRef::new(0, 0)).and_then(|c| c.formula.as_ref()).map(|f| f.text().into_owned());
+    assert_eq!(f.as_deref(), Some("ab!A1"));
+    assert!(write_xlsx(&wb).is_ok());
+}
+
+#[test]
+fn ods_sheet_name_repair_does_not_take_a_later_valid_name() {
+    let bytes = ods(
+        r#"<table:table table:name="Main"><table:table-row><table:table-cell table:formula="of:=[$'a/b'.A1]+[$ab.A1]" office:value-type="float" office:value="17"/></table:table-row></table:table><table:table table:name="a/b"/><table:table table:name="ab"/>"#,
+    );
+    let (wb, report) = read_ods(&bytes).unwrap();
+    assert_eq!(wb.sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Main", "ab (2)", "ab"]);
+    assert_eq!(report.warnings.iter().filter(|w| *w == crate::import_rules::RENAMED).count(), 1, "{:?}", report.warnings);
+    let f = wb.sheets[0].cell(CellRef::new(0, 0)).and_then(|c| c.formula.as_ref()).map(|f| f.text().into_owned());
+    assert_eq!(f.as_deref(), Some("'ab (2)'!A1+ab!A1"));
 }
 
 #[test]

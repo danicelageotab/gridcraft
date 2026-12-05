@@ -78,9 +78,9 @@ pub(super) struct RowState {
     col_templates: HashMap<u32, ColTemplate>,
     /// Reusable text buffer for shifted-formula fast-match comparisons.
     scratch: String,
-    /// Dynamic-array spill ranges and legacy array ranges: cached values inside them (other than
-    /// the anchor) are not stored, so the formula can fill them again.
-    dynamic: Vec<RangeRef>,
+    /// Dynamic and legacy array ranges. The flag marks linked formulas whose member caches
+    /// must be available to recalculation if the linked inputs cannot be read.
+    dynamic: Vec<(RangeRef, bool)>,
     /// Cells inside the ranges above, for a cap before a pathological sheet proves it itself.
     dynamic_cells: u64,
     /// Row-membership checks served so far, for the work cap above.
@@ -107,12 +107,12 @@ pub(super) struct RowState {
 /// result). Charges every scanned range against one work budget, then gives up consulting the
 /// ranges at all: the worst kind of file may then import a few cached spill values, but it
 /// never stalls the whole import.
-fn dynamic_range(st: &mut RowState, pos: CellRef) -> Option<RangeRef> {
+fn dynamic_range(st: &mut RowState, pos: CellRef) -> Option<(RangeRef, bool)> {
     if st.dynamic_checks > MAX_DYNAMIC_CHECKS || st.dynamic.is_empty() {
         return None;
     }
     let ranges = st.dynamic.len();
-    let hit = st.dynamic.iter().find(|r| r.contains(pos) && r.start != pos).copied();
+    let hit = st.dynamic.iter().find(|(r, _)| r.contains(pos) && r.start != pos).copied();
     st.dynamic_checks = st.dynamic_checks.saturating_add(ranges as u64);
     hit
 }
@@ -121,8 +121,8 @@ fn dynamic_range(st: &mut RowState, pos: CellRef) -> Option<RangeRef> {
 /// formula fills them again. Repeated identical anchors (a damaged or hostile sheet may repeat
 /// the same record) are recorded once, and count and area are capped: every later cell inside
 /// known range territory pays a scan proportional to what is recorded here.
-fn push_dynamic(st: &mut RowState, range: RangeRef) {
-    if st.dynamic.contains(&range) {
+fn push_dynamic(st: &mut RowState, range: RangeRef, formula: &Formula) {
+    if st.dynamic.iter().any(|(r, _)| *r == range) {
         return;
     }
     let cells = range.count();
@@ -130,7 +130,7 @@ fn push_dynamic(st: &mut RowState, range: RangeRef) {
         return;
     }
     st.dynamic_cells = st.dynamic_cells.saturating_add(cells);
-    st.dynamic.push(range);
+    st.dynamic.push((range, crate::external::reads_linked(formula)));
 }
 
 /// Forgets the range anchored at `pos` (a Python cell whose code the file doesn't hold, which
@@ -142,7 +142,7 @@ fn forget_dynamic(st: &mut RowState, pos: CellRef) {
         return;
     }
     st.dynamic_checks = st.dynamic_checks.saturating_add(st.dynamic.len() as u64);
-    if let Some(i) = st.dynamic.iter().rposition(|r| r.start == pos) {
+    if let Some(i) = st.dynamic.iter().rposition(|(r, _)| r.start == pos) {
         st.dynamic.remove(i);
     }
 }
@@ -155,9 +155,9 @@ fn record_python_spill(st: &mut RowState, sheet: &mut Sheet, pos: CellRef) {
         return;
     }
     st.dynamic_checks = st.dynamic_checks.saturating_add(st.dynamic.len() as u64);
-    let Some(r) = st.dynamic.iter().rev().find(|r| r.start == pos).copied() else { return };
+    let Some((r, _)) = st.dynamic.iter().rev().find(|(r, _)| r.start == pos) else { return };
     if r.count() > 1 && r.count() <= gridcraft_model::python::MAX_RESULT_CELLS as u64 {
-        sheet.spill_ranges.insert(pos, r);
+        sheet.spill_ranges.insert(pos, *r);
     }
 }
 
@@ -232,7 +232,12 @@ fn to_range_ref(r: craft_xlsx::Range) -> RangeRef {
 
 /// Reads the sheet part `part`, with the VML shape numbers of the form controls read into the
 /// model (pass-through keeps the other controls).
-pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, crate::controls::ReadControls), IoError> {
+pub fn read_sheet(
+    cx: &mut Ctx<'_>,
+    kept: &mut crate::passthrough::KeptReader,
+    part: &str,
+    name: &str,
+) -> Result<(Sheet, crate::controls::ReadControls), IoError> {
     let Some(bytes) = cx.pkg.read_required(part)? else {
         return Err(IoError::Format(format!("missing part {part}")));
     };
@@ -269,7 +274,7 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
         && let Some(rel) = rels.iter().find(|r| r.id == id)
     {
         let target = rel.target.clone();
-        crate::drawing::read_drawing(cx, &target, &mut read_controls, &mut sheet)?;
+        crate::drawing::read_drawing(cx, kept, &target, &mut read_controls, &mut sheet)?;
     }
 
     // Build a minimal CraftSheetPart shell (table_parts + legacy_drawing + rels) for tables/comments/note shapes.
@@ -610,9 +615,9 @@ pub(super) fn apply_streamed_cell(
         cx.legacy_formulas.push(pos);
     }
     let spilled_from = if formula.is_none() && py.is_none() && !st.shared_copy_refused { dynamic_range(st, pos) } else { None };
-    let python_anchor = spilled_from.is_some_and(|r| sheet.cells.get(r.start).is_some_and(|a| a.py.is_some()));
+    let python_anchor = spilled_from.is_some_and(|(r, _)| sheet.cells.get(r.start).is_some_and(|a| a.py.is_some()));
     let value = match spilled_from {
-        Some(r) if python_anchor && r.count() <= gridcraft_model::python::MAX_RESULT_CELLS as u64 => {
+        Some((r, _)) if python_anchor && r.count() <= gridcraft_model::python::MAX_RESULT_CELLS as u64 => {
             if long {
                 st.long = st.long.saturating_add(1);
             }
@@ -623,12 +628,20 @@ pub(super) fn apply_streamed_cell(
             Value::Empty
         }
         Some(_) if python_anchor => value,
+        Some((_, true)) => {
+            if !value.is_empty() {
+                if long {
+                    st.long = st.long.saturating_add(1);
+                }
+                sheet.spill.insert(pos, value);
+            }
+            Value::Empty
+        }
         Some(_) => Value::Empty,
         None => value,
     };
-    if dynamic
-        && formula.as_ref().is_some_and(|f| f.array.is_none())
-        && let Some(r) = st.dynamic.last().filter(|r| r.start == pos)
+    if let Some((r, linked)) = st.dynamic.last().filter(|(r, _)| r.start == pos)
+        && formula.as_ref().is_some_and(|f| (dynamic && f.array.is_none()) || (*linked && f.array == Some(*r)))
     {
         sheet.spill_ranges.insert(pos, *r);
     }
@@ -869,7 +882,7 @@ fn read_streamed_formula_text(
             let mut fm = parse_or_dedup_formula(st, pos, text);
             let range = f.range.unwrap_or(RangeRef::cell(pos));
             if !range.is_single() {
-                push_dynamic(st, range);
+                push_dynamic(st, range, &fm);
             }
             if !dynamic {
                 fm.array = Some(range);
@@ -1409,6 +1422,11 @@ mod tests {
         }
     }
 
+    fn read_test_sheet(cx: &mut Ctx<'_>) -> Result<(Sheet, crate::controls::ReadControls), IoError> {
+        let mut kept = crate::passthrough::KeptReader::new(cx, &crate::xml::El::default());
+        read_sheet(cx, &mut kept, "xl/worksheets/sheet1.xml", "Data")
+    }
+
     /// #2159: the workbook-wide cell cap refuses the open once passed, across sheets.
     #[test]
     fn cells_past_the_workbook_cap_are_refused() {
@@ -1416,9 +1434,9 @@ mod tests {
         let pkg = crate::package::Package::open(&bytes).unwrap();
         let mut cx = ctx(pkg);
         cx.cells = MAX_CELLS - 2;
-        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        let (sheet, _) = read_test_sheet(&mut cx).unwrap();
         assert_eq!(sheet.cells.len(), 2);
-        assert!(matches!(read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data"), Err(IoError::TooLarge(_))));
+        assert!(matches!(read_test_sheet(&mut cx), Err(IoError::TooLarge(_))));
     }
 
     /// #2159: the cells of a row dropped for its row number still count against the cap, so a
@@ -1429,11 +1447,11 @@ mod tests {
         let bytes = crate::tests::minimal(rows, &[], "", "");
         let pkg = crate::package::Package::open(&bytes).unwrap();
         let mut cx = ctx(pkg);
-        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        let (sheet, _) = read_test_sheet(&mut cx).unwrap();
         assert!(sheet.cells.is_empty(), "both rows are dropped");
         assert_eq!(cx.cells, 3);
         cx.cells = MAX_CELLS - 2;
-        assert!(matches!(read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data"), Err(IoError::TooLarge(_))));
+        assert!(matches!(read_test_sheet(&mut cx), Err(IoError::TooLarge(_))));
     }
 
     #[test]
@@ -1456,7 +1474,7 @@ mod tests {
         let bytes = crate::tests::minimal(xml, &[], "", "");
         let pkg = crate::package::Package::open(&bytes).unwrap();
         let mut cx = ctx(pkg);
-        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        let (sheet, _) = read_test_sheet(&mut cx).unwrap();
         assert_eq!(sheet.value(CellRef::parse("A1").unwrap()), Value::text("a\nb\nc\rd"));
         assert_eq!(sheet.value(CellRef::parse("B1").unwrap()), Value::text("x\ny\nz"));
         assert_eq!(sheet.value(CellRef::parse("C1").unwrap()), Value::text("p\nq\nr"));
@@ -1486,7 +1504,7 @@ mod tests {
         ]);
         let pkg = crate::package::Package::open(&bytes).unwrap();
         let mut cx = ctx(pkg);
-        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        let (sheet, _) = read_test_sheet(&mut cx).unwrap();
         assert_eq!(sheet.value(CellRef::parse("A1").unwrap()), Value::text("café\u{FFFD}"));
         assert_eq!(sheet.value(CellRef::parse("B1").unwrap()), Value::text("na\u{FFFD}ve\nok"));
     }
@@ -1503,7 +1521,7 @@ mod tests {
         let bytes = crate::tests::minimal(xml, &[], "", "");
         let pkg = crate::package::Package::open(&bytes).unwrap();
         let mut cx = ctx(pkg);
-        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        let (sheet, _) = read_test_sheet(&mut cx).unwrap();
         assert_eq!(sheet.value(CellRef::parse("A1").unwrap()), Value::Number(1.0));
         assert_eq!(sheet.value(CellRef::parse("B1").unwrap()), Value::Number(2.0));
         assert_eq!(sheet.value(CellRef::parse("C1").unwrap()), Value::Number(3.0));
@@ -1516,7 +1534,7 @@ mod tests {
         let bytes = crate::tests::minimal(xml, &[], "", "");
         let pkg = crate::package::Package::open(&bytes).unwrap();
         let mut cx = ctx(pkg);
-        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        let (sheet, _) = read_test_sheet(&mut cx).unwrap();
         assert_eq!(sheet.value(CellRef::parse("A1").unwrap()), Value::Number(4.0));
         assert!(
             cx.report.warnings.iter().any(|w| w.contains("3 cells or rows outside the 1,048,576 × 16,384 grid were dropped")),
@@ -1539,7 +1557,7 @@ mod tests {
         ]);
         let pkg = crate::package::Package::open(&bytes).unwrap();
         let mut cx = ctx(pkg);
-        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        let (sheet, _) = read_test_sheet(&mut cx).unwrap();
         assert_eq!(sheet.value(CellRef::parse("A1").unwrap()), Value::Number(1.0));
         assert_eq!(sheet.value(CellRef::parse("A2").unwrap()), Value::Number(2.0));
         assert!(cx.report.warnings.iter().any(|w| w.contains("is damaged (unexpected end of file)")), "{:?}", cx.report.warnings);
@@ -1559,7 +1577,7 @@ mod tests {
         ]);
         let pkg = crate::package::Package::open(&bytes).unwrap();
         let mut cx = ctx(pkg);
-        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        let (sheet, _) = read_test_sheet(&mut cx).unwrap();
         assert_eq!(sheet.value(CellRef::parse("A1").unwrap()), Value::Number(1.0));
         assert_eq!(sheet.value(CellRef::parse("A2").unwrap()), Value::Number(2.0));
         assert!(cx.report.warnings.iter().any(|w| w.contains("is damaged (")), "{:?}", cx.report.warnings);

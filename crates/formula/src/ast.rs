@@ -34,6 +34,8 @@ pub enum RefKind {
 pub enum SheetSel {
     /// Unqualified: the formula's own sheet.
     Current,
+    /// A sheet by name. The empty name is a defined name's `!A1`: the sheet of the formula that
+    /// uses the name.
     Named(String),
     /// 3-D span `Sheet1:Sheet3`.
     Span(String, String),

@@ -116,6 +116,12 @@ pub(crate) fn render_date(sec: &Section, v: f64, sys: DateSystem) -> Option<Out>
         ms -= 86_400_000;
         day += 1;
     }
+    // A carried clock wraps to the next date, which is outside the supported calendar even if
+    // only the clock is shown (Excel's cached result for TEXT with "h:mm:ss"). An elapsed-only
+    // format displays a duration; keep its previous behavior at this unmeasured boundary.
+    if day > max_serial(sys) && (sec.needs_date || !sec.toks.iter().any(|t| matches!(t, Tok::Date(d) if d.is_elapsed()))) {
+        return None;
+    }
     let total_ms = day.saturating_mul(86_400_000).saturating_add(ms);
     // Under `B2`, Excel shows the 1900 system's fictitious 29 February (serial 60) as `#VALUE!`
     // whenever a clock or calendar part is shown, even for `hh:mm` (`[h]` alone still works).

@@ -284,10 +284,14 @@ fn prefix_params(e: Expr, scope: &[String]) -> Expr {
                 let declares = i < last && (!is_let || i % 2 == 0);
                 match a {
                     Expr::Name(n) if declares => {
-                        out.push(Expr::Name(format!("{PARAM_PREFIX}{n}")));
                         if is_let {
+                            out.push(Expr::Name(format!("{PARAM_PREFIX}{n}")));
                             pending = Some(n);
+                        } else if let Some(name) = gridcraft_formula::optional_lambda_parameter(&n) {
+                            sc.push(name.to_string());
+                            out.push(Expr::Name(n));
                         } else {
+                            out.push(Expr::Name(format!("{PARAM_PREFIX}{n}")));
                             sc.push(n);
                         }
                     }

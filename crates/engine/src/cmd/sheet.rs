@@ -222,6 +222,7 @@ fn shift_sheet_features(sh: &mut Sheet, axis: Axis, at: u32, count: u32, insert:
     for (a, n) in sh.object_anchors_mut().zip(new_anchors) {
         *a = n;
     }
+    sh.discard_stale_control_files();
     drawing_files.retain(|&r, file| {
         let Some(anchor) = sh.raw_drawing_anchor(r) else { return false };
         file.anchor = anchor;
@@ -410,7 +411,7 @@ pub(crate) fn follow_line_changes(
     old: &gridcraft_model::Workbook,
     wb: &mut gridcraft_model::Workbook,
     restructured: &[u64],
-    placed: &[(u64, gridcraft_model::ObjRef)],
+    placed: &[(u64, gridcraft_model::FloatingRef)],
 ) {
     for si in 0..wb.sheets.len() {
         let Some(after) = wb.sheets.get(si).filter(|sh| sh.object_anchors().next().is_some()) else { continue };
@@ -426,7 +427,7 @@ pub(crate) fn follow_line_changes(
         }
         let before = Arc::clone(before);
         let Some(sh) = wb.sheet_mut(si) else { continue };
-        let mine: std::collections::HashSet<gridcraft_model::ObjRef> = placed.iter().filter(|(s, _)| *s == uid).map(|&(_, o)| o).collect();
+        let mine: std::collections::HashSet<_> = placed.iter().filter(|(s, _)| *s == uid).map(|&(_, o)| o).collect();
         sh.follow_line_sizes(&before, &|o| mine.contains(&o));
     }
 }
@@ -443,7 +444,7 @@ pub(crate) fn follow_line_changes(
 /// box the user sees has moved.
 pub(crate) fn discard_placement_after_line_changes(old: &gridcraft_model::Workbook, wb: &mut gridcraft_model::Workbook, shifted: &[u64]) {
     for si in 0..wb.sheets.len() {
-        let Some(after) = wb.sheets.get(si).filter(|sh| !sh.drawing_files.is_empty()) else { continue };
+        let Some(after) = wb.sheets.get(si).filter(|sh| !sh.drawing_files.is_empty() || !sh.control_files.is_empty()) else { continue };
         let uid = after.uid.get();
         let Some(before) = old.sheets.get(si).filter(|sh| sh.uid.get() == uid).or_else(|| old.sheets.iter().find(|sh| sh.uid.get() == uid)) else {
             continue;
@@ -463,6 +464,14 @@ pub(crate) fn discard_placement_after_line_changes(old: &gridcraft_model::Workbo
         }
         let rows = changed_lines(&before.rows, &after.rows, (before.default_row_height, after.default_row_height), MAX_ROWS);
         let cols = changed_lines(&before.cols, &after.cols, (before.default_col_width, after.default_col_width), MAX_COLS);
+        if !after.control_files.is_empty() && (!rows.is_empty() || !cols.is_empty()) {
+            // A fixed control can still depend on the original grid even when its own cell and
+            // offsets compare equal. Do not reuse imported markers after a grid edit.
+            if let Some(sh) = wb.sheet_mut(si) {
+                sh.control_files.clear();
+            }
+        }
+        let Some(after) = wb.sheets.get(si) else { continue };
         if rows.is_empty() && cols.is_empty() {
             continue;
         }
@@ -772,6 +781,7 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
                 .map(|o| &mut o.anchor)
                 .chain(sh.images.iter_mut().map(|o| &mut o.anchor))
                 .chain(sh.shapes.iter_mut().map(|o| &mut o.anchor))
+                .chain(sh.opaque_drawings.iter_mut().map(|o| &mut o.anchor))
                 .chain(sh.groups.iter_mut().map(|g| &mut g.anchor))
             {
                 if object.mode != AnchorMode::Absolute && (moved_from..moved_from + count).contains(&object.cell.col) {

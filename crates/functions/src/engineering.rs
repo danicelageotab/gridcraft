@@ -1,12 +1,10 @@
 //! Engineering functions: base conversion, bit operations, unit conversion, error function,
 //! complex numbers and Bessel functions.
 
-use std::f64::consts::PI;
-
 use gridcraft_core::{CellError, Value, number_to_text};
 
 use crate::special::{erf, erfc};
-use crate::util::{A, R, S, flatten, has, num, num_val, opt_num, scalar, text, text_val};
+use crate::util::{A, R, S, flatten, has, num, num_val, num_without_bool, scalar, text, text_val};
 use crate::{Arg, Ctx, FnSpec, VAR};
 
 // ---------------------------------------------------------------------------------------------
@@ -214,28 +212,28 @@ fn bitrshift(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
 // DELTA, GESTEP, ERF
 
 fn delta(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let x = num(a, 0)?;
-    let y = opt_num(a, 1, 0.0)?;
+    let x = num_without_bool(a, 0)?;
+    let y = if a.len() > 1 { num_without_bool(a, 1)? } else { 0.0 };
     Ok(Value::Number(if x == y { 1.0 } else { 0.0 }))
 }
 fn gestep(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let x = num(a, 0)?;
-    let y = opt_num(a, 1, 0.0)?;
+    let x = num_without_bool(a, 0)?;
+    let y = if a.len() > 1 { num_without_bool(a, 1)? } else { 0.0 };
     Ok(Value::Number(if x >= y { 1.0 } else { 0.0 }))
 }
 fn erf_fn(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    let lo = num(a, 0)?;
+    let lo = num_without_bool(a, 0)?;
     if has(a, 1) {
-        let hi = num(a, 1)?;
+        let hi = num_without_bool(a, 1)?;
         return num_val(erf(hi) - erf(lo));
     }
     num_val(erf(lo))
 }
 fn erf_precise(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    num_val(erf(num(a, 0)?))
+    num_val(erf(num_without_bool(a, 0)?))
 }
 fn erfc_fn(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    num_val(erfc(num(a, 0)?))
+    num_val(erfc(num_without_bool(a, 0)?))
 }
 
 macro_rules! im1 {
@@ -646,20 +644,22 @@ mod tests {
         close_tol(ev("BESSELY", vec![n(2.5), n(1.0)]), 0.145_918_138, 1e-6);
         close_tol(ev("BESSELI", vec![n(1.5), n(1.0)]), 0.981_666_428, 1e-6);
         close_tol(ev("BESSELK", vec![n(1.5), n(1.0)]), 0.277_387_804, 1e-6);
-        close_tol(ev("BESSELJ", vec![n(1.0), n(0.0)]), 0.765_197_686_557_966_6, 1e-12);
-        close_tol(ev("BESSELJ", vec![n(1.0), n(1.0)]), 0.440_050_585_744_933_5, 1e-12);
-        close_tol(ev("BESSELJ", vec![n(-1.0), n(1.0)]), -0.440_050_585_744_933_5, 1e-12);
-        close_tol(ev("BESSELY", vec![n(1.0), n(0.0)]), 0.088_256_964_215_676_96, 1e-11);
-        close_tol(ev("BESSELY", vec![n(1.0), n(1.0)]), -0.781_212_821_300_288_7, 1e-11);
-        close_tol(ev("BESSELI", vec![n(1.0), n(0.0)]), 1.266_065_877_752_008_4, 1e-12);
-        close_tol(ev("BESSELI", vec![n(1.0), n(1.0)]), 0.565_159_103_992_485_1, 1e-12);
-        close_tol(ev("BESSELK", vec![n(1.0), n(0.0)]), 0.421_024_438_240_708_3, 1e-11);
-        close_tol(ev("BESSELK", vec![n(1.0), n(1.0)]), 0.601_907_230_197_234_6, 1e-11);
+        // Excel's cached results in a public test workbook for x=1 and orders 0 and 1.
+        close_tol(ev("BESSELJ", vec![n(1.0), n(0.0)]), 0.765_197_683_754_859_2, 1e-12);
+        close_tol(ev("BESSELJ", vec![n(1.0), n(1.0)]), 0.440_050_585_677_130_1, 1e-12);
+        close_tol(ev("BESSELJ", vec![n(-1.0), n(1.0)]), -0.440_050_585_677_130_1, 1e-12);
+        close_tol(ev("BESSELY", vec![n(1.0), n(0.0)]), 0.088_256_971_397_708_06, 1e-11);
+        close_tol(ev("BESSELY", vec![n(1.0), n(1.0)]), -0.781_212_820_953_119_7, 1e-11);
+        close_tol(ev("BESSELI", vec![n(1.0), n(0.0)]), 1.266_065_848_034_260_1, 1e-12);
+        close_tol(ev("BESSELI", vec![n(1.0), n(1.0)]), 0.565_159_097_581_943_5, 1e-12);
+        close_tol(ev("BESSELK", vec![n(1.0), n(0.0)]), 0.421_024_421_083_418, 1e-11);
+        close_tol(ev("BESSELK", vec![n(1.0), n(1.0)]), 0.601_907_231_666_905_7, 1e-11);
+        close_tol(ev("BESSELI", vec![n(10.0), n(7.0)]), 238.025_587_847_593, 1e-9);
         is_err(ev("BESSELJ", vec![n(1.0), n(-1.0)]), CellError::Num);
         is_err(ev("BESSELY", vec![n(0.0), n(1.0)]), CellError::Num);
         is_err(ev("BESSELK", vec![n(-1.0), n(1.0)]), CellError::Num);
         is_err(ev("BESSELJ", vec![t("x"), n(1.0)]), CellError::Value);
-        // Wronskian J_{1}Y_0 − J_0Y_1 = 2/(πx), checking series and asymptotic regimes.
+        // Wronskian J₁Y₀ − J₀Y₁ = 2/(πx), allowing the rational seed fits' error below 8.
         for x in [0.5, 7.0, 15.0, 24.0, 30.0, 80.0] {
             let j0 = match ev("BESSELJ", vec![n(x), n(0.0)]) {
                 Value::Number(v) => v,
@@ -679,10 +679,25 @@ mod tests {
             };
             let w = j1 * y0 - j0 * y1;
             let expect = 2.0 / (std::f64::consts::PI * x);
-            assert!((w - expect).abs() < 1e-9 * expect.max(1.0), "x={x}: {w} vs {expect}");
+            let tolerance = if x < 8.0 { 4e-9 } else { 1e-9 };
+            assert!((w - expect).abs() < tolerance * expect.max(1.0), "x={x}: {w} vs {expect}");
         }
         // Large orders and arguments stay finite.
         assert!(matches!(ev("BESSELJ", vec![n(50.0), n(3.0)]), Value::Number(_)));
         assert!(matches!(ev("BESSELK", vec![n(30.0), n(5.0)]), Value::Number(_)));
+    }
+
+    #[test]
+    fn engineering_cached_argument_and_unit_rules() {
+        // Excel's cached results in public test workbooks reject logical number arguments.
+        for name in ["BESSELJ", "BESSELI", "BESSELK", "BESSELY"] {
+            is_err(ev(name, vec![rf(Value::Bool(true)), n(1.0)]), CellError::Value);
+        }
+        for name in ["DELTA", "GESTEP", "ERF", "ERFC", "ERF.PRECISE", "ERFC.PRECISE"] {
+            is_err(ev(name, vec![rf(Value::Bool(true))]), CellError::Value);
+        }
+        close(ev("CONVERT", vec![n(1.0), t("mmHg"), t("Pa")]), 133.322);
+        close(ev("CONVERT", vec![n(0.004), t("Mmph"), t("m/s")]), 1788.16);
+        close(ev("CONVERT", vec![n(0.0002), t("Muk_pt"), t("m3")]), 0.11365225);
     }
 }

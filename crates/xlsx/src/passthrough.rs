@@ -115,12 +115,14 @@ mod rebase;
 pub(crate) mod strict;
 mod write;
 
-pub use names::rewrite_kept_names;
-pub use pivots::{kept_pivot, kept_pivot_out, write_pivot_cache, write_pivot_table};
+pub use names::{rename_kept_chart_refs, rewrite_kept_names};
+pub use pivots::{kept_pivot, kept_pivot_out, rename_kept_pivot_sources, write_pivot_cache, write_pivot_table};
 pub use read::{KeptReader, drawing_fragments, seal_cell_meta};
+pub(crate) use read::{attribute_spans, raw_drawing_rels, repair_kept_chart_refs, sheet_prefix};
 pub use rebase::{SheetKept, TableBinding, rebase_links};
 #[cfg(test)]
 pub(crate) use write::sheet_names_in;
+pub(crate) use write::write_opaque_drawing_parts;
 pub(crate) use write::{ChartSave, attach_chart_user_shapes, attach_svg_blips, chart_save_plans};
 pub use write::{
     KeptOut, SheetIds, WorkbookKept, cell_meta_holds, cell_meta_index, finish_style_ids, metadata_fits_dynamic_arrays, workbook_elements,
@@ -146,7 +148,7 @@ pub const MAX_KEPT_TOTAL: usize = 256 * 1024 * 1024;
 /// Largest single kept part.
 pub const MAX_KEPT_PART: u64 = 64 * 1024 * 1024;
 /// Most parts kept for one workbook.
-const MAX_KEPT_PARTS: usize = 4096;
+pub(crate) const MAX_KEPT_PARTS: usize = 4096;
 /// Most relationships read from one rels part.
 const MAX_RELS: usize = 10_000;
 /// Largest relationships, content-types or VML part read here.
@@ -154,7 +156,7 @@ const MAX_META: u64 = 16 * 1024 * 1024;
 /// Longest chain of relationships followed from an owner.
 const MAX_CHAIN: usize = 16;
 /// Largest kept XML fragment of a sheet.
-const MAX_FRAGMENT: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_FRAGMENT: usize = 4 * 1024 * 1024;
 /// Deepest element nesting accepted in a kept fragment.
 const MAX_FRAGMENT_DEPTH: usize = 256;
 /// Most cells whose value metadata is kept for one workbook.

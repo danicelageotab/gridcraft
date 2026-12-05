@@ -19,27 +19,28 @@ impl Agg {
     }
 }
 
-/// What a folded aggregate carries from one value to the next.
-#[derive(Default)]
-pub(super) struct Acc {
-    /// The sum of every number but the last, left to right.
-    sum: f64,
-    /// The last number seen: `SUM` snaps only its last addition (see `gridcraft_core::arith::sum_snapped`).
-    last: Option<f64>,
-    pub(super) count: u64,
+/// An unrounded row-major sum, retaining the operands of its last numeric addition.
+#[derive(Clone, Copy, Default)]
+pub struct RangeSum {
+    previous: f64,
+    last: f64,
+    pub(crate) count: u64,
 }
 
-impl Acc {
-    pub(super) fn add(&mut self, n: f64) {
-        if let Some(prev) = self.last.replace(n) {
-            self.sum += prev;
-        }
+impl RangeSum {
+    /// Adds a number to the block. Non-numeric cells are not passed in.
+    pub fn push(&mut self, n: f64) {
+        self.previous = self.plain_sum();
+        self.last = n;
+        self.count = self.count.saturating_add(1);
     }
 
-    /// Fold a precomputed range sum into an empty accumulator.
-    pub(super) fn add_range_sum(&mut self, sum: f64, count: u64) {
-        self.sum = sum;
-        self.count = self.count.saturating_add(count);
+    pub(super) fn plain_sum(&self) -> f64 {
+        self.previous + self.last
+    }
+
+    pub(super) fn sum_value(&self) -> Value {
+        Value::number(gridcraft_core::arith::snap_add(self.previous, self.last))
     }
 
     /// Takes a value found inside a reference: only numbers count. `Err` is an error value that
@@ -47,8 +48,11 @@ impl Acc {
     pub(super) fn add_cell(&mut self, kind: Agg, v: &Value) -> Result<(), CellError> {
         match v {
             Value::Number(n) => {
-                self.add(*n);
-                self.count = self.count.saturating_add(1);
+                if kind == Agg::Count {
+                    self.count = self.count.saturating_add(1);
+                } else {
+                    self.push(*n);
+                }
                 Ok(())
             }
             Value::Error(e) if kind != Agg::Count => Err(*e),
@@ -57,12 +61,11 @@ impl Acc {
     }
 
     pub(super) fn finish(&self, kind: Agg) -> Value {
-        let plain = self.sum + self.last.unwrap_or(0.0);
         match kind {
-            Agg::Sum => Value::number(self.last.map_or(self.sum, |l| gridcraft_core::arith::snap_add(self.sum, l))),
+            Agg::Sum => self.sum_value(),
             Agg::Count => Value::number(self.count as f64),
             Agg::Average if self.count == 0 => Value::Error(CellError::Div0),
-            Agg::Average => Value::number(plain / self.count as f64),
+            Agg::Average => Value::number(self.plain_sum() / self.count as f64),
         }
     }
 }
@@ -191,24 +194,24 @@ pub(super) fn single(v: Value) -> Option<Value> {
 pub(super) const MAX_CONCAT_ARRAY_BYTES: usize = 512 * 1024 * 1024;
 
 pub fn binary_values(op: BinOp, x: &Value, y: &Value, sys: gridcraft_core::DateSystem) -> Value {
-    binary_values_in(op, x, y, sys, false)
+    binary_values_in(op, x, y, sys, false, false)
 }
 
-pub(super) fn binary_values_in(op: BinOp, x: &Value, y: &Value, sys: gridcraft_core::DateSystem, transition: bool) -> Value {
+pub(super) fn binary_values_in(op: BinOp, x: &Value, y: &Value, sys: gridcraft_core::DateSystem, transition: bool, final_operation: bool) -> Value {
     if op == BinOp::Concat && (matches!(x, Value::Array(_)) || matches!(y, Value::Array(_))) {
         return concat_arrays(x, y, sys, transition, MAX_CONCAT_ARRAY_BYTES);
+    }
+    if final_operation && matches!(op, BinOp::Add | BinOp::Sub) {
+        return zip2(x, y, |a, b| binary_scalar_snapped(op, a, b, sys, transition));
     }
     zip2(x, y, |a, b| binary_scalar(op, a, b, sys, transition))
 }
 
 /// `a + b` or `a - b` with Excel's snap to zero (see [`super::Evaluator::value_root`]).
-pub(super) fn binary_scalar_snapped(op: BinOp, a: &Value, b: &Value, sys: gridcraft_core::DateSystem, transition: bool) -> Value {
-    match (a, b) {
-        (Value::Error(_), _) | (_, Value::Error(_)) => binary_scalar(op, a, b, sys, transition),
-        _ => match (operator_number(a, sys, transition), operator_number(b, sys, transition)) {
-            (Ok(x), Ok(y)) => Value::number(gridcraft_core::arith::snap_add(x, if op == BinOp::Sub { -y } else { y })),
-            (Err(e), _) | (_, Err(e)) => Value::Error(e),
-        },
+fn binary_scalar_snapped(op: BinOp, a: &Value, b: &Value, sys: gridcraft_core::DateSystem, transition: bool) -> Value {
+    match operator_number(a, sys, transition).and_then(|x| operator_number(b, sys, transition).map(|y| (x, y))) {
+        Ok((x, y)) => Value::number(gridcraft_core::arith::snap_add(x, if op == BinOp::Sub { -y } else { y })),
+        Err(e) => Value::Error(e),
     }
 }
 
@@ -259,15 +262,7 @@ pub(super) fn binary_scalar(op: BinOp, a: &Value, b: &Value, sys: gridcraft_core
         BinOp::Sub => num(|x, y| Value::number(x - y)),
         BinOp::Mul => num(|x, y| Value::number(x * y)),
         BinOp::Div => num(|x, y| if y == 0.0 { Value::Error(CellError::Div0) } else { Value::number(x / y) }),
-        BinOp::Pow => num(|x, y| {
-            if x == 0.0 && y == 0.0 {
-                Value::Error(CellError::Num)
-            } else if x == 0.0 && y < 0.0 {
-                Value::Error(CellError::Div0)
-            } else {
-                Value::number(x.powf(y))
-            }
-        }),
+        BinOp::Pow => num(gridcraft_functions::pow),
         BinOp::Concat => match a.to_text() {
             Err(e) => Value::Error(e),
             Ok(x) => match b.to_text() {
@@ -304,6 +299,14 @@ pub(super) fn binary_scalar(op: BinOp, a: &Value, b: &Value, sys: gridcraft_core
 #[cfg(test)]
 mod tests {
     use super::{Array, BinOp, CellError, MAX_CELLS, Value, broadcast_len, concat_arrays, try_zip2};
+
+    #[test]
+    fn root_addition_does_not_zero_a_nonfinite_operand() {
+        let bad = Value::Number(f64::INFINITY);
+        let finite = Value::Number(1.0);
+        let sys = gridcraft_core::DateSystem::default();
+        assert_eq!(super::binary_values_in(BinOp::Sub, &bad, &finite, sys, false, true), Value::Error(CellError::Num));
+    }
 
     /// The broadcast stops at the first refused cell: nothing after it is visited.
     #[test]

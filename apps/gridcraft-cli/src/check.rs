@@ -29,7 +29,12 @@ use serde_json::{Value as Json, json};
 use super::{Args, USAGE, number_text, pretty};
 
 mod calc;
+mod drawing_color;
+mod drawing_model;
+mod drawing_vocab;
+mod drawing_xml;
 mod fidelity;
+mod filtering;
 mod foreign;
 mod legacy;
 mod locale;
@@ -353,8 +358,11 @@ pub struct RoundTrip {
     pub categories: Vec<Category>,
     /// Differences listed but not gating: neither in [`RoundTrip::differing`] nor against a clean
     /// round trip. `formulaSpelling`: a formula read back the same whose imported formula-bar
-    /// spelling (`A2 * 2` for `A2*2`) the save lost or changed.
+    /// spelling (`A2 * 2` for `A2*2`) the save lost or changed. `filters`: the worksheet
+    /// AutoFilter and table filter criteria. `slicers`: each slicer's binding and selection.
+    /// `hiddenLines`: hidden rows and columns, their outline level and collapsed state.
     pub non_gating: Vec<Category>,
+    drawing_audit: drawing_xml::Audit,
 }
 
 impl RoundTrip {
@@ -601,16 +609,21 @@ pub fn check_bytes(path: &str, bytes: &[u8], opts: &Options) -> FileReport {
 fn check_inner(path: &str, bytes: &[u8], opts: &Options) -> FileReport {
     // GETPIVOTDATA needs the engine's pivot indexer; without it every such cell reads #REF!.
     let _ = gridcraft_engine::model::PIVOT_INDEXER.set(gridcraft_engine::pivot::index_cells);
-    let xls = xls_meta::read(bytes);
-    let producer = xls.as_ref().map_or_else(|| producer::detect(bytes), |x| x.producer.clone());
-    let mut report = FileReport { path: path.to_string(), producer, ..Default::default() };
-    let (mut wb, warnings) = match gridcraft_engine::io::open_bytes(path, bytes) {
-        Ok(x) => x,
-        Err(e) => {
-            report.error = Some(e.to_string());
-            return report;
-        }
-    };
+    let mut report = FileReport { path: path.to_string(), ..Default::default() };
+    let gridcraft_engine::io::OpenedWorkbook { workbook: mut wb, warnings, decrypted } =
+        match gridcraft_engine::io::open_bytes_with_source(path, bytes, None) {
+            Ok(x) => x,
+            Err(e) => {
+                report.producer = xls_meta::read(bytes).map_or_else(|| producer::detect(bytes), |x| x.producer);
+                report.error = Some(e.to_string());
+                return report;
+            }
+        };
+    // An encrypted workbook's package is the one inside the encryption: every look at the source
+    // (producer, `<calcPr>`, kept text, the locale reread, the round trip) reads that.
+    let source = decrypted.as_deref().unwrap_or(bytes);
+    let xls = xls_meta::read(source);
+    report.producer = xls.as_ref().map_or_else(|| producer::detect(source), |x| x.producer.clone());
     wb.region = opts.region;
     report.warnings = warnings;
     let saved = snapshot_formula_values(&wb);
@@ -618,7 +631,7 @@ fn check_inner(path: &str, bytes: &[u8], opts: &Options) -> FileReport {
     let mut calc = Calc::new();
     calc.recalc_all(&mut wb);
     let pinned = unpin_volatile(&mut wb, pinned);
-    let mut props = calc_props(bytes);
+    let mut props = calc_props(source);
     // An XLS says it saved with formulas pending recalculation in an `Uncalced` record.
     if xls.is_some_and(|x| x.uncalced) {
         props.completed = Some(false);
@@ -637,19 +650,19 @@ fn check_inner(path: &str, bytes: &[u8], opts: &Options) -> FileReport {
     let mut opened: Option<Option<Workbook>> = None;
     let mut relocalized = |loc| {
         let base = opened.get_or_insert_with(|| {
-            gridcraft_engine::io::open_bytes(path, bytes).ok().map(|(mut wb, _)| {
+            gridcraft_engine::io::open_bytes(path, source).ok().map(|(mut wb, _)| {
                 wb.region = opts.region;
                 wb
             })
         });
         base.as_ref().map(|base| locale::recalculated_under(base, &saved, loc))
     };
-    report.calc = oracle(&saved, &wb, &calc, cache, &pinned, opts, bytes, &mut relocalized);
+    report.calc = oracle(&saved, &wb, &calc, cache, &pinned, opts, source, &mut relocalized);
     drop(opened);
     report.calc.calc_props = props;
     drop(saved);
     drop(calc);
-    report.round_trip = round_trip_owned(wb, bytes, output_name(path), opts);
+    report.round_trip = round_trip_owned(wb, source, output_name(path), opts);
     report
 }
 

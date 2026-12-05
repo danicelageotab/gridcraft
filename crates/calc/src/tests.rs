@@ -41,6 +41,143 @@ impl T {
 }
 
 #[test]
+fn near_zero_at_the_end_of_an_arithmetic_formula() {
+    let mut t = T::new();
+    // Microsoft's documented example of cancellation in a final addition/subtraction.
+    t.set("A1", "=1.333+1.225-1.333-1.225");
+    t.set("A2", "=(1.333+1.225-1.333-1.225)*1E16");
+    t.set("A3", "=1E-15-0");
+    assert_eq!(t.num("A1"), 0.0);
+    assert_ne!(t.num("A2"), 0.0);
+    assert_eq!(t.num("A3"), 1e-15);
+}
+
+#[test]
+fn sum_zeroes_only_its_last_numeric_addition() {
+    let mut t = T::new();
+    // A public test workbook caches zero for SUM over this opposite-signed pair.
+    t.set("A1", "7.799999999999999");
+    t.set("B1", "-7.8");
+    t.set("C1", "text");
+    t.set("D1", "TRUE");
+    t.set("E1", "0");
+    t.set("A2", "=SUM(A1:D1)");
+    t.set("B2", "=SUM(A1:E1)");
+    // A trailing numeric zero makes the cancellation an intermediate addition.
+    assert_ne!(t.num("B2"), 0.0);
+    assert_eq!(t.num("A2"), 0.0);
+}
+
+#[test]
+fn sum_preserves_the_last_addition_across_reference_paths() {
+    let mut t = T::new();
+    t.set("A1", "7.799999999999999");
+    t.set("A2", "=-7.8");
+    t.set("C1", "TRUE");
+    t.set("D1", "=SUM(A1:A3)");
+    t.set("D2", "=SUM((A1,A2),C1:C2)");
+    t.set("D3", "=SUM(A1,A2,C1)");
+    assert_eq!([t.num("D1"), t.num("D2"), t.num("D3")], [0.0; 3]);
+}
+
+#[test]
+fn sum_zeroes_the_last_addition_in_an_array() {
+    let mut t = T::new();
+    t.set("A1", "=SUM({7.799999999999999,-7.8,TRUE,\"text\"})");
+    assert_eq!(t.num("A1"), 0.0);
+}
+
+#[test]
+fn sum_zeroes_the_last_addition_of_scalar_arguments() {
+    let mut t = T::new();
+    t.set("A1", "=SUM(7.799999999999999,-7.8,)");
+    t.set("A2", "=SUM(7.799999999999999,-7.8,FALSE)");
+    t.set("A3", "=SUM(7.799999999999999,{-7.8,TRUE})");
+    assert_eq!(t.num("A1"), 0.0);
+    assert_ne!(t.num("A2"), 0.0); // A direct FALSE contributes a numeric zero.
+    assert_eq!(t.num("A3"), 0.0); // An array is not summed independently of preceding inputs.
+}
+
+#[test]
+fn subtotal_nine_zeroes_the_last_numeric_addition() {
+    let mut t = T::new();
+    // Excel's cached SUBTOTAL(9,…) is zero over these four values in a public test workbook.
+    t.set("A1", "-4261663.0675");
+    t.set("A2", "-606136.6784");
+    t.set("A3", "-606136.6784");
+    t.set("A4", "5473936.4243");
+    t.set("B1", "=SUBTOTAL(9,A1:A4)");
+    t.set("B2", "=SUBTOTAL(109,A1:A4)");
+    t.set("B3", "=AGGREGATE(9,0,A1:A4)");
+    let raw = ((-4261663.0675 - 606136.6784) - 606136.6784) + 5473936.4243;
+    assert_ne!(raw, 0.0);
+    assert_eq!(t.num("B2"), 0.0);
+    assert_eq!(t.num("B3"), raw);
+    assert_eq!(t.num("B1"), 0.0);
+}
+
+#[test]
+fn overflowing_sums_remain_number_errors() {
+    let mut t = T::new();
+    for (at, formula) in [("A1", "=SUM(1E308,1E308,-1E308)"), ("A2", "=SUBTOTAL(9,1E308,1E308,-1E308)")] {
+        t.set(at, formula);
+        assert_eq!(t.get(at), Value::Error(CellError::Num));
+    }
+}
+
+#[test]
+fn subtotal_109_zeroes_the_last_visible_addition() {
+    let mut t = T::new();
+    t.set("A1", "7.799999999999999");
+    t.set("A2", "-7.8");
+    t.set("A3", "5");
+    // Row 3 is hidden by hand: 109 leaves it out, so its last addition is the cancellation.
+    t.wb.sheet_mut(0).unwrap().rows.insert(2, gridcraft_model::LineInfo { hidden: true, ..Default::default() });
+    t.set("B1", "=SUBTOTAL(109,A1:A3)");
+    t.set("B2", "=SUBTOTAL(9,A1:A3)");
+    assert_eq!(t.num("B1"), 0.0);
+    assert_eq!(t.num("B2"), (7.799999999999999 - 7.8) + 5.0);
+}
+
+/// Within one pass a running total extends the remembered sum of the shorter block of constants;
+/// the operands of the last addition must come along with it.
+#[test]
+fn sum_keeps_the_last_addition_when_a_remembered_block_grows() {
+    let mut t = T::new();
+    for (at, input) in [("A1", "7.799999999999999"), ("A2", "-7.8"), ("A3", "text"), ("A4", "TRUE")] {
+        let cell = Cell::value(gridcraft_core::parse::parse_input(input, t.wb.date_system).value);
+        t.wb.sheet_mut(0).unwrap().cells.set(c(at), cell);
+    }
+    for (at, formula) in [("B1", "=SUM(A1:A2)"), ("B2", "=SUM(A1:A3)"), ("B3", "=SUM(A1:A4)")] {
+        t.wb.sheet_mut(0).unwrap().cells.set(c(at), Cell::formula(Formula::new(formula)));
+    }
+    t.calc.rebuild(&t.wb);
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!([t.num("B1"), t.num("B2"), t.num("B3")], [0.0; 3]);
+    // An edit starts a new pass: a numeric zero now ends B3's block, so its cancellation is no
+    // longer the last addition.
+    t.set("A4", "0");
+    assert_eq!([t.num("B1"), t.num("B2")], [0.0; 2]);
+    assert_eq!(t.num("B3"), 7.799999999999999 - 7.8);
+}
+
+#[test]
+fn power_operator_and_function_share_odd_reciprocal_exponents() {
+    let mut t = T::new();
+    // Excel's cached result in a public test workbook is approximately -2 for POWER(-8, 1/3) and (-8)^(1/3).
+    for (exp, result) in [("1/3", Some(-2.0)), ("1/5", Some(-8.0_f64.powf(0.2))), ("2/3", None), ("1/2", None), ("0.3333333333333334", None)] {
+        t.set("A1", &format!("=(-8)^({exp})"));
+        t.set("A2", &format!("=POWER(-8,{exp})"));
+        assert_eq!(t.get("A1"), t.get("A2"));
+        if let Some(expected) = result {
+            assert!((t.num("A1") - expected).abs() < 1e-14, "{exp}");
+        } else {
+            assert_eq!(t.get("A1"), Value::Error(CellError::Num), "{exp}");
+        }
+    }
+}
+
+#[test]
 fn unary_plus_preserves_values_but_not_reference_identity() {
     let mut t = T::new();
     t.set("A1", "TRUE");
@@ -472,6 +609,138 @@ fn spill_range_operator() {
     assert_eq!(t.num("E1"), 100.0);
 }
 
+/// `#` after a function returning a reference is the spill of the cell it refers to; files spell
+/// it `_xlfn.ANCHORARRAY(OFFSET(…))`. Excel's cached results in a public test workbook.
+#[test]
+fn spill_of_a_returned_reference() {
+    let mut t = T::new();
+    t.set("A1", "3");
+    t.set("B1", "=SEQUENCE(A1)");
+    t.set("C1", "=SUM(_xlfn.ANCHORARRAY(OFFSET(A1,0,1)))");
+    t.set("C2", "=SUM(_xlfn.ANCHORARRAY(OFFSET(A1,0,0)))");
+    t.set("C3", "=LET(anchorarray,LAMBDA(x,5),ANCHORARRAY(B1))");
+    t.set("C4", "=LET(anchorarray,LAMBDA(x,5),SUM(OFFSET(A1,0,1)#))");
+    t.set("C5", "=LET(anchorarray,LAMBDA(x,5),LAMBDA(ANCHORARRAY(B1))())");
+    assert_eq!(t.num("C1"), 6.0);
+    assert_eq!(t.get("C2"), Value::Error(CellError::Ref));
+    assert_eq!((t.num("C3"), t.num("C4"), t.num("C5")), (5.0, 6.0, 5.0));
+}
+
+/// Excel's cached results in a public test workbook: `SHEET` returns an error argument, and
+/// `COLUMN` of one whole row runs to the sheet's edge; reading the row's values also keeps its
+/// full width, so that both sides of `(7:7<>"")*COLUMN(7:7)` line up.
+#[test]
+fn sheet_error_and_whole_row_columns() {
+    let mut t = T::new();
+    t.set("B7", "x");
+    t.set("A1", "=SHEET(1/0)");
+    t.set("A2", "=MAX(COLUMN(7:7))");
+    t.set("A4", "=MAX((7:7<>\"\")*COLUMN(7:7))");
+    assert_eq!(t.get("A1"), Value::Error(CellError::Div0));
+    assert_eq!(t.num("A2"), 16384.0);
+    assert_eq!(t.num("A4"), 2.0);
+}
+
+/// Excel's cached results in public test workbooks: whole rows that end short of the sheet's
+/// bottom keep their height past the data (`ROW($1:$175)` lines up with `$B$2:$B$176`), and ROW
+/// or COLUMN of an array of values passes each error through and is #VALUE! elsewhere.
+#[test]
+fn bounded_whole_rows_and_row_column_of_values() {
+    let mut t = T::new();
+    t.set("B2", "x");
+    t.set("D1", "=ROWS(ROW($1:$175))");
+    t.set("D2", "=ROWS($2:$176)");
+    t.set("D3", "=SUM(--(($B$2:$B$176=\"x\")*ROW($1:$175)>0))");
+    t.set("A10", "=NA()");
+    t.set("B10", "5");
+    t.set("C10", "=NA()");
+    t.set("D10", "=MATCH(3,ERROR.TYPE(COLUMN(IF(A10:C10<>\"~N/A\",A10:C10))),0)");
+    t.set("D11", "=ERROR.TYPE(ROW({1,2}))");
+    assert_eq!((t.num("D1"), t.num("D2"), t.num("D3")), (175.0, 175.0, 1.0));
+    assert_eq!(t.num("D10"), 2.0);
+    assert_eq!(t.num("D11"), 3.0);
+}
+
+#[test]
+fn whole_column_coordinate_and_value_reads_keep_distinct_shapes() {
+    let mut t = T::new();
+    t.set("A11", "1");
+    t.set("D1", "=ROWS(A:C+0)");
+    t.set("D2", "=COLUMNS(A:C+0)");
+    t.set("D3", "=COLUMNS(COLUMN(A:C))");
+    assert_eq!((t.num("D1"), t.num("D2"), t.num("D3")), (11.0, 3.0, 3.0));
+    for spill in ["A1", "A4"] {
+        let mut t = T::new();
+        t.set(spill, "=SEQUENCE(4200)");
+        t.set("D1", "1");
+        t.set("E2", "=MAX(ROW(D:D))");
+        t.set("F2", "=COLUMNS(D:IZ+0)");
+        t.set("G2", "=ROWS(D:IZ+0)");
+        t.set("B2", "=ROWS(ROW(200:374))");
+        t.set("C2", "=COLUMNS(COLUMN(D:IZ))");
+        t.calc.recalc_all(&mut t.wb);
+        assert_eq!((t.num("B2"), t.num("C2"), t.num("F2")), (175.0, 257.0, 4.0), "spill at {spill}");
+        assert_eq!(t.num("E2"), t.num("G2"), "spill at {spill}");
+    }
+}
+
+#[test]
+fn bang_reference_in_a_local_name_uses_the_formula_sheet() {
+    use gridcraft_model::{DefinedName, Sheet};
+    let mut t = T::new();
+    t.wb.sheets.push(std::sync::Arc::new(Sheet::new("Other")));
+    t.wb.names.push(DefinedName {
+        name: "LocalValue".into(),
+        scope: Some(1),
+        formula: "!$A$1+Other!$A$2".into(),
+        comment: String::new(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
+    t.wb.sheet_mut(1).unwrap().cells.set(c("A1"), Cell::value(Value::Number(99.0)));
+    t.wb.sheet_mut(1).unwrap().cells.set(c("A2"), Cell::value(Value::Number(1.0)));
+    t.set("A1", "10");
+    t.set("B1", "=Other!LocalValue");
+    assert_eq!(t.num("B1"), 11.0);
+    t.set("A1", "20");
+    assert_eq!(t.num("B1"), 21.0);
+}
+
+#[test]
+fn iferror_and_ifna_replace_corresponding_array_members() {
+    let mut t = T::new();
+    t.set("A1", "=NA()");
+    t.set("A2", "=1/0");
+    t.set("C1", "=IFERROR(A1:A2,{10;20})");
+    t.set("D1", "=IFERROR({#N/A;#DIV/0!},{30;40})");
+    t.set("E1", "=IFNA({#N/A;#N/A;#DIV/0!},{50;60;70})");
+    assert_eq!((t.num("C1"), t.num("C2"), t.num("D1"), t.num("D2"), t.num("E1"), t.num("E2")), (10.0, 20.0, 30.0, 40.0, 50.0, 60.0));
+    assert_eq!(t.get("E3"), Value::Error(CellError::Div0));
+}
+
+#[test]
+fn measured_excel_scalar_and_coordinate_results() {
+    let mut t = T::new();
+    t.set("A1", "=AVERAGE(4,2,)");
+    t.set("A2", "=IFERROR(ERROR.TYPE(HYPERLINK(NA(),\"Click\")),0)");
+    t.set("A3", "=IFERROR(ERROR.TYPE(IRR({-1,#REF!,2})),0)");
+    t.set("A4", "=IFERROR(ERROR.TYPE(COLUMN(IF({TRUE,TRUE},{#N/A,2}))),0)");
+    assert_eq!((t.num("A1"), t.num("A2"), t.num("A3"), t.num("A4"), t.num("B4")), (2.0, 7.0, 3.0, 7.0, 3.0));
+}
+
+/// Excel's cached result in a public test workbook: `AVERAGE(F2,…,F11,)` over eight cells is
+/// their sum divided by nine, on the folded path too.
+#[test]
+fn average_counts_an_omitted_argument() {
+    let mut t = T::new();
+    t.set("A1", "4");
+    t.set("A2", "2");
+    t.set("B1", "=AVERAGE(A1,A2,)");
+    t.set("B2", "=AVERAGE(A1:A2,)");
+    assert_eq!((t.num("B1"), t.num("B2")), (2.0, 2.0));
+}
+
 #[test]
 fn arrays_that_spill_as_before_do_not_requeue_their_dependents() {
     // Two arrays that each read the other's spill area, and a formula reading both spills.
@@ -851,6 +1120,27 @@ fn dde_and_ole_links_read_saved_items_and_keep_other_values() {
     assert_eq!((t.num("A1"), t.num("A2")), (85.33, 170.66));
     assert_eq!([t.num("A3"), t.num("A4"), t.num("A5")], [3.0, 4.0, 5.0]);
     assert!((t.num("A6") - 89.33).abs() < 1e-9, "{}", t.num("A6"));
+}
+
+#[test]
+fn array_formula_over_an_unsaved_dde_item_keeps_every_saved_value() {
+    use gridcraft_model::ExternalBook;
+    let mut t = T::new();
+    // Excel's cached results in a public test workbook: `{=[2]!'0#CN: 2 16 5 14'}` entered over
+    // DX4:DX17, with a DDE item saved without values, shows #REF! in every cell of the range, and
+    // `=VALUE(DX5)` beside it is #REF!.
+    t.wb.external_books = vec![ExternalBook { opaque: true, ..Default::default() }].into();
+    let mut cse = Formula::new("=[1]!'0#CN: 2 16 5 14'");
+    cse.array = gridcraft_core::RangeRef::parse("A1:A3");
+    let r = Value::Error(CellError::Ref);
+    let sh = t.wb.sheet_mut(0).unwrap();
+    sh.cells.set(c("A1"), Cell { value: r.clone(), ..Cell::formula(cse) });
+    // The reader keeps the cached values of the other cells of an array over a link here.
+    sh.spill.insert(c("A2"), r.clone());
+    sh.spill.insert(c("A3"), r.clone());
+    sh.cells.set(c("B2"), Cell { value: r.clone(), ..Cell::formula(Formula::new("=VALUE(A2)")) });
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!([t.get("A1"), t.get("A2"), t.get("A3"), t.get("B2")], [r.clone(), r.clone(), r.clone(), r]);
 }
 
 #[test]
@@ -2866,6 +3156,38 @@ fn lambda_argument_count() {
     assert_eq!(t.get("A9"), Value::Bool(true));
 }
 
+/// Optional parameters (`[b]`, `_xlop.b` in a file) may be left out at the end of a call, and are
+/// then omitted. Excel's cached results in a public test workbook.
+#[test]
+fn lambda_optional_parameters() {
+    let mut t = T::new();
+    let f = "LAMBDA(a,_xlop.b,IF(ISOMITTED(b),a/2,a*b))";
+    t.set("A1", &format!("={f}(12)"));
+    t.set("A2", &format!("={f}(12,3)"));
+    t.set("A3", &format!("={f}(12,3,4)"));
+    t.set("A4", &format!("=LET(half,{f},half(12))"));
+    t.set("A5", &format!("={f}(12,Z1)"));
+    t.set("A6", "=LAMBDA(a,b,_xlop.d,a+b)(12)");
+    t.wb.names.push(gridcraft_model::DefinedName {
+        name: "Recur".into(),
+        scope: None,
+        formula: "LAMBDA(n,_xlop.total,IF(n=0,IF(ISOMITTED(total),0,total),Recur(n-1,n+IF(ISOMITTED(total),0,total))))".into(),
+        comment: String::new(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
+    t.calc.rebuild(&t.wb);
+    t.set("A7", "=Recur(3)");
+    assert_eq!(t.num("A1"), 6.0);
+    assert_eq!(t.num("A2"), 36.0);
+    assert_eq!(t.get("A3"), Value::Error(CellError::Value));
+    assert_eq!(t.num("A4"), 6.0);
+    assert_eq!(t.num("A5"), 0.0);
+    assert_eq!(t.get("A6"), Value::Error(CellError::Value));
+    assert_eq!(t.num("A7"), 6.0);
+}
+
 #[test]
 fn a_lambda_that_calls_itself_without_end_is_num_on_a_small_stack() {
     // 1 MiB is the main thread's stack on Windows, where commands, recalculation and file open run.
@@ -3239,6 +3561,22 @@ fn flat_chains_as_long_as_excel_allows() {
         .expect("spawn")
         .join()
         .expect("long chains must not overflow the stack");
+}
+
+#[test]
+fn subtotal_sum_accumulates_like_sum() {
+    let mut t = T::new();
+    // Excel's cached `SUBTOTAL(9,…)` over 1824.48, 6081.59 and 1520.4 in a public workbook is
+    // 9426.47, the left-to-right binary64 sum; a compensated sum gives 9426.470000000001.
+    t.set("A1", "1824.48");
+    t.set("A2", "6081.59");
+    t.set("A3", "1520.4");
+    t.set("B1", "=SUBTOTAL(9,A1:A3)");
+    t.set("B2", "=SUBTOTAL(109,A1:A3)");
+    t.set("B3", "=SUM(A1:A3)");
+    assert_eq!(t.num("B1"), 9426.47);
+    assert_eq!(t.num("B2"), 9426.47);
+    assert_eq!(t.num("B3"), 9426.47);
 }
 
 #[test]
@@ -5344,7 +5682,8 @@ fn a_big_paste_on_one_sheet_and_one_cell_over_many_spills_on_another() {
 
 /// `SUM`, `COUNT` and `AVERAGE` over blocks of constants share one pass-wide answer per block, and a
 /// running total extends the shorter block's. Every result must equal the left-to-right sum of the
-/// cells, bit for bit, with text, blanks, errors, formulas and a nonzero start in the mix.
+/// cells, bit for bit (with SUM's final addition snapped), with text, blanks, errors,
+/// formulas and a nonzero start in the mix.
 #[test]
 fn aggregates_over_ranges_match_a_plain_fold_bit_for_bit() {
     struct Rng(u64);
@@ -5375,6 +5714,11 @@ fn aggregates_over_ranges_match_a_plain_fold_bit_for_bit() {
             let plain = !(r % 13 == 7 && col == 1);
             wb.sheet_mut(0).unwrap().cells.set(CellRef::new(r, col), fresh(&mut rng, plain));
         }
+    }
+    // A cancelling pair at the top of column A, then text: the running totals over A1:A2 and A1:A3
+    // end in that cancellation, and the longer one extends the shorter one's remembered block.
+    for (r, v) in [(0, Value::Number(7.799999999999999)), (1, Value::Number(-7.8)), (2, Value::text("t"))] {
+        wb.sheet_mut(0).unwrap().cells.set(CellRef::new(r, 0), Cell::value(v));
     }
     // Formulas in column H and up: (function, optional leading number, blocks).
     type Oracle<'a> = (CellRef, &'a str, Option<f64>, Vec<(u32, u32, u32, u32)>);
@@ -5407,20 +5751,19 @@ fn aggregates_over_ranges_match_a_plain_fold_bit_for_bit() {
         let f = funcs[rng.next(3) as usize];
         add(&mut wb, f, lead, blocks);
     }
+    let zeroed = std::cell::Cell::new(0);
     let check = |wb: &Workbook, when: &str| {
         let sh = wb.sheet(0).unwrap();
         for (cell, f, lead, blocks) in &oracle {
-            let (mut nums, mut count, mut error) = (Vec::new(), 0u64, None);
-            if let Some(l) = *lead {
-                nums.push(l);
-                count += 1;
-            }
+            let (mut sum, mut count, mut error) = (lead.unwrap_or(0.0), u64::from(lead.is_some()), None);
+            let mut last = (0.0, sum);
             for &(r0, c0, r1, c1) in blocks {
                 for r in r0..=r1 {
                     for col in c0..=c1 {
                         match sh.value(CellRef::new(r, col)) {
                             Value::Number(n) => {
-                                nums.push(n);
+                                last = (sum, n);
+                                sum += n;
                                 count += 1;
                             }
                             Value::Error(e) if *f != "COUNT" => error = error.or(Some(e)),
@@ -5429,15 +5772,16 @@ fn aggregates_over_ranges_match_a_plain_fold_bit_for_bit() {
                     }
                 }
             }
-            // SUM snaps only its last addition, matching Acc::finish. AVERAGE and the
-            // running total use the unsapped left-to-right fold.
-            let plain = nums.iter().fold(0.0, |a, n| a + n);
+            let snapped = gridcraft_core::arith::snap_add(last.0, last.1);
+            if *f == "SUM" && snapped != sum && error.is_none() {
+                zeroed.set(zeroed.get() + 1);
+            }
             let want = match (error, *f) {
                 (Some(e), _) => Value::Error(e),
-                (_, "SUM") => Value::number(gridcraft_core::arith::sum_snapped(&nums)),
+                (_, "SUM") => Value::number(snapped),
                 (_, "COUNT") => Value::number(count as f64),
                 (_, _) if count == 0 => Value::Error(CellError::Div0),
-                _ => Value::number(plain / count as f64),
+                _ => Value::number(sum / count as f64),
             };
             let got = sh.value(*cell);
             let same = match (&got, &want) {
@@ -5461,6 +5805,8 @@ fn aggregates_over_ranges_match_a_plain_fold_bit_for_bit() {
         calc.cells_changed(&mut wb, &changed);
         check(&wb, &format!("edit round {round}"));
     }
+    // The data must reach the zeroing rule, or the fold above only checks plain sums.
+    assert!(zeroed.get() > 0, "no SUM in the data ends with a cancelling addition");
 }
 
 /// `rebuild` and `cells_changed` read formulas through `Formula::with_expr`, which borrows the

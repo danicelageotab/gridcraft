@@ -133,9 +133,13 @@ fn filter(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
 
 /// Compares two key vectors with per-key orders (1 ascending, -1 descending).
 fn cmp_keys(a: &[Value], b: &[Value], orders: &[i64]) -> Ordering {
+    cmp_keys_by(a, b, orders, sort_compare)
+}
+
+fn cmp_keys_by(a: &[Value], b: &[Value], orders: &[i64], compare: impl Fn(&Value, &Value) -> Ordering) -> Ordering {
     for (i, ord) in orders.iter().enumerate() {
         let (Some(x), Some(y)) = (a.get(i), b.get(i)) else { continue };
-        let o = sort_compare(x, y);
+        let o = compare(x, y);
         let o = if *ord < 0 {
             // Blanks stay last even when descending.
             match (x, y) {
@@ -184,7 +188,14 @@ fn sort(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     let (idx, orders): (Vec<i64>, Vec<i64>) = idx.into_iter().zip(orders).filter(|(i, _)| seen.insert(*i)).unzip();
     let mut lines: Vec<(Vec<Value>, Vec<Value>)> =
         rows_of(&a).into_iter().map(|r| (idx.iter().map(|&i| r.get(i as usize - 1).cloned().unwrap_or(Value::Empty)).collect(), r)).collect();
-    lines.sort_by(|x, y| cmp_keys(&x.0, &y.0, &orders));
+    // Excel's cached results sort #NAME?, #DIV/0!, #N/A by their ERROR.TYPE number,
+    // reversed descending. This rule applies to SORT, not the other users of cmp_keys.
+    lines.sort_by(|x, y| {
+        cmp_keys_by(&x.0, &y.0, &orders, |a, b| match (a, b) {
+            (Value::Error(p), Value::Error(q)) => p.code().cmp(&q.code()),
+            _ => sort_compare(a, b),
+        })
+    });
     let out = Array::new(a.rows, a.cols, lines.into_iter().flat_map(|(_, r)| r).collect()).ok_or(CellError::Calc)?;
     Ok(Value::from(if by_col { out.transpose() } else { out }))
 }
@@ -1204,6 +1215,12 @@ mod tests {
         is_err(ev("SORT", vec![rf(grid()), n(1.0), n(2.0)]), CellError::Value);
         let mixed = arr(vec![vec![tv("x")], vec![nv(5.0)], vec![Value::Bool(true)], vec![nv(-1.0)]]);
         assert_eq!(rows_of(&ev("SORT", vec![av(mixed)])), vec![vec![nv(-1.0)], vec![nv(5.0)], vec![tv("x")], vec![Value::Bool(true)]]);
+        // Errors sort by error number (Excel's cached results in a public test workbook).
+        let errs = || arr([CellError::Name, CellError::Div0, CellError::NA].iter().map(|e| vec![Value::Error(*e)]).collect());
+        let col0 = |v: Value| rows_of(&v).into_iter().map(|l| l[0].clone()).collect::<Vec<_>>();
+        let codes = |es: [CellError; 3]| es.iter().map(|e| Value::Error(*e)).collect::<Vec<_>>();
+        assert_eq!(col0(ev("SORT", vec![rf(errs())])), codes([CellError::Div0, CellError::Name, CellError::NA]));
+        assert_eq!(col0(ev("SORT", vec![rf(errs()), n(1.0), n(-1.0)])), codes([CellError::NA, CellError::Name, CellError::Div0]));
         // Multiple keys.
         let m = arr(vec![vec![nv(1.0), nv(2.0)], vec![nv(1.0), nv(1.0)], vec![nv(0.0), nv(5.0)]]);
         let r = ev("SORT", vec![av(m), av(row(&[1.0, 2.0])), av(row(&[1.0, -1.0]))]);
@@ -1235,6 +1252,9 @@ mod tests {
         assert_eq!(rows_of(&r), vec![vec![nv(2.0), nv(1.0)]]);
         is_err(ev("SORTBY", vec![av(col(&[1.0, 2.0, 3.0])), av(col(&[1.0, 2.0]))]), CellError::Value);
         is_err(ev("SORTBY", vec![av(col(&[1.0, 2.0])), av(col(&[1.0, 2.0])), n(0.0)]), CellError::Value);
+        let errors = arr([CellError::Name, CellError::Div0, CellError::NA].into_iter().map(|e| vec![Value::Error(e)]).collect());
+        let ids = col(&[1.0, 2.0, 3.0]);
+        assert_eq!(ev("SORTBY", vec![av(ids.clone()), av(errors)]), ids);
     }
 
     /// SORT and SORTBY order numbers exactly, not at 15 digits (observed in Excel 365).

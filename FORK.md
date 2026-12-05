@@ -206,8 +206,9 @@ For the same source and build inputs, the script does not control:
   versions: wasm-opt `version_131` and wasm-bindgen from Cargo's locked dependencies unless a
   `[tools]` entry in `Trunk.toml` overrides it. This repository has no such entry.
 
-Neither Rust nor Trunk is pinned by this repository. Matching hashes have been checked across
-checkout paths on macOS arm64, not across operating systems.
+The publishing workflow pins Rust and Trunk; the local package script does not. Matching hashes
+have been checked across checkout paths on macOS arm64, not across operating systems. Verify the
+checksum of the artifact you actually download rather than reusing the macOS hand-off checksum.
 
 From the repository root:
 
@@ -273,6 +274,44 @@ PY
 See [`packaging/web/package.sh`](packaging/web/package.sh), the
 [Trunk configuration](apps/gridcraft-web/Trunk.toml) and the
 [hosting and embed guide](packaging/web/README.md), shipped in the ZIP as `HOSTING.md`.
+
+## Automated web releases
+
+[The web release workflow](.github/workflows/publish-web-release.yml) runs on every push to
+`integrated` and can also be dispatched manually on that branch. It checks out the triggering
+commit on Ubuntu 24.04 x64 and runs `packaging/web/package.sh --reproducible` without bundled
+craft-fonts. A newer push cancels an older run; only the current branch tip is eligible to publish.
+
+The fork must use `integrated` as its default branch. GitHub requires the workflow file to be
+on the default branch for manual dispatch, and its built-in `GITHUB_TOKEN` cannot create a release
+for a commit that changes workflow files relative to the default branch.
+
+The release is tagged `web-<first 12 lowercase hex characters of the commit>` and has two
+uploaded assets: the package script's `gridcraft-web-<workspace-version>.zip` and its
+`gridcraft-web-<workspace-version>.zip.sha256`. The latter is one `sha256sum` line: 64 lowercase
+hex characters, two spaces, the ZIP basename and a newline. The release body records the full
+commit SHA, branch, toolchain and tool versions, build command and ZIP SHA-256. The workspace
+version and asset filename can repeat across commits; use the release tag or full SHA as identity.
+
+Both assets are uploaded to a draft before it becomes a published, non-prerelease GitHub
+release marked latest. The body also names the runner image version, because the `ubuntu-24.04`
+label moves to newer images. After publishing, the workflow briefly retries verification that
+the tag points to the commit and the release is latest. It accepts a different latest release
+only when that release belongs to a newer branch tip (`web-<first 12 hex of the tip>`).
+A rerun leaves an already-published release untouched; if verification failed after publication,
+inspect the tag and latest status on GitHub rather than expecting a rerun to repair them.
+An interrupted draft for the same commit can be completed on retry. A commit that was
+superseded mid-run can be left as a draft, which only users with push access see.
+
+Rerunning an older run can cancel the current tip's in-progress run. The older run does not
+publish when it sees a newer tip. If the tip has no published release, dispatch the workflow
+on `integrated` (or rerun the tip's own run).
+
+To pick up a build, query the fork's GitHub Releases API and select a published `web-*` release
+(`GET /repos/neilcawse/gridcraft/releases/latest` when the latest release is a web release).
+Download the matching ZIP and checksum asset from that release into the same directory and run
+`sha256sum -c <zip>.sha256` there before vendoring. The ZIP keeps its single
+`gridcraft-web-<workspace-version>/` root; use its actual member count for the consumer pin.
 
 ## Licence and attribution
 

@@ -226,7 +226,9 @@ fn arithmetic() {
     close(ev2("POWER", -2.0, 3.0), -8.0);
     is_err(ev2("POWER", 0.0, 0.0), Num);
     is_err(ev2("POWER", 0.0, -1.0), Div0);
-    is_err(ev2("POWER", -8.0, 1.0 / 3.0), Num);
+    // Excel's cached result in a public test workbook for POWER(-8,1/3).
+    close(ev2("POWER", -8.0, 1.0 / 3.0), -2.0);
+    is_err(ev2("POWER", -8.0, 2.0 / 3.0), Num);
     is_err(ev2("POWER", 10.0, 400.0), Num);
     close(ev1("EXP", 1.0), std::f64::consts::E);
     close(ev2("LOG", 8.0, 2.0), 3.0);
@@ -365,6 +367,77 @@ fn number_systems() {
     is_err(ev("DECIMAL", vec![t("12"), n(2.0)]), Num);
 }
 
+#[test]
+fn math_cached_argument_rules() {
+    // Excel's cached results in public test workbooks distinguish blanks, logicals and omissions.
+    is_err(ev2("BASE", -0.5, 2.0), Num);
+    is_err(ev("BASE", vec![n(5.0), n(2.0), n(-0.5)]), Num);
+    close(ev("DECIMAL", vec![t("20000000000000"), n(16.0)]), 9_007_199_254_740_992.0);
+    is_err(ev("DECIMAL", vec![t(&"1".repeat(256)), n(2.0)]), CellError::Value);
+    is_err(ev("MROUND", vec![Arg::val(Value::Empty), n(5.0)]), NA);
+    close(ev("MROUND", vec![rf(Value::Empty), n(5.0)]), 0.0);
+    is_err(ev("MROUND", vec![b(true), n(2.0)]), CellError::Value);
+    is_err(ev("QUOTIENT", vec![b(false), b(true)]), CellError::Value);
+    is_err(ev("SERIESSUM", vec![b(true), n(0.0), n(1.0), n(2.0)]), CellError::Value);
+    is_err(ev("MULTINOMIAL", vec![b(true), n(1.0), n(2.0)]), CellError::Value);
+    is_err(ev("MULTINOMIAL", vec![av(arr(vec![vec![Value::Bool(true), nv(2.0)]]))]), CellError::Value);
+}
+
+#[test]
+fn base_distinguishes_omitted_min_length_from_empty_cell() {
+    // Excel's cached results in a public test workbook distinguish these formula forms.
+    is_text(ev("BASE", vec![n(0.0), n(2.0), Arg::val(Value::Empty)]), "0");
+    is_text(ev("BASE", vec![n(0.0), n(2.0), rf(Value::Empty)]), "");
+    is_text(ev("BASE", vec![n(0.0), n(2.0), n(0.0)]), "");
+}
+
+#[test]
+fn decimal_accepts_leading_spaces_but_not_surrounding_spaces() {
+    // Excel's cached results in a public test workbook for these strings in radix 2.
+    for input in [" 10", "    10"] {
+        close(ev("DECIMAL", vec![t(input), n(2.0)]), 2.0);
+    }
+    is_err(ev("DECIMAL", vec![t(" 10  "), n(2.0)]), Num);
+}
+
+#[test]
+fn trig_poles_and_hyperbolic_limits() {
+    // Excel's cached results in a public test workbook on either side of a pole.
+    let half_pi = PI / 2.0;
+    for name in ["TAN", "SEC"] {
+        close_tol(ev1(name, half_pi - 1e-12), 999_849_864_538.954_8, 1e-12);
+        close_tol(ev1(name, half_pi + 1e-12), -999_972_357_604.527_6, 1e-12);
+    }
+    close_tol(ev1("COT", PI - 1e-12), -999_788_629_259.203_7, 1e-12);
+    close_tol(ev1("CSC", PI - 1e-12), 999_788_629_259.203_7, 1e-12);
+    for (name, expected) in [("COTH", 1.0), ("CSCH", 0.0), ("SECH", 0.0)] {
+        close(ev1(name, 9_999_999_999_999.0), expected);
+    }
+}
+
+#[test]
+fn sin_cos_share_the_pole_reduction() {
+    // Excel's cached results in a public test workbook for SIN and COS at and beside
+    // multiples of π/2; TAN at the same arguments uses the same reduction.
+    let half_pi = PI / 2.0;
+    for (name, x, expected) in [
+        ("SIN", PI, 1.225_148_454_908_62e-16),
+        ("TAN", PI, -1.225_148_454_908_62e-16),
+        ("COS", half_pi, 6.125_742_274_543_1e-17),
+        ("SIN", 2.0 * PI, -2.450_296_909_817_24e-16),
+        ("SIN", PI - 1e-12, 1.000_211_415_427_831_9e-12),
+        ("COS", half_pi - 1e-12, 1.000_150_158_005_086_4e-12),
+        ("COS", half_pi + 1e-12, -1.000_027_643_159_595_6e-12),
+    ] {
+        match ev1(name, x) {
+            Value::Number(v) => assert!((v - expected).abs() <= 1e-13 * expected.abs(), "{name}({x}): {v} vs {expected}"),
+            other => panic!("{name}({x}): {other:?}"),
+        }
+    }
+    close(ev1("SIN", half_pi), 1.0);
+    close(ev1("COS", PI), -1.0);
+}
+
 /// Every number where Excel's forms 2 and 3 differ from a plain ratio limit (issue #733):
 /// form 2 subtracts I from C and X from M, form 3 also V from M.
 #[test]
@@ -414,6 +487,62 @@ fn minverse_scale_relative() {
 }
 
 #[test]
+fn minverse_inverts_matrices_whose_pivots_only_round_to_non_zero() {
+    let m = |rows: &[&[f64]]| av(arr(rows.iter().map(|r| r.iter().map(|v| nv(*v)).collect()).collect()));
+    // Excel's cached result in a public test workbook: `{1,1,3;2,3,-1;5,7,1}` is singular (its
+    // determinant is 0), but its last pivot rounds to -2.2e-15, not 0, so Excel returns the
+    // (huge) inverse instead of #NUM!.
+    let inv = rows_of(&ev("MINVERSE", vec![m(&[&[1.0, 1.0, 3.0], &[2.0, 3.0, -1.0], &[5.0, 7.0, 1.0]])]));
+    let cached = [
+        [2251799813685247.2, 4503599627370494.5, -2251799813685247.2],
+        [-1576259869579673.0, -3152519739159346.0, 1576259869579673.2],
+        [-225179981368524.44, -450359962737049.6, 225179981368524.75],
+    ];
+    for (got, want) in inv.iter().zip(cached) {
+        assert_eq!(got, &want.map(nv).to_vec());
+    }
+    // Excel's cached result in another: the cross products of a constant, years near 1983 and
+    // their squares, padded with an identity to 6×6, invert to the cached values bit for bit
+    // (the block's condition number is far beyond 1e15, the old cut-off).
+    let z = 0.0;
+    let inv = rows_of(&ev(
+        "MINVERSE",
+        vec![m(&[
+            &[21.0, 41643.0, 82578839.0, z, z, z],
+            &[41643.0, 82578839.0, 163756891557.0, z, z, z],
+            &[82578839.0, 163756891557.0, 324738999595787.0, z, z, z],
+            &[z, z, z, 1.0, z, z],
+            &[z, z, z, z, 1.0, z],
+            &[z, z, z, z, z, 1.0],
+        ])],
+    ));
+    let cached = [
+        [689292758.2949398, -695205.8821396374, 175.29079849072693],
+        [-695205.88214726, 701.1710307358162, -0.17679519214164707],
+        [175.29079849457088, -0.17679519214358547, 4.4577708558597467e-05],
+    ];
+    for (i, want) in cached.iter().enumerate() {
+        assert_eq!(inv[i][..3], want.map(nv), "row {i}");
+        assert!(inv[i][3..].iter().all(|v| *v == nv(0.0)), "row {i}");
+    }
+    assert_eq!(inv[4], [0.0, 0.0, 0.0, 0.0, 1.0, 0.0].map(nv));
+    // An exactly zero pivot is still #NUM!.
+    is_err(ev("MINVERSE", vec![m(&[&[1.0, 2.0], &[3.0, 6.0]])]), Num);
+}
+
+#[test]
+fn minverse_overflow_does_not_cross_structural_zeros() {
+    let a = av(arr(vec![vec![nv(1.0), nv(0.0)], vec![nv(0.0), nv(1e-310)]]));
+    let r = rows_of(&ev("MINVERSE", vec![a]));
+    assert_eq!(r, vec![vec![nv(1.0), nv(0.0)], vec![nv(0.0), Value::Error(Num)]]);
+    // A nonzero coupling carries the overflow: the second column of the inverse
+    // ([[1,-1e310],[0,1e310]]) is #NUM! in both rows.
+    let a = av(arr(vec![vec![nv(1.0), nv(1.0)], vec![nv(0.0), nv(1e-310)]]));
+    let r = rows_of(&ev("MINVERSE", vec![a]));
+    assert_eq!(r, vec![vec![nv(1.0), Value::Error(Num)], vec![nv(0.0), Value::Error(Num)]]);
+}
+
+#[test]
 fn matrices() {
     let a = arr(vec![vec![nv(1.0), nv(2.0)], vec![nv(3.0), nv(4.0)]]);
     let b2 = arr(vec![vec![nv(5.0), nv(6.0)], vec![nv(7.0), nv(8.0)]]);
@@ -438,6 +567,9 @@ fn matrices() {
     close(r[1][0].clone(), -1.0);
     close(r[1][1].clone(), 2.0);
     is_err(ev("MINVERSE", vec![av(arr(vec![vec![nv(1.0), nv(2.0)], vec![nv(2.0), nv(4.0)]]))]), Num);
+    is_err(ev("MINVERSE", vec![av(row(&[1.0, 2.0]))]), CellError::Value);
+    is_err(ev("MINVERSE", vec![av(arr(vec![vec![Value::Empty]]))]), CellError::Value);
+    is_err(ev("MINVERSE", vec![av(arr(vec![vec![tv("1")]]))]), CellError::Value);
     assert_eq!(rows_of(&ev1("MUNIT", 2.0)), vec![vec![nv(1.0), nv(0.0)], vec![nv(0.0), nv(1.0)]]);
     is_err(ev1("MUNIT", 0.0), CellError::Value);
     is_err(ev1("MUNIT", 1e6), Num);

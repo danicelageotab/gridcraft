@@ -18,7 +18,9 @@ impl<'h> Evaluator<'h> {
         // `(1,)`, is `Expr::Missing` and still counts as a position (it binds as omitted). `f()`
         // parses to no arguments, which for a one-parameter lambda can also be read as one empty
         // position, so that call still binds the parameter as omitted.
-        let positions_ok = args.len() == l.params.len() || (args.is_empty() && l.params.len() == 1);
+        // A call may leave out the optional parameters at the end (Excel's cached results in a
+        // public test workbook: `LAMBDA(a,[b],IF(ISOMITTED(b),a/2,a*b))(12)` is 6).
+        let positions_ok = (l.required..=l.params.len()).contains(&args.len()) || (args.is_empty() && l.params.len() == 1);
         if !positions_ok {
             return Err(err(CellError::Value));
         }
@@ -167,7 +169,7 @@ impl<'h> Evaluator<'h> {
         if let Some(f) = e.and_then(|x| self.function_by_name(x)) {
             let params: Vec<String> = (0..arity).map(|i| format!("_xleta.{i}")).collect();
             let body = Expr::Call(f, params.iter().map(|p| Expr::Name(p.clone())).collect());
-            return Ok(Arc::new(Lambda { params, body, env: Vec::new(), shift: (0, 0) }));
+            return Ok(Arc::new(Lambda { params, required: arity, body, env: Vec::new(), shift: (0, 0) }));
         }
         match e.map(|x| self.eval(x)) {
             Some(Ev::L(l)) => Ok(l),

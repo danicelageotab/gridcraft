@@ -1261,6 +1261,479 @@ fn a_shared_master_s_lost_spelling_is_listed_once() {
     assert_eq!(get("formulaSpelling").diffs, 1);
 }
 
+/// The examples of each named category of a model comparison.
+fn category_examples(a: &Workbook, b: &Workbook, names: &[&str]) -> Vec<Vec<String>> {
+    let cats = diff_workbooks(a, b, &Options::default());
+    names.iter().map(|name| cats.iter().find(|c| c.name == *name).unwrap().examples.clone()).collect()
+}
+
+const ROW_CATEGORIES: [&str; 3] = ["filters", "slicers", "hiddenLines"];
+
+/// A table over A1:B3 with a worksheet AutoFilter on D1:E5 filtering E for "x".
+fn filtered_book() -> Workbook {
+    use gridcraft_engine::model::{AutoFilter, FilterCriterion};
+    let mut wb = with_table(&[("A1", "Name", Value::text("Name")), ("B1", "Amount", Value::text("Amount"))], &["Name", "Amount"]);
+    wb.sheet_mut(0).unwrap().autofilter = Some(AutoFilter {
+        range: gridcraft_engine::core::RangeRef::parse("D1:E5").unwrap(),
+        criteria: vec![(1, FilterCriterion::Values { values: vec!["x".into()], blanks: false, identities: vec![] })],
+    });
+    wb
+}
+
+/// Each change to a filter is one line at the header cell of the column it filters; a table's
+/// criterion names its table. Nothing else in the comparison changes.
+#[test]
+fn filters_report_each_changed_criterion_at_its_column_header() {
+    use gridcraft_engine::model::FilterCriterion;
+    let a = filtered_book();
+    assert_eq!(category_examples(&a, &a.clone(), &ROW_CATEGORIES), [Vec::<String>::new(), vec![], vec![]]);
+    let only_filters = |b: &Workbook| {
+        let cats = diff_workbooks(&a, b, &Options::default());
+        assert!(cats.iter().filter(|c| c.name != "filters").all(|c| c.diffs == 0), "{cats:?}");
+        cats.into_iter().find(|c| c.name == "filters").unwrap().examples
+    };
+    let values = r#"values ["x"]"#;
+
+    let mut cleared = a.clone();
+    cleared.sheet_mut(0).unwrap().autofilter.as_mut().unwrap().criteria.clear();
+    assert_eq!(only_filters(&cleared), [format!("Sheet1!E1: {values} → (none)")]);
+
+    let mut moved = a.clone();
+    moved.sheet_mut(0).unwrap().autofilter.as_mut().unwrap().range = gridcraft_engine::core::RangeRef::parse("E1:F5").unwrap();
+    // The criterion now filters F, so E lost it and F gained it.
+    assert_eq!(
+        only_filters(&moved),
+        [
+            "Sheet1!D1: AutoFilter D1:E5 → AutoFilter E1:F5".to_string(),
+            format!("Sheet1!E1: {values} → (none)"),
+            format!("Sheet1!F1: (none) → {values}")
+        ]
+    );
+
+    let mut dropped = a.clone();
+    dropped.sheet_mut(0).unwrap().autofilter = None;
+    assert_eq!(only_filters(&dropped), ["Sheet1!D1: AutoFilter D1:E5 (1 filter entry) → (none)"]);
+
+    let mut table_filtered = a.clone();
+    table_filtered.sheet_mut(0).unwrap().tables[0].filter = vec![(1, FilterCriterion::AboveAverage(true))];
+    assert_eq!(only_filters(&table_filtered), ["Sheet1!B1 (Table1): (none) → above average"]);
+    table_filtered.sheet_mut(0).unwrap().tables[0].name = "TABLE1".into();
+    assert_eq!(category_examples(&a, &table_filtered, &["filters"]), [["Sheet1!B1 (Table1): (none) → above average"]]);
+    let opts = Options { max_report: 1, ..Options::default() };
+    let report = diff_workbooks(&a, &moved, &opts).into_iter().find(|c| c.name == "filters").unwrap();
+    assert_eq!((report.diffs, report.examples.len()), (3, 1));
+}
+
+/// A table slicer keeps its selection itself; a PivotTable slicer's selection is its PivotTable's
+/// filter on the field. Slicers pair by name.
+#[test]
+fn slicers_compare_binding_and_selection_by_name() {
+    use gridcraft_engine::model::{PivotFilter, PivotTable, Slicer, SlicerPivot, SlicerSource};
+    let slicer = |name: &str, source: SlicerSource| Slicer {
+        id: 1,
+        source,
+        caption: String::new(),
+        anchor: Default::default(),
+        columns: 1,
+        name: name.into(),
+        style: String::new(),
+        row_height: None,
+        imported_cache: Default::default(),
+    };
+    let mut a = filtered_book();
+    let sh = a.sheet_mut(0).unwrap();
+    sh.slicers.push(slicer("Amount", SlicerSource::Table { table: "Table1".into(), column: "Amount".into(), selected: Some(vec!["1".into()]) }));
+    sh.pivots.push(PivotTable {
+        name: "PT".into(),
+        filters: vec![PivotFilter { source_col: "Region".into(), selected: Some(vec!["East".into()]), ..Default::default() }],
+        ..Default::default()
+    });
+    sh.slicers.push(slicer(
+        "Region",
+        SlicerSource::Pivot {
+            pivots: vec![SlicerPivot { sheet: "Sheet1".into(), name: "PT".into() }],
+            field: "Region".into(),
+            sort: Default::default(),
+            cross_filter: Default::default(),
+            show_missing: true,
+        },
+    ));
+    let slicers = |b: &Workbook| category_examples(&a, b, &["slicers"]).remove(0);
+    assert_eq!(slicers(&a.clone()), Vec::<String>::new());
+
+    let mut all = a.clone();
+    if let SlicerSource::Table { selected, .. } = &mut all.sheet_mut(0).unwrap().slicers[0].source {
+        *selected = None;
+    }
+    assert_eq!(slicers(&all), [r#"Sheet1!A1 (slicer Amount selection): ["1"] → all"#]);
+
+    let mut pivot_cleared = a.clone();
+    pivot_cleared.sheet_mut(0).unwrap().pivots[0].filters[0].selected = None;
+    assert_eq!(slicers(&pivot_cleared), [r#"Sheet1!A1 (slicer Region selection): Sheet1!PT ["East"] → Sheet1!PT all"#]);
+
+    let mut rebound = a.clone();
+    if let SlicerSource::Table { column, .. } = &mut rebound.sheet_mut(0).unwrap().slicers[0].source {
+        *column = "Name".into();
+    }
+    assert_eq!(slicers(&rebound), ["Sheet1!A1 (slicer Amount source): Table1[Amount] → Table1[Name]"]);
+    // Reading back spells the table and column as the table does; case alone is no change.
+    let mut respelled = a.clone();
+    if let SlicerSource::Table { table, column, .. } = &mut respelled.sheet_mut(0).unwrap().slicers[0].source {
+        (*table, *column) = ("TABLE1".into(), "amount".into());
+    }
+    assert_eq!(slicers(&respelled), Vec::<String>::new());
+    let mut table_labels = a.clone();
+    let mut respelled_table_labels = a.clone();
+    for (workbook, label) in [(&mut table_labels, "Éast"), (&mut respelled_table_labels, " éAST ")] {
+        if let SlicerSource::Table { selected, .. } = &mut workbook.sheet_mut(0).unwrap().slicers[0].source {
+            *selected = Some(vec![label.into()]);
+        }
+    }
+    assert_eq!(category_examples(&table_labels, &respelled_table_labels, &["slicers"]), [Vec::<String>::new()]);
+    // Items that collapse to one tile key are one item; a real change still shows, as stored.
+    let table_selection = |items: &[&str]| {
+        let mut wb = a.clone();
+        if let SlicerSource::Table { selected, .. } = &mut wb.sheet_mut(0).unwrap().slicers[0].source {
+            *selected = Some(items.iter().map(|s| s.to_string()).collect());
+        }
+        wb
+    };
+    let (both, one) = (table_selection(&["East", "EAST ", "West"]), table_selection(&["west", "east"]));
+    assert_eq!(category_examples(&both, &one, &["slicers"]), [Vec::<String>::new()]);
+    let east = table_selection(&["Éast"]);
+    assert_eq!(
+        category_examples(&east, &table_selection(&["Éast", "Wést"]), &["slicers"]),
+        [[r#"Sheet1!A1 (slicer Amount selection): ["Éast"] → ["Wést","Éast"]"#]]
+    );
+    for labels in [["East", "EAST "], ["EAST ", "East"]] {
+        let east = table_selection(&labels);
+        assert_eq!(category_examples(&east, &a, &["slicers"]), [[r#"Sheet1!A1 (slicer Amount selection): ["EAST "] → ["1"]"#]]);
+        assert_eq!(category_examples(&east, &all, &["slicers"]), [[r#"Sheet1!A1 (slicer Amount selection): ["EAST "] → all"#]]);
+        assert_eq!(category_examples(&all, &east, &["slicers"]), [[r#"Sheet1!A1 (slicer Amount selection): all → ["EAST "]"#]]);
+    }
+
+    respelled.sheet_mut(0).unwrap().pivots[0].filters[0].selected = Some(vec!["EAST".into()]);
+    assert!(slicers(&respelled).is_empty());
+    // Unlike table tiles, PivotTable tiles do not trim selection labels.
+    respelled.sheet_mut(0).unwrap().pivots[0].filters[0].selected = Some(vec![" East ".into()]);
+    assert_eq!(slicers(&respelled), [r#"Sheet1!A1 (slicer Region selection): Sheet1!PT ["East"] → Sheet1!PT [" East "]"#]);
+    // Case variants that sort differently are still the same selection; a dropped item is not.
+    respelled.sheet_mut(0).unwrap().pivots[0].filters[0].selected = Some(vec!["b".into(), "A".into()]);
+    let mut pivot_respelled = respelled.clone();
+    pivot_respelled.sheet_mut(0).unwrap().pivots[0].filters[0].selected = Some(vec!["a".into(), "B".into(), "b".into()]);
+    assert_eq!(category_examples(&respelled, &pivot_respelled, &["slicers"]), [Vec::<String>::new()]);
+    pivot_respelled.sheet_mut(0).unwrap().pivots[0].filters[0].selected = Some(vec!["a".into()]);
+    assert_eq!(
+        category_examples(&respelled, &pivot_respelled, &["slicers"]),
+        [[r#"Sheet1!A1 (slicer Region selection): Sheet1!PT ["A","b"] → Sheet1!PT ["a"]"#]]
+    );
+
+    let mut renamed = a.clone();
+    renamed.sheet_mut(0).unwrap().slicers[0].name = "Amount 1".into();
+    assert_eq!(slicers(&renamed), ["Sheet1!A1 (slicer Amount): Table1[Amount] → (none)", "Sheet1!A1 (slicer Amount 1): (none) → Table1[Amount]"]);
+}
+
+#[test]
+fn pivot_slicer_compares_each_targets_cache_field_selection() {
+    use gridcraft_engine::model::{PivotDateGroup, PivotFilter, PivotTable, Slicer, SlicerPivot, SlicerSource};
+    let mut a = filtered_book();
+    let sh = a.sheet_mut(0).unwrap();
+    let filter = |group, selected: &str| PivotFilter {
+        source_col: "REGION".into(),
+        selected: Some(vec![selected.into()]),
+        date_group: group,
+        ..Default::default()
+    };
+    sh.pivots = vec![
+        PivotTable { name: "First".into(), ..Default::default() },
+        PivotTable {
+            name: "Second".into(),
+            filters: vec![filter(PivotDateGroup::Years, "2026"), filter(PivotDateGroup::Months, "Jan")],
+            ..Default::default()
+        },
+    ];
+    sh.slicers.push(Slicer {
+        id: 1,
+        source: SlicerSource::Pivot {
+            pivots: ["First", "Second"].map(|name| SlicerPivot { sheet: "Sheet1".into(), name: name.into() }).into(),
+            field: "Region".into(),
+            sort: Default::default(),
+            cross_filter: Default::default(),
+            show_missing: true,
+        },
+        caption: String::new(),
+        anchor: Default::default(),
+        columns: 1,
+        name: "Region".into(),
+        style: String::new(),
+        row_height: None,
+        imported_cache: Default::default(),
+    });
+    let slicers = |b: &Workbook| category_examples(&a, b, &["slicers"]).remove(0);
+    let mut b = a.clone();
+    let sh = b.sheet_mut(0).unwrap();
+    sh.pivots[1].name = "SECOND".into();
+    assert!(slicers(&b).is_empty());
+    let sh = b.sheet_mut(0).unwrap();
+    if let SlicerSource::Pivot { pivots, .. } = &mut sh.slicers[0].source {
+        pivots.reverse();
+    }
+    assert_eq!(slicers(&b), [r#"Sheet1!A1 (slicer Region primary selection): Sheet1!First all → Sheet1!Second months ["Jan"]"#]);
+    let sh = b.sheet_mut(0).unwrap();
+    if let SlicerSource::Pivot { pivots, .. } = &mut sh.slicers[0].source {
+        pivots.reverse();
+    }
+    b.sheet_mut(0).unwrap().pivots[1].filters[1].selected = None;
+    assert_eq!(slicers(&b), [r#"Sheet1!A1 (slicer Region selection): Sheet1!Second months ["Jan"] → Sheet1!Second all"#]);
+    b.sheet_mut(0).unwrap().pivots.pop();
+    assert_eq!(slicers(&b), [r#"Sheet1!A1 (slicer Region selection): Sheet1!Second months ["Jan"] → Sheet1!Second (missing PivotTable)"#]);
+
+    // When the connected PivotTables agree, their order changes nothing the slicer shows.
+    let mut agree = a.clone();
+    let sh = agree.sheet_mut(0).unwrap();
+    sh.pivots[0].filters = sh.pivots[1].filters.clone();
+    let mut reordered = agree.clone();
+    if let SlicerSource::Pivot { pivots, .. } = &mut reordered.sheet_mut(0).unwrap().slicers[0].source {
+        pivots.reverse();
+    }
+    assert_eq!(category_examples(&agree, &reordered, &["slicers"]), [Vec::<String>::new()]);
+}
+
+#[test]
+fn pivot_slicer_reports_numeric_selection_changed_by_cache_rebuild() {
+    use gridcraft_engine::core::RangeRef;
+    use gridcraft_engine::model::{Anchor, NumFmt, PivotField, PivotFilter, PivotTable, Slicer, SlicerPivot, SlicerSource, StyleId};
+    let mut wb = book(&[("A1", "Amount", Value::text("Amount")), ("A2", "1E+20", n(1e20)), ("A3", "2E+20", n(2e20))]);
+    let fixed = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new("0"));
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.set_style(CellRef::parse("A2").unwrap(), fixed);
+    sh.set_style(CellRef::parse("A3").unwrap(), fixed);
+    sh.pivots.push(PivotTable {
+        name: "PT".into(),
+        source: "Sheet1!$A$1:$A$3".into(),
+        anchor: CellRef::parse("D1").unwrap(),
+        last_range: RangeRef::parse("D1:D3"),
+        rows: vec![PivotField { source_col: "Amount".into(), ..Default::default() }],
+        filters: vec![PivotFilter { source_col: "Amount".into(), selected: Some(vec!["1E+20".into()]), ..Default::default() }],
+        ..Default::default()
+    });
+    sh.slicers.push(Slicer {
+        id: 1,
+        source: SlicerSource::Pivot {
+            pivots: vec![SlicerPivot { sheet: "Sheet1".into(), name: "PT".into() }],
+            field: "Amount".into(),
+            sort: Default::default(),
+            cross_filter: Default::default(),
+            show_missing: true,
+        },
+        caption: "Amount".into(),
+        anchor: Anchor { cell: CellRef::parse("H1").unwrap(), width: 120.0, height: 150.0, ..Default::default() },
+        columns: 1,
+        name: "Amount".into(),
+        style: String::new(),
+        row_height: None,
+        imported_cache: Default::default(),
+    });
+    let bytes = gridcraft_engine::io::save_bytes(&wb, "t.xlsx").unwrap();
+    let source = patched(&bytes, "xl/pivotCache/pivotCacheDefinition1.xml", r#"<n v="1E20"/>"#, r#"<s v="1e+20"/>"#);
+    let wb = gridcraft_engine::io::open_bytes("t.xlsx", &source).unwrap().0;
+    assert_eq!(wb.sheets[0].pivots[0].filters[0].selected.as_deref().unwrap(), ["1e+20"]);
+    let tiles = |wb: &Workbook| {
+        gridcraft_engine::pivot::slicer_tiles(wb, &wb.sheets[0].pivots[0], 0, "Amount", Default::default(), Default::default())
+            .into_iter()
+            .map(|t| (t.key, t.selected))
+            .collect::<Vec<_>>()
+    };
+    assert!(tiles(&wb).contains(&("1E+20".into(), false)));
+    let written = gridcraft_engine::io::save_bytes(&wb, "t.xlsx").unwrap();
+    let saved = gridcraft_engine::io::open_bytes("t.xlsx", &written).unwrap().0;
+    assert!(tiles(&saved).contains(&("1E+20".into(), true)));
+    let rt = fidelity::round_trip_owned(wb, &source, "t.xlsx", &Options::default());
+    let slicers = rt.non_gating.iter().find(|c| c.name == "slicers").unwrap();
+    assert_eq!(slicers.examples, [r#"Sheet1!H1 (slicer Amount selection): Sheet1!PT ["1e+20"] → Sheet1!PT ["1E+20"]"#]);
+}
+
+/// Over a field mixing numbers (shown with and without their exponent) and text that spells
+/// one of them, two selections are reported as different exactly when they light different tiles.
+#[test]
+fn pivot_slicer_selection_differs_exactly_when_the_tiles_do() {
+    use gridcraft_engine::model::{NumFmt, PivotField, PivotFilter, PivotTable, Slicer, SlicerPivot, SlicerSource, StyleId};
+    let book_with = |fixed: bool| {
+        let mut wb = book(&[
+            ("A1", "Amount", Value::text("Amount")),
+            ("A2", "1E+20", n(1e20)),
+            ("A3", "2E+20", n(2e20)),
+            ("A4", "'1e+20", Value::text("1e+20")),
+            ("A5", "'2E+20", Value::text("2E+20")),
+        ]);
+        if fixed {
+            let style = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new("0"));
+            let sh = wb.sheet_mut(0).unwrap();
+            sh.set_style(CellRef::parse("A2").unwrap(), style);
+            sh.set_style(CellRef::parse("A3").unwrap(), style);
+        }
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.pivots.push(PivotTable {
+            name: "PT".into(),
+            source: "Sheet1!$A$1:$A$5".into(),
+            anchor: CellRef::parse("D1").unwrap(),
+            rows: vec![PivotField { source_col: "Amount".into(), ..Default::default() }],
+            filters: vec![PivotFilter { source_col: "Amount".into(), selected: None, ..Default::default() }],
+            ..Default::default()
+        });
+        sh.slicers.push(Slicer {
+            id: 1,
+            source: SlicerSource::Pivot {
+                pivots: vec![SlicerPivot { sheet: "Sheet1".into(), name: "PT".into() }],
+                field: "Amount".into(),
+                sort: Default::default(),
+                cross_filter: Default::default(),
+                show_missing: true,
+            },
+            caption: "Amount".into(),
+            anchor: Default::default(),
+            columns: 1,
+            name: "Amount".into(),
+            style: String::new(),
+            row_height: None,
+            imported_cache: Default::default(),
+        });
+        wb
+    };
+    let selections: [&[&str]; 7] = [&["1E+20"], &["1e+20"], &["1E+20", "1e+20"], &["2E+20"], &["2e+20"], &["1e+20", "2e+20"], &["1E+20", "2E+20"]];
+    let mut reported_pairs = Vec::new();
+    for fixed in [false, true] {
+        let select = |items: &[&str]| {
+            let mut wb = book_with(fixed);
+            wb.sheet_mut(0).unwrap().pivots[0].filters[0].selected = Some(items.iter().map(|s| s.to_string()).collect());
+            wb
+        };
+        let lit = |wb: &Workbook| {
+            gridcraft_engine::pivot::slicer_tiles(wb, &wb.sheets[0].pivots[0], 0, "Amount", Default::default(), Default::default())
+                .into_iter()
+                .map(|t| (t.key, t.selected))
+                .collect::<Vec<_>>()
+        };
+        for x in selections {
+            for y in selections {
+                let (a, b) = (select(x), select(y));
+                let reported = !category_examples(&a, &b, &["slicers"])[0].is_empty();
+                assert_eq!(reported, lit(&a) != lit(&b), "fixed {fixed}: {x:?} vs {y:?}: {:?} / {:?}", lit(&a), lit(&b));
+                if reported {
+                    reported_pairs.push((fixed, x, y));
+                }
+            }
+        }
+    }
+    // Not vacuous: a case-only respelling is a change where only the exact number key selects
+    // the tile (fixed format), and none where the shown label already does (General).
+    let (upper, lower): (&[&str], &[&str]) = (&["1E+20"], &["1e+20"]);
+    assert!(reported_pairs.contains(&(true, upper, lower)));
+    assert!(!reported_pairs.contains(&(false, upper, lower)));
+}
+
+#[test]
+fn filter_diff_keeps_multiple_stored_criteria_at_one_column() {
+    use gridcraft_engine::model::FilterCriterion;
+    let mut a = filtered_book();
+    let first = FilterCriterion::FillColor(gridcraft_engine::model::Color::Rgb(0xFF0000));
+    a.sheet_mut(0).unwrap().autofilter.as_mut().unwrap().criteria.insert(0, (1, first));
+    let b = filtered_book();
+    assert_eq!(category_examples(&a, &b, &["filters"]), [[r#"Sheet1!E1: fill color #FF0000; values ["x"] → values ["x"]"#]]);
+}
+
+/// Hidden state, outline level and collapsed state compare per stored line, and a run of
+/// consecutive lines with the same change is one line.
+#[test]
+fn hidden_lines_report_runs_of_the_same_change() {
+    use gridcraft_engine::model::LineInfo;
+    let mut a = book(&[("A1", "1", n(1.0))]);
+    let sh = a.sheet_mut(0).unwrap();
+    for r in 1..=3 {
+        sh.rows.insert(r, LineInfo { hidden: true, ..Default::default() });
+    }
+    sh.rows.insert(4, LineInfo { hidden: true, outline: 1, collapsed: true, ..Default::default() });
+    // Stored, with nothing `hiddenLines` compares changed: no line of its own, and a gap between
+    // the runs on either side of it.
+    sh.rows.insert(5, LineInfo { size: Some(30.0), ..Default::default() });
+    sh.rows.insert(6, LineInfo { hidden: true, outline: 1, collapsed: true, ..Default::default() });
+    sh.cols.insert(1, LineInfo { outline: 2, ..Default::default() });
+    assert_eq!(category_examples(&a, &a.clone(), &ROW_CATEGORIES), [Vec::<String>::new(), vec![], vec![]]);
+
+    let mut b = a.clone();
+    let sh = b.sheet_mut(0).unwrap();
+    sh.rows.clear();
+    sh.cols.clear();
+    let cats = diff_workbooks(&a, &b, &Options::default());
+    assert!(cats.iter().filter(|c| c.name != "hiddenLines").all(|c| c.diffs == 0), "{cats:?}");
+    assert_eq!(
+        cats.iter().find(|c| c.name == "hiddenLines").unwrap().examples,
+        [
+            "Sheet1!2:4: hidden → visible",
+            "Sheet1!5:5: hidden, outline 1, collapsed → visible",
+            "Sheet1!7:7: hidden, outline 1, collapsed → visible",
+            "Sheet1!B:B: visible, outline 2 → visible",
+        ]
+    );
+}
+
+/// Unhiding every row of a sheet visits the stored lines only and is one report line, whichever
+/// side stores them.
+#[test]
+fn hidden_lines_over_every_row_are_one_line() {
+    use gridcraft_engine::core::{MAX_COLS, MAX_ROWS};
+    use gridcraft_engine::model::LineInfo;
+    let mut hidden = Sheet::new("S");
+    hidden.rows = (0..MAX_ROWS).map(|r| (r, LineInfo { hidden: true, ..Default::default() })).collect();
+    let empty = Sheet::new("S");
+    for (a, b, line) in [(&hidden, &empty, "S!1:1048576: hidden → visible"), (&empty, &hidden, "S!1:1048576: visible → hidden")] {
+        let mut d = Diffs::new("hiddenLines", 20);
+        super::filtering::diff_hidden_lines(&mut d, "S", a, b);
+        let cat = d.done();
+        assert_eq!((cat.diffs, cat.examples), (1, vec![line.to_string()]));
+    }
+    // The last row alone is still one line, without visiting the rows before it.
+    let mut last = Sheet::new("S");
+    last.rows.insert(MAX_ROWS - 1, LineInfo { hidden: true, ..Default::default() });
+    let mut d = Diffs::new("hiddenLines", 20);
+    super::filtering::diff_hidden_lines(&mut d, "S", &last, &empty);
+    assert_eq!(d.done().examples, ["S!1048576:1048576: hidden → visible"]);
+    let mut hidden_cols = Sheet::new("S");
+    hidden_cols.cols = (0..MAX_COLS).map(|c| (c, LineInfo { hidden: true, ..Default::default() })).collect();
+    let mut d = Diffs::new("hiddenLines", 20);
+    super::filtering::diff_hidden_lines(&mut d, "S", &hidden_cols, &empty);
+    assert_eq!(d.done().examples, ["S!A:XFD: hidden → visible"]);
+}
+
+/// A save that loses a filter and a hidden row is listed under `filters` and `hiddenLines` and
+/// leaves the file clean, whatever the XLSX writer keeps.
+#[test]
+fn a_save_that_loses_a_filter_and_a_hidden_row_is_listed_and_does_not_gate() {
+    use gridcraft_engine::model::{AutoFilter, FilterCriterion, LineInfo};
+    let plain = book(&[("A1", "H", Value::text("H")), ("A2", "x", Value::text("x"))]);
+    let mut filtered = plain.clone();
+    let sh = filtered.sheet_mut(0).unwrap();
+    // The criterion keeps A2, so applying it or not hides nothing.
+    sh.autofilter = Some(AutoFilter {
+        range: gridcraft_engine::core::RangeRef::parse("A1:A2").unwrap(),
+        criteria: vec![(0, FilterCriterion::Values { values: vec!["x".into()], blanks: false, identities: vec![] })],
+    });
+    sh.rows.insert(9, LineInfo { hidden: true, ..Default::default() });
+    let source = gridcraft_engine::io::save_bytes(&filtered, "t.xlsx").unwrap();
+    let written = gridcraft_engine::io::save_bytes(&plain, "t.xlsx").unwrap();
+    let wb = gridcraft_engine::io::open_bytes("t.xlsx", &source).unwrap().0;
+    let opts = Options::default();
+    let r = FileReport { round_trip: fidelity::compare_written(wb, &source, written, "t.xlsx", &opts), ..FileReport::default() };
+    assert!(r.is_clean(), "{r:?}");
+    let v = report_json(std::slice::from_ref(&r), &opts);
+    let ng = &v["files"][0]["roundTrip"]["nonGating"];
+    assert_eq!(ng["filters"]["examples"], json!(["Sheet1!A1: AutoFilter A1:A2 (1 filter entry) → (none)"]));
+    assert_eq!(ng["hiddenLines"]["examples"], json!(["Sheet1!10:10: hidden → visible"]));
+    assert_eq!(ng["slicers"]["diffs"], json!(0));
+    assert_eq!(v["totals"]["nonGatingDiffering"], json!({"filters": 1, "hiddenLines": 1}));
+    assert_eq!(v["totals"]["roundTripDiffering"], json!(0));
+}
+
 #[test]
 fn number_format_fidelity_uses_inherited_styles_for_absent_cells() {
     use gridcraft_engine::model::{Cell, LineInfo, NumFmt, Style};
@@ -1419,6 +1892,24 @@ fn projected_name_comparison_detects_missing_and_changed_names() {
     assert_eq!(change("Attend", None), 1);
     assert_eq!(change("Ordinary", Some(("Sheet1!A1048571", false))), 2);
     assert_eq!(change("Ordinary", None), 1);
+}
+
+#[test]
+fn roundtrip_name_aliases_fold_only_with_the_same_formula_and_scope() {
+    let mut wb = Workbook::new();
+    define(&mut wb, "Rate", None, "123");
+    let mut alternate = wb.names[0].clone();
+    alternate.name = "RATE".into();
+    wb.names.push(alternate);
+    let saved = gridcraft_engine::io::save_bytes(&wb, "test.xlsx").unwrap();
+    let (back, _) = gridcraft_engine::io::open_bytes("test.xlsx", &saved).unwrap();
+    let diffs = |source: &Workbook| diff_workbooks(source, &back, &Options::default()).into_iter().find(|c| c.name == "names").unwrap().diffs;
+    assert_eq!(diffs(&wb), 0);
+    wb.names[1].formula = "456".into();
+    assert_eq!(diffs(&wb), 1);
+    wb.names[1].formula = wb.names[0].formula.clone();
+    wb.names[1].scope = Some(0);
+    assert_eq!(diffs(&wb), 1);
 }
 
 #[test]
@@ -1581,6 +2072,215 @@ fn package_reports_relationship_kinds_the_output_lost() {
     );
     assert_eq!(package_of(&source), ["lost relationship madeUp in workbook"]);
     assert!(check_bytes("t.xlsx", &plain(), &Options::default()).round_trip.is_clean());
+}
+
+#[test]
+fn check_audits_relationships_inside_default_password_workbooks() {
+    let plain = with_rels(&plain(), &[(WB_RELS, MADE_UP)], &[MADE_UP_PART, MADE_UP_RELS]);
+    let password = gridcraft_xlsx::DEFAULT_PASSWORD;
+    for encrypted in
+        [gridcraft_xlsx::testing::encrypt_workbook(&plain, password), gridcraft_xlsx::testing::encrypt_workbook_standard(&plain, password)]
+    {
+        let report = check_bytes("t.xlsx", &encrypted, &Options::default());
+        assert_eq!(report.error, None);
+        assert_eq!(report.warnings.first().map(String::as_str), Some(gridcraft_engine::io::DEFAULT_PASSWORD_NOTICE));
+        let package = report.round_trip.categories.iter().find(|c| c.name == "package").unwrap();
+        assert_eq!(package.examples, ["lost relationship madeUp in workbook"]);
+    }
+
+    // `check` takes no password. Programmatic opens with a supplied password expose the
+    // very same source bytes, without retrying decryption or dropping the notice.
+    let supplied = "synthetic-check-password";
+    let encrypted = gridcraft_xlsx::testing::encrypt_workbook(&plain, supplied);
+    let opened = gridcraft_engine::io::open_bytes_with_source("t.xlsx", &encrypted, Some(supplied)).unwrap();
+    assert_eq!(opened.decrypted.as_deref(), Some(plain.as_slice()));
+    assert_eq!(opened.warnings.first().map(String::as_str), Some(gridcraft_engine::io::DECRYPTED_NOTICE));
+    let rt = fidelity::round_trip_owned(opened.workbook, opened.decrypted.as_deref().unwrap(), "t.xlsx", &Options::default());
+    assert_eq!(rt.categories.iter().find(|c| c.name == "package").unwrap().examples, ["lost relationship madeUp in workbook"]);
+}
+
+/// A package whose sheet drawing holds a SmartArt diagram (four diagram parts and the cached
+/// layout its data part names), and a workbook relationship of a kind GridCraft drops.
+fn smartart_with_made_up() -> Vec<u8> {
+    let types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>"#;
+    let drawing = format!(
+        r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="{REL_NS}"><xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>11</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="Diagram 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" r:dm="rId1" r:lo="rId2" r:qs="rId3" r:cs="rId4"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#
+    );
+    let data = r#"<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram"><dgm:extLst><dgm:ext uri="{C1}"><dsp:dataModelExt relId="rId6"/></dgm:ext></dgm:extLst></dgm:dataModel>"#;
+    let workbook = format!(
+        r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{REL_NS}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    );
+    let mut wb_rels = rels_part(&[("rId1", "worksheet", "worksheets/sheet1.xml")]);
+    wb_rels = wb_rels.replace("</Relationships>", &format!("{MADE_UP}</Relationships>"));
+    zip_owned(&[
+        part("[Content_Types].xml", types),
+        part("_rels/.rels", rels_part(&[("rId1", "officeDocument", "xl/workbook.xml")])),
+        part("xl/workbook.xml", workbook),
+        part(WB_RELS, wb_rels),
+        part(MADE_UP_PART.0, MADE_UP_PART.1),
+        part(MADE_UP_RELS.0, MADE_UP_RELS.1),
+        part(
+            "xl/worksheets/sheet1.xml",
+            format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{REL_NS}"><sheetData/><drawing r:id="rId1"/></worksheet>"#
+            ),
+        ),
+        part("xl/worksheets/_rels/sheet1.xml.rels", rels_part(&[("rId1", "drawing", "../drawings/drawing1.xml")])),
+        part("xl/drawings/drawing1.xml", drawing),
+        part(
+            "xl/drawings/_rels/drawing1.xml.rels",
+            rels_part(&[
+                ("rId1", "diagramData", "../diagrams/data1.xml"),
+                ("rId2", "diagramLayout", "../diagrams/layout1.xml"),
+                ("rId3", "diagramQuickStyle", "../diagrams/quickStyle1.xml"),
+                ("rId4", "diagramColors", "../diagrams/colors1.xml"),
+                ("rId6", "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing", "../diagrams/drawing1.xml"),
+            ]),
+        ),
+        part("xl/diagrams/data1.xml", data),
+        part("xl/diagrams/layout1.xml", "<layout/>"),
+        part("xl/diagrams/quickStyle1.xml", "<style/>"),
+        part("xl/diagrams/colors1.xml", "<colors/>"),
+        part(
+            "xl/diagrams/drawing1.xml",
+            "<dsp:drawing xmlns:dsp=\"http://schemas.microsoft.com/office/drawing/2008/diagram\"><dsp:spTree/></dsp:drawing>",
+        ),
+    ])
+}
+
+#[test]
+fn check_compares_the_diagram_cache_relationship_after_saving() {
+    let source = smartart_with_made_up();
+    let limits = Options::default().relationship_limits;
+    let before = relationship_tree(&source, limits).unwrap();
+    let workbook = gridcraft_engine::io::open_bytes("t.xlsx", &source).unwrap().0;
+    let saved = gridcraft_engine::io::save_bytes(&workbook, "t.xlsx").unwrap();
+    let after = relationship_tree(&saved, limits).unwrap();
+    assert_eq!(lost_relationships(&before, &after), ["lost relationship madeUp in workbook"]);
+
+    // Remove only the cache edge from the written archive; its part still exists.
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(Cursor::new(saved)).unwrap();
+    let mut parts = Vec::new();
+    for i in 0..zip.len() {
+        let mut file = zip.by_index(i).unwrap();
+        let mut xml = String::new();
+        file.read_to_string(&mut xml).unwrap();
+        let name = file.name().unwrap().into_owned();
+        if name.starts_with("xl/drawings/_rels/") {
+            let marker = xml.find("/relationships/diagramDrawing").unwrap();
+            let start = xml[..marker].rfind("<Relationship ").unwrap();
+            let end = marker + xml[marker..].find("/>").unwrap() + 2;
+            xml.replace_range(start..end, "");
+        }
+        parts.push((name, xml));
+    }
+    let without = relationship_tree(&zip_owned(&parts), limits).unwrap();
+    assert!(lost_relationships(&before, &without).iter().any(|line| line == "lost relationship diagramDrawing in sheet \"Data\" > drawing"));
+}
+
+/// A star GridCraft saves as a rectangle is reported in the non-gating drawing categories and
+/// the drawing audit, and leaves the gating result clean.
+#[test]
+fn check_reports_drawing_markup_losses_without_gating() {
+    let types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>"#;
+    let drawing = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>8</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="2" name="Star 1"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:prstGeom prst="star5"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="4472C4"/></a:solidFill></xdr:spPr></xdr:sp><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#;
+    let source = zip_owned(&[
+        part("[Content_Types].xml", types),
+        part("_rels/.rels", rels_part(&[("rId1", "officeDocument", "xl/workbook.xml")])),
+        part(
+            "xl/workbook.xml",
+            format!(
+                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{REL_NS}"><sheets><sheet name="Drawn" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+            ),
+        ),
+        part(WB_RELS, rels_part(&[("rId1", "worksheet", "worksheets/sheet1.xml")])),
+        part(
+            "xl/worksheets/sheet1.xml",
+            format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{REL_NS}"><sheetData/><drawing r:id="rId1"/></worksheet>"#
+            ),
+        ),
+        part("xl/worksheets/_rels/sheet1.xml.rels", rels_part(&[("rId1", "drawing", "../drawings/drawing1.xml")])),
+        part("xl/drawings/drawing1.xml", drawing),
+    ]);
+    let opts = Options::default();
+    let report = check_bytes("t.xlsx", &source, &opts);
+    assert!(report.is_clean(), "{report:?}");
+    let gating: Vec<_> = report.round_trip.categories.iter().map(|c| c.name).collect();
+    assert!(gating.iter().all(|c| !c.starts_with("drawing")), "{gating:?}");
+    let v = report_json(std::slice::from_ref(&report), &opts);
+    let rt = &v["files"][0]["roundTrip"];
+    let ng = rt["nonGating"].as_object().unwrap();
+    for c in ["drawings", "drawingGeometry", "drawingFill", "drawingLine", "drawingEffects", "drawingText", "drawingOther"] {
+        assert!(ng.contains_key(c), "{c} missing: {ng:?}");
+    }
+    assert_eq!(rt["nonGating"]["drawings"]["diffs"], json!(0));
+    assert_eq!(rt["nonGating"]["drawingGeometry"]["diffs"], json!(1));
+    assert_eq!(rt["drawingAudit"]["modelPresent"], json!(true));
+    assert_eq!(rt["drawingAudit"]["xmlObjects"], json!(1));
+    assert_eq!(rt["drawingAudit"]["xmlNotCompared"], json!(null));
+    assert_eq!(rt["drawingAudit"]["propertyLosses"]["drawingGeometry"], json!({"preset star5": 1}));
+    assert_eq!(v["totals"]["roundTripDiffering"], json!(0));
+}
+
+/// The relationship audit inside a default-password XLSX sees the kept SmartArt exactly as it
+/// does in the clear package: its diagram relationships survive, the dropped kind is reported.
+#[test]
+fn an_encrypted_smartart_workbook_gets_the_audit_of_its_clear_package() {
+    let plain = smartart_with_made_up();
+    let expected = ["lost relationship madeUp in workbook"];
+    let clear = check_bytes("t.xlsx", &plain, &Options::default());
+    assert_eq!(clear.error, None);
+    let package = |r: &FileReport| r.round_trip.categories.iter().find(|c| c.name == "package").unwrap().examples.clone();
+    assert_eq!(package(&clear), expected, "{:?}", clear.warnings);
+    let password = gridcraft_xlsx::DEFAULT_PASSWORD;
+    for encrypted in
+        [gridcraft_xlsx::testing::encrypt_workbook(&plain, password), gridcraft_xlsx::testing::encrypt_workbook_standard(&plain, password)]
+    {
+        let report = check_bytes("t.xlsx", &encrypted, &Options::default());
+        assert_eq!(report.error, None);
+        assert_eq!(report.warnings.first().map(String::as_str), Some(gridcraft_engine::io::DEFAULT_PASSWORD_NOTICE));
+        assert_eq!(&report.warnings[1..], clear.warnings.as_slice());
+        assert_eq!(package(&report), expected);
+        assert_eq!(report.round_trip.differing(), clear.round_trip.differing());
+    }
+}
+
+#[test]
+fn check_reads_calc_settings_and_producer_inside_default_password_workbooks() {
+    let plain = wrong_cache_with(r#"calcId="191029" calcMode="manual" calcCompleted="0""#);
+    let clear = check_bytes("t.xlsx", &plain, &Options::default());
+    assert_eq!(clear.calc.calc_props.mode, CalcMode::Manual);
+    assert_ne!(clear.producer, Producer::default());
+    let password = gridcraft_xlsx::DEFAULT_PASSWORD;
+    for encrypted in
+        [gridcraft_xlsx::testing::encrypt_workbook(&plain, password), gridcraft_xlsx::testing::encrypt_workbook_standard(&plain, password)]
+    {
+        let report = check_bytes("t.xlsx", &encrypted, &Options::default());
+        assert_eq!(report.error, None);
+        assert_eq!(report.producer, clear.producer);
+        assert_eq!(report.calc.calc_props, clear.calc.calc_props);
+        assert_eq!(report.calc.cache_trust, clear.calc.cache_trust);
+        assert_eq!((report.calc.checked, report.calc.mismatched), (clear.calc.checked, clear.calc.mismatched));
+    }
+}
+
+#[test]
+fn check_ignores_a_biff_stream_outside_the_decrypted_package() {
+    let wb = book(&[("A1", "45306", n(45306.0)), ("B1", "=TEXT(A1,\"mmmm\")", Value::text("enero")), ("C1", "=2+2", n(5.0))]);
+    let plain = gridcraft_engine::io::save_bytes(&wb, "t.xlsx").unwrap();
+    let encrypted = gridcraft_xlsx::testing::encrypt_workbook_standard(&plain, gridcraft_xlsx::DEFAULT_PASSWORD);
+    let info = gridcraft_xlsx::compound_root_stream(&encrypted, "EncryptionInfo").unwrap();
+    let package = gridcraft_xlsx::compound_root_stream(&encrypted, "EncryptedPackage").unwrap();
+    // A BIFF8 BOF followed by Uncalced and EOF. The encryption reader ignores this stream.
+    let unrelated_biff = b"\x09\x08\x04\x00\x00\x06\x05\x00\x5e\x00\x00\x00\x0a\x00\x00\x00";
+    let wrapped = gridcraft_xlsx::testing::compound_file(&[("EncryptionInfo", &info), ("EncryptedPackage", &package), ("Workbook", unrelated_biff)]);
+    let report = check_bytes("t.xlsx", &wrapped, &Options::default());
+    assert_eq!(report.error, None);
+    assert_eq!(report.calc.cache_trust, CacheTrust::Trusted);
+    assert_eq!((report.calc.checked, report.calc.mismatched, report.calc.locale_dependent, report.calc.locale), (2, 1, 1, Some("es-ES")));
+    assert_eq!(report.calc.mismatches[0].cell, "Sheet1!C1");
 }
 
 // In the three tests below the made-up kind stays lost, so the comparison is known to run.
@@ -1802,9 +2502,9 @@ fn strict_and_transitional_relationship_names_are_one_kind() {
 }
 
 #[test]
-fn rebuilt_parts_other_than_the_calc_chain_still_report_losses() {
-    let pkg = |rebuilt: bool, made_up: bool| {
-        let mut rels = Vec::new();
+fn implicit_tables_only_count_when_referenced_by_a_sheet() {
+    let pkg_with = |rebuilt: bool, made_up: bool, sheet: &str, workbook: &str| {
+        let mut rels = vec![("rId4", "worksheet", "worksheets/sheet1.xml")];
         if made_up {
             rels.push(("rId1", "madeUp", "madeUp.xml"));
         }
@@ -1813,7 +2513,8 @@ fn rebuilt_parts_other_than_the_calc_chain_still_report_losses() {
         }
         let mut parts = vec![
             part("_rels/.rels", rels_part(&[("rId1", "officeDocument", "xl/workbook.xml")])),
-            part("xl/workbook.xml", "<workbook><sheets/></workbook>"),
+            part("xl/workbook.xml", workbook),
+            part("xl/worksheets/sheet1.xml", sheet),
             part("xl/_rels/workbook.xml.rels", rels_part(&rels)),
             part("xl/madeUp.xml", "<madeUp><item/></madeUp>"),
         ];
@@ -1823,10 +2524,34 @@ fn rebuilt_parts_other_than_the_calc_chain_still_report_losses() {
         }
         zip_owned(&parts)
     };
+    let listed = r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" r:id="rId4"/></sheets></workbook>"#;
+    let pkg = |rebuilt: bool, made_up: bool, cells: &str| {
+        pkg_with(rebuilt, made_up, &format!("<worksheet><sheetData><row>{cells}</row></sheetData></worksheet>"), listed)
+    };
     let losses = ["lost relationship sharedStrings in workbook", "lost relationship sheetMetadata in workbook"];
-    assert_eq!(lost(&pkg(true, false), &pkg(false, false)), losses);
-    assert_eq!(lost(&pkg(false, false), &pkg(true, false)), Vec::<String>::new());
-    assert_eq!(lost(&pkg(true, true), &pkg(false, false)), ["lost relationship madeUp in workbook", losses[0], losses[1]]);
+    let used = r#"<c r="A1" t="s" vm="1"><v>0</v></c>"#;
+    let empty = pkg(false, false, "");
+    assert_eq!(lost(&pkg(true, false, used), &empty), losses);
+    assert!(lost(&pkg(true, false, ""), &empty).is_empty());
+    assert_eq!(lost(&pkg(true, true, used), &empty), ["lost relationship madeUp in workbook", losses[0], losses[1]]);
+    let blank = "<worksheet><sheetData/></worksheet>";
+    let unbound = listed.replace("</sheets>", r#"<sheet name="Lost"/></sheets>"#);
+    let duplicate = listed.replace("</sheets>", r#"<sheet name="Duplicate" r:id="rId4"/></sheets>"#);
+    let unproven: Vec<_> = [
+        ("<workbook><sheets>", blank),
+        (
+            r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" r:id="rId4"/>"#,
+            blank,
+        ),
+        (unbound.as_str(), blank),
+        (duplicate.as_str(), blank),
+        // A zero-byte sheet part is no worksheet (a root element is required), so no proof.
+        (listed, ""),
+    ]
+    .into_iter()
+    .filter(|(workbook, sheet)| lost(&pkg_with(true, false, sheet, workbook), &pkg_with(false, false, sheet, workbook)) != losses)
+    .collect();
+    assert!(unproven.is_empty(), "losses hidden for {unproven:?}");
 }
 
 #[test]
@@ -2133,7 +2858,9 @@ fn json_schema_keys() {
     assert_eq!(keys(&f["calc"]["calcPr"]), set(&["mode", "calcCompleted", "fullCalcOnLoad", "iterate", "calcId"]));
     assert_eq!(f["calc"]["mismatches"][0]["expected"], json!(3.0));
     assert_eq!(keys(&f["roundTrip"]), set(&["error", "differing", "categories", "nonGating"]));
-    assert_eq!(keys(&f["roundTrip"]["nonGating"]), set(&["formulaSpelling"]));
+    // Listed with their count even at 0, so "none lost" reads apart from "not checked".
+    assert_eq!(keys(&f["roundTrip"]["nonGating"]), set(&["formulaSpelling", "filters", "slicers", "hiddenLines"]));
+    assert!(["filters", "slicers", "hiddenLines"].iter().all(|c| f["roundTrip"]["nonGating"][c]["diffs"] == json!(0)));
     assert_eq!(
         keys(&f["roundTrip"]["categories"]),
         set(&[

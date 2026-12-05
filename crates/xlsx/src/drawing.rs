@@ -19,18 +19,20 @@ use gridcraft_model::{
 };
 
 use crate::IoError;
-use crate::package::Rel;
 use crate::read::Ctx;
 use crate::tables::EMU_PER_PX;
 use crate::xml::{El, esc, esc_attr};
 
 mod ink;
+mod opaque;
+pub(crate) use opaque::finish_opaque_ids;
 
 /// What the drawings of the sheet being read hold that the model doesn't, noted for pass-through
 /// (`passthrough::KeptReader::sheet` keeps the parts behind it).
 #[derive(Default)]
 pub struct DrawingKeptIn {
     pub links: Vec<ObjectLinkIn>,
+    pub hd_photos: Vec<ObjectLinkIn>,
 }
 
 /// A hyperlink element (`a:hlinkClick` or `a:hlinkHover`) of a picture or shape read from a
@@ -53,7 +55,9 @@ const LINK_ATTRS: [&str; 7] = ["invalidUrl", "action", "tgtFrame", "tooltip", "h
 /// own: one that names no relationship (an empty `r:id`) is left out, not the others.
 fn object_links(object: &El) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
-    let Some(nv) = object.children.iter().find(|e| matches!(e.name.as_str(), "nvPicPr" | "nvSpPr" | "nvCxnSpPr")) else { return out };
+    let Some(nv) = object.children.iter().find(|e| matches!(e.name.as_str(), "nvPicPr" | "nvSpPr" | "nvCxnSpPr" | "nvGraphicFramePr")) else {
+        return out;
+    };
     let Some(c_nv_pr) = nv.child("cNvPr") else { return out };
     for link in c_nv_pr.children.iter().filter(|e| matches!(e.name.as_str(), "hlinkClick" | "hlinkHover")) {
         let Some(id) = link.attr("id").filter(|id| !id.trim().is_empty()) else { continue };
@@ -92,13 +96,6 @@ fn note_link(cx: &mut Ctx<'_>, part: &str, obj: &El, object: DrawingRef) {
 
 fn emu_px(v: Option<i64>) -> f32 {
     v.map(|e| (e as f64 / EMU_PER_PX).clamp(-1e7, 1e7) as f32).unwrap_or(0.0)
-}
-
-pub(crate) fn marker(e: &El) -> (CellRef, f32, f32) {
-    let num = |n: &str| e.child(n).and_then(|c| c.text.trim().parse::<i64>().ok());
-    let col = num("col").unwrap_or(0).clamp(0, MAX_COLS as i64 - 1) as u32;
-    let row = num("row").unwrap_or(0).clamp(0, MAX_ROWS as i64 - 1) as u32;
-    (CellRef::new(row, col), emu_px(num("colOff")).max(0.0), emu_px(num("rowOff")).max(0.0))
 }
 
 fn ext_px(e: Option<&El>) -> (f32, f32) {
@@ -160,6 +157,42 @@ fn mime_for(name: &str) -> &'static str {
         _ => "application/octet-stream",
     }
 }
+
+/// OPC content types (ECMA-376 Part 2 §9.1.2) take priority over the part's suffix. A generic
+/// declaration can still carry an ordinary raster image, identified by the bytes it contains.
+fn picture_mime(kept: &crate::passthrough::KeptReader, target: &str, data: &[u8]) -> String {
+    if let Some(declared) = kept.content_type(target) {
+        let canonical = match declared.to_ascii_lowercase().as_str() {
+            "image/emf" | "image/x-emf" => "image/x-emf",
+            "image/wmf" | "image/x-wmf" => "image/x-wmf",
+            "image/jpg" | "image/jpeg" => "image/jpeg",
+            "image/png" => "image/png",
+            "image/gif" => "image/gif",
+            "image/bmp" => "image/bmp",
+            "image/tiff" => "image/tiff",
+            "image/svg+xml" => "image/svg+xml",
+            "image/webp" => "image/webp",
+            _ => "",
+        };
+        if !canonical.is_empty() {
+            return canonical.into();
+        }
+    }
+    let suffix = mime_for(target);
+    if suffix != "application/octet-stream" {
+        return suffix.into();
+    }
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if data.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        "image/gif"
+    } else {
+        suffix
+    }
+    .into()
+}
 /// Relationship id of an embedded Office 2016+ SVG companion (`<asvg:svgBlip r:embed="…"/>`)
 /// inside a picture's `<a:blip><a:extLst>`.
 fn blip_svg_rid(blip: &El) -> Option<&str> {
@@ -212,25 +245,28 @@ fn child_transform(xf: Option<&El>) -> Option<ChildTransform> {
 
 /// The objects among `children`, resolving markup-compatibility blocks to their first choice
 /// holding a frame (chartex charts), else the fallback.
-fn drawing_objects(children: &[El]) -> Vec<&El> {
-    children
-        .iter()
-        .flat_map(|o| match o.name.as_str() {
-            "AlternateContent" => o
-                .child("Choice")
-                .filter(|c| {
-                    // Office Math is taken only when the box holds one equation that
-                    // converts: otherwise the fallback (a picture or text from the writer)
-                    // keeps everything visible.
-                    c.child("graphicFrame").is_some()
-                        || c.child("sp").and_then(|sp| sp.child("txBody")).and_then(crate::omml::equation_source).is_some()
-                })
-                .or_else(|| o.child("Fallback"))
-                .map(|c| c.children.iter().collect())
-                .unwrap_or_default(),
-            _ => vec![o],
-        })
-        .collect()
+fn drawing_objects<'a, 'b>(children: &'a [El], sources: impl Iterator<Item = &'b craft_xml::El>) -> Vec<(&'a El, &'b craft_xml::El)> {
+    let mut out = Vec::new();
+    for (o, source) in children.iter().zip(sources) {
+        if o.name != "AlternateContent" {
+            out.push((o, source));
+            continue;
+        }
+        let ix = o
+            .children
+            .iter()
+            .position(|c| c.name == "Choice")
+            .filter(|&i| {
+                let c = &o.children[i];
+                // An Office Math choice must convert; otherwise use its visible fallback.
+                c.child("graphicFrame").is_some() || c.child("sp").and_then(|sp| sp.child("txBody")).and_then(crate::omml::equation_source).is_some()
+            })
+            .or_else(|| o.children.iter().position(|c| c.name == "Fallback"));
+        if let Some((branch, raw)) = ix.and_then(|i| Some((o.children.get(i)?, source.elements().nth(i)?))) {
+            out.extend(branch.children.iter().zip(raw.elements()));
+        }
+    }
+    out
 }
 
 /// The original XML of a drawing's opaque control stand-ins, not editable GridCraft shapes.
@@ -241,12 +277,18 @@ pub struct KeptProxies {
 }
 
 /// Reads the drawing, separating modeled objects from their legacy control stand-ins.
-pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, controls: &mut crate::controls::ReadControls, sheet: &mut Sheet) -> Result<(), IoError> {
+pub fn read_drawing(
+    cx: &mut Ctx<'_>,
+    kept: &mut crate::passthrough::KeptReader,
+    part: &str,
+    controls: &mut crate::controls::ReadControls,
+    sheet: &mut Sheet,
+) -> Result<(), IoError> {
     let Some(bytes) = cx.pkg.read(part)? else {
         cx.warn(format!("missing part {part}"));
         return Ok(());
     };
-    let opts = craft_xml::Options::canonical(&craft_xlsx::ns::CANONICAL).with_limits(craft_xml::Limits {
+    let opts = craft_xml::Options::canonical(&opaque::NAMES).with_limits(craft_xml::Limits {
         max_input: crate::package::MAX_PART as usize,
         max_depth: crate::xml::MAX_DEPTH,
         max_nodes: crate::xml::MAX_XML_NODES,
@@ -262,9 +304,11 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, controls: &mut crate::controls
     };
     let mut retained = HashSet::new();
     let rels = cx.pkg.rels(part)?;
+    let mut kept_objects = opaque::Reader::new(kept, part, &bytes, &root, &rels, opts);
     let mut n = 0;
-    for (i, item) in CraftDrawing::read(&root).items.into_iter().enumerate() {
+    for (i, (item, source)) in CraftDrawing::read(&root).items.into_iter().zip(root.elements()).enumerate() {
         let alternate;
+        let branch;
         let anchors = match &item {
             CraftItem::Anchor(a) => std::slice::from_ref(a),
             CraftItem::Other(e) if e.name == "mc:AlternateContent" => {
@@ -274,7 +318,15 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, controls: &mut crate::controls
             CraftItem::Other(_) => continue,
         };
         let mut opaque = 0;
-        for craft_a in anchors {
+        let sources = if matches!(item, CraftItem::Anchor(_)) {
+            branch = None;
+            Some(source).into_iter()
+        } else {
+            branch = source.child("mc:Choice").or_else(|| source.child("mc:Fallback"));
+            None.into_iter()
+        };
+        let sources = sources.chain(branch.into_iter().flat_map(|e| e.elements()).filter(|e| opaque::source_anchor(e).is_some()));
+        for (craft_a, source) in anchors.iter().zip(sources) {
             n += 1;
             if let Some(id) = proxy_number(craft_a, controls) {
                 opaque += usize::from(!controls.modelled.contains(&id));
@@ -284,10 +336,14 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, controls: &mut crate::controls
             let anchor = placement.anchor(sheet);
             let place = Place { anchor, frame: sheet.anchor_rect(&anchor), parent: None };
             let obj_el = from_craft_el(&craft_a.object);
-            for obj in drawing_objects(std::slice::from_ref(&obj_el)) {
-                if let Some(reference) = read_object(cx, (part, n), &rels, sheet, obj, place, 0)? {
+            let Some(source_obj) = opaque::source_anchor(source) else { continue };
+            for (obj, source) in drawing_objects(std::slice::from_ref(&obj_el), std::iter::once(source_obj)) {
+                if let Some(reference) = read_object(cx, &mut kept_objects, n, sheet, (obj, source), place, 0)? {
                     sheet.drawing_files.insert(reference, DrawingFile { anchor, placement: placement.clone() });
                     sheet.drawing_order.insert(reference, n);
+                    if matches!(reference, DrawingRef::Image(_)) && craft_a.object.name == "xdr:pic" {
+                        note_hd_photo(cx, part, &craft_a.object, reference);
+                    }
                 }
             }
         }
@@ -309,16 +365,61 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, controls: &mut crate::controls
     Ok(())
 }
 
+/// The Office picture-editing layer is distinct from the visible raster fallback. Preserve the
+/// extension and its internal relationship together; never use it as the displayed image.
+fn note_hd_photo(cx: &mut Ctx<'_>, part: &str, pic: &craft_xml::El, object: DrawingRef) {
+    let Some(list) = pic.child("xdr:blipFill").and_then(|fill| fill.child("a:blip")).and_then(|blip| blip.child("a:extLst")) else {
+        return;
+    };
+    for ext in list.elements().filter(|e| e.name == "a:ext" && e.child("a14:imgProps").is_some()) {
+        let mut pending = vec![ext];
+        let mut rel_ids = Vec::new();
+        let mut supported = true;
+        while let Some(node) = pending.pop() {
+            supported &= matches!(node.name.split_once(':').map(|(prefix, _)| prefix), Some("a" | "a14"));
+            for (name, value) in &node.attrs {
+                if name.starts_with("r:") {
+                    if !rel_ids.contains(value) {
+                        rel_ids.push(value.clone());
+                    }
+                } else if name.contains(':') {
+                    supported = false;
+                }
+            }
+            pending.extend(node.elements());
+        }
+        if !supported || rel_ids.is_empty() {
+            continue;
+        }
+        let mut ext = ext.clone();
+        ext.set_attr("xmlns:a", NS_A);
+        ext.set_attr("xmlns:a14", "http://schemas.microsoft.com/office/drawing/2010/main");
+        ext.set_attr("xmlns:r", NS_R);
+        cx.drawing_kept.hd_photos.push(ObjectLinkIn { object, drawing_part: part.into(), xml: ext.to_xml(), rel_ids });
+    }
+}
+
 fn read_object(
     cx: &mut Ctx<'_>,
-    location: (&str, usize),
-    rels: &[Rel],
+    kept: &mut opaque::Reader<'_>,
+    n: usize,
     sheet: &mut Sheet,
-    obj: &El,
+    (obj, source): (&El, &craft_xml::El),
     place: Place,
     depth: usize,
 ) -> Result<Option<DrawingRef>, IoError> {
-    let reference = read_object_inner(cx, location, rels, sheet, obj, place, depth)?;
+    let part = kept.owner;
+    let reference = if let Some(result) = kept.object(cx, source, sheet, place.anchor) {
+        match result {
+            Ok(id) => Some(DrawingRef::Opaque(id)),
+            Err(why) => {
+                cx.warn(format!("a drawing object was skipped ({part}, object {n}): {why}"));
+                None
+            }
+        }
+    } else {
+        read_object_inner(cx, kept, n, sheet, (obj, source), place, depth)?
+    };
     // An object's name is kept even when its nonvisual ID is the placeholder 0: the writer then
     // gives it a fresh ID, but macros and the Selection Pane still find it by name.
     if let Some(r) = reference
@@ -370,14 +471,15 @@ pub fn preserved_ids(xml: &str) -> impl Iterator<Item = usize> + '_ {
 /// supported are dropped with their own warning.
 fn read_object_inner(
     cx: &mut Ctx<'_>,
-    (part, n): (&str, usize),
-    rels: &[Rel],
+    kept: &mut opaque::Reader<'_>,
+    n: usize,
     sheet: &mut Sheet,
-    obj: &El,
+    (obj, source): (&El, &craft_xml::El),
     place: Place,
     depth: usize,
 ) -> Result<Option<DrawingRef>, IoError> {
     let anchor = place.anchor;
+    let (part, rels) = (kept.owner, kept.model_rels);
     match obj.name.as_str() {
         "pic" => {
             let Some(blip) = obj.path(&["blipFill", "blip"]) else { return Ok(None) };
@@ -403,7 +505,8 @@ fn read_object_inner(
                     Err(e) => cx.warn(format!("skipped SVG picture {svg_target}: {e}")),
                 }
             }
-            sheet.images.push(Image { id, anchor, data: data.into(), mime: mime_for(&target).to_string(), alt });
+            let mime = picture_mime(kept.kept, &target, &data);
+            sheet.images.push(Image { id, anchor, data: data.into(), mime, alt });
             note_link(cx, part, obj, DrawingRef::Image(id));
             Ok(Some(DrawingRef::Image(id)))
         }
@@ -439,7 +542,8 @@ fn read_object_inner(
                                 cx.chart_parts.push((id, target.clone()));
                             }
                             sheet.charts.push(ch);
-                            read_user_shapes(cx, (!chartex).then_some(id), &target, &cx_xml, anchor, sheet)?;
+                            note_link(cx, part, obj, DrawingRef::Chart(id));
+                            read_user_shapes(cx, kept.kept, (!chartex).then_some(id), &target, &cx_xml, anchor, sheet)?;
                             return Ok(Some(DrawingRef::Chart(id)));
                         }
                         None => cx.warn(format!("chart {target} has no supported plot and was skipped")),
@@ -496,7 +600,7 @@ fn read_object_inner(
             let mut file_complete = true;
             let mut member_rotations = Vec::new();
             let mut members = Vec::new();
-            for child in drawing_objects(&obj.children) {
+            for (child, source) in drawing_objects(&obj.children, source.elements()) {
                 if !matches!(child.name.as_str(), "pic" | "graphicFrame" | "sp" | "cxnSp" | "grpSp" | "AlternateContent") {
                     continue;
                 }
@@ -508,7 +612,7 @@ fn read_object_inner(
                 let box_in_parent = if nested { group_unturned_box(frame, xfrm_rot(cxf)) } else { transform.map_or(frame, ChildTransform::leaf_box) };
                 let rect = map.project(box_in_parent);
                 let place = Place { anchor: sheet.rect_anchor(rect, anchor.mode), frame, parent: Some(map) };
-                let Some(m) = read_object(cx, (part, n), rels, sheet, child, place, depth + 1)? else {
+                let Some(m) = read_object(cx, kept, n, sheet, (child, source), place, depth + 1)? else {
                     file_complete = false;
                     continue;
                 };
@@ -622,6 +726,7 @@ fn optional_annotation_xml(cx: &mut Ctx<'_>, part: &str) -> Result<Option<El>, I
 }
 fn read_user_shapes(
     cx: &mut Ctx<'_>,
+    kept: &crate::passthrough::KeptReader,
     chart_id: Option<u32>,
     chart_part: &str,
     chart_xml: &El,
@@ -680,7 +785,8 @@ fn read_user_shapes(
                     };
                     let alt = obj.path(&["nvPicPr", "cNvPr"]).and_then(|c| c.attr("descr")).unwrap_or("").to_string();
                     let id = cx.next_object_id();
-                    let img = Image { id, anchor: sub_anchor, data: data.into(), mime: mime_for(&target).to_string(), alt };
+                    let mime = picture_mime(kept, &target, &data);
+                    let img = Image { id, anchor: sub_anchor, data: data.into(), mime, alt };
                     mirrored_images.push((id, crate::passthrough::fingerprint_image(&img)));
                     sheet.images.push(img);
                 }
@@ -824,7 +930,10 @@ fn read_text_format(body: Option<&El>) -> ShapeFormat {
             f.left_indent = (lvl.min(9) as f32) * 27.0;
         }
     }
-    let rpr = body.kids("p").flat_map(|p| p.children.iter().filter(|c| c.name == "r" || c.name == "fld")).find_map(|r| r.child("rPr"));
+    // Paragraph-end properties describe only text added at the end of a paragraph (ECMA-376
+    // Part 1 §21.1.2.2.3), so they stand in for the run format only when there is no run at all.
+    let mut runs = body.kids("p").flat_map(|p| p.children.iter().filter(|c| c.name == "r" || c.name == "fld")).peekable();
+    let rpr = if runs.peek().is_some() { runs.find_map(|r| r.child("rPr")) } else { first_p.and_then(|p| p.child("endParaRPr")) };
     if let Some(r) = rpr {
         // `sz` is in hundredths of a point (100..=400000 in the schema).
         f.font_size = r.attr_f64("sz").filter(|v| v.is_finite()).map(|v| (v / 100.0).clamp(1.0, 4000.0) as f32);
@@ -949,7 +1058,7 @@ fn write_equation(s: &mut String, sh: &Shape, (id, name): (usize, &str), theme: 
         .filter(|v| v.is_finite() && *v >= 1.0)
         .unwrap_or(11.0)
         .min(409.0);
-    let fill = srgb(&sh.line, theme).map(|c| format!("<a:solidFill>{c}</a:solidFill>")).unwrap_or_default();
+    let fill = shape_color(sh.line).map(|c| format!("<a:solidFill>{c}</a:solidFill>")).unwrap_or_default();
     let sz = (size_pt * 100.0).round() as u32;
     // Each box carries the marker of its own body beside the source in its description, the
     // Office Math box and the plain-text fallback alike; the reader takes the source only while
@@ -1197,6 +1306,37 @@ pub fn srgb(c: &Color, theme: &Theme) -> Option<String> {
     Some(format!("<a:srgbClr val=\"{r:02X}{g:02X}{b:02X}\"/>"))
 }
 
+/// Keep theme bindings live. In the model's transform a tint moves luminance toward white,
+/// and a shade moves it toward black (ECMA-376 Part 1 §20.1.2.3, lumMod and lumOff).
+fn shape_color(c: Color) -> Option<String> {
+    shape_color_with_alpha(c, false)
+}
+
+fn shape_color_with_alpha(c: Color, translucent_ink: bool) -> Option<String> {
+    let alpha = if translucent_ink { "<a:alpha val=\"45000\"/>" } else { "" };
+    const SLOTS: [&str; 12] = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"];
+    let (slot, tint) = match c {
+        Color::Auto => return None,
+        Color::Rgb(v) if translucent_ink => return Some(format!("<a:srgbClr val=\"{:06X}\">{alpha}</a:srgbClr>", v & 0xFFFFFF)),
+        Color::Rgb(v) => return Some(format!("<a:srgbClr val=\"{:06X}\"/>", v & 0xFFFFFF)),
+        Color::Theme(i, tint) => (SLOTS.get(usize::from(i))?, i32::from(tint).clamp(-1000, 1000) * 100),
+    };
+    if tint == 0 {
+        return Some(if translucent_ink {
+            format!("<a:schemeClr val=\"{slot}\">{alpha}</a:schemeClr>")
+        } else {
+            format!("<a:schemeClr val=\"{slot}\"/>")
+        });
+    }
+    let mut xml = format!("<a:schemeClr val=\"{slot}\"><a:lumMod val=\"{}\"/>", 100_000 - tint.abs());
+    if tint > 0 {
+        let _ = write!(xml, "<a:lumOff val=\"{tint}\"/>");
+    }
+    xml.push_str(alpha);
+    xml.push_str("</a:schemeClr>");
+    Some(xml)
+}
+
 /// One drawing object to write.
 pub enum Obj<'a> {
     Image(&'a Image, String),
@@ -1204,6 +1344,7 @@ pub enum Obj<'a> {
     Shape(&'a Shape),
     /// A slicer and its (unique) name.
     Slicer(&'a gridcraft_model::Slicer, String),
+    Opaque(&'a gridcraft_model::OpaqueDrawing),
 }
 
 impl Obj<'_> {
@@ -1213,6 +1354,7 @@ impl Obj<'_> {
             Obj::Chart(o, _) => &o.anchor,
             Obj::Shape(o) => &o.anchor,
             Obj::Slicer(o, _) => &o.anchor,
+            Obj::Opaque(o) => &o.anchor,
         }
     }
 
@@ -1222,6 +1364,7 @@ impl Obj<'_> {
             Obj::Chart(o, _) => DrawingRef::Chart(o.id),
             Obj::Shape(o) => DrawingRef::Shape(o.id),
             Obj::Slicer(o, _) => DrawingRef::Slicer(o.id),
+            Obj::Opaque(o) => DrawingRef::Opaque(o.id),
         }
     }
 }
@@ -1234,6 +1377,7 @@ struct DrawingOut<'a> {
     objs: &'a [Obj<'a>],
     /// The kept hyperlink elements of pictures and shapes, by object id.
     links: &'a HashMap<u32, String>,
+    blips: &'a HashMap<u32, String>,
     /// Where each object is in `objs` (the first, should ids repeat).
     index: HashMap<DrawingRef, usize>,
     /// The direct parent of each member, built once for the drawing write.
@@ -1416,7 +1560,7 @@ impl DrawingOut<'_> {
                     let oid = self.take_id(*leaf);
                     let name = sheet.drawing_names.get(leaf).map(|(_, name)| name.as_str());
                     let start = self.s.len();
-                    write_obj(&mut self.s, self.theme, o, oid, name, member);
+                    write_obj(&mut self.s, self.theme, o, oid, name, member, self.blips);
                     link_into(&mut self.s, start, o, self.links);
                 }
             }
@@ -1433,7 +1577,7 @@ pub fn write_drawing(
     sheet: &Sheet,
     theme: &Theme,
     objs: &[Obj<'_>],
-    links: &HashMap<u32, String>,
+    (links, blips): (&HashMap<u32, String>, &HashMap<u32, String>),
     stand_ins: &[(&FormControl, u64)],
     proxies: &[String],
 ) -> String {
@@ -1456,6 +1600,7 @@ pub fn write_drawing(
         theme,
         objs,
         links,
+        blips,
         index,
         member_parent,
         done: vec![false; objs.len()],
@@ -1530,7 +1675,11 @@ pub fn write_drawing(
         let start = out.s.len();
         let transform =
             ChildTransform { off: (0, 0), ext: (emu(a.width.max(0.0) as f64), emu(a.height.max(0.0) as f64)), rotation: rot, flip: (false, false) };
-        write_obj(&mut out.s, theme, o, id, name, transform);
+        if let Obj::Opaque(o) = o {
+            opaque::write(&mut out.s, o, id, None);
+        } else {
+            write_obj(&mut out.s, theme, o, id, name, transform, blips);
+        }
         link_into(&mut out.s, start, o, links);
         out.s.push_str("<xdr:clientData/>");
         out.s.push_str(close);
@@ -1552,6 +1701,7 @@ fn link_into(s: &mut String, start: usize, o: &Obj<'_>, links: &HashMap<u32, Str
     let id = match o {
         Obj::Image(i, _) => i.id,
         Obj::Shape(sh) => sh.id,
+        Obj::Chart(ch, _) => ch.id,
         _ => return,
     };
     let Some(xml) = links.get(&id) else { return };
@@ -1567,7 +1717,7 @@ fn link_into(s: &mut String, start: usize, o: &Obj<'_>, links: &HashMap<u32, Str
 /// control's anchor. The VML shape number `n` is normally also the DrawingML id, unless a kept
 /// anchor already owns that id. `compatExt` always links the two, regardless of the drawing id.
 fn write_stand_in(s: &mut String, sheet: &Sheet, c: &FormControl, id: u64, n: u64) {
-    let (open, close) = anchor_open(sheet, &c.anchor);
+    let (open, close) = sheet.control_placement(c.id, c.anchor).map_or_else(|| anchor_open(sheet, &c.anchor), source_anchor_open);
     let _ = write!(
         s,
         "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\" Requires=\"a14\">{open}<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr><xdr:cNvPr id=\"{id}\" name=\"{}\" hidden=\"1\"><a:extLst><a:ext uri=\"{{63B3BB69-23CF-44E3-9099-C40C66FF867C}}\"><a14:compatExt spid=\"_x0000_s{n}\"/></a:ext></a:extLst></xdr:cNvPr><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr bwMode=\"auto\"><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></xdr:spPr></xdr:sp><xdr:clientData fPrintsWithSheet=\"{}\"/>{close}</mc:Choice><mc:Fallback/></mc:AlternateContent>",
@@ -1577,18 +1727,28 @@ fn write_stand_in(s: &mut String, sheet: &Sheet, c: &FormControl, id: u64, n: u6
 }
 
 /// One object's element, with a `cNvPr` id and a transform in DrawingML units.
-fn write_obj(s: &mut String, theme: &Theme, o: &Obj<'_>, id: usize, name: Option<&str>, transform: ChildTransform) {
+fn write_obj(s: &mut String, theme: &Theme, o: &Obj<'_>, id: usize, name: Option<&str>, transform: ChildTransform, blips: &HashMap<u32, String>) {
     let object_name = |prefix| match name {
         Some(name) => esc_attr(name),
         None => format!("{prefix} {}", id - 1),
     };
     match o {
+        Obj::Opaque(o) => opaque::write(s, o, id, Some(transform)),
         Obj::Image(img, rid) => {
             let _ = write!(
                 s,
-                "<xdr:pic><xdr:nvPicPr><xdr:cNvPr id=\"{id}\" name=\"{}\" descr=\"{}\"/><xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip r:embed=\"{rid}\"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>",
+                "<xdr:pic><xdr:nvPicPr><xdr:cNvPr id=\"{id}\" name=\"{}\" descr=\"{}\"/><xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip r:embed=\"{rid}\"",
                 object_name("Picture"),
                 esc_attr(&img.alt),
+            );
+            if let Some(xml) = blips.get(&img.id) {
+                let _ = write!(s, "><a:extLst>{xml}</a:extLst></a:blip>");
+            } else {
+                s.push_str("/>");
+            }
+            let _ = write!(
+                s,
+                "<a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>",
                 xfrm("a:xfrm", transform)
             );
         }
@@ -1619,7 +1779,7 @@ fn write_obj(s: &mut String, theme: &Theme, o: &Obj<'_>, id: usize, name: Option
             write_equation(s, sh, (id, &object_name("Equation")), theme, transform);
         }
         Obj::Shape(sh) => {
-            if let Some(xml) = ink::write(sh, theme, (id, name), transform) {
+            if let Some(xml) = ink::write(sh, (id, name), transform) {
                 s.push_str(&xml);
                 return;
             }
@@ -1640,34 +1800,47 @@ fn write_obj(s: &mut String, theme: &Theme, o: &Obj<'_>, id: usize, name: Option
                 if tx { " txBox=\"1\"" } else { "" },
                 xfrm("a:xfrm", transform)
             );
-            if let Some(c) = srgb(&sh.fill, theme) {
+            if let Some(c) = shape_color(sh.fill) {
                 let _ = write!(s, "<a:solidFill>{c}</a:solidFill>");
             }
-            let line_c = srgb(&sh.line, theme);
-            if sh.format.no_line {
-                s.push_str("<a:ln><a:noFill/></a:ln>");
-            } else if line_c.is_some() || sh.kind == ShapeKind::Arrow {
-                s.push_str("<a:ln w=\"9525\">");
-                match line_c {
-                    Some(c) => {
-                        let _ = write!(s, "<a:solidFill>{c}</a:solidFill>");
+            let line_c = shape_color(sh.line);
+            if sh.format.no_line || line_c.is_some() || sh.kind == ShapeKind::Arrow {
+                if sh.format.no_line {
+                    s.push_str("<a:ln><a:noFill/>");
+                } else {
+                    s.push_str("<a:ln w=\"9525\">");
+                    // An automatic arrow outline stays explicit black, as before X101: without the
+                    // source's style reference (`lnRef`), an outline with no fill may not be drawn.
+                    match line_c {
+                        Some(c) => {
+                            let _ = write!(s, "<a:solidFill>{c}</a:solidFill>");
+                        }
+                        None => s.push_str("<a:solidFill><a:srgbClr val=\"000000\"/></a:solidFill>"),
                     }
-                    None => s.push_str("<a:solidFill><a:srgbClr val=\"000000\"/></a:solidFill>"),
                 }
-                if sh.kind == ShapeKind::Arrow {
+                if sh.kind == ShapeKind::Arrow && !sh.format.no_line {
                     s.push_str("<a:tailEnd type=\"triangle\"/>");
                 }
                 s.push_str("</a:ln>");
             }
             s.push_str("</xdr:spPr>");
-            // A WordArt with no text still writes its body, which carries the WordArt marker.
-            if !sh.text.is_empty() || sh.kind == ShapeKind::WordArt {
-                let f = &sh.format;
+            // An empty paragraph can still carry body and paragraph formatting (and WordArt
+            // needs its text warp even with no text).
+            let f = &sh.format;
+            let (rpr_attrs, rpr_body) = run_props(f);
+            if !sh.text.is_empty()
+                || sh.kind == ShapeKind::WordArt
+                || f.anchor.is_some()
+                || f.align.is_some()
+                || f.rtl
+                || f.left_indent != 0.0
+                || !rpr_attrs.is_empty()
+                || !rpr_body.is_empty()
+            {
                 let anchor = match f.anchor {
                     Some(ShapeTextAnchor::Top) => " anchor=\"t\"",
                     Some(ShapeTextAnchor::Middle) => " anchor=\"ctr\"",
                     Some(ShapeTextAnchor::Bottom) => " anchor=\"b\"",
-                    None if sh.kind == ShapeKind::TextBox => " anchor=\"t\"",
                     None => "",
                 };
                 if sh.kind == ShapeKind::WordArt {
@@ -1692,10 +1865,14 @@ fn write_obj(s: &mut String, theme: &Theme, o: &Obj<'_>, id: usize, name: Option
                     String::new()
                 };
                 let ppr = if algn.is_empty() && rtl.is_empty() && mar_l.is_empty() { String::new() } else { format!("<a:pPr{algn}{rtl}{mar_l}/>") };
-                let (rpr_attrs, rpr_body) = run_props(f, theme);
-                for line in sh.text.split('\n') {
+                let only_empty = sh.text.bytes().all(|b| b == b'\n');
+                for (i, line) in sh.text.split('\n').enumerate() {
                     if line.is_empty() {
-                        let _ = write!(s, "<a:p>{ppr}<a:endParaRPr lang=\"en-US\"{rpr_attrs}/></a:p>");
+                        if only_empty && i == 0 && !rpr_body.is_empty() {
+                            let _ = write!(s, "<a:p>{ppr}<a:endParaRPr lang=\"en-US\"{rpr_attrs}>{rpr_body}</a:endParaRPr></a:p>");
+                        } else {
+                            let _ = write!(s, "<a:p>{ppr}<a:endParaRPr lang=\"en-US\"{rpr_attrs}/></a:p>");
+                        }
                     } else if rpr_body.is_empty() {
                         let _ = write!(s, "<a:p>{ppr}<a:r><a:rPr lang=\"en-US\"{rpr_attrs}/><a:t>{}</a:t></a:r></a:p>", esc(line));
                     } else {
@@ -1711,7 +1888,7 @@ fn write_obj(s: &mut String, theme: &Theme, o: &Obj<'_>, id: usize, name: Option
 
 /// A text run's `a:rPr` attributes (size, bold, italic) and children in schema order (outline,
 /// fill, typeface).
-fn run_props(f: &ShapeFormat, theme: &Theme) -> (String, String) {
+fn run_props(f: &ShapeFormat) -> (String, String) {
     let mut attrs = String::new();
     if let Some(sz) = f.font_size.filter(|v| v.is_finite()) {
         let _ = write!(attrs, " sz=\"{}\"", (sz.clamp(1.0, 4000.0) * 100.0).round() as u32);
@@ -1724,15 +1901,15 @@ fn run_props(f: &ShapeFormat, theme: &Theme) -> (String, String) {
     }
     let mut body = String::new();
     if let Some((c, w)) = &f.text_outline
-        && let Some(c) = srgb(c, theme)
+        && let Some(c) = shape_color(*c)
     {
         let emu = (w.clamp(0.0, 100.0) * 12700.0).round() as u32;
         let _ = write!(body, "<a:ln w=\"{emu}\"><a:solidFill>{c}</a:solidFill></a:ln>");
     }
-    if let Some(c) = f.text_color.as_ref().and_then(|c| srgb(c, theme)) {
+    if let Some(c) = f.text_color.and_then(shape_color) {
         let _ = write!(body, "<a:solidFill>{c}</a:solidFill>");
     }
-    if let Some(c) = f.text_shadow.as_ref().and_then(|c| srgb(c, theme)) {
+    if let Some(c) = f.text_shadow.and_then(shape_color) {
         let _ = write!(
             body,
             "<a:effectLst><a:outerShdw blurRad=\"38100\" dist=\"38100\" dir=\"2700000\" algn=\"tl\" rotWithShape=\"0\">{c}</a:outerShdw></a:effectLst>"

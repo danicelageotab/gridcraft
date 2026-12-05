@@ -13,10 +13,14 @@ use serde::Serialize;
 use serde_json::json;
 
 pub(super) fn run(args: &[String]) -> Result<(), String> {
-    let a = super::Args::parse(args, &["sheet", "range", "region"], &["json"])?;
+    let a = super::Args::parse(args, &["sheet", "range", "region", "max-cells"], &["json"])?;
     let path = a.pos(0, "<file>")?;
     a.no_extra(1)?;
     let range = a.opt("range").map(|arg| RangeRef::parse(arg).ok_or_else(|| format!("invalid display range: {arg}"))).transpose()?;
+    let max_cells = a
+        .opt("max-cells")
+        .map(|arg| arg.parse::<u64>().ok().filter(|&n| n > 0).ok_or_else(|| format!("invalid --max-cells: {arg} (expected a positive integer)")))
+        .transpose()?;
     if !a.has("json") {
         return Err("display requires --json".into());
     }
@@ -25,7 +29,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     let index =
         a.opt("sheet").map(|name| wb.sheets.iter().position(|sh| sh.name == name).ok_or_else(|| format!("sheet not found: {name}"))).transpose()?;
     let mut out = BufWriter::new(io::stdout().lock());
-    dump(&mut out, wb, index, range).and_then(|()| out.flush()).map_err(|err| err.to_string())
+    dump(&mut out, wb, index, range, max_cells).and_then(|()| out.flush()).map_err(|err| err.to_string())
 }
 
 // Merge two already ordered streams, coalescing coordinate collisions (e.g. styled spill cells).
@@ -42,7 +46,7 @@ fn union<T: Ord + Copy>(a: impl Iterator<Item = T>, b: impl Iterator<Item = T>) 
     })
 }
 
-fn coordinates(sh: &Sheet, r: RangeRef) -> impl Iterator<Item = CellRef> + '_ {
+fn coordinates(sh: &Sheet, r: RangeRef, styled_extent: Option<RangeRef>) -> impl Iterator<Item = CellRef> + '_ {
     let stored = sh.cells.iter_range(r).map(|(c, _)| c);
     // Jump over unrelated spills on the same row, rather than scanning the entire span of keys
     // between the range's corners when only a narrow column selection was requested.
@@ -63,14 +67,13 @@ fn coordinates(sh: &Sheet, r: RangeRef) -> impl Iterator<Item = CellRef> + '_ {
             }
         }
     });
-    union(union(stored, spills), styled_blanks(sh, r))
+    union(union(stored, spills), styled_blanks(sh, styled_extent))
 }
 
-/// Positions inside both `r` and the stored extent whose only style is a row style (`customFormat`)
-/// or a column style other than the default, in row-major order. Stored positions may repeat;
+/// Positions within the covered extent whose only style is a row style (`customFormat`) or a
+/// column style other than the default, in row-major order. Stored positions may repeat;
 /// [`union`] coalesces them. Bounded by the extent, even under a whole-width column style.
-fn styled_blanks(sh: &Sheet, r: RangeRef) -> impl Iterator<Item = CellRef> + '_ {
-    let b = sh.used_range().and_then(|u| u.intersection(&r));
+fn styled_blanks(sh: &Sheet, b: Option<RangeRef>) -> impl Iterator<Item = CellRef> + '_ {
     let styled = |l: &LineInfo| l.style.is_some_and(|s| s != StyleId::DEFAULT);
     let cols: std::rc::Rc<[u32]> = match b {
         Some(b) => sh.cols.range(b.start.col..=b.end.col).filter(|(_, l)| styled(l)).map(|(&c, _)| c).collect(),
@@ -82,8 +85,7 @@ fn styled_blanks(sh: &Sheet, r: RangeRef) -> impl Iterator<Item = CellRef> + '_ 
         Some(b) => (None, Some(sh.rows.range(b.start.row..=b.end.row).filter(|(_, l)| l.style.is_some()).map(|(&row, _)| row))),
         None => (None, None),
     };
-    every_row.into_iter().flatten().chain(styled_rows.into_iter().flatten()).flat_map(move |row| {
-        let b = b.unwrap_or(r);
+    every_row.into_iter().flatten().chain(styled_rows.into_iter().flatten()).filter_map(move |row| b.map(|b| (b, row))).flat_map(move |(b, row)| {
         let cols = std::rc::Rc::clone(&cols);
         // A row style replaces the column styles across the row, the default style included.
         let (whole, own) = match sh.rows.get(&row).and_then(|l| l.style) {
@@ -95,7 +97,29 @@ fn styled_blanks(sh: &Sheet, r: RangeRef) -> impl Iterator<Item = CellRef> + '_ 
     })
 }
 
-fn dump(out: &mut impl Write, wb: &Workbook, index: Option<usize>, selection: Option<RangeRef>) -> io::Result<()> {
+/// The rows `--max-cells` keeps, by the same rule as the Excel comparison dump: when the
+/// rectangle the dump covers (`r` within the extent [`styled_blanks`]
+/// uses) has more than `max_cells` positions, only its first `max(1, max_cells / columns)` rows.
+#[derive(Clone, Copy, Serialize)]
+struct RowCut {
+    first_row: u32,
+    used_rows: u32,
+    read_rows: u32,
+}
+
+/// The kept portion of the covered rectangle and the cut, or `None` when the rectangle fits.
+fn row_cut(b: RangeRef, max_cells: u64) -> Option<(RangeRef, RowCut)> {
+    let used_rows = b.end.row - b.start.row + 1;
+    let cols = u64::from(b.end.col - b.start.col + 1);
+    if u64::from(used_rows) * cols <= max_cells {
+        return None;
+    }
+    // At most `used_rows`, since `used_rows * cols > max_cells` and `used_rows >= 1`.
+    let read_rows = (max_cells / cols).max(1) as u32;
+    Some((RangeRef::new(b.start, CellRef::new(b.start.row + read_rows - 1, b.end.col)), RowCut { first_row: b.start.row + 1, used_rows, read_rows }))
+}
+
+fn dump(out: &mut impl Write, wb: &Workbook, index: Option<usize>, selection: Option<RangeRef>, max_cells: Option<u64>) -> io::Result<()> {
     let mut context = TextContext::new(wb);
     let normal =
         &wb.cell_styles.iter().find(|(name, _)| name.eq_ignore_ascii_case("Normal")).map_or(wb.styles.get(StyleId::DEFAULT), |(_, s)| s).font;
@@ -105,13 +129,31 @@ fn dump(out: &mut impl Write, wb: &Workbook, index: Option<usize>, selection: Op
     let mut first = true;
     for (si, sh) in wb.sheets.iter().enumerate().filter(|(si, _)| index.is_none_or(|i| i == *si)) {
         comma(out, &mut first)?;
-        dump_sheet(out, wb, si, sh, selection, &mut context)?;
+        dump_sheet(out, wb, si, sh, selection, max_cells, &mut context)?;
     }
     writeln!(out, "]}}")
 }
 
-fn dump_sheet(out: &mut impl Write, wb: &Workbook, si: usize, sh: &Sheet, selection: Option<RangeRef>, context: &mut TextContext) -> io::Result<()> {
-    let r = selection.unwrap_or_else(|| RangeRef::new(CellRef::new(0, 0), CellRef::new(MAX_ROWS - 1, MAX_COLS - 1)));
+fn dump_sheet(
+    out: &mut impl Write,
+    wb: &Workbook,
+    si: usize,
+    sh: &Sheet,
+    selection: Option<RangeRef>,
+    max_cells: Option<u64>,
+    context: &mut TextContext,
+) -> io::Result<()> {
+    let selected = selection.unwrap_or_else(|| RangeRef::new(CellRef::new(0, 0), CellRef::new(MAX_ROWS - 1, MAX_COLS - 1)));
+    // Cells, styled blanks, spills, merges and rows below the cut are omitted; columns and drawings
+    // aren't cut, as in the Excel dump, which reads every column of its used range and the whole shape
+    // collection. Metadata above the cut stays exactly as without it. Discover the full extent once.
+    let covered = sh.used_range().and_then(|u| u.intersection(&selected));
+    let cut = covered.zip(max_cells).and_then(|(b, n)| row_cut(b, n));
+    let styled_extent = cut.map(|(r, _)| r).or(covered);
+    // Positions are enumerated only inside the kept rectangle; row and merge metadata over the
+    // selection down to the last kept row.
+    let r = cut.map_or(selected, |(r, _)| r);
+    let kept = cut.map_or(selected, |(r, _)| RangeRef::new(selected.start, CellRef::new(r.end.row, selected.end.col)));
     let (fr, fc) = sh.freeze.unwrap_or_default();
     write!(out, "{{\"name\":")?;
     serde_json::to_writer(&mut *out, &sh.name)?;
@@ -137,21 +179,21 @@ fn dump_sheet(out: &mut impl Write, wb: &Workbook, si: usize, sh: &Sheet, select
             "geometry_profile": if sh.geometry == gridcraft_engine::model::Geometry::Legacy { "legacy" } else { "excel-mac" },
         }),
     )?;
-    let merges = sh.merges.iter().filter(|m| m.intersects(&r));
+    let merges = sh.merges.iter().filter(|m| m.intersects(&kept));
     write!(out, ",\"merges\":")?;
     array(out, merges.map(RangeRef::a1))?;
     write!(out, ",\"drawings\":")?;
     drawings(out, sh, selection)?;
     write!(out, ",\"cells\":[")?;
-    let mut cells = coordinates(sh, r).peekable();
+    let mut cells = coordinates(sh, r, styled_extent).peekable();
     let layout = SheetText::new(wb, si, sh);
     let mut cf = CfCache::new();
     let mut first = true;
-    let mut used_cols = vec![false; (r.end.col - r.start.col + 1) as usize];
+    let mut used_cols = vec![false; (selected.end.col - selected.start.col + 1) as usize];
     while cells.peek().is_some() {
         let frame = context.frame();
         for c in cells.by_ref().take(512) {
-            used_cols[(c.col - r.start.col) as usize] = true;
+            used_cols[(c.col - selected.start.col) as usize] = true;
             let raw = sh.value_ref(c).unwrap_or(&Value::Empty);
             let look = cell_look(wb, si, sh, c, &mut cf);
             let text = layout.cell(&frame, c, raw, &look);
@@ -165,13 +207,13 @@ fn dump_sheet(out: &mut impl Write, wb: &Workbook, si: usize, sh: &Sheet, select
         }
     }
     write!(out, "],\"columns\":")?;
-    for &col in sh.cols.range(r.start.col..=r.end.col).map(|(k, _)| k) {
-        used_cols[(col - r.start.col) as usize] = true;
+    for (&col, _) in sh.cols.range(selected.start.col..=selected.end.col) {
+        used_cols[(col - selected.start.col) as usize] = true;
     }
     array(
         out,
         used_cols.into_iter().enumerate().filter(|(_, used)| *used).map(|(i, _)| {
-            let col = r.start.col + i as u32;
+            let col = selected.start.col + i as u32;
             let line = sh.cols.get(&col);
             let size = line.and_then(|l| l.size);
             let px = f64::from(sh.col_width(col));
@@ -190,8 +232,8 @@ fn dump_sheet(out: &mut impl Write, wb: &Workbook, si: usize, sh: &Sheet, select
     )?;
     write!(out, ",\"rows\":")?;
     let mut previous_row = None;
-    let used_rows = coordinates(sh, r).filter_map(|c| (previous_row.replace(c.row) != Some(c.row)).then_some(c.row));
-    let rows = union(used_rows, sh.rows.range(r.start.row..=r.end.row).map(|(&row, _)| row));
+    let used_rows = coordinates(sh, r, styled_extent).filter_map(|c| (previous_row.replace(c.row) != Some(c.row)).then_some(c.row));
+    let rows = union(used_rows, sh.rows.range(kept.start.row..=kept.end.row).map(|(&row, _)| row));
     array(
         out,
         rows.map(|row| {
@@ -209,6 +251,10 @@ fn dump_sheet(out: &mut impl Write, wb: &Workbook, si: usize, sh: &Sheet, select
             }
         }),
     )?;
+    if let Some((_, cut)) = cut {
+        write!(out, ",\"limits\":")?;
+        serde_json::to_writer(&mut *out, &json!({ "max_cells": cut }))?;
+    }
     write!(out, "}}")
 }
 
@@ -585,8 +631,12 @@ mod tests {
     }
 
     fn render(wb: &Workbook, selection: Option<&str>) -> Json {
+        render_bounded(wb, selection, None)
+    }
+
+    fn render_bounded(wb: &Workbook, selection: Option<&str>, max_cells: Option<u64>) -> Json {
         let mut out = Vec::new();
-        dump(&mut out, wb, None, selection.map(range)).unwrap();
+        dump(&mut out, wb, None, selection.map(range), max_cells).unwrap();
         serde_json::from_slice(&out).unwrap()
     }
 
@@ -690,6 +740,26 @@ mod tests {
                 assert_eq!(by(kind, id)["parent"], json!({"kind": "group", "id": group.id}));
             }
         }
+    }
+
+    #[test]
+    fn opaque_members_do_not_affect_display() {
+        use gridcraft_engine::model::{OpaqueDrawing, OpaqueDrawingParts};
+
+        let mut wb = drawing_workbook();
+        let expected = render(&wb, None);
+        let id = wb.next_object_id();
+        let sh = wb.sheet_mut(0).unwrap();
+        let anchor = Anchor { cell: address("X20"), ..sh.shapes[0].anchor };
+        let fragment = r#"<xdr:pic xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"/>"#;
+        sh.opaque_drawings.push(OpaqueDrawing {
+            id,
+            anchor,
+            xml: Arc::from(fragment),
+            package: Arc::new(OpaqueDrawingParts { roots: vec![], parts: vec![] }),
+        });
+        sh.groups[0].members.push(DrawingRef::Opaque(id));
+        assert_eq!(render(&wb, None), expected);
     }
 
     #[test]
@@ -1001,7 +1071,7 @@ mod tests {
     fn cells_of(s: &Session, sheet: usize) -> Vec<Json> {
         let wb = &s.doc().unwrap().wb;
         let mut out = Vec::new();
-        dump(&mut out, wb, Some(sheet), None).unwrap();
+        dump(&mut out, wb, Some(sheet), None, None).unwrap();
         let result: Json = serde_json::from_slice(&out).unwrap();
         result["sheets"][0]["cells"].as_array().unwrap().clone()
     }
@@ -1170,5 +1240,78 @@ mod tests {
         assert_eq!(cells.len(), 6, "B2:C4 only");
         let blanks: Vec<_> = cells.iter().filter(|c| c["raw"]["t"] == "Empty").collect();
         assert!(blanks.len() == 4 && blanks.iter().all(|c| c["font"]["bold"] == true), "{blanks:?}");
+    }
+
+    // A far stored cell under a whole-width column style spans a vast rectangle: the cut keeps its
+    // top rows without enumerating the rest.
+    #[test]
+    fn display_max_cells_keeps_the_top_rows_of_a_vast_rectangle() {
+        let mut wb = Workbook::new();
+        let bold = wb.styles.derive(StyleId::DEFAULT, |s| s.font.bold = true);
+        let sh = Arc::make_mut(&mut wb.sheets[0]);
+        for col in 0..MAX_COLS {
+            sh.cols.insert(col, LineInfo { style: Some(bold), ..LineInfo::default() });
+        }
+        sh.set_cell(address("A1"), Cell::value(Value::Number(1.0)));
+        sh.set_cell(address("SE1000000"), Cell::value(Value::Number(2.0)));
+        sh.rows.insert(1, LineInfo { size: Some(30.0), custom: true, ..LineInfo::default() });
+        sh.rows.insert(40, LineInfo { size: Some(30.0), custom: true, ..LineInfo::default() });
+        sh.merges.push(range("B2:C3"));
+        sh.merges.push(range("D5:E6"));
+        let result = render_bounded(&wb, None, Some(1000));
+        let sheet = &result["sheets"][0];
+        let cells = sheet["cells"].as_array().unwrap();
+        assert!(!cells.is_empty() && cells.len() <= 1000, "{}", cells.len());
+        let limits = &sheet["limits"]["max_cells"];
+        let read_rows = limits["read_rows"].as_u64().unwrap();
+        assert_eq!(limits, &json!({"first_row": 1, "used_rows": 1_000_000, "read_rows": 2}));
+        let cell_rows = cells.iter().map(|c| u64::from(address(c["a1"].as_str().unwrap()).row) + 1);
+        let axis_rows = sheet["rows"].as_array().unwrap().iter().map(|r| r["row"].as_u64().unwrap());
+        assert!(cell_rows.chain(axis_rows).all(|row| row <= read_rows));
+        assert_eq!(sheet["merges"], json!(["B2:C3"]), "a merge starting below the cut is dropped, one crossing it is kept");
+        assert_eq!(sheet["columns"].as_array().unwrap().len(), MAX_COLS as usize, "column entries are not cut");
+
+        // A rectangle within the bound, or no bound at all, has no `limits`.
+        let mut wb = Workbook::new();
+        let sh = Arc::make_mut(&mut wb.sheets[0]);
+        sh.set_cell(address("B2"), Cell::value(Value::Number(1.0)));
+        sh.set_cell(address("C4"), Cell::value(Value::Number(2.0)));
+        assert!(render_bounded(&wb, None, Some(6))["sheets"][0].get("limits").is_none());
+        assert!(render(&wb, None)["sheets"][0].get("limits").is_none());
+        assert_eq!(render_bounded(&wb, None, Some(5))["sheets"][0]["limits"], json!({"max_cells": {"first_row": 2, "used_rows": 3, "read_rows": 2}}));
+    }
+
+    // The first row of the selection's stored extent has no selected cell; metadata above the cut
+    // stays as without the bound, and nothing below it is emitted.
+    #[test]
+    fn display_max_cells_uses_the_rectangle_start_even_without_a_cell_on_that_row() {
+        let mut wb = Workbook::new();
+        let sh = Arc::make_mut(&mut wb.sheets[0]);
+        sh.set_cell(address("A3"), Cell::value(Value::Number(1.0)));
+        sh.set_cell(address("D8"), Cell::value(Value::Number(2.0)));
+        sh.rows.insert(0, LineInfo { hidden: true, ..LineInfo::default() });
+        sh.rows.insert(2, LineInfo { size: Some(30.0), custom: true, ..LineInfo::default() });
+        sh.rows.insert(4, LineInfo { size: Some(30.0), custom: true, ..LineInfo::default() });
+        for m in ["B1:C2", "B3:C4", "B5:C6"] {
+            sh.merges.push(range(m));
+        }
+        let full = render(&wb, Some("B1:D8"));
+        let result = render_bounded(&wb, Some("B1:D8"), Some(2));
+        let sheet = &result["sheets"][0];
+        assert_eq!(sheet["limits"], json!({"max_cells": {"first_row": 3, "used_rows": 6, "read_rows": 1}}));
+        assert_eq!(sheet["cells"], json!([]));
+        assert_eq!(sheet["merges"], json!(["B1:C2", "B3:C4"]), "a merge starting below the cut row is dropped");
+        let rows = |s: &Json| s["rows"].as_array().unwrap().iter().map(|r| r["row"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(rows(sheet), [1, 3]);
+        assert_eq!(rows(&full["sheets"][0]), [1, 3, 5, 8], "rows above and at the cut match the unbounded dump");
+    }
+
+    #[test]
+    fn display_rejects_a_max_cells_that_is_not_a_positive_integer() {
+        for value in ["0", "-3", "ten", "1.5"] {
+            let args = ["missing.xlsx", "--json", "--max-cells", value].map(String::from);
+            let err = run(&args).unwrap_err();
+            assert!(err.contains("--max-cells"), "{value}: {err}");
+        }
     }
 }

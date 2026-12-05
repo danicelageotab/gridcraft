@@ -397,6 +397,82 @@ fn picture_and_shape_hyperlinks_survive_a_round_trip() {
 }
 
 #[test]
+fn chart_frame_hyperlink_keeps_its_target() {
+    let (source, _) = chart_package();
+    let mut u = Unpacked::new(&source);
+    let drawing = written_drawing(&u);
+    let target = "https://example.com/chart";
+    let changed = u.text(&drawing).replace(r#"name="Chart 1"/>"#, r#"name="Chart 1"><a:hlinkClick r:id="rId9"/></xdr:cNvPr>"#);
+    u.parts.insert(drawing, changed.into_bytes());
+    u.parts.insert(
+        "xl/drawings/_rels/drawing1.xml.rels".into(),
+        rels(&[("rId1", "chart", "../charts/chart1.xml"), ("rId9", "hyperlink", target)]).into_bytes(),
+    );
+    let parts: Vec<_> = u.parts.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
+    let (wb, _) = read_xlsx(&make_zip(&parts)).unwrap();
+    let saved = Unpacked::new(&write_xlsx(&wb).unwrap());
+    assert_eq!(link_of(&saved, &written_drawing(&saved), r#"name="Chart 1""#), Some((target.into(), true)));
+}
+
+#[test]
+fn hd_photo_layer_survives_with_its_picture_and_disappears_without_it() {
+    let src = anchor(
+        1,
+        r#"<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="2" name="Photo"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId1"><a:extLst><a:ext uri="{BEBA8EAE-BF5A-486C-A8C5-ECC9F3942E4B}"><a14:imgProps xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"><a14:imgLayer r:embed="rId3"><a14:imgEffect><a14:saturation sat="300000"/></a14:imgEffect></a14:imgLayer></a14:imgProps></a:ext></a:extLst></a:blip><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr/></xdr:pic>"#,
+    );
+    let data = b"synthetic editing layer, not decoded as an image";
+    let source = package(
+        &src,
+        &[("rId1", "image", "../media/base.png"), ("rId3", "hdphoto", "../media/original.wdp")],
+        &[("xl/media/base.png", PNG), ("xl/media/original.wdp", data)],
+        &[("xl/media/original.wdp", "hdphoto")],
+    );
+    let (wb, _) = read_xlsx(&source).unwrap();
+    let (mut again, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    let second = Unpacked::new(&write_xlsx(&again).unwrap());
+    let drawing = written_drawing(&second);
+    let markup = second.text(&drawing);
+    let rid = attr_of(&markup, "a14:imgLayer", "r:embed");
+    let (_, kind, path, external) = second.rels(&drawing).into_iter().find(|r| r.0 == rid).unwrap();
+    assert!(kind.ends_with("/hdphoto") && !external);
+    assert_eq!(second.parts[&path], data);
+    assert!(markup.contains("a14:saturation"));
+    Arc::make_mut(&mut again.sheets[0]).images.clear();
+    let gone = Unpacked::new(&write_xlsx(&again).unwrap());
+    assert!(!gone.parts.values().any(|part| part.as_slice() == data));
+}
+
+/// A picture with both an editing layer and an SVG companion writes one extension list holding
+/// both, each pointing at its own part.
+#[test]
+fn hd_photo_layer_and_svg_companion_share_one_blip_extension_list() {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>"#;
+    let src = anchor(
+        1,
+        r#"<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="2" name="Photo"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId1"><a:extLst><a:ext uri="{BEBA8EAE-BF5A-486C-A8C5-ECC9F3942E4B}"><a14:imgProps xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"><a14:imgLayer r:embed="rId3"/></a14:imgProps></a:ext><a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}"><asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="rId2"/></a:ext></a:extLst></a:blip><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr/></xdr:pic>"#,
+    );
+    let layer = b"synthetic editing layer";
+    let source = package(
+        &src,
+        &[("rId1", "image", "../media/base.png"), ("rId2", "image", "../media/vector.svg"), ("rId3", "hdphoto", "../media/original.wdp")],
+        &[("xl/media/base.png", PNG), ("xl/media/vector.svg", SVG), ("xl/media/original.wdp", layer)],
+        &[("xl/media/original.wdp", "hdphoto"), ("xl/media/vector.svg", "svg")],
+    );
+    let (wb, _) = read_xlsx(&source).unwrap();
+    let saved = Unpacked::new(&write_xlsx(&wb).unwrap());
+    let drawing = written_drawing(&saved);
+    let markup = saved.text(&drawing);
+    assert_eq!(count(&markup, "<a:extLst>"), 1, "{markup}");
+    let rels = saved.rels(&drawing);
+    let target = |tag: &str| {
+        let rid = attr_of(&markup, tag, "r:embed");
+        rels.iter().find(|r| r.0 == rid).map(|r| saved.parts[&r.2].clone()).unwrap()
+    };
+    assert_eq!(target("a14:imgLayer"), layer);
+    assert_eq!(target("asvg:svgBlip"), SVG);
+}
+
+#[test]
 fn a_deleted_picture_takes_its_hyperlink_with_it() {
     let (mut wb, _) = read_xlsx(&linked_package()).unwrap();
     Arc::make_mut(&mut wb.sheets[0]).images.clear();

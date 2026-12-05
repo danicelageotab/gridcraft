@@ -174,6 +174,7 @@ impl PrecedentTemplate {
             match x {
                 Expr::Ref(r) => match &r.sheet {
                     SheetSel::Current => refs.push((sheet, r.kind.clone())),
+                    SheetSel::Named(n) if n.is_empty() => refs.push((sheet, r.kind.clone())),
                     SheetSel::Named(n) => {
                         if let Some(i) = wb.sheet_index(n) {
                             refs.push((i, r.kind.clone()));
@@ -278,6 +279,7 @@ impl Precedents<'_> {
     fn push(&mut self, r: &Reference, range: RangeRef, boxes: Option<usize>) {
         match &r.sheet {
             SheetSel::Current => self.add(Area { sheet: self.sheet, range }, boxes),
+            SheetSel::Named(n) if n.is_empty() => self.add(Area { sheet: self.sheet, range }, boxes),
             SheetSel::Named(n) => {
                 if let Some(i) = self.wb.sheet_index(n) {
                     self.add(Area { sheet: i, range }, boxes);

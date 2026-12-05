@@ -337,7 +337,14 @@ pub(super) fn update(s: &mut Session, p: &Json, f: impl FnOnce(&mut PivotTable, 
         if let Some(slot) = cx.sheet_mut(si)?.pivots.get_mut(pi) {
             *slot = new;
         }
-        let area = cx.refresh_pivot_report(si, pi, replace).map_err(other)?;
+        // Cached layout edits already have the snapshot. Other pivots may have changed source.
+        let area = if pt.cached.is_some() {
+            let area = pv::render_report(&mut cx.wb, si, pi, replace, src).map_err(other)?;
+            cx.allow_pivot_report_writes();
+            area
+        } else {
+            cx.refresh_pivot_report(si, pi, replace).map_err(other)?
+        };
         if out.is_null() {
             out = json!({});
         }

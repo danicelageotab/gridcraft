@@ -78,7 +78,7 @@ pub(super) fn check_regression_size(n: usize, k: usize) -> R<()> {
 fn parse_xy(y: &Value, x: Option<&Value>, response_errors_are_invalid: bool) -> R<Xy> {
     let ya = as_array(y);
     let n = ya.data.len();
-    let y_is_row = ya.rows == 1 && ya.cols > 1;
+    let mut y_is_row = ya.rows == 1 && ya.cols > 1;
     let yv: Vec<f64> = ya
         .data
         .iter()
@@ -100,7 +100,11 @@ fn parse_xy(y: &Value, x: Option<&Value>, response_errors_are_invalid: bool) -> 
                     rows.push((0..xa.cols).map(|c| strict_num(xa.get(r, c).unwrap_or(&Value::Empty))).collect::<R<Vec<_>>>()?);
                 }
                 (rows, xa.cols)
-            } else if y_is_row && xa.cols == n {
+            } else if ya.rows == 1 && xa.cols == n {
+                // A single known y is one row as well as one column: when known_x's rows don't
+                // match it, each row of known_x's is a variable observed once (Excel's cached
+                // results in a public TREND test workbook).
+                y_is_row = true;
                 check_regression_size(n, xa.rows)?;
                 let mut rows = Vec::with_capacity(n);
                 for c in 0..n {
