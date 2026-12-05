@@ -2194,7 +2194,7 @@ mod tests {
             ..Default::default()
         };
         let record_date = PivotCacheField { shared: Some(declared), ..Default::default() };
-        let records = vec![vec![Value::Number(45292.0)], vec![num]];
+        let records = [vec![Value::Number(45292.0)], vec![num]];
         let record_dates: DateItems = BTreeMap::from([(0, BTreeMap::from([(0, date)]))]);
         for (mut field, records) in [(shared_date, &[][..]), (record_date, &records[..])] {
             describe_num_errors(&mut field, 0, records, &record_dates);
