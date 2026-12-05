@@ -577,6 +577,7 @@ fn read_cached_fields(cx: &mut Ctx<'_>, x: &El) -> Option<(Vec<FieldIn>, Vec<Piv
 /// a numeric child in `sharedItems` and cannot coexist with date bounds (MS-OI29500 §18.10.1.90).
 fn describe_num_errors(field: &mut PivotCacheField, col: usize, records: &[Vec<Value>], record_dates: &DateItems) {
     let PivotCacheField { shared, items, item_dates, .. } = field;
+    let had_description = shared.is_some();
     let options = shared.get_or_insert_with(PivotSharedItems::default);
     let is_record_date = |r: &usize| record_dates.get(r).is_some_and(|d| d.contains_key(&col));
     let mut shared_numbers = items.iter().enumerate().filter(|(i, _)| !item_dates.contains_key(i)).filter_map(|(_, v)| v.as_f64()).peekable();
@@ -588,6 +589,16 @@ fn describe_num_errors(field: &mut PivotCacheField, col: usize, records: &[Vec<V
         .map(|first| numbers.fold((first, first, first.fract() == 0.0), |(min, max, int), n| (min.min(n), max.max(n), int && n.fract() == 0.0)));
     if !item_dates.is_empty() || record_dates.keys().any(is_record_date) {
         options.date = Some(true);
+    }
+    if !had_description {
+        // With no imported flags, preserve the writer's usual inference for these values too.
+        for v in items.iter().chain(records.iter().filter_map(|rec| rec.get(col))) {
+            match v {
+                Value::Empty => options.blank = Some(true),
+                Value::Text(t) if t.chars().count() > 255 => options.long_text = Some(true),
+                _ => {}
+            }
+        }
     }
     options.semi_mixed = Some(true);
     options.non_date = Some(true);

@@ -456,7 +456,7 @@ fn pivot_records_only_without_shared_metadata_keep_dates_and_errors_distinct() {
         (CONS_REC, &mut |s: &str| {
             s.replacen(r#"<x v="0"/><x v="0"/><x v="0"/><x v="0"/></r>"#, r#"<x v="0"/><n v="INF"/><x v="0"/><x v="0"/></r>"#, 1)
                 .replacen(r#"<x v="1"/><x v="0"/><x v="0"/></r>"#, r#"<d v="2024-01-01T00:00:00"/><x v="0"/><x v="0"/></r>"#, 1)
-                .replacen(r#"<x v="2"/><x v="1"/><x v="1"/></r>"#, r#"<n v="NaN"/><x v="1"/><x v="1"/></r>"#, 1)
+                .replacen(r#"<x v="2"/><x v="1"/><x v="1"/></r>"#, r#"<m/><x v="1"/><x v="1"/></r>"#, 1)
         }),
     ]);
     let (wb, _) = read_xlsx(&bytes).unwrap();
@@ -464,7 +464,7 @@ fn pivot_records_only_without_shared_metadata_keep_dates_and_errors_distinct() {
     let parts = unzip(&saved);
     let def = parts.values().find(|xml| xml.contains("type=\"consolidation\"")).unwrap();
     let field = def.split("<cacheField name=\"Value\"").nth(1).unwrap().split("</cacheField>").next().unwrap();
-    for token in [r#"containsDate="1""#, r#"containsString="1""#, r#"containsMixedTypes="1""#, r#"containsNumber="0""#] {
+    for token in [r#"containsDate="1""#, r#"containsBlank="1""#, r#"containsString="1""#, r#"containsMixedTypes="1""#, r#"containsNumber="0""#] {
         assert!(field.contains(token), "missing {token}: {field}");
     }
     assert!(!field.contains("containsInteger=") && !field.contains("minValue=") && !field.contains("maxValue="), "{field}");
