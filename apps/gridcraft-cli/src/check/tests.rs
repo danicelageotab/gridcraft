@@ -2081,6 +2081,75 @@ fn check_audits_relationships_inside_default_password_workbooks() {
     assert_eq!(rt.categories.iter().find(|c| c.name == "package").unwrap().examples, ["lost relationship madeUp in workbook"]);
 }
 
+/// A package whose sheet drawing holds a SmartArt diagram (four diagram parts and the cached
+/// layout its data part names), and a workbook relationship of a kind GridCraft drops.
+fn smartart_with_made_up() -> Vec<u8> {
+    let types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>"#;
+    let drawing = format!(
+        r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="{REL_NS}"><xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>11</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="Diagram 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" r:dm="rId1" r:lo="rId2" r:qs="rId3" r:cs="rId4"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#
+    );
+    let data = r#"<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram"><dgm:extLst><dgm:ext uri="{C1}"><dsp:dataModelExt relId="rId6"/></dgm:ext></dgm:extLst></dgm:dataModel>"#;
+    let workbook = format!(
+        r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{REL_NS}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    );
+    let mut wb_rels = rels_part(&[("rId1", "worksheet", "worksheets/sheet1.xml")]);
+    wb_rels = wb_rels.replace("</Relationships>", &format!("{MADE_UP}</Relationships>"));
+    zip_owned(&[
+        part("[Content_Types].xml", types),
+        part("_rels/.rels", rels_part(&[("rId1", "officeDocument", "xl/workbook.xml")])),
+        part("xl/workbook.xml", workbook),
+        part(WB_RELS, wb_rels),
+        part(MADE_UP_PART.0, MADE_UP_PART.1),
+        part(MADE_UP_RELS.0, MADE_UP_RELS.1),
+        part(
+            "xl/worksheets/sheet1.xml",
+            format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{REL_NS}"><sheetData/><drawing r:id="rId1"/></worksheet>"#
+            ),
+        ),
+        part("xl/worksheets/_rels/sheet1.xml.rels", rels_part(&[("rId1", "drawing", "../drawings/drawing1.xml")])),
+        part("xl/drawings/drawing1.xml", drawing),
+        part(
+            "xl/drawings/_rels/drawing1.xml.rels",
+            rels_part(&[
+                ("rId1", "diagramData", "../diagrams/data1.xml"),
+                ("rId2", "diagramLayout", "../diagrams/layout1.xml"),
+                ("rId3", "diagramQuickStyle", "../diagrams/quickStyle1.xml"),
+                ("rId4", "diagramColors", "../diagrams/colors1.xml"),
+                ("rId6", "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing", "../diagrams/drawing1.xml"),
+            ]),
+        ),
+        part("xl/diagrams/data1.xml", data),
+        part("xl/diagrams/layout1.xml", "<layout/>"),
+        part("xl/diagrams/quickStyle1.xml", "<style/>"),
+        part("xl/diagrams/colors1.xml", "<colors/>"),
+        part("xl/diagrams/drawing1.xml", "<dsp:drawing xmlns:dsp=\"http://schemas.microsoft.com/office/drawing/2008/diagram\"/>"),
+    ])
+}
+
+/// The relationship audit inside a default-password XLSX sees the kept SmartArt exactly as it
+/// does in the clear package: its diagram relationships survive, the dropped kind is reported.
+#[test]
+fn an_encrypted_smartart_workbook_gets_the_audit_of_its_clear_package() {
+    let plain = smartart_with_made_up();
+    let expected = ["lost relationship madeUp in workbook"];
+    let clear = check_bytes("t.xlsx", &plain, &Options::default());
+    assert_eq!(clear.error, None);
+    let package = |r: &FileReport| r.round_trip.categories.iter().find(|c| c.name == "package").unwrap().examples.clone();
+    assert_eq!(package(&clear), expected, "{:?}", clear.warnings);
+    let password = gridcraft_xlsx::DEFAULT_PASSWORD;
+    for encrypted in
+        [gridcraft_xlsx::testing::encrypt_workbook(&plain, password), gridcraft_xlsx::testing::encrypt_workbook_standard(&plain, password)]
+    {
+        let report = check_bytes("t.xlsx", &encrypted, &Options::default());
+        assert_eq!(report.error, None);
+        assert_eq!(report.warnings.first().map(String::as_str), Some(gridcraft_engine::io::DEFAULT_PASSWORD_NOTICE));
+        assert_eq!(&report.warnings[1..], clear.warnings.as_slice());
+        assert_eq!(package(&report), expected);
+        assert_eq!(report.round_trip.differing(), clear.round_trip.differing());
+    }
+}
+
 #[test]
 fn check_reads_calc_settings_and_producer_inside_default_password_workbooks() {
     let plain = wrong_cache_with(r#"calcId="191029" calcMode="manual" calcCompleted="0""#);

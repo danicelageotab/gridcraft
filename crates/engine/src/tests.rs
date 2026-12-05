@@ -6833,6 +6833,167 @@ fn json_drops_opaque_payloads_and_the_surviving_group_still_moves_and_saves() {
     assert_eq!(sh.groups[0].members, [DrawingRef::Image(sh.images[0].id)]);
 }
 
+const SMARTART_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const SMARTART_DATA: &str = r#"<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram"><dgm:extLst><dgm:ext uri="{C1}"><dsp:dataModelExt relId="rId6"/></dgm:ext></dgm:extLst></dgm:dataModel>"#;
+
+/// A one-sheet package whose drawing groups a SmartArt diagram (`rId1`–`rId4`, cache backlink
+/// `rId6`) with an editable rectangle.
+fn smartart_package() -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let r = SMARTART_REL;
+    let drawing = format!(
+        r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="{r}"><xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>11</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="2" name="Mixed"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2438400" cy="1905000"/><a:chOff x="0" y="0"/><a:chExt cx="2438400" cy="1905000"/></a:xfrm></xdr:grpSpPr><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="3" name="Diagram 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="1219200" cy="1905000"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" r:dm="rId1" r:lo="rId2" r:qs="rId3" r:cs="rId4"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="4" name="Box"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="1219200" y="0"/><a:ext cx="1219200" cy="1905000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr><xdr:txBody><a:bodyPr/><a:p><a:r><a:t>Box</a:t></a:r></a:p></xdr:txBody></xdr:sp></xdr:grpSp><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#
+    );
+    let rel = |id: &str, ty: &str, target: &str| format!(r#"<Relationship Id="{id}" Type="{ty}" Target="{target}"/>"#);
+    let rels = |items: &[String]| {
+        format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{}</Relationships>"#, items.concat())
+    };
+    let parts = [
+        (
+            "[Content_Types].xml",
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>"#.to_string(),
+        ),
+        ("_rels/.rels", rels(&[rel("rId1", &format!("{r}/officeDocument"), "xl/workbook.xml")])),
+        ("xl/workbook.xml", format!(r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{r}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#)),
+        ("xl/_rels/workbook.xml.rels", rels(&[rel("rId1", &format!("{r}/worksheet"), "worksheets/sheet1.xml")])),
+        ("xl/worksheets/sheet1.xml", format!(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{r}"><sheetData/><drawing r:id="rId1"/></worksheet>"#)),
+        ("xl/worksheets/_rels/sheet1.xml.rels", rels(&[rel("rId1", &format!("{r}/drawing"), "../drawings/drawing1.xml")])),
+        ("xl/drawings/drawing1.xml", drawing),
+        (
+            "xl/drawings/_rels/drawing1.xml.rels",
+            rels(&[
+                rel("rId1", &format!("{r}/diagramData"), "../diagrams/data1.xml"),
+                rel("rId2", &format!("{r}/diagramLayout"), "../diagrams/layout1.xml"),
+                rel("rId3", &format!("{r}/diagramQuickStyle"), "../diagrams/quickStyle1.xml"),
+                rel("rId4", &format!("{r}/diagramColors"), "../diagrams/colors1.xml"),
+                rel("rId6", "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing", "../diagrams/drawing1.xml"),
+            ]),
+        ),
+        ("xl/diagrams/data1.xml", SMARTART_DATA.to_string()),
+        ("xl/diagrams/layout1.xml", "<layout-bytes/>".into()),
+        ("xl/diagrams/quickStyle1.xml", "<style-bytes/>".into()),
+        ("xl/diagrams/colors1.xml", "<colors-bytes/>".into()),
+        ("xl/diagrams/drawing1.xml", format!(r#"<dsp:drawing xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:r="{r}"><dsp:spTree><dsp:pic r:embed="rId1"/></dsp:spTree></dsp:drawing>"#)),
+        ("xl/diagrams/_rels/drawing1.xml.rels", rels(&[rel("rId1", &format!("{r}/image"), "../media/cached.png")])),
+        ("xl/media/cached.png", "cached png bytes".into()),
+    ];
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, data) in parts {
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(data.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// The parts of a saved package, by name.
+fn package_parts(bytes: &[u8]) -> std::collections::HashMap<String, Vec<u8>> {
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    (0..zip.len())
+        .map(|i| {
+            let mut f = zip.by_index(i).unwrap();
+            let mut data = Vec::new();
+            f.read_to_end(&mut data).unwrap();
+            (f.name().unwrap().to_string(), data)
+        })
+        .collect()
+}
+
+/// The relationships of `part` as (id, type, resolved target or external target, external).
+fn part_rels(parts: &std::collections::HashMap<String, Vec<u8>>, part: &str) -> Vec<(String, String, String, bool)> {
+    let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
+    let Some(xml) = parts.get(&format!("{dir}/_rels/{file}.rels")) else { return vec![] };
+    let xml = std::str::from_utf8(xml).unwrap();
+    let attr = |el: &str, name: &str| el.split_once(&format!(" {name}=\"")).map(|(_, v)| v[..v.find('"').unwrap()].replace("&amp;", "&"));
+    xml.split("<Relationship ")
+        .skip(1)
+        .map(|el| {
+            let el = &format!(" {el}");
+            let external = attr(el, "TargetMode").as_deref() == Some("External");
+            let target = attr(el, "Target").unwrap();
+            let resolved = if external || target.starts_with('#') {
+                target
+            } else {
+                let mut path: Vec<&str> = if target.starts_with('/') { vec![] } else { dir.split('/').filter(|s| !s.is_empty()).collect() };
+                for seg in target.trim_start_matches('/').split('/') {
+                    if seg == ".." {
+                        path.pop();
+                    } else {
+                        path.push(seg);
+                    }
+                }
+                path.join("/")
+            };
+            (attr(el, "Id").unwrap(), attr(el, "Type").unwrap(), resolved, external)
+        })
+        .collect()
+}
+
+/// Each sheet's drawing: every `r:` reference resolves, every internal target exists, and no
+/// relationship ID repeats. Returns (drawing part, its XML, its relationships) per sheet.
+fn resolved_drawings(bytes: &[u8]) -> Vec<(String, String, Vec<(String, String, String, bool)>)> {
+    let parts = package_parts(bytes);
+    let mut sheets: Vec<_> = parts.keys().filter(|n| n.starts_with("xl/worksheets/sheet") && n.ends_with(".xml")).cloned().collect();
+    sheets.sort();
+    let mut out = vec![];
+    for sheet in sheets {
+        let Some((_, _, drawing, _)) = part_rels(&parts, &sheet).into_iter().find(|r| r.1.ends_with("/drawing")) else { continue };
+        let xml = String::from_utf8(parts[&drawing].clone()).unwrap();
+        let rels = part_rels(&parts, &drawing);
+        let mut ids = std::collections::HashSet::new();
+        for (id, _, target, external) in &rels {
+            assert!(ids.insert(id.clone()), "{drawing}: duplicate {id}");
+            assert!(*external || target.starts_with('#') || parts.contains_key(target), "{drawing}: dangling {id} -> {target}");
+        }
+        let mut rest = xml.as_str();
+        while let Some(i) = rest.find(" r:") {
+            rest = &rest[i + 3..];
+            let (_, tail) = rest.split_once("=\"").unwrap();
+            let id = &tail[..tail.find('"').unwrap()];
+            assert!(ids.contains(id), "{drawing}: {id} names no relationship");
+        }
+        out.push((drawing, xml, rels));
+    }
+    out
+}
+
+/// A copied sheet's kept SmartArt has its own diagram parts, and the cached layout its data part
+/// names by `dsp:dataModelExt/@relId` is a relationship of the copy's own drawing.
+#[test]
+fn a_copied_smartart_keeps_its_cache_backlink_on_its_own_drawing() {
+    let mut s = Session::new();
+    s.execute("file.open", json!({"name": "smart.xlsx", "base64": crate::io::base64_encode(&smartart_package())})).unwrap();
+    s.execute("sheet.move", json!({"sheet": 0, "to": 1, "copy": true})).unwrap();
+    let wb = &s.doc().unwrap().wb;
+    assert_eq!((wb.sheet(0).unwrap().opaque_drawings.len(), wb.sheet(1).unwrap().opaque_drawings.len()), (1, 1));
+    let saved = crate::io::save_bytes(wb, "smart.xlsx").unwrap();
+    let parts = package_parts(&saved);
+    let drawings = resolved_drawings(&saved);
+    assert_eq!(drawings.len(), 2);
+    let mut caches = vec![];
+    let mut data_parts = vec![];
+    for (drawing, xml, rels) in &drawings {
+        assert!(xml.contains(r#"r:dm="rId1" r:lo="rId2" r:qs="rId3" r:cs="rId4""#), "{drawing}: {xml}");
+        let find = |id: &str| rels.iter().find(|r| r.0 == id).unwrap_or_else(|| panic!("{drawing}: no {id} in {rels:?}"));
+        let data = &find("rId1").2;
+        assert_eq!(parts[data], SMARTART_DATA.as_bytes(), "{drawing}");
+        let cache = find("rId6");
+        assert!(cache.1.ends_with("/diagramDrawing") && !cache.3, "{drawing}: {cache:?}");
+        let cached = part_rels(&parts, &cache.2);
+        assert_eq!(parts[&cached[0].2], b"cached png bytes");
+        caches.push(cache.2.clone());
+        data_parts.push(data.clone());
+    }
+    assert_ne!(caches[0], caches[1], "each sheet's drawing has its own cache part");
+    assert_ne!(data_parts[0], data_parts[1], "each sheet's drawing has its own data part");
+    // Reopened, both sheets still keep their diagram, grouped with the rectangle.
+    let (back, warnings) = crate::io::open_bytes("smart.xlsx", &saved).unwrap();
+    for sh in &back.sheets {
+        assert_eq!(sh.opaque_drawings.len(), 1, "{warnings:?}");
+        assert_eq!(sh.groups[0].members[0], gridcraft_model::DrawingRef::Opaque(sh.opaque_drawings[0].id));
+    }
+}
+
 #[test]
 fn source_group_placement_survives_copy_and_only_safe_line_edits() {
     use gridcraft_model::{AnchorMode, DrawingFile, DrawingGroup, DrawingMarker, DrawingPlacement, DrawingRef, GroupFile, GroupFileMember};
