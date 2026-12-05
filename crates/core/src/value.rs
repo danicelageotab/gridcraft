@@ -657,14 +657,9 @@ impl Value {
     pub fn number_exact(v: f64) -> Value {
         if v.is_finite() { Value::Number(v) } else { Value::Error(CellError::Num) }
     }
-    /// The value with every NaN or infinite number in it, an array's elements included, made
-    /// `#NUM!` ([`Value::number_exact`]); everything else is kept as it is.
-    pub fn into_finite(mut self) -> Value {
-        self.make_finite();
-        self
-    }
-
-    /// In-place form of [`Value::into_finite`], for an owned cell on its way into storage.
+    /// Makes every NaN or infinite number in the value, an array's elements included, `#NUM!`
+    /// ([`Value::number_exact`]); everything else is kept as it is. In place and inlined: it runs
+    /// on every stored cell and every calculated result.
     #[inline]
     pub fn make_finite(&mut self) {
         match self {
@@ -1114,21 +1109,25 @@ mod tests {
         assert_eq!(after.number_positions(1.0).map(<[u32]>::len), Some(63));
     }
 
-    /// `number_exact` and `into_finite` turn only NaN and infinities into `#NUM!`; a finite
+    /// `number_exact` and `make_finite` turn only NaN and infinities into `#NUM!`; a finite
     /// number, `-0.0` included, keeps its bits, and an array is rebuilt only when it must be.
     #[test]
     fn outside_numbers_are_kept_exactly_unless_non_finite() {
         assert_eq!(Value::number_exact(f64::INFINITY), Value::Error(CellError::Num));
         assert_eq!(Value::number_exact(f64::NAN), Value::Error(CellError::Num));
         assert_eq!(Value::number_exact(-0.0).as_f64().map(f64::to_bits), Some((-0.0f64).to_bits()));
-        assert_eq!(Value::Number(-0.0).into_finite().as_f64().map(f64::to_bits), Some((-0.0f64).to_bits()));
+        let finite = |mut v: Value| {
+            v.make_finite();
+            v
+        };
+        assert_eq!(finite(Value::Number(-0.0)).as_f64().map(f64::to_bits), Some((-0.0f64).to_bits()));
         let mixed = Value::from(Array::new(1, 3, vec![Value::Number(1.0), Value::Number(f64::NEG_INFINITY), Value::text("t")]).unwrap_or_default());
         let want = Value::from(Array::new(1, 3, vec![Value::Number(1.0), Value::Error(CellError::Num), Value::text("t")]).unwrap_or_default());
-        assert_eq!(mixed.into_finite(), want);
-        let finite = Value::from(Array::new(1, 1, vec![Value::Number(2.0)]).unwrap_or_default());
+        assert_eq!(finite(mixed), want);
+        let kept = Value::from(Array::new(1, 1, vec![Value::Number(2.0)]).unwrap_or_default());
         let arc = |v: &Value| if let Value::Array(a) = v { Some(Arc::clone(a)) } else { None };
-        let before = arc(&finite);
-        let after = arc(&finite.into_finite());
+        let before = arc(&kept);
+        let after = arc(&finite(kept));
         assert!(before.zip(after).is_some_and(|(b, a)| Arc::ptr_eq(&b, &a)), "a finite array is kept, not copied");
     }
 

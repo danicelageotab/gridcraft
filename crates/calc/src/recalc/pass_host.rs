@@ -540,10 +540,11 @@ impl PassHost<'_> {
         self.publish_result(k, v)
     }
 
-    fn publish_result(&mut self, k: Key, v: Value) -> Value {
+    fn publish_result(&mut self, k: Key, mut v: Value) -> Value {
         // Both the cache and the spill must see the normalized result, as must formulas that
         // read either one before this pass writes back to the workbook.
-        let v = match v.into_finite() {
+        v.make_finite();
+        let v = match v {
             Value::Array(a) => {
                 // A dynamic-array result keeps a spill range even when it is just one cell.
                 self.spill_index.insert(k, a.rows, a.cols);
