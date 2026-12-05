@@ -665,23 +665,33 @@ impl PivotWriter {
         out.part(&cache_part, Some(CT_PIVOT_CACHE_DEF), xml.into_bytes());
         cache.records = None;
         self.caches.push((cache_id, format!("pivotCache/pivotCacheDefinition{n}.xml")));
-        let b = self.built.len();
-        self.built.push((n, cache_id, false, cache));
         self.tables += 1;
         let t = self.tables;
         rels.add("pivotTable", &format!("../pivotTables/pivotTable{t}.xml"));
+        let table_part = format!("xl/pivotTables/pivotTable{t}.xml");
+        if let Some(why) = pt.import.unrefreshable {
+            // Keep the original report definition but use the regenerated cache, whose
+            // consolidation ranges have followed sheet repairs and edits to the workbook.
+            if let Some(pp) = sheet.preserved.as_deref().and_then(|p| p.pivots.iter().find(|pp| pp.table.id == pt.id))
+                && let Ok(kept) = crate::passthrough::kept_pivot_out(pp, pt, cache_id, false, None, out)
+            {
+                self.preserved_names.push((si, pt.name.clone()));
+                crate::passthrough::write_pivot_table(pp, &table_part, kept, &cache_part, out);
+                return;
+            }
+            out.warn(format!(
+                "PivotTable \"{}\" on sheet \"{}\" was saved without what GridCraft couldn't keep: {}.",
+                pt.name,
+                sheet.name,
+                why.describe()
+            ));
+        }
+        let b = self.built.len();
+        self.built.push((n, cache_id, false, cache));
         let mut tr = Rels::default();
         tr.add("pivotCacheDefinition", &format!("../pivotCache/pivotCacheDefinition{n}.xml"));
         out.part(&format!("xl/pivotTables/_rels/pivotTable{t}.xml.rels"), None, tr.xml().into_bytes());
-        self.pending.push(Pending {
-            part: format!("xl/pivotTables/pivotTable{t}.xml"),
-            sheet: si,
-            idx,
-            renamed: None,
-            cache_id,
-            cache: b,
-            axis_map,
-        });
+        self.pending.push(Pending { part: table_part, sheet: si, idx, renamed: None, cache_id, cache: b, axis_map });
     }
 
     /// Writes the cache of PivotTable `idx` on sheet `si` (shared with the PivotTables its

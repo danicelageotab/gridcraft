@@ -588,11 +588,7 @@ const CONNECT_DEPRECATED: &str = "gridcraft-cli: --connect is deprecated and wil
 
 /// Validate MCP arguments without opening files, connecting or starting a server.
 fn mcp_args(args: &[String]) -> Result<Args, String> {
-    let a = Args::parse(
-        args,
-        &["connect", "in", "sample", "region", "automation-read-root", "automation-write-root", "when-closed"],
-        &["headless"],
-    )?;
+    let a = Args::parse(args, &["connect", "in", "sample", "region", "automation-read-root", "automation-write-root", "when-closed"], &["headless"])?;
     a.no_extra(0)?;
     for option in ["automation-read-root", "automation-write-root"] {
         if a.opts.iter().filter(|(name, _)| name == option).count() > 1 {

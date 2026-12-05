@@ -1,6 +1,9 @@
 use gridcraft_core::{CellError, Value};
 use gridcraft_model::{PivotDataCell, PivotItemRef, pivot_key};
-use std::{collections::{BTreeMap, HashSet}, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
 use super::{
     CUSTOM_SUBTOTALS, CellRef, Ctx, DateSystem, EXT_GC_DATA_FIELD, EXT_X14_FIELD, EXT_X14_TABLE, EXT_XPDL_TABLE, El, HashMap, IoError, LABEL_FILTERS,
@@ -412,7 +415,12 @@ fn read_cache(
     });
     Some(CacheIn {
         calculated_items: x.child("calculatedItems").is_some_and(|c| c.kids("calculatedItem").next().is_some()),
-        source, fields, slicer_id, keep_parts, attrs, repaired_sheet,
+        source,
+        fields,
+        slicer_id,
+        keep_parts,
+        attrs,
+        repaired_sheet,
         refresh_on_load: x.flag("refreshOnLoad", false),
         lossy: cx.warn_count > warned,
         ..Default::default()
@@ -708,15 +716,7 @@ type CachedRecords = (Vec<Vec<Value>>, BTreeMap<usize, BTreeMap<usize, Arc<str>>
 /// One value per field, with any mix of direct values and indexes into the shared items.
 const RECORD_STREAM: crate::xml::Streaming<'static> = crate::xml::Streaming {
     split: &["r"],
-    children: &[
-        ("m", usize::MAX),
-        ("s", usize::MAX),
-        ("n", usize::MAX),
-        ("b", usize::MAX),
-        ("e", usize::MAX),
-        ("d", usize::MAX),
-        ("x", usize::MAX),
-    ],
+    children: &[("m", usize::MAX), ("s", usize::MAX), ("n", usize::MAX), ("b", usize::MAX), ("e", usize::MAX), ("d", usize::MAX), ("x", usize::MAX)],
 };
 
 /// The records of a pivot cache (§18.10.1.68): each `<r>`'s values, an `<x v>` naming the field's

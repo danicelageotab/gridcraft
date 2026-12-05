@@ -209,6 +209,26 @@ fn consolidation_and_scenario_sources_round_trip() {
 }
 
 #[test]
+fn kept_filters_round_trip_with_consolidation_sources() {
+    let input = replace_part("xl/pivotTables/pivotTable1.xml", |xml| {
+        xml.replace("</pivotTableDefinition>", r#"<filters count="1"><filter fld="0" type="dateNewerThan" id="1"/></filters></pivotTableDefinition>"#)
+    });
+    let (mut wb, _) = read_xlsx(&input).unwrap();
+    let pt = &wb.sheet(1).unwrap().pivots[0];
+    assert_eq!(pt.import.unrefreshable, Some(PivotUnrefreshable::Filter));
+    assert!(matches!(pt.cached.as_ref().unwrap().kind, PivotCacheKind::Consolidation(_)));
+
+    wb.sheet_mut(0).unwrap().name = "Renamed".into();
+    wb.rewrite_references(&|_, e| gridcraft_formula::adjust::rename_sheet(e, "Data", "Renamed"));
+    let saved = write_xlsx(&wb).unwrap();
+    let (back, _) = read_xlsx(&saved).unwrap();
+    let pt = &back.sheet(1).unwrap().pivots[0];
+    assert_eq!(pt.import.unrefreshable, Some(PivotUnrefreshable::Filter));
+    assert_eq!(pt.cached, wb.sheet(1).unwrap().pivots[0].cached);
+    assert!(pt.consolidation_ranges()[0].source.starts_with("Renamed!"));
+}
+
+#[test]
 fn consolidation_range_name_is_written_as_a_name() {
     let (mut wb, _) = read_xlsx(&package()).unwrap();
     wb.names.push(DefinedName {
