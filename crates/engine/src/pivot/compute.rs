@@ -1,4 +1,4 @@
-use super::items::{Acc, ByValue, FieldItems, FilterSelection, build_tree, collect_siblings, date_flags, label_passes, selects};
+use super::items::{Acc, ByValue, FieldItems, FilterSelection, build_tree, collect_siblings, date_flags, item_label, label_passes, selects};
 use super::output::{
     AggMap, CellKind, ColKind, ColSpec, Ctx, Grid, Line, LineKind, Output, RowKind, ValSrc, caption, data_cols_exceed_sheet, flatten_cols,
 };
@@ -559,22 +559,31 @@ fn report_filter_caption(
     fmt: &NumFmt,
     sel: Option<&FilterSelection>,
 ) -> String {
-    match (&filter.selected, sel) {
-        (None, None) => "(All)".to_string(),
-        (_, Some(s)) if s.is_empty() => "(None)".to_string(),
-        (Some(v), _) if v.is_empty() => "(None)".to_string(),
-        (Some(v), _) if v.len() == 1 => v.first().cloned().unwrap_or_default(),
-        (Some(v), Some(s)) if s.len() == 1 => v.first().cloned().unwrap_or_default(),
-        (_, Some(s))
-            if !src.rows.is_empty() && {
-                let code = fmt.display_code(wb.region);
-                src.rows.iter().all(|rec| selects(s, wb, rec.get(col).unwrap_or(&Value::Empty), group, code))
-            } =>
-        {
-            "(All)".to_string()
-        }
-        _ => "(Multiple Items)".to_string(),
+    let Some(s) = sel else {
+        return "(All)".to_string();
+    };
+    if s.is_empty() {
+        return "(None)".to_string();
     }
+    if s.len() == 1 {
+        if let Some(label) = filter.selected.as_deref().and_then(|v| v.first()) {
+            return label.clone();
+        }
+        let code = fmt.display_code(wb.region);
+        if let Some(label) = src.rows.iter().find_map(|rec| {
+            let v = rec.get(col).unwrap_or(&Value::Empty);
+            selects(s, wb, v, group, code).then(|| item_label(wb, v, group, code))
+        }) {
+            return label;
+        }
+    }
+    if !src.rows.is_empty() {
+        let code = fmt.display_code(wb.region);
+        if src.rows.iter().all(|rec| selects(s, wb, rec.get(col).unwrap_or(&Value::Empty), group, code)) {
+            return "(All)".to_string();
+        }
+    }
+    "(Multiple Items)".to_string()
 }
 
 fn values_position(pt: &PivotTable, src: &Source, value_count: usize) -> Option<usize> {

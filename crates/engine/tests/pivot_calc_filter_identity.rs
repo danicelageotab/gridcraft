@@ -46,67 +46,31 @@ fn h1_empty_and_text_only_groups_return_blank_not_zero() {
     .unwrap();
     s.execute("selection.set", json!({"cell": "A1"})).unwrap();
     s.execute("insert.pivotTable", json!({"rows": ["Group"], "values": ["Amount"]})).unwrap();
-    // Because Amount contains text ("n/a"), insert.pivotTable defaults to Count; switch to Sum first.
-    s.execute("pivot.valueSettings", json!({"index": 0, "func": "sum"})).unwrap();
-
     let row_val = |s: &Session, group: &str| -> Value {
         let r = find_row(s, group).unwrap_or_else(|| panic!("missing row {group}"));
         val(s, &CellRef::new(r, 1).a1())
     };
 
-    // Sum: BlankOnly and TextOnly have no numbers -> blank, NOT 0; real 0 stays 0.
-    assert_eq!(row_val(&s, "BlankOnly"), Value::Empty);
-    assert_eq!(row_val(&s, "TextOnly"), Value::Empty);
-    assert_eq!(row_val(&s, "Neg"), Value::Number(-10.0));
-    assert_eq!(row_val(&s, "Zero"), Value::Number(0.0));
-    assert_eq!(row_val(&s, "Grand Total"), Value::Number(-10.0));
-
-    // Max: BlankOnly and TextOnly must be blank (not 0 next to -10!).
-    s.execute("pivot.valueSettings", json!({"index": 0, "func": "max"})).unwrap();
-    assert_eq!(row_val(&s, "BlankOnly"), Value::Empty);
-    assert_eq!(row_val(&s, "TextOnly"), Value::Empty);
-    assert_eq!(row_val(&s, "Neg"), Value::Number(-10.0));
-    assert_eq!(row_val(&s, "Zero"), Value::Number(0.0));
-
-    // Min: blank on non-numeric groups, -10 on Neg.
-    s.execute("pivot.valueSettings", json!({"index": 0, "func": "min"})).unwrap();
-    assert_eq!(row_val(&s, "BlankOnly"), Value::Empty);
-    assert_eq!(row_val(&s, "TextOnly"), Value::Empty);
-    assert_eq!(row_val(&s, "Neg"), Value::Number(-10.0));
-    assert_eq!(row_val(&s, "Zero"), Value::Number(0.0));
-
-    // Product: blank on non-numeric groups, real 0 stays 0.
-    s.execute("pivot.valueSettings", json!({"index": 0, "func": "product"})).unwrap();
-    assert_eq!(row_val(&s, "BlankOnly"), Value::Empty);
-    assert_eq!(row_val(&s, "TextOnly"), Value::Empty);
-    assert_eq!(row_val(&s, "Neg"), Value::Number(-10.0));
-    assert_eq!(row_val(&s, "Zero"), Value::Number(0.0));
-
-    // CountNumbers: blank when 0 numeric cells, 1 when a numeric 0 exists.
-    s.execute("pivot.valueSettings", json!({"index": 0, "func": "countNumbers"})).unwrap();
-    assert_eq!(row_val(&s, "BlankOnly"), Value::Empty);
-    assert_eq!(row_val(&s, "TextOnly"), Value::Empty);
-    assert_eq!(row_val(&s, "Neg"), Value::Number(1.0));
-    assert_eq!(row_val(&s, "Zero"), Value::Number(1.0));
-
-    // Count: BlankOnly has 0 non-empty values -> blank; TextOnly has 1 non-empty text -> 1.
-    s.execute("pivot.valueSettings", json!({"index": 0, "func": "count"})).unwrap();
-    assert_eq!(row_val(&s, "BlankOnly"), Value::Empty);
-    assert_eq!(row_val(&s, "TextOnly"), Value::Number(1.0));
-    assert_eq!(row_val(&s, "Neg"), Value::Number(1.0));
-    assert_eq!(row_val(&s, "Zero"), Value::Number(1.0));
-
-    // DistinctCount: BlankOnly -> blank, TextOnly -> 1.
-    s.execute("pivot.valueSettings", json!({"index": 0, "func": "distinctCount"})).unwrap();
-    assert_eq!(row_val(&s, "BlankOnly"), Value::Empty);
-    assert_eq!(row_val(&s, "TextOnly"), Value::Number(1.0));
-
-    // Average: still #DIV/0! when nums == 0.
-    s.execute("pivot.valueSettings", json!({"index": 0, "func": "average"})).unwrap();
-    assert_eq!(row_val(&s, "BlankOnly"), Value::Error(CellError::Div0));
-    assert_eq!(row_val(&s, "TextOnly"), Value::Error(CellError::Div0));
-    assert_eq!(row_val(&s, "Neg"), Value::Number(-10.0));
-
+    let cases: &[(&str, [Value; 4])] = &[
+        ("sum", [Value::Empty, Value::Empty, Value::Number(-10.0), Value::Number(0.0)]),
+        ("max", [Value::Empty, Value::Empty, Value::Number(-10.0), Value::Number(0.0)]),
+        ("min", [Value::Empty, Value::Empty, Value::Number(-10.0), Value::Number(0.0)]),
+        ("product", [Value::Empty, Value::Empty, Value::Number(-10.0), Value::Number(0.0)]),
+        ("countNumbers", [Value::Empty, Value::Empty, Value::Number(1.0), Value::Number(1.0)]),
+        ("count", [Value::Empty, Value::Number(1.0), Value::Number(1.0), Value::Number(1.0)]),
+        ("distinctCount", [Value::Empty, Value::Number(1.0), Value::Number(1.0), Value::Number(1.0)]),
+        ("average", [Value::Error(CellError::Div0), Value::Error(CellError::Div0), Value::Number(-10.0), Value::Number(0.0)]),
+    ];
+    for (func, [blank, text_only, neg, zero]) in cases {
+        s.execute("pivot.valueSettings", json!({"index": 0, "func": func})).unwrap();
+        assert_eq!(row_val(&s, "BlankOnly"), *blank, "func={func}");
+        assert_eq!(row_val(&s, "TextOnly"), *text_only, "func={func}");
+        assert_eq!(row_val(&s, "Neg"), *neg, "func={func}");
+        assert_eq!(row_val(&s, "Zero"), *zero, "func={func}");
+        if *func == "sum" {
+            assert_eq!(row_val(&s, "Grand Total"), Value::Number(-10.0));
+        }
+    }
     // Calculated field referencing a blank/non-numeric sum treats blank sum as 0.
     s.execute("pivot.calculatedField", json!({"name": "Total", "formula": "=Amount + Bonus"})).unwrap();
     let total_col = 2;
@@ -542,4 +506,55 @@ fn filter_selection_matches_distinct_items_without_quadratic_scan() {
     let checked_count = items.iter().filter(|it| sel.matches_distinct_item(it)).count();
     assert_eq!(checked_count, 4999);
     assert!(!sel.matches_distinct_item(&items[0]));
+}
+
+#[test]
+fn report_filter_caption_handles_selected_keys_only_filters() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["Code", "Region", "Sales"],
+                [100, "East", 10],
+                ["100", "West", 20],
+                ["Other", "North", 5]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute("cell.set", json!({"cell": "A3", "input": "'100"})).unwrap();
+    s.execute("selection.set", json!({"cell": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"filters": ["Code"], "rows": ["Region"], "values": ["Sales"]})).unwrap();
+
+    let num_100 = pivot_item_key(DateSystem::default(), &Value::Number(100.0), PivotDateGroup::None);
+    let text_100 = pivot_item_key(DateSystem::default(), &Value::text("100"), PivotDateGroup::None);
+    let other = pivot_item_key(DateSystem::default(), &Value::text("Other"), PivotDateGroup::None);
+
+    let set_keys = |s: &mut Session, keys: Vec<String>| {
+        {
+            let d = s.active_mut().unwrap();
+            let wb = std::sync::Arc::make_mut(&mut d.wb);
+            let si = wb.active_sheet();
+            let pt = &mut wb.sheet_mut(si).unwrap().pivots[0];
+            let f = pt.filters.iter_mut().find(|f| f.source_col == "Code").unwrap();
+            f.selected = None;
+            f.selected_keys = Some(keys);
+        }
+        s.execute("pivot.refresh", json!({})).unwrap();
+    };
+
+    set_keys(&mut s, vec![]);
+    assert_eq!(val(&s, "B1"), Value::text("(None)"));
+
+    set_keys(&mut s, vec![num_100.clone()]);
+    assert_eq!(val(&s, "B1"), Value::text("100"));
+
+    set_keys(&mut s, vec![num_100.clone(), text_100.clone()]);
+    assert_eq!(val(&s, "B1"), Value::text("(Multiple Items)"));
+
+    set_keys(&mut s, vec![num_100, text_100, other]);
+    assert_eq!(val(&s, "B1"), Value::text("(All)"));
 }

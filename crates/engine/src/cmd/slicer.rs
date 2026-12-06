@@ -5,7 +5,7 @@
 //! slicer sets each connected PivotTable's [`PivotFilter`] and refreshes the PivotTables.
 //! Creating a slicer (`insert.slicer` / `table.insertSlicer`) selects everything.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gridcraft_core::{CellRef, RangeRef};
 use gridcraft_model::{Anchor, AnchorMode, FilterCriterion, PivotSort, PivotTable, Slicer, SlicerPivot, SlicerSource, Workbook};
@@ -409,9 +409,10 @@ fn slicer_toggle(s: &mut Session, p: &Json) -> Result<Json> {
         let all: Vec<String> = tiles.iter().map(|t| t.identity.clone()).collect();
         let current = slicer_is_filtered(&d.wb, sl).then(|| tiles.iter().filter(|t| t.selected).map(|t| t.identity.clone()).collect());
         let selected_keys = next_selection(current, &all, &tile.identity, multi, |a, b| a == b);
-        let selected = selected_keys
-            .as_ref()
-            .map(|ids| ids.iter().map(|id| tiles.iter().find(|t| t.identity == *id).map(|t| t.key.clone()).unwrap_or_else(|| id.clone())).collect());
+        let selected = selected_keys.as_ref().map(|ids| {
+            let key_by_id: HashMap<&str, &str> = tiles.iter().map(|t| (t.identity.as_str(), t.key.as_str())).collect();
+            ids.iter().map(|id| key_by_id.get(id.as_str()).map(|&k| k.to_owned()).unwrap_or_else(|| id.clone())).collect()
+        });
         return update_pivot_slicer(s, pivots.clone(), field.clone(), selected, selected_keys, bool_param(p, "replace").unwrap_or(false));
     }
     let all: Vec<String> = tiles.iter().map(|t| t.key.clone()).collect();
