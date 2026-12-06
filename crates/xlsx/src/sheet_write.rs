@@ -250,7 +250,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
     }
 
     let mut ext_xml = String::new();
-    write_sheet_extensions(&mut ext_xml, sheet, &x14_cf, &out.slicers.on_sheet(si), out, &mut rels);
+    write_sheet_extensions(&mut ext_xml, sheet, &kept, &x14_cf, &out.slicers.on_sheet(si), out, &mut rels);
     push_fragment_kids(&mut part.root, &ext_xml);
 
     // Build the compact worksheet shell once with empty rows, then splice streamed `<sheetData>`.
@@ -530,12 +530,21 @@ fn named_reading(wb: &Workbook, sheet: &Sheet, at: CellRef, cell: Option<&Cell>)
     }
 }
 
-fn write_sheet_extensions(s: &mut String, sheet: &Sheet, x14_cf: &str, slicers: &[crate::slicer::SheetSlicer], out: &mut Out, rels: &mut Rels) {
+fn write_sheet_extensions(
+    s: &mut String,
+    sheet: &Sheet,
+    kept: &crate::passthrough::SheetKept<'_>,
+    x14_cf: &str,
+    slicers: &[crate::slicer::SheetSlicer],
+    out: &mut Out,
+    rels: &mut Rels,
+) {
     // Excel 2010 extensions: conditional formats, sparklines, PivotTable slicers, then Excel 2013's
-    // table slicers, then kept extensions.
+    // table slicers and kept timelines, then kept extensions.
     let slicer_ext = crate::slicer::SlicerWriter::sheet_part(sheet, slicers, out, rels);
+    let timeline_ext = kept.timeline_ext();
     let has_kept_exts = !crate::extlist::sheet_exts(sheet, "").is_empty();
-    let has_exts = !x14_cf.is_empty() || !sheet.sparklines.is_empty() || !slicer_ext.is_empty() || has_kept_exts;
+    let has_exts = !x14_cf.is_empty() || !sheet.sparklines.is_empty() || !slicer_ext.is_empty() || !timeline_ext.is_empty() || has_kept_exts;
     if has_exts {
         s.push_str("<extLst>");
     }
@@ -568,6 +577,7 @@ fn write_sheet_extensions(s: &mut String, sheet: &Sheet, x14_cf: &str, slicers: 
         s.push_str("</x14:sparklineGroups></ext>");
     }
     s.push_str(&slicer_ext);
+    s.push_str(&timeline_ext);
     if has_exts {
         // Only a sheet with kept extensions scans what was just written for their URIs.
         if has_kept_exts {
@@ -670,8 +680,10 @@ fn write_sheet_drawing_rel(
         Some(ids) => sheet.controls.iter().enumerate().map(|(i, c)| (c, ids.control(sheet, i))).collect(),
         None => Vec::new(),
     };
+    let opaque_drawings: Vec<&gridcraft_model::OpaqueDrawing> =
+        sheet.opaque_drawings.iter().filter(|o| !o.is_timeline() || kept.keeps_timeline_drawing(o.timeline_name())).collect();
     let mut drels = Rels::default();
-    crate::passthrough::write_opaque_drawing_parts(sheet, &mut drels, out);
+    crate::passthrough::write_opaque_drawing_parts(&opaque_drawings, &mut drels, out);
     let proxies = kept.control_proxies(&mut drels);
     if images.is_empty()
         && sheet.charts.is_empty()
@@ -679,7 +691,7 @@ fn write_sheet_drawing_rel(
         && slicers.is_empty()
         && stand_ins.is_empty()
         && proxies.is_empty()
-        && sheet.opaque_drawings.is_empty()
+        && opaque_drawings.is_empty()
     {
         return None;
     }
@@ -734,7 +746,7 @@ fn write_sheet_drawing_rel(
             objs.push(Obj::Slicer(sl, p.name.clone()));
         }
     }
-    objs.extend(sheet.opaque_drawings.iter().map(Obj::Opaque));
+    objs.extend(opaque_drawings.into_iter().map(Obj::Opaque));
     let objects = objs.iter().filter_map(|o| match o {
         Obj::Image(i, _) => Some(DrawingRef::Image(i.id)),
         Obj::Shape(s) => Some(DrawingRef::Shape(s.id)),

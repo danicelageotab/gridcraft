@@ -667,6 +667,7 @@ impl KeptReader {
         cx: &mut Ctx<'_>,
         wb_part: &str,
         wb_xml: &xml::El,
+        sheets: &[Arc<Sheet>],
         file_to_model: &[Option<usize>],
         names_by_file: &[Option<&str>],
     ) -> Option<Arc<Preserved>> {
@@ -814,11 +815,12 @@ impl KeptReader {
                 _ => cx.warn("custom views were dropped: the workbook could not be read again"),
             }
         }
+        let (timeline_caches, timeline_pivot_caches) = self.keep_timelines(cx, wb_xml, &wb_rels, sheets, &mut p, &mut seen);
         // calcFeatures and the self-contained extensions (x14/x15 workbookPr, Mac entries); the
         // slicer lists name the slicer caches the slicer reader reads.
         let slicer_caches: HashSet<&str> =
             wb_rels.iter().filter(|r| !r.external && is_kind(r, &["slicerCache"]) && cx.pkg.has(&r.target)).map(|r| r.id.as_str()).collect();
-        crate::extlist::keep_workbook(cx, wb_xml.child("extLst"), &mut p, &slicer_caches);
+        crate::extlist::keep_workbook(cx, wb_xml.child("extLst"), &mut p, &slicer_caches, &timeline_caches, &timeline_pivot_caches);
         p.theme = self.theme(cx, &wb_rels);
         // A kept macro sheet's cells carry value and cell metadata as a worksheet's do (MS-OFFMACRO2
         // CT_Worksheet holds ordinary sheet data): the metadata they name is kept with theirs.
@@ -984,6 +986,75 @@ impl KeptReader {
         }
     }
 
+    /// Preserves workbook timeline caches (`x15:timelineCacheRefs`) and any dedicated timeline
+    /// pivot caches (`x15:timelineCachePivotCaches`), returning the kept relationship ids of each.
+    fn keep_timelines(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        wb_xml: &xml::El,
+        wb_rels: &[PreservedRel],
+        sheets: &[Arc<Sheet>],
+        p: &mut Preserved,
+        seen: &mut HashSet<String>,
+    ) -> (HashSet<String>, HashSet<String>) {
+        let mut kept_caches = HashSet::new();
+        let mut kept_pivot_caches = HashSet::new();
+        let Some(ext_lst) = wb_xml.child("extLst") else {
+            return (kept_caches, kept_pivot_caches);
+        };
+        for ext in ext_lst.kids("ext") {
+            let u = ext.attr("uri").unwrap_or("").trim();
+            if u.eq_ignore_ascii_case(EXT_WB_TIMELINE_CACHES)
+                && let Some(list) = ext.child("timelineCacheRefs")
+            {
+                for item in list.kids("timelineCacheRef") {
+                    let Some(rid) = item.attr("id") else { continue };
+                    let Some(r) = wb_rels.iter().find(|r| r.id == rid && !r.external && is_kind(r, &["timelineCache"])) else {
+                        continue;
+                    };
+                    match self.keep_through(cx, p, std::slice::from_ref(r), seen, &["timelineCache"]) {
+                        Ok(()) => {
+                            p.elements.push(PreservedXml { slot: SLOT_TIMELINE_CACHE_REF.into(), xml: r.id.clone() });
+                            kept_caches.insert(r.id.clone());
+                        }
+                        Err(why) => cx.warn(format!("the workbook: timeline cache {} was dropped: {why}", r.target)),
+                    }
+                }
+            } else if u.eq_ignore_ascii_case(EXT_WB_TIMELINE_PIVOT_CACHES)
+                && let Some(list) = ext.child("timelineCachePivotCaches")
+            {
+                for item in list.kids("pivotCache") {
+                    let (Some(id), Some(rid)) = (item.attr_u32("cacheId"), item.attr("id")) else { continue };
+                    let Some(r) = wb_rels.iter().find(|r| r.id == rid && !r.external && is_kind(r, &["pivotCacheDefinition"])) else {
+                        continue;
+                    };
+                    match self.keep_through(cx, p, std::slice::from_ref(r), seen, PIVOT_CACHE_GRAPH) {
+                        Ok(()) => {
+                            p.elements.push(PreservedXml {
+                                slot: SLOT_TIMELINE_PIVOT_CACHE.into(),
+                                xml: format!("<pivotCache xmlns:r=\"{NS_REL}\" cacheId=\"{id}\" r:id=\"{}\"/>", esc_attr(&r.id)),
+                            });
+                            kept_pivot_caches.insert(r.id.clone());
+                        }
+                        Err(why) => cx.warn(format!("the workbook: timeline pivot cache {} was dropped: {why}", r.target)),
+                    }
+                }
+            }
+        }
+        if !kept_caches.is_empty() {
+            for sheet in sheets {
+                if sheet.file_id == 0 {
+                    continue;
+                }
+                for pt in &sheet.pivots {
+                    p.elements
+                        .push(PreservedXml { slot: SLOT_TIMELINE_PIVOT_BINDING.into(), xml: format!("{}:{}:{}", pt.id, sheet.file_id, pt.name) });
+                }
+            }
+        }
+        (kept_caches, kept_pivot_caches)
+    }
+
     /// Sheet-level content of the sheet part `part`; `pivots` are its PivotTables whose source is
     /// in another workbook. `controls` says which form controls the
     /// sheet reader modelled (their VML shapes are left out of the kept content) and whether the
@@ -1004,11 +1075,15 @@ impl KeptReader {
         let kept_pivots = std::mem::take(&mut cx.pivot_parts);
         let svg_blips = std::mem::take(&mut cx.sheet_svg_blips);
         let chart_user_shapes = std::mem::take(&mut cx.sheet_chart_user_shapes);
+        let timeline_refs = std::mem::take(&mut cx.sheet_timeline_refs);
         if !self.on {
             if !pivots.is_empty() {
                 cx.warn(format!(
                     "sheet \"{name}\": PivotTables on another workbook, a data connection or the Data Model are not kept on save in this file"
                 ));
+            }
+            if !timeline_refs.is_empty() {
+                cx.warn(format!("sheet \"{name}\": timelines are not kept on save in this file"));
             }
             return None;
         }
@@ -1028,6 +1103,13 @@ impl KeptReader {
         for r in rels.iter().filter(|r| is_root(Owner::Sheet, r)) {
             if let Err(why) = self.keep(cx, &mut p, std::slice::from_ref(r), &mut seen) {
                 cx.warn(format!("sheet \"{name}\": {} was dropped: {why}", kind(&r.rel_type)));
+            }
+        }
+        for rid in timeline_refs {
+            let Some(r) = rels.iter().find(|r| r.id == rid && !r.external && is_kind(r, &["timeline"])) else { continue };
+            match self.keep_through(cx, &mut p, std::slice::from_ref(r), &mut seen, &["timeline"]) {
+                Ok(()) => p.elements.push(PreservedXml { slot: SLOT_TIMELINE_REF.into(), xml: r.id.clone() }),
+                Err(why) => cx.warn(format!("sheet \"{name}\": timeline {} was dropped: {why}", r.target)),
             }
         }
         // Tables are written from the model, but what hangs off a table part (the query table

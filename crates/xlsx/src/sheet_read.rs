@@ -1271,8 +1271,10 @@ pub fn parse_sqref(s: Option<&str>) -> Vec<RangeRef> {
 fn read_ext(cx: &mut Ctx<'_>, e: &El, rels: &[Rel], sheet: &mut Sheet, cf_kept_ranges: &mut usize) {
     let slicer_parts: HashSet<&str> =
         rels.iter().filter(|r| !r.external && r.kind.eq_ignore_ascii_case("slicer") && cx.pkg.has(&r.target)).map(|r| r.id.as_str()).collect();
+    let timeline_parts: HashSet<&str> =
+        rels.iter().filter(|r| !r.external && r.kind.eq_ignore_ascii_case("timeline") && cx.pkg.has(&r.target)).map(|r| r.id.as_str()).collect();
     for ext in e.kids("ext") {
-        crate::extlist::read_sheet_ext(cx, ext, &slicer_parts);
+        crate::extlist::read_sheet_ext(cx, ext, &slicer_parts, &timeline_parts);
         for c in &ext.children {
             match c.name.as_str() {
                 "dataValidations" => {
@@ -1400,6 +1402,7 @@ mod tests {
             cf_ext_ids: vec![],
             sheet_exts: vec![],
             sheet_exts_dropped: vec![],
+            sheet_timeline_refs: vec![],
             known_function: None,
             format_value: None,
             name_calls: Default::default(),

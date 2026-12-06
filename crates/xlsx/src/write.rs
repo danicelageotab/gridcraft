@@ -266,6 +266,10 @@ impl Out {
             p.1 = data;
         }
     }
+    /// Bytes of a part already added.
+    pub fn get(&self, name: &str) -> Option<&[u8]> {
+        self.parts.iter().find(|(n, _)| n == name).map(|(_, data)| data.as_slice())
+    }
     pub fn default_type(&mut self, ext: &str, ct: &str) {
         self.defaults.entry(ext.to_string()).or_insert_with(|| ct.to_string());
     }
@@ -511,6 +515,7 @@ fn write_package(
     let names = write_defined_names(wb, &defined_names, &kept, &out.chart_names, &out.slicers);
     let pivots_xml = pivots.workbook_xml(&mut wb_rels);
     let slicer_ext = std::mem::take(&mut out.slicers).finish(wb, &sheet_ids, &pivots, &mut out, &mut wb_rels);
+    crate::passthrough::finish_timeline_caches(wb, &sheet_ids, &pivots, &kept, &mut out);
 
     let w = write_workbook_xml(WorkbookHeader { wb, active }, &sheets_xml, &names, &kept, &pivots_xml, &slicer_ext, out.needs_calc);
 
@@ -748,9 +753,10 @@ fn write_workbook_xml(
     // The kept custom views (View › Custom Views) follow the calculation properties.
     w.push_str(&crate::passthrough::workbook_elements(wb, crate::passthrough::SLOT_CUSTOM_WORKBOOK_VIEWS));
     w.push_str(pivots_xml);
+    let timeline_ext = kept.timeline_exts();
     let exts = crate::passthrough::workbook_elements(wb, "ext");
-    if !slicer_ext.is_empty() || !exts.is_empty() {
-        let _ = write!(w, "<extLst>{slicer_ext}{exts}</extLst>");
+    if !slicer_ext.is_empty() || !timeline_ext.is_empty() || !exts.is_empty() {
+        let _ = write!(w, "<extLst>{slicer_ext}{timeline_ext}{exts}</extLst>");
     }
     w.push_str("</workbook>");
     w
@@ -766,7 +772,7 @@ fn write_sheets(
 ) -> (String, crate::passthrough::WorkbookKept, crate::pivot::PivotWriter, Vec<usize>) {
     // Kept content first: the chart, dialog and macro sheets among the worksheets need their
     // relationship ids. Macro sheets only go into a macro-enabled package, like the VBA project.
-    let kept = crate::passthrough::write_workbook(wb, wb_rels, out, macros);
+    let kept = crate::passthrough::write_workbook(wb, catalog, wb_rels, out, macros);
     let mut pivots = crate::pivot::PivotWriter::new(kept.pivot_cache_ids(), kept.pivot_cache_entries());
     let mut sheets_xml = String::new();
     let mut sheet_ids = Vec::with_capacity(wb.sheets.len());

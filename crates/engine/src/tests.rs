@@ -6836,7 +6836,13 @@ fn opaque_group_member_moves_and_its_parts_follow_sheet_copy_and_delete() {
         let group = id + 1;
         let sh = wb.sheet_mut(0).unwrap();
         let anchor = sh.images[0].anchor;
-        sh.opaque_drawings.push(OpaqueDrawing { id, anchor, xml: Arc::from(source), package: Arc::new(OpaqueDrawingParts { roots, parts }) });
+        sh.opaque_drawings.push(OpaqueDrawing {
+            id,
+            anchor,
+            kind: Default::default(),
+            xml: Arc::from(source),
+            package: Arc::new(OpaqueDrawingParts { roots, parts }),
+        });
         sh.groups.push(gridcraft_model::DrawingGroup {
             id: group,
             name: "Mixed".into(),
@@ -6897,6 +6903,50 @@ fn opaque_group_member_moves_and_its_parts_follow_sheet_copy_and_delete() {
 }
 
 #[test]
+fn sheet_copy_drops_timeline_opaque_drawings() {
+    use gridcraft_model::{AnchorMode, DrawingRef, OpaqueDrawing, OpaqueDrawingKind, OpaqueDrawingParts};
+    use std::sync::Arc;
+
+    let mut session = s();
+    let image = add_image(&mut session, "B5", AnchorMode::MoveOnly);
+    let (other_id, tl_id) = {
+        let wb = Arc::make_mut(&mut session.doc_mut().unwrap().wb);
+        let other_id = wb.next_object_id();
+        let tl_id = other_id + 1;
+        let sh = wb.sheet_mut(0).unwrap();
+        let anchor = sh.images[0].anchor;
+        sh.opaque_drawings.push(OpaqueDrawing {
+            id: other_id,
+            anchor,
+            kind: OpaqueDrawingKind::Other,
+            xml: Arc::from("<xdr:graphicFrame/>"),
+            package: Arc::new(OpaqueDrawingParts { roots: vec![], parts: vec![] }),
+        });
+        sh.opaque_drawings.push(OpaqueDrawing {
+            id: tl_id,
+            anchor,
+            kind: OpaqueDrawingKind::Timeline(Some(Arc::from("Date"))),
+            xml: Arc::from("<mc:AlternateContent/>"),
+            package: Arc::new(OpaqueDrawingParts { roots: vec![], parts: vec![] }),
+        });
+        sh.drawing_names.insert(DrawingRef::Opaque(tl_id), (99, "Date".into()));
+        sh.drawing_order.insert(DrawingRef::Opaque(tl_id), 2);
+        let _ = image;
+        (other_id, tl_id)
+    };
+    session.execute("sheet.move", json!({"sheet": 0, "to": 1, "copy": true})).unwrap();
+    let wb = &session.doc().unwrap().wb;
+    let orig = wb.sheet(0).unwrap();
+    let copy = wb.sheet(1).unwrap();
+    assert_eq!(orig.opaque_drawings.len(), 2);
+    assert!(orig.opaque_drawings.iter().any(|o| o.id == other_id && !o.is_timeline()));
+    assert!(orig.opaque_drawings.iter().any(|o| o.id == tl_id && o.is_timeline()));
+    assert_eq!(copy.opaque_drawings.len(), 1);
+    assert!(!copy.opaque_drawings[0].is_timeline());
+    assert!(!copy.drawing_names.values().any(|(_, n)| n == "Date"));
+}
+
+#[test]
 fn json_drops_opaque_payloads_and_the_surviving_group_still_moves_and_saves() {
     use gridcraft_model::{AnchorMode, DrawingGroup, DrawingRef, OpaqueDrawing, OpaqueDrawingParts, PreservedPart};
     use std::sync::Arc;
@@ -6911,6 +6961,7 @@ fn json_drops_opaque_payloads_and_the_surviving_group_still_moves_and_saves() {
     sh.opaque_drawings.push(OpaqueDrawing {
         id,
         anchor,
+        kind: Default::default(),
         xml: Arc::from("<opaque-test-payload/>"),
         package: Arc::new(OpaqueDrawingParts {
             roots: vec![],

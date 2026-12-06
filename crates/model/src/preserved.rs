@@ -47,16 +47,40 @@ pub struct PreservedPart {
     pub num_fmts: Vec<(u32, String)>,
 }
 
+/// What kind of unmodeled DrawingML object an [`OpaqueDrawing`] holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum OpaqueDrawingKind {
+    #[default]
+    Other,
+    /// PivotTable Timeline (`timeslicer`) frame backed by the sheet's preserved timeline parts.
+    /// Holds the `<timeslicer name="..."/>` value when present.
+    Timeline(Option<Arc<str>>),
+}
+
 /// An unmodeled DrawingML object. Its payload is opaque to the model; it still moves like a
 /// picture and participates in drawing order and groups.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpaqueDrawing {
     pub id: u32,
     pub anchor: crate::Anchor,
+    pub kind: OpaqueDrawingKind,
     /// The original object element with inherited namespace bindings added to its opening tag.
     pub xml: Arc<str>,
     /// Root relationships on the containing drawing and the exact parts they reach.
     pub package: Arc<OpaqueDrawingParts>,
+}
+
+impl OpaqueDrawing {
+    pub fn is_timeline(&self) -> bool {
+        matches!(self.kind, OpaqueDrawingKind::Timeline(_))
+    }
+
+    pub fn timeline_name(&self) -> Option<&str> {
+        match &self.kind {
+            OpaqueDrawingKind::Timeline(name) => name.as_deref(),
+            OpaqueDrawingKind::Other => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -3,8 +3,8 @@
 //! An extension is kept only when its URI is on an allowlist of entries that are one element
 //! holding attributes and nothing else: no children, no text, no relationship ids, no references
 //! to cells, names or parts GridCraft renumbers. They are rebuilt from the parsed element with the
-//! schema's attributes only, in source order. Extensions that point at other content (timelines,
-//! the data model, PivotTable caches, Google Sheets custom data with its `r:id`) are left out:
+//! schema's attributes only, in source order. Extensions that point at other content (the data
+//! model, PivotTable caches, Google Sheets custom data with its `r:id`) are left out:
 //! GridCraft rewrites or drops what they point at. Extensions GridCraft models itself (x14
 //! conditional formats, data validations, sparklines) are read into the model and written by the
 //! sheet writer, never kept here. The x14 PivotTable and x15 table slicer lists are written from
@@ -146,14 +146,26 @@ fn warn_dropped(cx: &mut Ctx<'_>, owner: &str, list: &[String]) {
 
 /// Keeps the workbook's calcFeatures and allowlisted extensions from `ext_lst` (the workbook's
 /// `<extLst>`), in source order, as elements of slot `"ext"` of `p`; warns about the others but
-/// the slicer lists the slicer writer regenerates. `slicer_caches` are the ids of the workbook's
-/// relationships to slicer cache parts in the package.
-pub(crate) fn keep_workbook(cx: &mut Ctx<'_>, ext_lst: Option<&El>, p: &mut Preserved, slicer_caches: &HashSet<&str>) {
+/// the slicer lists the slicer writer regenerates and timeline extensions kept by pass-through.
+/// `slicer_caches` are the ids of the workbook's relationships to slicer cache parts in the package.
+pub(crate) fn keep_workbook(
+    cx: &mut Ctx<'_>,
+    ext_lst: Option<&El>,
+    p: &mut Preserved,
+    slicer_caches: &HashSet<&str>,
+    timeline_caches: &HashSet<String>,
+    timeline_pivot_caches: &HashSet<String>,
+) {
     let Some(list) = ext_lst else { return };
     let mut kept: Vec<String> = vec![];
     let mut lost = vec![];
     for ext in list.kids("ext") {
-        if crate::slicer::is_regenerated_ext(ext, false, |id| slicer_caches.contains(id)) {
+        if crate::slicer::is_regenerated_ext(ext, false, |id| slicer_caches.contains(id))
+            || is_kept_timeline_ext(ext, crate::passthrough::EXT_WB_TIMELINE_CACHES, "timelineCacheRefs", "timelineCacheRef", |id| {
+                timeline_caches.contains(id)
+            })
+            || is_kept_timeline_pivot_caches_ext(ext, |id| timeline_pivot_caches.contains(id))
+        {
             continue;
         }
         let u = uri(ext);
@@ -173,11 +185,23 @@ pub(crate) fn keep_workbook(cx: &mut Ctx<'_>, ext_lst: Option<&El>, p: &mut Pres
 }
 
 /// While a sheet is read: keeps the allowlisted extension `ext` of its `<extLst>` until
-/// [`keep_sheet`] attaches it, or counts it as dropped. Modelled extensions, and the slicer lists
-/// the slicer writer regenerates, are left to their readers. `slicer_parts` are the ids of the
-/// sheet's relationships to slicer parts in the package.
-pub(crate) fn read_sheet_ext(cx: &mut Ctx<'_>, ext: &El, slicer_parts: &HashSet<&str>) {
+/// [`keep_sheet`] attaches it, or counts it as dropped. Modelled extensions, the slicer lists
+/// the slicer writer regenerates, and kept timeline lists are left to their readers. `slicer_parts`
+/// are the ids of the sheet's relationships to slicer parts in the package.
+pub(crate) fn read_sheet_ext(cx: &mut Ctx<'_>, ext: &El, slicer_parts: &HashSet<&str>, timeline_parts: &HashSet<&str>) {
     if crate::slicer::is_regenerated_ext(ext, true, |id| slicer_parts.contains(id)) {
+        return;
+    }
+    if is_kept_timeline_ext(ext, crate::passthrough::EXT_SHEET_TIMELINES, "timelineRefs", "timelineRef", |id| timeline_parts.contains(id)) {
+        if let Some(list) = ext.child("timelineRefs") {
+            for item in list.kids("timelineRef") {
+                if let Some(id) = item.attr("id")
+                    && !cx.sheet_timeline_refs.iter().any(|existing| existing == id)
+                {
+                    cx.sheet_timeline_refs.push(id.to_string());
+                }
+            }
+        }
         return;
     }
     if ext.children.iter().any(|c| SHEET_MODELLED.contains(&c.name.as_str())) {
@@ -230,6 +254,38 @@ pub(crate) fn sheet_exts(sheet: &Sheet, written: &str) -> String {
         }
     }
     s
+}
+
+/// Whether `ext` is a timeline reference list (`x15:timelineRefs` on a sheet or
+/// `x15:timelineCacheRefs` on a workbook) whose entries all point to kept parts.
+fn is_kept_timeline_ext(ext: &El, want_uri: &str, list: &str, item: &str, names_part: impl Fn(&str) -> bool) -> bool {
+    let blank = |e: &El| e.text.trim().is_empty();
+    let [l] = ext.children.as_slice() else { return false };
+    matches!(ext.attrs.as_slice(), [(k, u)] if k == "uri" && u.trim().eq_ignore_ascii_case(want_uri))
+        && blank(ext)
+        && l.name == list
+        && l.attrs.is_empty()
+        && blank(l)
+        && !l.children.is_empty()
+        && l.children
+            .iter()
+            .all(|i| i.name == item && i.children.is_empty() && blank(i) && matches!(i.attrs.as_slice(), [(k, id)] if k == "id" && names_part(id)))
+}
+
+/// Whether `ext` is `<x15:timelineCachePivotCaches>` whose `<pivotCache cacheId="..." r:id="..."/>`
+/// entries were all kept by passthrough.
+fn is_kept_timeline_pivot_caches_ext(ext: &El, names_part: impl Fn(&str) -> bool) -> bool {
+    let blank = |e: &El| e.text.trim().is_empty();
+    let [l] = ext.children.as_slice() else { return false };
+    matches!(ext.attrs.as_slice(), [(k, u)] if k == "uri" && u.trim().eq_ignore_ascii_case(crate::passthrough::EXT_WB_TIMELINE_PIVOT_CACHES))
+        && blank(ext)
+        && l.name == "timelineCachePivotCaches"
+        && l.attrs.is_empty()
+        && blank(l)
+        && !l.children.is_empty()
+        && l.children.iter().all(|i| {
+            i.name == "pivotCache" && i.children.is_empty() && blank(i) && i.attr_u32("cacheId").is_some() && i.attr("id").is_some_and(&names_part)
+        })
 }
 
 #[cfg(test)]
