@@ -41,6 +41,9 @@ pub enum PivotDateGroup {
 }
 
 impl PivotDateGroup {
+    /// All date-grouping options in Grouping dialog order.
+    pub const ALL: &'static [Self] = &[Self::Days, Self::Months, Self::Quarters, Self::Years, Self::None];
+
     /// Finest first: days, months, quarters, years, then ungrouped.
     pub fn coarseness(self) -> u8 {
         match self {
@@ -225,6 +228,24 @@ pub enum PivotFunc {
     VarP,
 }
 
+impl PivotFunc {
+    /// All summarize-values-by functions in Excel order.
+    pub const ALL: &'static [Self] = &[
+        Self::Sum,
+        Self::Count,
+        Self::Average,
+        Self::Max,
+        Self::Min,
+        Self::Product,
+        Self::CountNumbers,
+        Self::StdDev,
+        Self::StdDevP,
+        Self::Var,
+        Self::VarP,
+        Self::DistinctCount,
+    ];
+}
+
 /// Show-values-as transform.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PivotShowAs {
@@ -237,6 +258,12 @@ pub enum PivotShowAs {
     RunningTotal,
     /// Rank largest to smallest among sibling row items.
     Rank,
+}
+
+impl PivotShowAs {
+    /// All Show Values As calculations in Excel order.
+    pub const ALL: &'static [Self] =
+        &[Self::Normal, Self::PercentOfGrandTotal, Self::PercentOfColumnTotal, Self::PercentOfRowTotal, Self::RunningTotal, Self::Rank];
 }
 
 /// Reference field of a Show-Values-As calculation (`<dataField baseField>`).
@@ -434,6 +461,9 @@ pub struct PivotTable {
     /// Imported or refreshed grid layout metadata for non-destructive dynamic style resolution.
     #[serde(default, skip_serializing_if = "PivotStyleGrid::is_none")]
     pub style_grid: PivotStyleGrid,
+    /// Rendered expand/collapse `+/-` toggle positions from the last refresh.
+    #[serde(default, skip_serializing_if = "PivotToggles::is_none")]
+    pub toggles: PivotToggles,
     pub show_headers: bool,
     /// Area written by the last refresh.
     pub last_range: Option<RangeRef>,
@@ -907,6 +937,41 @@ impl PartialEq for PivotStyleGrid {
 }
 impl Eq for PivotStyleGrid {}
 
+/// An expandable/collapsible parent item cell in a rendered PivotTable report (offsets relative
+/// to `PivotTable::last_range.start`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PivotToggle {
+    pub row: u32,
+    pub col: u32,
+    pub field: String,
+    pub item: String,
+    pub collapsed: bool,
+}
+
+/// Shared cache of rendered expand/collapse toggle cells. Compares equal in [`PartialEq`] like
+/// [`PivotStyleGrid`], [`PivotLookup`], and [`PivotCacheId`] so logical round-trip tests compare
+/// definitions rather than render caches.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PivotToggles(pub Option<std::sync::Arc<Vec<PivotToggle>>>);
+
+impl PivotToggles {
+    pub fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub fn as_slice(&self) -> &[PivotToggle] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+}
+
+impl PartialEq for PivotToggles {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for PivotToggles {}
+
 /// A calculated field: a formula over other fields (`=Sales*0.1`, `='Unit Price'*Units`). As in
 /// Excel, it is evaluated on the sums of the fields it names for each report cell, not per record.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1190,6 +1255,7 @@ impl Default for PivotTable {
             style_options: PivotStyleOptions::default(),
             custom_style: PivotCustomStyle::default(),
             style_grid: PivotStyleGrid::default(),
+            toggles: PivotToggles::default(),
             show_headers: true,
             last_range: None,
             row_header_caption: None,

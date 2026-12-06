@@ -1,10 +1,10 @@
-//! Hit targets for the filter controls on a rendered PivotTable report.
+//! Hit targets for the filter and expand/collapse controls on a rendered PivotTable report.
 
 use std::collections::HashMap;
 
 use gridcraft_engine::model::{PivotField, PivotLayout, PivotTable};
 
-use super::{CellRef, Geo, Rect, Sheet, Value, pos2, vec2};
+use super::{CellRef, Geo, Rect, Sheet, Value, Workbook, pos2, vec2};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Fields<'a> {
@@ -28,14 +28,70 @@ pub(crate) struct Button<'a> {
     pub(super) active: bool,
 }
 
-pub(crate) type Buttons<'a> = HashMap<CellRef, Button<'a>>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ToggleButton<'a> {
+    pub(crate) pivot: u32,
+    pub(crate) field: &'a str,
+    pub(crate) item: &'a str,
+    pub(crate) collapsed: bool,
+}
 
-pub(crate) fn on_sheet(sh: &Sheet) -> Buttons<'_> {
-    let mut buttons = Buttons::new();
-    for pivot in &sh.pivots {
-        add_buttons(sh, pivot, &mut buttons);
+#[derive(Default)]
+pub(crate) struct Buttons<'a> {
+    pub(crate) filters: HashMap<CellRef, Button<'a>>,
+    pub(crate) toggles: HashMap<CellRef, ToggleButton<'a>>,
+}
+
+impl<'a> Buttons<'a> {
+    pub(crate) fn get(&self, cell: &CellRef) -> Option<&Button<'a>> {
+        self.filters.get(cell)
     }
-    buttons
+
+    pub(crate) fn contains_filter(&self, cell: &CellRef) -> bool {
+        self.filters.contains_key(cell)
+    }
+
+    pub(crate) fn toggle(&self, cell: &CellRef) -> Option<&ToggleButton<'a>> {
+        self.toggles.get(cell)
+    }
+
+    pub(crate) fn toggles_iter(&self) -> impl Iterator<Item = (&CellRef, &ToggleButton<'a>)> {
+        self.toggles.iter()
+    }
+}
+
+/// Looks up an in-grid `+/-` expand/collapse toggle at `cell` directly from stored PivotTable
+/// report metadata (populated during `render_report`), without recomputing on the paint path.
+pub(crate) fn toggle_at<'a>(sh: &'a Sheet, cell: CellRef) -> Option<ToggleButton<'a>> {
+    for pivot in &sh.pivots {
+        let Some(area) = pivot.last_range else { continue };
+        if !area.contains(cell) {
+            continue;
+        }
+        let dr = cell.row - area.start.row;
+        let dc = cell.col - area.start.col;
+        if let Some(t) = pivot.toggles.as_slice().iter().find(|t| t.row == dr && t.col == dc) {
+            return Some(ToggleButton { pivot: pivot.id, field: &t.field, item: &t.item, collapsed: t.collapsed });
+        }
+    }
+    None
+}
+
+pub(crate) fn on_sheet<'a>(sh: &'a Sheet) -> Buttons<'a> {
+    let mut filters = HashMap::new();
+    let mut toggles = HashMap::new();
+    for pivot in &sh.pivots {
+        add_buttons(sh, pivot, &mut filters);
+        if let Some(area) = pivot.last_range {
+            for t in pivot.toggles.as_slice() {
+                let cell = CellRef::new(area.start.row + t.row, area.start.col + t.col);
+                if area.contains(cell) {
+                    toggles.insert(cell, ToggleButton { pivot: pivot.id, field: &t.field, item: &t.item, collapsed: t.collapsed });
+                }
+            }
+        }
+    }
+    Buttons { filters, toggles }
 }
 
 fn has_caption(sh: &Sheet, cell: CellRef, caption: &str) -> bool {
@@ -43,7 +99,7 @@ fn has_caption(sh: &Sheet, cell: CellRef, caption: &str) -> bool {
         || ((!text.is_ascii() || !caption.is_ascii()) && text.to_lowercase() == caption.to_lowercase()))
 }
 
-fn add_buttons<'a>(sh: &Sheet, pivot: &'a PivotTable, buttons: &mut Buttons<'a>) {
+fn add_buttons<'a>(sh: &Sheet, pivot: &'a PivotTable, buttons: &mut HashMap<CellRef, Button<'a>>) {
     let Some(area) = pivot.last_range else { return };
     let (r, c) = (area.start.row, area.start.col);
     let mut add = |cell, fields: Fields<'a>| {
@@ -123,6 +179,23 @@ pub(super) fn rect(geo: &Geo, sh: &Sheet, cell: CellRef) -> Option<Rect> {
     (s >= 6.0).then(|| Rect::from_min_size(pos2(r.right() - s - pad, r.bottom() - s - pad), vec2(s, s)))
 }
 
+/// Screen rectangle for an in-grid PivotTable `+/-` expand/collapse button inside `cell`.
+pub(super) fn toggle_rect(geo: &Geo, sh: &Sheet, wb: &Workbook, cell: CellRef) -> Option<Rect> {
+    let r = geo.cell_rect(sh, cell);
+    let z = geo.z;
+    let s = (11.0 * z).clamp(7.0, 14.0).min(r.height() - 2.0 * z).min(r.width() - 2.0 * z);
+    if s < 6.0 {
+        return None;
+    }
+    let indent = wb.styles.get(sh.style_id(cell)).align.indent as f32 * 9.0 * z;
+    let left = r.left() + 2.5 * z + indent;
+    if left + s > r.right() {
+        return None;
+    }
+    let top = r.center().y - s * 0.5;
+    Some(Rect::from_min_size(pos2(left, top), vec2(s, s)))
+}
+
 #[cfg(test)]
 mod tests {
     use egui::Vec2;
@@ -157,14 +230,14 @@ mod tests {
         let sh = s.active().unwrap().wb.active().unwrap();
         let geo = Geo::new(sh, Rect::from_min_max(pos2(0.0, 0.0), pos2(900.0, 500.0)), Vec2::ZERO);
         let buttons = on_sheet(sh);
-        for (at, field, active) in [("G2", "CAFÉ", false), ("G4", "Quarter", true), ("F5", "Region", false)] {
+        for (at, field, active) in [("G1", "CAFÉ", false), ("G3", "Quarter", true), ("F4", "Region", false)] {
             let cell = CellRef::parse(at).unwrap();
-            let b = &buttons[&cell];
+            let b = &buttons.filters[&cell];
             assert_eq!(b.fields.names().collect::<Vec<_>>(), [field]);
             assert_eq!(b.active, active, "{field}");
             assert!(geo.cell_rect(sh, cell).contains_rect(rect(&geo, sh, cell).unwrap()));
         }
-        assert!(!buttons.contains_key(&CellRef::parse("F2").unwrap()), "the report field label is not the button");
+        assert!(!buttons.contains_filter(&CellRef::parse("F1").unwrap()), "the report field label is not the button");
     }
 
     #[test]
@@ -182,8 +255,8 @@ mod tests {
             let sh = s.active().unwrap().wb.active().unwrap();
             let buttons = on_sheet(sh);
             let f2 = CellRef::parse("F2").unwrap();
-            assert!(buttons.contains_key(&f2), "{layout}: Column Labels filter button must sit at F2 (anchor col 0)");
-            assert_eq!(buttons[&f2].fields.names().collect::<Vec<_>>(), ["Quarter"]);
+            assert!(buttons.contains_filter(&f2), "{layout}: Column Labels filter button must sit at F2 (anchor col 0)");
+            assert_eq!(buttons.get(&f2).unwrap().fields.names().collect::<Vec<_>>(), ["Quarter"]);
         }
     }
 

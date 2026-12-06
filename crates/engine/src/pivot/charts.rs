@@ -576,6 +576,7 @@ mod tests {
             row_label_cols: 1,
             col_roles: vec![],
             data: vec![],
+            toggles: vec![],
             label_keys: HashMap::new(),
         };
         assert_eq!(chart_series("Sheet1", CellRef::new(0, 0), &out).len(), MAX_CHART_SERIES);
@@ -604,6 +605,7 @@ mod tests {
             col_roles: vec![],
             data: vec![],
             label_keys: HashMap::new(),
+            toggles: vec![],
         };
         let series = chart_series("Sheet1", CellRef::new(0, 0), &out);
         assert_eq!(series.len(), 2);

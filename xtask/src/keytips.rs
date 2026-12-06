@@ -21,7 +21,11 @@ const ENV_SENSITIVE: &[&str] = &["review.spelling"];
 
 /// Commands that the UI turns into a dialog when invoked menu-style with no params (the engine
 /// command itself errors without them). Never probed; their tests assert the dialog opens.
-const UI_DIALOG_COMMANDS: &[(&str, &str)] = &[("insert.recommendedCharts", "recommendedCharts")];
+const UI_DIALOG_COMMANDS: &[(&str, &str)] = &[
+    ("insert.recommendedCharts", "recommendedCharts"),
+    ("insert.pivotTable", "createPivotTable"),
+    ("insert.recommendedPivotTables", "recommendedPivotTables"),
+];
 
 /// Format generated source through `rustfmt` so the checked-in file matches
 /// the emitter byte-for-byte.
