@@ -241,7 +241,9 @@ fn place_in_area(pt: &mut PivotTable, src: &pv::Source, placement: AreaPlacement
             take_from_axes(pt, &field);
             let entry = match existing {
                 Some(i) => PivotFilter { hidden: false, date_group: group, ..pt.filters.remove(i) },
-            None => PivotFilter { source_col: field, selected: None, selected_keys: None, hidden: false, date_group: group, ..PivotFilter::default() },
+                None => {
+                    PivotFilter { source_col: field, selected: None, selected_keys: None, hidden: false, date_group: group, ..PivotFilter::default() }
+                }
             };
             insert_report_filter(pt, entry, position);
         }
@@ -295,7 +297,14 @@ fn field_index(cmd: &str, pt: &PivotTable, field: FieldRef<'_>, area: &str) -> R
     let i = match area {
         "rows" | "columns" => {
             let list = if area == "rows" { &pt.rows } else { &pt.columns };
-            field.find(list.iter().enumerate().map(|(i, f)| (i, f.source_col.as_str())))
+            match field {
+                FieldRef::Index(i) => (i < list.len()).then_some(i),
+                FieldRef::Name(name) => list
+                    .iter()
+                    .position(|f| f.caption.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(name)))
+                    .or_else(|| list.iter().position(|f| f.caption.is_none() && f.source_col.eq_ignore_ascii_case(name)))
+                    .or_else(|| list.iter().position(|f| f.source_col.eq_ignore_ascii_case(name))),
+            }
         }
         "values" => value_index(pt, field),
         _ => field.find(report_filters(pt).map(|(i, f)| (i, f.source_col.as_str()))),

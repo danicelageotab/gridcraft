@@ -253,16 +253,12 @@ pub(super) fn filter(s: &mut Session, p: &Json) -> Result<Json> {
 }
 
 fn axis_field_pos(pt: &PivotTable, field: &str) -> Option<(bool, usize)> {
-    let find_in = |axis: &[PivotField]| {
-        axis.iter()
-            .position(|f| f.caption.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(field)))
-            .or_else(|| axis.iter().position(|f| f.caption.is_none() && f.source_col.eq_ignore_ascii_case(field)))
-            .or_else(|| axis.iter().position(|f| f.source_col.eq_ignore_ascii_case(field)))
+    let find_tier = |pred: fn(&PivotField, &str) -> bool| {
+        pt.rows.iter().position(|f| pred(f, field)).map(|i| (true, i)).or_else(|| pt.columns.iter().position(|f| pred(f, field)).map(|i| (false, i)))
     };
-    if let Some(i) = find_in(&pt.rows) {
-        return Some((true, i));
-    }
-    find_in(&pt.columns).map(|i| (false, i))
+    find_tier(|f, name| f.caption.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(name)))
+        .or_else(|| find_tier(|f, name| f.caption.is_none() && f.source_col.eq_ignore_ascii_case(name)))
+        .or_else(|| find_tier(|f, name| f.source_col.eq_ignore_ascii_case(name)))
 }
 
 fn axis_field<'a>(cmd: &str, pt: &'a mut PivotTable, field: &str) -> Result<&'a mut PivotField> {

@@ -343,11 +343,13 @@ fn find_axis_entry(arr: &[Json], field: &str) -> Option<usize> {
 }
 
 fn axis_entry_mut<'a>(info: &'a mut Json, field: &str) -> Option<&'a mut Json> {
-    if let Some(i) = info["rows"].as_array().and_then(|arr| find_axis_entry(arr, field)) {
-        return info["rows"].as_array_mut()?.get_mut(i);
-    }
-    let i = info["columns"].as_array().and_then(|arr| find_axis_entry(arr, field))?;
-    info["columns"].as_array_mut()?.get_mut(i)
+    let find_tier = |pred: fn(&Json, &str) -> bool| -> Option<(&'static str, usize)> {
+        ["rows", "columns"].into_iter().find_map(|area| info[area].as_array()?.iter().position(|e| pred(e, field)).map(|i| (area, i)))
+    };
+    let (area, i) = find_tier(|e, name| e["caption"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(name)))
+        .or_else(|| find_tier(|e, name| e["caption"].as_str().is_none() && e["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(name))))
+        .or_else(|| find_tier(|e, name| e["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(name))))?;
+    info[area].as_array_mut()?.get_mut(i)
 }
 
 fn resolve_area_index(info: &Json, area: &str, params: &Json) -> Option<usize> {
@@ -838,5 +840,52 @@ mod tests {
         assert_eq!(preview["rows"][2]["subtotal"], json!(false));
         assert_eq!(preview["rows"][3]["subtotal"], json!(false));
         assert_eq!(preview["rows"][4]["subtotal"], json!(null));
+    }
+
+    #[test]
+    fn preview_cross_axis_tier_lookup_prefers_uncaptioned_columns_field() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute(
+            "range.setValues",
+            json!({"range": "A1", "values": [
+                ["Date", "Sales"],
+                [45658, 100],
+                [45748, 200],
+            ]}),
+        )
+        .unwrap();
+        s.execute("insert.pivotTable", json!({"source": "Sheet1!A1:B3", "destination": "Sheet1!D3", "rows": ["Date"], "values": ["Sales"]})).unwrap();
+        s.execute("pivot.group", json!({"field": "Date", "by": ["years", "months"]})).unwrap();
+        // Move uncaptioned Date (Months) to Columns so Rows has captioned "Years" (source_col: "Date")
+        // and Columns has uncaptioned "Date" (caption: None, source_col: "Date").
+        s.execute("pivot.moveField", json!({"from": "rows", "to": "columns", "index": 1, "position": 0})).unwrap();
+
+        let base = s.run("pivot.fields", json!({})).unwrap();
+        assert_eq!(base["rows"][0]["caption"], json!("Years"));
+        assert_eq!(base["columns"][0]["field"], json!("Date"));
+        assert_eq!(base["columns"][0]["caption"], json!(null));
+
+        let mut defer = DeferredLayout { enabled: true, ..Default::default() };
+        assert!(!defer.sync(1, 1, 1, &base));
+
+        let ops: Vec<(&'static str, serde_json::Value)> =
+            vec![("pivot.subtotals", json!({"field": "Date", "subtotal": false})), ("pivot.sort", json!({"field": "Date", "order": "desc"}))];
+        for (cmd, params) in &ops {
+            defer.queue(&base, cmd, params.clone());
+            s.execute(cmd, params.clone()).unwrap();
+        }
+
+        let expected = s.run("pivot.fields", json!({})).unwrap();
+        let preview = defer.active_info(&base);
+        // Columns uncaptioned Date must be mutated; Rows captioned Years must remain untouched.
+        assert_eq!(preview["columns"][0]["subtotal"], expected["columns"][0]["subtotal"]);
+        assert_eq!(preview["columns"][0]["subtotal"], json!(false));
+        assert_eq!(preview["columns"][0]["sort"], expected["columns"][0]["sort"]);
+        assert_eq!(preview["columns"][0]["sort"], json!("desc"));
+        assert_eq!(preview["rows"][0]["subtotal"], expected["rows"][0]["subtotal"]);
+        assert_eq!(preview["rows"][0]["subtotal"], json!(null));
+        assert_eq!(preview["rows"][0]["sort"], expected["rows"][0]["sort"]);
+        assert_ne!(preview["rows"][0]["sort"], json!("desc"));
     }
 }
