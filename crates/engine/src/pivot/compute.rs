@@ -1,14 +1,14 @@
 use super::items::{Acc, ByValue, FieldItems, build_tree, collect_siblings, date_flags, distinct_labels, label_passes, selects};
 use super::output::{
-    AggMap, CellKind, ChartValueSeries, ColKind, ColSpec, Ctx, Grid, Line, LineKind, Output, RowKind, ValSrc, caption, data_cols_exceed_sheet,
-    flatten_cols,
+    AggMap, CellKind, ChartValueSeries, ColKind, ColSpec, Ctx, Grid, LabelScope, Line, LineKind, Output, RowKind, ValSrc, caption,
+    data_cols_exceed_sheet, flatten_cols,
 };
 use gridcraft_model::PivotValueFilter;
 
 use super::{
     CalcItemSet, CalcSet, CellError, CellRef, HashMap, HashSet, MAX_AXIS_FIELDS, MAX_COLS, MAX_INDEXED_CELLS, MAX_VALUE_FIELDS, NumFmt,
     PivotBaseField, PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotItemRef, PivotLayout, PivotShowAs, PivotTable,
-    PivotValue, Source, Value, Workbook, read_pivot_source,
+    PivotValue, Source, Value, Workbook, read_pivot_source, value_key,
 };
 
 /// Why Show Details turns a cell down when it isn't a value cell of a PivotTable (the front end
@@ -285,7 +285,68 @@ struct HeaderInput<'a> {
     show_values_row: bool,
 }
 
-fn write_headers(g: &mut Grid, input: HeaderInput<'_>) -> Result<(), String> {
+fn push_key_part(out: &mut String, s: &str) {
+    let norm = s.trim().to_lowercase();
+    out.push_str(&norm.len().to_string());
+    out.push(':');
+    out.push_str(&norm);
+}
+
+fn label_path_key(tag: &str, vi: Option<&str>, fields: &[&PivotField], items: &[FieldItems], path: &[u32]) -> String {
+    let mut key = String::new();
+    key.push_str(tag);
+    key.push('|');
+    if let Some(v) = vi {
+        push_key_part(&mut key, v);
+    }
+    key.push('|');
+    key.push_str(&path.len().to_string());
+    key.push('|');
+    for (d, &it) in path.iter().enumerate() {
+        if let (Some(f), Some(item)) = (fields.get(d), items.get(d).and_then(|fi| fi.get(it))) {
+            push_key_part(&mut key, &f.source_col);
+            push_key_part(&mut key, &item.label);
+            key.push(if matches!(item.value, Value::Bool(_)) { 'b' } else { 't' });
+        }
+    }
+    key
+}
+
+fn header_label_key(role: &str, val: &Value) -> Option<String> {
+    value_key(val).map(|vk| format!("hdr:{role}:{vk}"))
+}
+
+fn filter_label_key(role: &str, field: &str) -> String {
+    let mut key = format!("{role}|");
+    push_key_part(&mut key, field);
+    key
+}
+
+fn row_label_key(
+    scope: LabelScope,
+    line: &Line,
+    vpos: Option<usize>,
+    val_names: &[String],
+    row_fields: &[&PivotField],
+    row_items: &[FieldItems],
+) -> String {
+    let vi_name = |vi: Option<usize>| vi.and_then(|i| val_names.get(i)).map(String::as_str);
+    match scope {
+        LabelScope::Item(depth) => {
+            let end = (depth + 1).min(line.path.len());
+            let vi = line.vi.filter(|_| vpos.is_some_and(|vp| vp <= depth));
+            label_path_key("rl", vi_name(vi), row_fields, row_items, &line.path[..end])
+        }
+        LabelScope::Values(depth) => {
+            let end = depth.min(line.path.len());
+            label_path_key("rv", vi_name(line.vi), row_fields, row_items, &line.path[..end])
+        }
+        LabelScope::Subtotal => label_path_key("rs", vi_name(line.vi), row_fields, row_items, &line.path),
+        LabelScope::Grand => label_path_key("rg", vi_name(line.vi), row_fields, row_items, &[]),
+    }
+}
+
+fn write_headers(g: &mut Grid, input: HeaderInput<'_>, label_keys: &mut HashMap<(u32, u32), String>) -> Result<(), String> {
     let HeaderInput {
         vals,
         row_fields,
@@ -310,12 +371,18 @@ fn write_headers(g: &mut Grid, input: HeaderInput<'_>) -> Result<(), String> {
         show_values_row,
     } = input;
     let val_name = |vi: usize| vals.get(vi).map(|(_, v)| v.name.clone()).unwrap_or_default();
-    let row_header = |g: &mut Grid, r: usize| {
+    let set_hdr = |g: &mut Grid, keys: &mut HashMap<(u32, u32), String>, r: usize, c: usize, role: &str, v: Value| {
+        if let Some(key) = header_label_key(role, &v) {
+            keys.insert((r as u32, c as u32), key);
+        }
+        g.set(r, c, v, CellKind::Header, 0, None);
+    };
+    let row_header = |g: &mut Grid, keys: &mut HashMap<(u32, u32), String>, r: usize| {
         if row_levels == 0 || !headers_on {
             return;
         }
         if compact {
-            g.set(r, 0, Value::text(row_caption.unwrap_or("Row Labels")), CellKind::Header, 0, None);
+            set_hdr(g, keys, r, 0, "r", Value::text(row_caption.unwrap_or("Row Labels")));
         } else {
             // One column per row field, Σ Values (its caption, "Values" by default) at its place.
             let mut names: Vec<&str> = row_fields.iter().map(|f| f.header()).collect();
@@ -323,7 +390,7 @@ fn write_headers(g: &mut Grid, input: HeaderInput<'_>) -> Result<(), String> {
                 names.insert(p.min(names.len()), data_caption.unwrap_or("Values"));
             }
             for (i, name) in names.into_iter().enumerate() {
-                g.set(r, i, Value::text(name), CellKind::Header, 0, None);
+                set_hdr(g, keys, r, i, "r", Value::text(name));
             }
         }
     };
@@ -333,22 +400,22 @@ fn write_headers(g: &mut Grid, input: HeaderInput<'_>) -> Result<(), String> {
         let classic = classic && !compact && k == 1 && headers_on;
         if classic {
             let r = g.push_row(RowKind::Header)?;
-            g.set(r, 0, Value::text(val_name(0)), CellKind::Header, 0, None);
+            set_hdr(g, label_keys, r, 0, "v", Value::text(val_name(0)));
         }
         if !compact && k > 1 && !on_rows && show_values_row && headers_on {
             let r = g.push_row(RowKind::Header)?;
-            g.set(r, l, Value::text(data_caption.unwrap_or("Values")), CellKind::Header, 0, None);
+            set_hdr(g, label_keys, r, l, "v", Value::text(data_caption.unwrap_or("Values")));
         }
         if headers_on || k > 0 {
             let r = g.push_row(RowKind::Header)?;
-            row_header(g, r);
+            row_header(g, label_keys, r);
             for (j, (_, vi)) in data_cols.iter().enumerate() {
                 match vi {
                     Some(vi) => {
                         let caption = if classic { "Total".to_string() } else { val_name(*vi) };
-                        g.set(r, l + j, Value::text(caption), CellKind::Header, 0, None);
+                        set_hdr(g, label_keys, r, l + j, "v", Value::text(caption));
                     }
-                    None if on_rows => g.set(r, l + j, Value::text("Total"), CellKind::Header, 0, None),
+                    None if on_rows => set_hdr(g, label_keys, r, l + j, "v", Value::text("Total")),
                     None => {}
                 }
             }
@@ -357,14 +424,14 @@ fn write_headers(g: &mut Grid, input: HeaderInput<'_>) -> Result<(), String> {
         if headers_on {
             let cap = g.push_row(RowKind::Header)?;
             if l > 0 && k == 1 {
-                g.set(cap, 0, Value::text(val_name(0)), CellKind::Header, 0, None);
+                set_hdr(g, label_keys, cap, 0, "v", Value::text(val_name(0)));
             }
             let caption = if compact || col_fields.len() > 1 {
                 col_caption.unwrap_or("Column Labels").to_string()
             } else {
                 col_fields.first().map(|f| f.header().to_string()).unwrap_or_default()
             };
-            g.set(cap, l, Value::text(caption), CellKind::Header, 0, None);
+            set_hdr(g, label_keys, cap, l, "c", Value::text(caption));
         }
         let levels = col_fields.len() + usize::from(cvpos.is_some());
         let first_level = g.rows.len();
@@ -384,7 +451,13 @@ fn write_headers(g: &mut Grid, input: HeaderInput<'_>) -> Result<(), String> {
                                 p.kind != ColKind::Grand && pvi == Some(*vi) && p.path.get(..lv) == spec.path.get(..lv) && lv + 1 < levels
                             });
                             if !same {
-                                g.set(first_level + lv, c, Value::text(val_name(*vi)), CellKind::ColLabel, 0, None);
+                                let name = val_name(*vi);
+                                let end = lv.min(spec.path.len());
+                                label_keys.insert(
+                                    ((first_level + lv) as u32, c as u32),
+                                    label_path_key("cv", Some(&name), col_fields, col_items, &spec.path[..end]),
+                                );
+                                g.set(first_level + lv, c, Value::text(name), CellKind::ColLabel, 0, None);
                             }
                         } else {
                             let fi = if cvpos.is_some_and(|p| lv > p) { lv - 1 } else { lv };
@@ -397,6 +470,11 @@ fn write_headers(g: &mut Grid, input: HeaderInput<'_>) -> Result<(), String> {
                             if !same {
                                 let Some(item) = col_items.get(fi).and_then(|f| f.get(it)) else { continue };
                                 let fmt = if item.formatted && item.caption.is_none() { col_fmts.get(fi).cloned() } else { None };
+                                let v_name = cvpos.is_some_and(|cp| lv > cp).then(|| vi.map(&val_name)).flatten();
+                                label_keys.insert(
+                                    ((first_level + lv) as u32, c as u32),
+                                    label_path_key("cl", v_name.as_deref(), col_fields, col_items, &spec.path[..=fi]),
+                                );
                                 g.set(first_level + lv, c, item.shown_value(), CellKind::ColLabel, 0, fmt);
                             }
                         }
@@ -411,6 +489,9 @@ fn write_headers(g: &mut Grid, input: HeaderInput<'_>) -> Result<(), String> {
                         Some(vi) if k > 1 && !values_above => caption(&label, &val_name(*vi)),
                         _ => caption(&label, "Total"),
                     };
+                    let v_name = vi.filter(|_| k > 1).map(&val_name);
+                    label_keys
+                        .insert(((first_level + lv) as u32, c as u32), label_path_key("cs", v_name.as_deref(), col_fields, col_items, &spec.path));
                     g.set(first_level + lv, c, Value::text(text), CellKind::ColLabel, 0, None);
                 }
                 ColKind::Grand => {
@@ -418,13 +499,15 @@ fn write_headers(g: &mut Grid, input: HeaderInput<'_>) -> Result<(), String> {
                         Some(vi) if k > 1 => format!("Total {}", val_name(*vi)),
                         _ => grand_caption.to_string(),
                     };
+                    let v_name = vi.filter(|_| k > 1).map(&val_name);
+                    label_keys.insert((first_level as u32, c as u32), label_path_key("cg", v_name.as_deref(), col_fields, col_items, &[]));
                     g.set(first_level, c, Value::text(text), CellKind::ColLabel, 0, None);
                 }
             }
             prev = Some((spec, *vi));
         }
         let last = g.rows.len() - 1;
-        row_header(g, last);
+        row_header(g, label_keys, last);
     }
 
     Ok(())
@@ -1387,7 +1470,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
                 leaf: false,
                 path: vec![],
                 values: true,
-                labels: vec![(0, Value::text(text), 0, None)],
+                labels: vec![(0, Value::text(text), 0, None, LabelScope::Grand)],
                 vi,
                 cat_col: None,
             };
@@ -1440,6 +1523,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
     }
     let width = width.max(1);
     let mut g = Grid { rows: vec![], kinds: vec![], width };
+    let mut label_keys: HashMap<(u32, u32), String> = HashMap::new();
 
     // ---- report filters
     for ((&rf, fmt), sel) in filters.iter().zip(&filter_fmts).zip(&filter_sets) {
@@ -1449,6 +1533,8 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
         let r = g.push_row(RowKind::Filter)?;
         let name = src.headers.get(rf.0).cloned().unwrap_or_default();
         let shown = report_filter_caption(wb, src, rf, fmt, sel.as_ref());
+        label_keys.insert((r as u32, 0), filter_label_key("ff", &name));
+        label_keys.insert((r as u32, 1), filter_label_key("fv", &name));
         g.set(r, 0, Value::text(name), CellKind::Filter, 0, None);
         g.set(r, 1, Value::text(shown), CellKind::Filter, 0, None);
     }
@@ -1474,6 +1560,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
             row_label_cols: 1,
             col_roles: vec![],
             data: vec![],
+            label_keys,
         });
     }
 
@@ -1502,6 +1589,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
             classic: pt.classic_layout,
             show_values_row: pt.show_values_row,
         },
+        &mut label_keys,
     )?;
     let val_name = |vi: usize| vals.get(vi).map(|(_, value)| value.name.clone()).unwrap_or_default();
 
@@ -1583,7 +1671,8 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
         if line.leaf && k > 0 {
             record_chart_row(r as u32, line, on_rows, !rows.is_empty(), last_row_label, &mut chart_rows, &mut chart_row_cats, &mut chart_value_rows);
         }
-        for (c, v, indent, fmt) in &line.labels {
+        for (c, v, indent, fmt, scope) in &line.labels {
+            label_keys.insert((r as u32, *c as u32), row_label_key(*scope, line, vpos, &val_names, &row_fields, &row_items));
             g.set(r, *c, v.clone(), ck.0, *indent, fmt.clone());
         }
         if !line.values {
@@ -1627,6 +1716,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
         row_label_cols: l as u32,
         col_roles,
         data,
+        label_keys,
     })
 }
 

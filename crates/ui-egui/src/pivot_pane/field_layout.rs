@@ -260,7 +260,7 @@ impl<'a> FieldLayout<'a> {
         let table_sub = self.info["subtotals"].as_str() != Some("none");
         let mut field_sub = self.info[area.key()].get(index).and_then(|f| f["subtotal"].as_bool()).unwrap_or(table_sub);
         if ui.checkbox(&mut field_sub, lang.tr("Subtotals")).changed() {
-            app.run_or_alert("pivot.subtotals", json!({"pivot": self.pivot, "field": field, "subtotal": field_sub}));
+            self.dispatch(app, "pivot.subtotals", json!({"pivot": self.pivot, "field": field, "subtotal": field_sub}));
             ui.close();
         }
         ui.separator();

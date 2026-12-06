@@ -83,6 +83,8 @@ pub struct Output {
     pub col_roles: Vec<PivotColRole>,
     /// Every value cell with the items that locate it (for GETPIVOTDATA).
     pub data: Vec<PivotDataCell>,
+    /// Semantic preservation key of each non-data cell (row/col labels by full item path, headers/filters by value).
+    pub label_keys: HashMap<(u32, u32), String>,
 }
 
 impl Output {
@@ -176,8 +178,21 @@ pub(super) struct Ctx<'a> {
     pub(super) val_names: Vec<String>,
 }
 
-/// A label cell of a report line: (column, value, indent, number format).
-type Label = (usize, Value, u8, Option<NumFmt>);
+/// Semantic identity of a row-area label cell for `preserve_formatting`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LabelScope {
+    /// Item label for row field at `depth` (`path = line.path[..=depth]`).
+    Item(usize),
+    /// The `Σ Values` pseudo-field label at `depth` (`path = line.path[..depth]`).
+    Values(usize),
+    /// Subtotal label (`path = line.path`).
+    Subtotal,
+    /// Grand total label.
+    Grand,
+}
+
+/// A label cell of a report line: (column, value, indent, number format, semantic scope).
+type Label = (usize, Value, u8, Option<NumFmt>, LabelScope);
 
 /// Whether an axis field shows subtotals (its own setting, else the table's).
 pub(super) fn shows_subtotals(pt: &PivotTable, f: Option<&&PivotField>) -> bool {
@@ -212,7 +227,7 @@ impl Ctx<'_> {
                 leaf: false,
                 path: prefix.to_vec(),
                 values: true,
-                labels: vec![(col, Value::text(caption(label, name)), indent, None)],
+                labels: vec![(col, Value::text(caption(label, name)), indent, None, LabelScope::Subtotal)],
                 vi: Some(vi),
                 cat_col: None,
             });
@@ -225,7 +240,7 @@ impl Ctx<'_> {
         let (col, indent) = self.level_cell(depth);
         for (vi, name) in self.val_names.iter().enumerate() {
             let mut labels = repeat.clone();
-            labels.push((col, Value::text(name.as_str()), indent, None));
+            labels.push((col, Value::text(name.as_str()), indent, None, LabelScope::Values(depth)));
             let leaf = nodes.is_empty();
             out.push(Line { kind: LineKind::Item(!leaf), leaf, path: prefix.clone(), values: leaf, labels, vi: Some(vi), cat_col: None });
             if !leaf {
@@ -262,7 +277,7 @@ impl Ctx<'_> {
             let collapsed = depth + 1 < n && field.is_some_and(|f| is_collapsed(f, &label));
             let leaf = depth + 1 >= n || collapsed || node.children.is_empty();
             let mut labels = repeat.clone();
-            labels.push((col, v.clone(), indent, fmt.clone()));
+            labels.push((col, v.clone(), indent, fmt.clone(), LabelScope::Item(depth)));
             let pushed = !leaf && outline && field.is_some_and(|f| f.repeat_labels);
             if leaf && !values_below {
                 out.push(Line {
@@ -300,7 +315,7 @@ impl Ctx<'_> {
                     cat_col: Some(col as u32),
                 });
                 if pushed {
-                    repeat.push((col, v, indent, fmt));
+                    repeat.push((col, v, indent, fmt, LabelScope::Item(depth)));
                 }
                 self.flatten(&node.children, depth + 1, None, prefix, repeat, out);
                 if pushed {
@@ -313,7 +328,7 @@ impl Ctx<'_> {
                 let top = subtotals && self.pt.subtotals_top;
                 out.push(Line { kind: LineKind::Item(true), leaf: false, path: prefix.clone(), values: top, labels, vi, cat_col: Some(col as u32) });
                 if pushed {
-                    repeat.push((col, v, indent, fmt));
+                    repeat.push((col, v, indent, fmt, LabelScope::Item(depth)));
                 }
                 self.flatten(&node.children, depth + 1, vi, prefix, repeat, out);
                 if pushed {
@@ -325,7 +340,7 @@ impl Ctx<'_> {
                         leaf: false,
                         path: prefix.clone(),
                         values: true,
-                        labels: vec![(col, Value::text(caption(&shown, "Total")), indent, None)],
+                        labels: vec![(col, Value::text(caption(&shown, "Total")), indent, None, LabelScope::Subtotal)],
                         vi,
                         cat_col: None,
                     });
@@ -350,9 +365,9 @@ impl Ctx<'_> {
     ) {
         for (vi, name) in self.val_names.iter().enumerate() {
             let mut labels: Vec<Label> = if vi == 0 { pending.to_vec() } else { repeat.clone() };
-            labels.push((depth, Value::text(name.as_str()), 0, None));
+            labels.push((depth, Value::text(name.as_str()), 0, None, LabelScope::Values(depth)));
             if nodes.is_empty() {
-                let cat_col = if vi == 0 { pending.last().map(|(c, _, _, _)| *c as u32) } else { None };
+                let cat_col = if vi == 0 { pending.last().map(|(c, _, _, _, _)| *c as u32) } else { None };
                 out.push(Line { kind: LineKind::Item(false), leaf: true, path: prefix.clone(), values: true, labels, vi: Some(vi), cat_col });
             } else {
                 self.flatten_tabular(nodes, depth, Some(vi), prefix, &labels, repeat, out);
@@ -385,7 +400,7 @@ impl Ctx<'_> {
             prefix.push(node.item);
             let (v, fmt, label, shown) = self.label_cell(depth, node.item);
             let mut labels: Vec<Label> = if i == 0 { pending.to_vec() } else { repeat.clone() };
-            labels.push((col, v.clone(), 0, fmt.clone()));
+            labels.push((col, v.clone(), 0, fmt.clone(), LabelScope::Item(depth)));
             let collapsed = depth + 1 < n && field.is_some_and(|f| is_collapsed(f, &label));
             if depth + 1 >= n || collapsed || node.children.is_empty() {
                 if values_below {
@@ -404,7 +419,7 @@ impl Ctx<'_> {
             } else {
                 let pushed = field.is_some_and(|f| f.repeat_labels);
                 if pushed {
-                    repeat.push((col, v, 0, fmt));
+                    repeat.push((col, v, 0, fmt, LabelScope::Item(depth)));
                 }
                 self.flatten_tabular(&node.children, depth + 1, vi, prefix, &labels, repeat, out);
                 if pushed {
@@ -419,7 +434,7 @@ impl Ctx<'_> {
                         leaf: false,
                         path: prefix.clone(),
                         values: true,
-                        labels: vec![(col, Value::text(caption(&shown, "Total")), 0, None)],
+                        labels: vec![(col, Value::text(caption(&shown, "Total")), 0, None, LabelScope::Subtotal)],
                         vi,
                         cat_col: None,
                     });

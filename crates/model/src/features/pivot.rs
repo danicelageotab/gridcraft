@@ -961,6 +961,7 @@ pub fn pivot_key(data_field: &str, items: &[(&str, &str, bool)]) -> String {
 struct LookupInner {
     cells: std::sync::OnceLock<Vec<PivotDataCell>>,
     keys: std::sync::OnceLock<std::collections::HashMap<String, usize>>,
+    label_keys: std::sync::OnceLock<std::collections::HashMap<(u32, u32), String>>,
 }
 
 /// A PivotTable's GETPIVOTDATA index. Clones share it, so `Workbook` clones per command stay
@@ -978,6 +979,16 @@ impl PivotLookup {
     /// Sets the value cells (the first set wins) and returns them.
     pub fn set_cells(&self, cells: Vec<PivotDataCell>) -> &[PivotDataCell] {
         self.0.cells.get_or_init(|| cells)
+    }
+
+    /// The semantic label/header/filter keys by report-relative `(row, col)`, if set.
+    pub fn label_keys(&self) -> Option<&std::collections::HashMap<(u32, u32), String>> {
+        self.0.label_keys.get()
+    }
+
+    /// Sets the semantic label/header/filter keys (the first set wins).
+    pub fn set_label_keys(&self, keys: std::collections::HashMap<(u32, u32), String>) {
+        let _ = self.0.label_keys.set(keys);
     }
 
     /// The cell with this value field and exactly these items, by hash.

@@ -477,10 +477,7 @@ fn num_array_literal(vals: &[Option<f64>]) -> String {
     if vals.is_empty() {
         return String::new();
     }
-    let items: Vec<String> = vals
-        .iter()
-        .map(|v| v.filter(|n| n.is_finite()).map(super::number_to_text).unwrap_or_else(|| "#N/A".into()))
-        .collect();
+    let items: Vec<String> = vals.iter().map(|v| v.filter(|n| n.is_finite()).map(super::number_to_text).unwrap_or_else(|| "#N/A".into())).collect();
     format!("{{{}}}", items.join(","))
 }
 
@@ -532,9 +529,10 @@ fn freeze_chart_series(ch: &Chart, resolved: &gridcraft_chart::ChartData) -> Vec
 /// only `pivot` when `Some`), freezing their resolved series data before the report cells go away.
 pub fn detach_charts(wb: &mut Workbook, sheet: &str, pivot: Option<&str>, skip_sheet: Option<usize>) {
     let matches_link = |c: &Chart| {
-        c.pivot.as_deref().and_then(parse_chart_link).is_some_and(|(s, p)| {
-            s.eq_ignore_ascii_case(sheet) && pivot.is_none_or(|name| p.eq_ignore_ascii_case(name))
-        })
+        c.pivot
+            .as_deref()
+            .and_then(parse_chart_link)
+            .is_some_and(|(s, p)| s.eq_ignore_ascii_case(sheet) && pivot.is_none_or(|name| p.eq_ignore_ascii_case(name)))
     };
     let mut updates: Vec<(usize, usize, Vec<Series>)> = Vec::new();
     for (si, sh) in wb.sheets.iter().enumerate() {
@@ -578,6 +576,7 @@ mod tests {
             row_label_cols: 1,
             col_roles: vec![],
             data: vec![],
+            label_keys: HashMap::new(),
         };
         assert_eq!(chart_series("Sheet1", CellRef::new(0, 0), &out).len(), MAX_CHART_SERIES);
     }
@@ -604,6 +603,7 @@ mod tests {
             row_label_cols: 1,
             col_roles: vec![],
             data: vec![],
+            label_keys: HashMap::new(),
         };
         let series = chart_series("Sheet1", CellRef::new(0, 0), &out);
         assert_eq!(series.len(), 2);

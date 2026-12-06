@@ -3878,6 +3878,96 @@ fn preserve_formatting_ignores_imported_baked_styles_and_tracks_user_overrides_s
 }
 
 #[test]
+fn preserve_formatting_keys_row_and_col_labels_by_full_path_without_cross_parent_leak() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({"range": "A1", "values": [
+            ["Region", "Product", "Channel", "Sales"],
+            ["East", "Apples", "Online", 100],
+            ["East", "Oranges", "Store", 40],
+            ["West", "Apples", "Online", 200],
+            ["West", "Oranges", "Store", 80]
+        ]}),
+    )
+    .unwrap();
+    // 1. Compact layout: East/Apples and West/Apples share col 0 with identical text "Apples".
+    s.execute("insert.pivotTable", json!({"source": "A1:D5", "rows": ["Region", "Product"], "values": ["Sales"]})).unwrap();
+    let r = pt(&s).last_range.unwrap();
+    let find_apples_rows = |s: &Session| -> Vec<u32> {
+        let area = pt(s).last_range.unwrap();
+        (area.start.row..=area.end.row).filter(|&rr| text(s, &CellRef::new(rr, area.start.col).a1()) == "Apples").collect()
+    };
+    let apples_rows = find_apples_rows(&s);
+    assert_eq!(apples_rows.len(), 2);
+    let east_apples = CellRef::new(apples_rows[0], r.start.col);
+    let west_apples = CellRef::new(apples_rows[1], r.start.col);
+    s.execute("home.fillColor", json!({"range": east_apples.a1(), "color": "#FFFF00"})).unwrap();
+    let yellow = s.doc().unwrap().wb.styles.get(s.doc().unwrap().wb.active().unwrap().style_id(east_apples)).fill;
+    assert_ne!(yellow, gridcraft_model::Fill::default());
+
+    // Refresh and sort Region descending (West moves before East): yellow must follow East/Apples only.
+    s.execute("pivot.refresh", json!({})).unwrap();
+    {
+        let d = s.doc().unwrap();
+        let sh = d.wb.active().unwrap();
+        assert_eq!(d.wb.styles.get(sh.style_id(east_apples)).fill, yellow, "East/Apples keeps yellow on refresh");
+        assert_eq!(d.wb.styles.get(sh.style_id(west_apples)).fill, gridcraft_model::Fill::default(), "West/Apples must not receive East/Apples fill");
+    }
+    s.execute("pivot.sort", json!({"field": "Region", "order": "desc"})).unwrap();
+    let sorted_apples = find_apples_rows(&s);
+    assert_eq!(sorted_apples.len(), 2);
+    {
+        let d = s.doc().unwrap();
+        let sh = d.wb.active().unwrap();
+        let new_west_apples = CellRef::new(sorted_apples[0], r.start.col);
+        let new_east_apples = CellRef::new(sorted_apples[1], r.start.col);
+        assert_eq!(d.wb.styles.get(sh.style_id(new_east_apples)).fill, yellow, "yellow follows East/Apples across sort");
+        assert_eq!(d.wb.styles.get(sh.style_id(new_west_apples)).fill, gridcraft_model::Fill::default(), "West/Apples stays unformatted after sort");
+    }
+
+    // 2. Multi-level column labels [Region, Product]: formatting East/Apples column header must not leak to West/Apples.
+    let mut s2 = Session::new();
+    s2.new_workbook();
+    s2.execute(
+        "range.setValues",
+        json!({"range": "A1", "values": [
+            ["Region", "Product", "Channel", "Sales"],
+            ["East", "Apples", "Online", 100],
+            ["West", "Apples", "Online", 200]
+        ]}),
+    )
+    .unwrap();
+    s2.execute(
+        "insert.pivotTable",
+        json!({"source": "A1:D3", "rows": ["Channel"], "columns": ["Region", "Product"], "values": ["Sales"], "filters": []}),
+    )
+    .unwrap();
+    let find_col_apples = |s: &Session| -> Vec<CellRef> {
+        let area = pt(s).last_range.unwrap();
+        area.iter().filter(|c| text(s, &c.a1()) == "Apples").collect()
+    };
+    let col_apples = find_col_apples(&s2);
+    assert_eq!(col_apples.len(), 2);
+    s2.execute("home.fillColor", json!({"range": col_apples[0].a1(), "color": "#00FF00"})).unwrap();
+    let green = s2.doc().unwrap().wb.styles.get(s2.doc().unwrap().wb.active().unwrap().style_id(col_apples[0])).fill;
+    s2.execute("pivot.sort", json!({"field": "Region", "order": "desc"})).unwrap();
+    let col_apples2 = find_col_apples(&s2);
+    assert_eq!(col_apples2.len(), 2);
+    {
+        let d = s2.doc().unwrap();
+        let sh = d.wb.active().unwrap();
+        assert_eq!(
+            d.wb.styles.get(sh.style_id(col_apples2[0])).fill,
+            gridcraft_model::Fill::default(),
+            "West/Apples col header must stay unformatted"
+        );
+        assert_eq!(d.wb.styles.get(sh.style_id(col_apples2[1])).fill, green, "East/Apples col header keeps green after sort");
+    }
+}
+
+#[test]
 fn pivot_options_error_caption_requires_show_error_values_for_blank_and_clears_cleanly() {
     let mut s = Session::new();
     s.new_workbook();

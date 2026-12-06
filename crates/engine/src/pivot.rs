@@ -12,9 +12,9 @@ use gridcraft_core::date::datetime_from_serial;
 pub use gridcraft_core::quote_sheet;
 use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, number_to_text, split_sheet};
 use gridcraft_model::{
-    Cell, Chart, Color, HAlign, NumFmt, PivotBaseField, PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotIndexError,
-    PivotItemRef, PivotLayout, PivotLookup, PivotRowRole, PivotShowAs, PivotSort, PivotSource, PivotStyleGrid, PivotStyleLayout, PivotTable,
-    PivotValue, Series, SlicerCrossFilter, Style, StyleId, Workbook, pivot_key,
+    Cell, Chart, Color, HAlign, NumFmt, PivotBaseField, PivotColRole, PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc,
+    PivotIndexError, PivotItemRef, PivotLayout, PivotLookup, PivotRowRole, PivotShowAs, PivotSort, PivotSource, PivotStyleGrid, PivotStyleLayout,
+    PivotTable, PivotValue, Series, SlicerCrossFilter, Style, StyleId, Workbook, pivot_key,
 };
 
 use crate::pivot_calc::{CalcItemSet, CalcSet};
@@ -454,8 +454,8 @@ fn render_report_with(wb: &mut Workbook, sheet: usize, idx: usize, policy: Confl
             if rk != RowKind::Placeholder && !oc.value.is_empty() {
                 let prev = if let Some(k) = new_data_keys.get(&(ri as u32, ci as u32)) {
                     preserved.data.get(k)
-                } else if !matches!(oc.kind, CellKind::Data | CellKind::Empty | CellKind::Placeholder) {
-                    value_key(&oc.value).and_then(|vk| preserved.labels.get(&(ci as u32, vk)))
+                } else if let Some(k) = out.label_keys.get(&(ri as u32, ci as u32)) {
+                    preserved.labels.get(k)
                 } else {
                     None
                 };
@@ -513,6 +513,7 @@ fn render_report_with(wb: &mut Workbook, sheet: usize, idx: usize, policy: Confl
     if let Some(p) = wb.sheet_mut(sheet).and_then(|s| s.pivots.get_mut(idx)) {
         let index = PivotLookup::default();
         index.set_cells(out.data);
+        index.set_label_keys(out.label_keys);
         p.data_index = index;
     }
     Ok(area)
@@ -521,7 +522,7 @@ fn render_report_with(wb: &mut Workbook, sheet: usize, idx: usize, policy: Confl
 #[derive(Default)]
 struct PreservedStyles {
     data: HashMap<String, Style>,
-    labels: HashMap<(u32, String), Style>,
+    labels: HashMap<String, Style>,
 }
 
 fn data_cell_key(c: &PivotDataCell) -> String {
@@ -530,7 +531,7 @@ fn data_cell_key(c: &PivotDataCell) -> String {
     pivot_key(&c.data_field, &items)
 }
 
-fn value_key(v: &Value) -> Option<String> {
+pub(super) fn value_key(v: &Value) -> Option<String> {
     match v {
         Value::Empty | Value::Array(_) => None,
         Value::Number(n) => Some(format!("n:{}", n.to_bits())),
@@ -551,6 +552,7 @@ fn capture_preserved_styles(wb: &Workbook, sh: &gridcraft_model::Sheet, pt: &Piv
             old_data_pos.insert(pos, data_cell_key(dc));
         }
     }
+    let old_label_keys = pt.data_index.label_keys();
     for (c, cell) in sh.cells.iter_range(old) {
         if cell.style == StyleId::DEFAULT || cell.value.is_empty() {
             continue;
@@ -564,8 +566,8 @@ fn capture_preserved_styles(wb: &Workbook, sh: &gridcraft_model::Sheet, pt: &Piv
         if !is_placeholder_hint && (st.fill != default_st.fill || st.borders != default_st.borders || st.font != default_st.font) {
             if let Some(key) = old_data_pos.get(&c) {
                 preserved.data.insert(key.clone(), st.clone());
-            } else if let Some(vk) = value_key(&cell.value) {
-                preserved.labels.insert((c.col - old.start.col, vk), st.clone());
+            } else if let Some(key) = old_label_keys.and_then(|m| m.get(&(c.row - old.start.row, c.col - old.start.col))) {
+                preserved.labels.insert(key.clone(), st.clone());
             }
         }
     }

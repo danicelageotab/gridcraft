@@ -372,6 +372,7 @@ pub(super) fn options(s: &mut Session, p: &Json) -> Result<Json> {
                 why.describe()
             )));
         }
+        let is_cached = pt.cached.is_some();
         let error_cap = resolve_error_cap(&pt.error_caption);
         if let Some(v) = enable {
             pt.enable_show_details = v;
@@ -390,7 +391,17 @@ pub(super) fn options(s: &mut Session, p: &Json) -> Result<Json> {
         }
         let out = snapshot(pt);
         if needs_refresh {
-            cx.reload_pivot_report(si, pi, replace).map_err(other)?;
+            // Cached pivots (scenarios, consolidations) re-render from their snapshot without reloading.
+            if is_cached {
+                let src = {
+                    let pt = cx.wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).ok_or_else(|| other("There's no such PivotTable."))?;
+                    pv::read_pivot_source(&cx.wb, pt, si).map_err(other)?
+                };
+                pv::render_report(&mut cx.wb, si, pi, replace, src).map_err(other)?;
+                cx.allow_pivot_report_writes();
+            } else {
+                cx.refresh_pivot_report(si, pi, replace).map_err(other)?;
+            }
         }
         Ok(out)
     })
