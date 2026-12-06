@@ -60,6 +60,78 @@ impl PivotDateGroup {
     }
 }
 
+/// Canonical typed identity key for a PivotTable item.
+///
+/// Prefixed with `\0` so typed keys never collide with plain cell labels (such as `"b"` or
+/// `"t100"`) when commands accept either a typed identity or a legacy display label.
+pub fn pivot_item_key(date_system: gridcraft_core::DateSystem, v: &Value, group: PivotDateGroup) -> String {
+    match v {
+        Value::Empty => "\0b".into(),
+        Value::Number(n) => {
+            let n = if *n == 0.0 { 0.0 } else { *n };
+            if group != PivotDateGroup::None
+                && let Some(dt) = gridcraft_core::date::datetime_from_serial(date_system, n)
+                && dt.day > 0
+            {
+                let key = match group {
+                    PivotDateGroup::Years => dt.year as f64,
+                    PivotDateGroup::Quarters => ((dt.month.saturating_sub(1)) / 3 + 1) as f64,
+                    PivotDateGroup::Months => dt.month as f64,
+                    _ => (dt.month * 100 + dt.day) as f64,
+                };
+                return format!("\0g:{key}");
+            }
+            format!("\0n:{}", n.to_bits())
+        }
+        Value::Text(t) => format!("\0t:{}", t.to_lowercase()),
+        Value::Bool(b) => {
+            if *b {
+                "\0l:TRUE".into()
+            } else {
+                "\0l:FALSE".into()
+            }
+        }
+        Value::Error(e) => format!("\0e:{}", e.as_str()),
+        Value::Array(_) => pivot_item_key(date_system, &v.scalar(), group),
+    }
+}
+
+/// Canonical typed identity key for a date-group caption (such as `"2026"`, `"Qtr1"`, `"Jan"`,
+/// `"15-Jan"`), matching the `"\0g:..."` keys produced by [`pivot_item_key`].
+pub fn pivot_date_group_key(group: PivotDateGroup, label: &str) -> Option<String> {
+    const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    let l = label.trim().to_ascii_lowercase();
+    let key = match group {
+        PivotDateGroup::Years => l.parse::<i32>().ok()? as f64,
+        PivotDateGroup::Quarters => {
+            let q_str = l.strip_prefix("qtr")?;
+            if q_str.is_empty() || !q_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let q: u32 = q_str.parse().ok()?;
+            if !(1..=4).contains(&q) {
+                return None;
+            }
+            q as f64
+        }
+        PivotDateGroup::Months => (MONTHS.iter().position(|&m| m == l)? + 1) as f64,
+        PivotDateGroup::Days => {
+            let (day, mon) = l.split_once('-')?;
+            if day.is_empty() || !day.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let d: u32 = day.parse().ok()?;
+            if !(1..=31).contains(&d) {
+                return None;
+            }
+            let m = (MONTHS.iter().position(|&x| x == mon)? + 1) as u32;
+            (m * 100 + d) as f64
+        }
+        PivotDateGroup::None => return None,
+    };
+    Some(format!("\0g:{key}"))
+}
+
 /// An item of a field on the other axis that a sort by value takes its values from (e.g. the
 /// "Apples" column). The field is named by source column and date grouping, so two levels
 /// grouped from one date column (Years and Quarters) stay apart.
@@ -70,6 +142,9 @@ pub struct PivotScopeItem {
     pub date_group: PivotDateGroup,
     /// The item's label.
     pub item: String,
+    /// Exact typed item identity ([`pivot_item_key`]) when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_key: Option<String>,
 }
 
 impl PivotScopeItem {
@@ -102,9 +177,14 @@ pub struct PivotField {
     /// Manual item order (item labels), used when `sort` is `None`; unlisted items follow in
     /// source order (date groups in date order).
     pub item_order: Vec<String>,
+    /// Exact typed item identities for `item_order` when disambiguation is needed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub item_order_keys: Vec<String>,
     /// Renamed items: (item label, caption shown instead).
     pub item_captions: Vec<(String, String)>,
-    /// Subtotals of this field; `None` = the table's `subtotals`.
+    /// Exact typed item identities for `item_captions`: (typed key, caption shown instead).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub item_caption_keys: Vec<(String, String)>,
     pub subtotal: Option<bool>,
     /// Report layout of this field (`compact`/`outline` on `<pivotField>`); `None` = the table's `layout`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,6 +297,11 @@ pub struct PivotFilter {
     pub source_col: String,
     /// Item labels shown; `None` = all.
     pub selected: Option<Vec<String>>,
+    /// Exact typed item identities ([`pivot_item_key`]) when set, disambiguating items whose
+    /// display labels collide (number `100` vs text `"100"`, blank vs `"(blank)"`, `1.2` vs `1.4`
+    /// formatted as `"0"`). When `None`, `selected` is matched by label for backward compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_keys: Option<Vec<String>>,
     /// For a field outside Rows and Columns: it filters the PivotTable without being a report
     /// filter (no filter cell above the table). Set by a slicer on a field the PivotTable doesn't
     /// show, and read from files as hidden items of such a field.
@@ -918,6 +1003,11 @@ impl PivotTable {
     /// report filter and a filter that holds the field's grouping (none of its Rows/Columns
     /// fields has it), which keep `selected: None`.
     pub fn set_filter(&mut self, col: &str, selected: Option<Vec<String>>, group: PivotDateGroup) {
+        self.set_filter_with_keys(col, selected, None, group);
+    }
+
+    /// Like [`PivotTable::set_filter`], also storing exact typed item identities (`selected_keys`).
+    pub fn set_filter_with_keys(&mut self, col: &str, selected: Option<Vec<String>>, selected_keys: Option<Vec<String>>, group: PivotDateGroup) {
         let on_axis = self.axis().any(|f| f.source_col.eq_ignore_ascii_case(col));
         let date_group = if group == self.implied_group(col) { PivotDateGroup::None } else { group };
         let i = self.filters.iter().position(|f| f.source_col.eq_ignore_ascii_case(col));
@@ -929,6 +1019,7 @@ impl PivotTable {
                 if grouping || !(on_axis || f.hidden) {
                     if let Some(f) = self.filters.get_mut(i) {
                         f.selected = None;
+                        f.selected_keys = None;
                     }
                 } else {
                     self.filters.remove(i);
@@ -937,10 +1028,13 @@ impl PivotTable {
             (Some(i), Some(sel)) => {
                 if let Some(f) = self.filters.get_mut(i) {
                     f.selected = Some(sel);
+                    f.selected_keys = selected_keys;
                     f.date_group = date_group;
                 }
             }
-            (None, Some(sel)) => self.filters.push(PivotFilter { source_col: col.to_string(), selected: Some(sel), hidden: !on_axis, date_group }),
+            (None, Some(sel)) => {
+                self.filters.push(PivotFilter { source_col: col.to_string(), selected: Some(sel), selected_keys, hidden: !on_axis, date_group })
+            }
             (None, None) => {}
         }
     }

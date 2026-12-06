@@ -14,7 +14,7 @@ use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, nu
 use gridcraft_model::{
     Cell, Chart, Color, HAlign, NumFmt, PivotBaseField, PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotIndexError,
     PivotItemRef, PivotLayout, PivotLookup, PivotRowRole, PivotShowAs, PivotSort, PivotSource, PivotStyleGrid, PivotStyleLayout, PivotTable,
-    PivotToggle, PivotToggles, PivotValue, Series, SlicerCrossFilter, Style, StyleId, Workbook,
+    PivotToggle, PivotToggles, PivotValue, Series, SlicerCrossFilter, Style, StyleId, Workbook, pivot_item_key,
 };
 
 use crate::pivot_calc::{CalcItemSet, CalcSet};
@@ -33,7 +33,7 @@ pub use cached::SCENARIO_REFRESH;
 pub use charts::{chart_link, chart_series, clear_output, detach_charts, links_to, parse_chart_link};
 use compute::compute_from;
 pub use compute::{NOT_A_VALUE_CELL, detail_cells, detail_records};
-pub use items::{SlicerTile, distinct_labels, func_caption, item_label, slicer_tiles};
+pub use items::{DistinctItem, FilterSelection, SlicerTile, distinct_items, distinct_labels, func_caption, item_label, slicer_tiles};
 use output::cell_style;
 #[cfg(test)]
 use output::data_cols_exceed_sheet;
@@ -116,7 +116,7 @@ impl Source {
             return dates;
         }
         let number = |rec: &Vec<Value>| match rec.get(col) {
-            Some(Value::Number(n)) => Some(n.to_bits()),
+            Some(Value::Number(n)) => Some((if *n == 0.0 { 0.0 } else { *n }).to_bits()),
             _ => None,
         };
         let general: HashSet<u64> = dates.iter().zip(&self.rows).filter(|(d, _)| !**d).filter_map(|(_, rec)| number(rec)).collect();
@@ -248,7 +248,7 @@ fn read_range(wb: &Workbook, (si, r): (usize, RangeRef)) -> Result<Source, Strin
     // that thousands of equal headers don't take cubic time.
     let mut taken: HashSet<String> = HashSet::new();
     let mut next_suffix: HashMap<String, usize> = HashMap::new();
-    let mut formats = Vec::new();
+    let mut first_row_formats = Vec::new();
     let mut cf = crate::cf::CfCache::new();
     for c in r.start.col..=r.end.col {
         let h = crate::display::cell_text_with_cf(wb, si, sh, CellRef::new(r.start.row, c), &mut cf).trim().to_string();
@@ -266,13 +266,16 @@ fn read_range(wb: &Workbook, (si, r): (usize, RangeRef)) -> Result<Source, Strin
         taken.insert(n.to_ascii_lowercase());
         headers.push(n);
         let fmt = wb.styles.get(sh.style_id(CellRef::new(r.start.row + 1, c))).num_fmt.clone();
-        formats.push(fmt);
+        first_row_formats.push(fmt);
     }
     let w = headers.len();
     let mut rows = Vec::new();
     let mut record_rows = Vec::new();
     let mut numeric = vec![true; w];
     let mut any = vec![false; w];
+    let mut num_formats: Vec<Option<NumFmt>> = vec![None; w];
+    let mut any_formats: Vec<Option<NumFmt>> = vec![None; w];
+    let is_general = |f: &NumFmt| f.as_str().is_empty() || f.as_str().eq_ignore_ascii_case("General");
     for row in r.start.row + 1..=r.end.row {
         let rec: Vec<Value> = (r.start.col..=r.end.col).map(|c| sh.value(CellRef::new(row, c)).scalar()).collect();
         if rec.iter().all(Value::is_empty) {
@@ -283,16 +286,32 @@ fn read_range(wb: &Workbook, (si, r): (usize, RangeRef)) -> Result<Source, Strin
                 if let Some(a) = any.get_mut(i) {
                     *a = true;
                 }
-                if !v.is_number()
-                    && let Some(n) = numeric.get_mut(i)
-                {
+                let is_num = v.is_number();
+                if !is_num && let Some(n) = numeric.get_mut(i) {
                     *n = false;
+                }
+                let need_fmt =
+                    (is_num && num_formats.get(i).is_some_and(Option::is_none)) || (!is_num && any_formats.get(i).is_some_and(Option::is_none));
+                if need_fmt && let Ok(off) = u32::try_from(i) {
+                    let fmt = &wb.styles.get(sh.style_id(CellRef::new(row, r.start.col + off))).num_fmt;
+                    if !is_general(fmt) {
+                        if is_num && let Some(slot) = num_formats.get_mut(i) {
+                            *slot = Some(fmt.clone());
+                        }
+                        if let Some(slot) = any_formats.get_mut(i)
+                            && slot.is_none()
+                        {
+                            *slot = Some(fmt.clone());
+                        }
+                    }
                 }
             }
         }
         record_rows.push(row);
         rows.push(rec);
     }
+    let formats: Vec<NumFmt> =
+        num_formats.into_iter().zip(any_formats).zip(first_row_formats).map(|((nf, af), ff)| nf.or(af).unwrap_or(ff)).collect();
     for (n, a) in numeric.iter_mut().zip(any.iter()) {
         *n = *n && *a;
     }
