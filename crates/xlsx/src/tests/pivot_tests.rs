@@ -6625,7 +6625,7 @@ fn geoapp_1893_r6_h1_non_date_grouped_base_fields_and_can_share() {
     }
 
     // 3. Manual-grouped Date on rows + Date/Years base_field -> manual groups + Date/Years both survive 2x round-trip.
-    let mgs = vec![PivotManualGroup { name: "Early".into(), items: vec!["45292".into(), "45323".into()] }];
+    let mgs = vec![PivotManualGroup { name: "Early".into(), items: vec![date(2024, 1, 5).to_string(), date(2024, 2, 9).to_string()] }];
     let mut wb_man = workbook();
     wb_man.sheet_mut(1).unwrap().pivots.clear();
     wb_man.sheet_mut(1).unwrap().pivots.push(PivotTable {
