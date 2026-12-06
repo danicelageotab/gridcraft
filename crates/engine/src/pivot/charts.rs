@@ -33,27 +33,78 @@ pub fn links_to(link: &str, sheet: &str, pivot: &str) -> bool {
     parse_chart_link(link).is_some_and(|(s, n)| s.eq_ignore_ascii_case(sheet) && n.eq_ignore_ascii_case(pivot))
 }
 
-/// An absolute reference to `col` over grid `rows` (contiguous runs joined into a union).
-fn rows_ref(sheet: &str, origin: CellRef, col: u32, rows: &[u32]) -> Option<String> {
+/// Maximum formula length for a PivotChart reference (Excel's 8,192-character formula limit).
+const MAX_CHART_FORMULA_BYTES: usize = 8_192;
+
+/// An absolute reference to `col` over grid `rows` (contiguous runs joined into a union),
+/// bounded to [`MAX_CHART_FORMULA_BYTES`]. Returns `(formula, emitted_points)`.
+fn rows_ref(sheet: &str, origin: CellRef, col: u32, rows: &[u32]) -> Option<(String, usize)> {
     let q = quote_sheet(sheet);
     let c = origin.col.checked_add(col)?;
     let letters = gridcraft_core::col_to_letters(c);
     let mut parts: Vec<String> = Vec::new();
+    let mut bytes = 2usize; // enclosing '(' and ')' when joined as a union
+    let mut emitted = 0usize;
     let mut i = 0;
     while let Some(&start) = rows.get(i) {
         let mut end = start;
+        let mut run = 1usize;
         while rows.get(i + 1).is_some_and(|n| Some(*n) == end.checked_add(1)) {
             end += 1;
             i += 1;
+            run += 1;
         }
         i += 1;
         let (a, b) = (origin.row.checked_add(start)? + 1, origin.row.checked_add(end)? + 1);
-        parts.push(if a == b { format!("{q}!${letters}${a}") } else { format!("{q}!${letters}${a}:${letters}${b}") });
+        let part = if a == b { format!("{q}!${letters}${a}") } else { format!("{q}!${letters}${a}:${letters}${b}") };
+        let extra = part.len() + usize::from(!parts.is_empty());
+        if !parts.is_empty() && bytes + extra > MAX_CHART_FORMULA_BYTES {
+            break;
+        }
+        bytes += extra;
+        emitted += run;
+        parts.push(part);
     }
     match parts.len() {
         0 => None,
-        1 => parts.pop(),
-        _ => Some(format!("({})", parts.join(","))),
+        1 => Some((parts.pop()?, emitted)),
+        _ => Some((format!("({})", parts.join(",")), emitted)),
+    }
+}
+
+/// An absolute reference to `(row, col)` cells (contiguous same-column runs joined into a union),
+/// bounded to [`MAX_CHART_FORMULA_BYTES`]. Returns `(formula, emitted_points)`.
+fn cells_ref(sheet: &str, origin: CellRef, cells: &[(u32, u32)]) -> Option<(String, usize)> {
+    let q = quote_sheet(sheet);
+    let mut parts: Vec<String> = Vec::new();
+    let mut bytes = 2usize;
+    let mut emitted = 0usize;
+    let mut i = 0;
+    while let Some(&(start_r, col)) = cells.get(i) {
+        let mut end_r = start_r;
+        let mut run = 1usize;
+        while cells.get(i + 1).is_some_and(|&(nr, nc)| nc == col && Some(nr) == end_r.checked_add(1)) {
+            end_r += 1;
+            i += 1;
+            run += 1;
+        }
+        i += 1;
+        let c = origin.col.checked_add(col)?;
+        let letters = gridcraft_core::col_to_letters(c);
+        let (a, b) = (origin.row.checked_add(start_r)? + 1, origin.row.checked_add(end_r)? + 1);
+        let part = if a == b { format!("{q}!${letters}${a}") } else { format!("{q}!${letters}${a}:${letters}${b}") };
+        let extra = part.len() + usize::from(!parts.is_empty());
+        if !parts.is_empty() && bytes + extra > MAX_CHART_FORMULA_BYTES {
+            break;
+        }
+        bytes += extra;
+        emitted += run;
+        parts.push(part);
+    }
+    match parts.len() {
+        0 => None,
+        1 => Some((parts.pop()?, emitted)),
+        _ => Some((format!("({})", parts.join(",")), emitted)),
     }
 }
 
@@ -61,42 +112,77 @@ fn rows_ref(sheet: &str, origin: CellRef, col: u32, rows: &[u32]) -> Option<Stri
 const MAX_CHART_ROWS: usize = 10_000;
 
 /// Most series a PivotChart gets: the chart renderer reads at most 255 series, and each one owns
-/// reference text as long as its category rows, copied into every linked chart.
+/// reference text bounded to [`MAX_CHART_FORMULA_BYTES`].
 const MAX_CHART_SERIES: usize = 255;
-
 /// A PivotChart's series for a report written at `origin`: categories are the innermost row
 /// items, one series per item column (column items × value fields); totals are left out.
 pub fn chart_series(sheet: &str, origin: CellRef, out: &Output) -> Vec<Series> {
     chart_series_items(sheet, origin, out).into_iter().map(|(s, _)| s).collect()
 }
 
-fn chart_series_items<'a>(sheet: &str, origin: CellRef, out: &'a Output) -> Vec<(Series, &'a [String])> {
+fn chart_series_items(sheet: &str, origin: CellRef, out: &Output) -> Vec<(Series, Vec<String>)> {
+    let make_series = |name: String, categories: Option<String>, values: String| Series {
+        name: Some(format!("\"{}\"", name.replace('"', "\"\""))),
+        categories,
+        values,
+        bubble_sizes: None,
+        color: None,
+        secondary: false,
+        kind: None,
+        quartiles: Default::default(),
+        smooth: false,
+        trendlines: Vec::new(),
+        number_format: None,
+        innermost_categories: false,
+        label_number_format: None,
+        ..Default::default()
+    };
+    if !out.chart_value_rows.is_empty() {
+        let (categories, cat_limit) = match out
+            .chart_value_rows
+            .first()
+            .filter(|s| !s.cats.is_empty())
+            .and_then(|s| cells_ref(sheet, origin, &s.cats[..s.cats.len().min(MAX_CHART_ROWS)]))
+        {
+            Some((f, n)) => (Some(f), n),
+            None => (None, MAX_CHART_ROWS),
+        };
+        let mut out_series = Vec::new();
+        for (c, col_items) in &out.chart_cols {
+            let has_col_items = !(col_items.len() == 1 && col_items[0] == "Total");
+            for vs in &out.chart_value_rows {
+                if out_series.len() >= MAX_CHART_SERIES {
+                    return out_series;
+                }
+                let rows = &vs.rows[..vs.rows.len().min(cat_limit)];
+                let Some((values, _)) = rows_ref(sheet, origin, *c, rows) else { continue };
+                let mut items = if has_col_items { col_items.clone() } else { Vec::new() };
+                items.push(vs.name.clone());
+                let name = items.join(" - ");
+                out_series.push((make_series(name, categories.clone(), values), items));
+            }
+        }
+        return out_series;
+    }
     let rows: Vec<u32> = out.chart_rows.iter().copied().take(MAX_CHART_ROWS).collect();
-    let categories = out.label_col.and_then(|c| rows_ref(sheet, origin, c, &rows));
+    let (categories, cat_limit) = if !out.chart_row_cats.is_empty() {
+        match cells_ref(sheet, origin, &out.chart_row_cats[..out.chart_row_cats.len().min(MAX_CHART_ROWS)]) {
+            Some((f, n)) => (Some(f), n),
+            None => (None, rows.len()),
+        }
+    } else {
+        match out.label_col.and_then(|c| rows_ref(sheet, origin, c, &rows)) {
+            Some((f, n)) => (Some(f), n),
+            None => (None, rows.len()),
+        }
+    };
+    let rows = &rows[..rows.len().min(cat_limit)];
     out.chart_cols
         .iter()
         .take(MAX_CHART_SERIES)
         .filter_map(|(c, items)| {
-            let name = items.join(" - ");
-            Some((
-                Series {
-                    name: Some(format!("\"{}\"", name.replace('"', "\"\""))),
-                    categories: categories.clone(),
-                    values: rows_ref(sheet, origin, *c, &rows)?,
-                    bubble_sizes: None,
-                    color: None,
-                    secondary: false,
-                    kind: None,
-                    quartiles: Default::default(),
-                    smooth: false,
-                    trendlines: Vec::new(),
-                    number_format: None,
-                    innermost_categories: false,
-                    label_number_format: None,
-                    ..Default::default()
-                },
-                items.as_slice(),
-            ))
+            let (values, _) = rows_ref(sheet, origin, *c, rows)?;
+            Some((make_series(items.join(" - "), categories.clone(), values), items.clone()))
         })
         .collect()
 }
@@ -306,7 +392,8 @@ pub(super) fn rebind_charts(
         return;
     }
     let value_item = out.chart_value_item;
-    let (series, items): (Vec<Series>, Vec<&[String]>) = chart_series_items(sheet, origin, out).into_iter().unzip();
+    let (series, owned_items): (Vec<Series>, Vec<Vec<String>>) = chart_series_items(sheet, origin, out).into_iter().unzip();
+    let items: Vec<&[String]> = owned_items.iter().map(Vec::as_slice).collect();
     let rebuilt_set = rebuilt_item_set(items.iter().copied());
     let rebuilt = |k: &[String]| rebuilt_set.contains(k);
     let mut joined_counts: HashMap<Vec<String>, usize> = HashMap::new();
@@ -390,10 +477,7 @@ fn num_array_literal(vals: &[Option<f64>]) -> String {
     if vals.is_empty() {
         return String::new();
     }
-    let items: Vec<String> = vals
-        .iter()
-        .map(|v| v.filter(|n| n.is_finite()).map(super::number_to_text).unwrap_or_else(|| "#N/A".into()))
-        .collect();
+    let items: Vec<String> = vals.iter().map(|v| v.filter(|n| n.is_finite()).map(super::number_to_text).unwrap_or_else(|| "#N/A".into())).collect();
     format!("{{{}}}", items.join(","))
 }
 
@@ -445,9 +529,10 @@ fn freeze_chart_series(ch: &Chart, resolved: &gridcraft_chart::ChartData) -> Vec
 /// only `pivot` when `Some`), freezing their resolved series data before the report cells go away.
 pub fn detach_charts(wb: &mut Workbook, sheet: &str, pivot: Option<&str>, skip_sheet: Option<usize>) {
     let matches_link = |c: &Chart| {
-        c.pivot.as_deref().and_then(parse_chart_link).is_some_and(|(s, p)| {
-            s.eq_ignore_ascii_case(sheet) && pivot.is_none_or(|name| p.eq_ignore_ascii_case(name))
-        })
+        c.pivot
+            .as_deref()
+            .and_then(parse_chart_link)
+            .is_some_and(|(s, p)| s.eq_ignore_ascii_case(sheet) && pivot.is_none_or(|name| p.eq_ignore_ascii_case(name)))
     };
     let mut updates: Vec<(usize, usize, Vec<Series>)> = Vec::new();
     for (si, sh) in wb.sheets.iter().enumerate() {
@@ -483,12 +568,51 @@ mod tests {
             body_offset: 0,
             width: 1000,
             chart_rows: vec![1, 2, 3],
+            chart_row_cats: vec![],
+            chart_value_rows: vec![],
             chart_cols: (1..1000).map(|c| (c, vec![format!("S{c}")])).collect(),
             chart_value_item: false,
             label_col: Some(0),
             row_label_cols: 1,
+            col_roles: vec![],
             data: vec![],
+            label_keys: HashMap::new(),
         };
         assert_eq!(chart_series("Sheet1", CellRef::new(0, 0), &out).len(), MAX_CHART_SERIES);
+    }
+
+    #[test]
+    fn values_on_rows_union_formulas_stay_within_excel_formula_limit() {
+        let cats: Vec<(u32, u32)> = (0..2_000u32).map(|i| (i * 3, 0)).collect();
+        let rows_a: Vec<u32> = (0..2_000u32).map(|i| i * 3 + 1).collect();
+        let rows_b: Vec<u32> = (0..2_000u32).map(|i| i * 3 + 2).collect();
+        let out = Output {
+            grid: vec![],
+            row_kinds: vec![],
+            body_offset: 0,
+            width: 3,
+            chart_rows: vec![],
+            chart_row_cats: vec![],
+            chart_value_rows: vec![
+                super::super::output::ChartValueSeries { name: "Sum of Sales".into(), rows: rows_a, cats: cats.clone() },
+                super::super::output::ChartValueSeries { name: "Sum of Units".into(), rows: rows_b, cats },
+            ],
+            chart_cols: vec![(1, vec!["Total".into()])],
+            chart_value_item: true,
+            label_col: Some(0),
+            row_label_cols: 1,
+            col_roles: vec![],
+            data: vec![],
+            label_keys: HashMap::new(),
+        };
+        let series = chart_series("Sheet1", CellRef::new(0, 0), &out);
+        assert_eq!(series.len(), 2);
+        for s in &series {
+            let cat = s.categories.as_deref().unwrap();
+            assert!(cat.len() <= MAX_CHART_FORMULA_BYTES, "categories len {} > {}", cat.len(), MAX_CHART_FORMULA_BYTES);
+            assert!(s.values.len() <= MAX_CHART_FORMULA_BYTES, "values len {} > {}", s.values.len(), MAX_CHART_FORMULA_BYTES);
+            assert!(cat.starts_with('(') && cat.ends_with(')'));
+            assert!(s.values.starts_with('(') && s.values.ends_with(')'));
+        }
     }
 }

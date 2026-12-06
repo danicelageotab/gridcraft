@@ -95,7 +95,11 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{range?, type?, subtype?} (no type: the first of insert.chartRecommendations; the ribbon button opens the dialog)",
             has_doc,
-            |s, p| insert_chart(s, &if p.get("type").is_some() { p.clone() } else { with(p, "type", json!("auto")) })
+            |s, p| {
+                let q = with(p, "_pivotFromRange", json!(true));
+                let q = if q.get("type").is_some() { q } else { with(&q, "type", json!("auto")) };
+                insert_chart(s, &q)
+            }
         ),
         cmd!(
             query "insert.chartRecommendations",
@@ -104,7 +108,10 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{range?} → [{type, subtype, label}] chart types that suit the data's shape, best first",
             has_doc,
-            |s, p| Ok(Json::Array(recommend_charts(s, p)?.into_iter().map(|(t, sub, label)| json!({"type": t, "subtype": sub, "label": label})).collect()))
+            |s, p| {
+                let q = with(p, "_pivotFromRange", json!(true));
+                Ok(Json::Array(recommend_charts(s, &q)?.into_iter().map(|(t, sub, label)| json!({"type": t, "subtype": sub, "label": label})).collect()))
+            }
         ),
         cmd!(
             "chart.set",

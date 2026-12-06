@@ -156,7 +156,7 @@ fn classify_cell(pt: &PivotTable, layout: &PivotStyleLayout, body: RangeRef, c: 
     };
 
     let has_data_cols = layout.first_data_col < body_cols;
-    let row_label_cols = layout.first_data_col.max(1);
+    let row_label_cols = layout.first_data_col;
     let is_first_col = rel_c < row_label_cols;
     let is_first_header_cell = is_header && rel_r == 0 && rel_c == 0;
     let (is_total_col, subtotal_col, col_subheading) = if rel_c >= layout.first_data_col {

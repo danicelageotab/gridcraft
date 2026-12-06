@@ -191,6 +191,8 @@ pub struct PivotField {
     pub subtotal_top: Option<bool>,
     /// Repeat the item labels on every row (Outline/Tabular, Repeat Item Labels).
     pub repeat_labels: bool,
+    /// Insert a blank separator row after each item of this row field (OOXML `insertBlankRow`).
+    pub insert_blank_row: bool,
     /// Number format of the item labels (Field Settings > Number Format); `None` = the source
     /// column's format.
     pub number_format: Option<NumFmt>,
@@ -393,8 +395,10 @@ pub struct PivotTable {
     /// Value and Top 10 filters on Rows and Columns fields, applied after the label filters.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub value_filters: Vec<PivotValueFilter>,
-    /// A refresh widens the report's columns to fit its labels (Autofit column widths on update).
+    /// A refresh resizes the report's columns to fit its labels (Autofit column widths on update).
     pub autofit_on_update: bool,
+    /// Keep explicit cell formatting applied to PivotTable cells across refreshes.
+    pub preserve_formatting: bool,
     /// PivotTable Options › Data › Enable show details: Show Details lists a value cell's
     /// source records only while this is on.
     pub enable_show_details: bool,
@@ -429,6 +433,8 @@ pub struct PivotTable {
     pub grand_total_caption: Option<String>,
     /// Shown in value cells that summarize no records (For empty cells show); `None` = blank.
     pub empty_caption: Option<String>,
+    /// Shown in value cells that evaluate to an error (For error values show); `None` = show the error.
+    pub error_caption: Option<String>,
     /// Show the Values row: a header row with `data_caption` above the value captions
     /// (Outline/Tabular, several values and no column field). Excel's default is on.
     pub show_values_row: bool,
@@ -579,6 +585,15 @@ impl PivotTable {
             _ => &[],
         }
     }
+    /// Whether blank separator rows are enabled for the table's outer row fields
+    /// (or the sole row field when there is only one).
+    pub fn has_blank_rows(&self) -> bool {
+        match self.rows.len() {
+            0 => false,
+            1 => self.rows[0].insert_blank_row,
+            n => self.rows[..n - 1].iter().all(|f| f.insert_blank_row),
+        }
+    }
 }
 
 impl PivotCachedSource {
@@ -664,6 +679,10 @@ pub struct PivotImport {
     /// The file has a part GridCraft can't compute that a refresh would drop, changing the
     /// report: the PivotTable is not refreshed, and a save keeps it as the file had it.
     pub unrefreshable: Option<PivotUnrefreshable>,
+    /// Worksheet cells inside `last_range` still hold Excel's baked-in PivotTable theme
+    /// formatting from import; cleared on the first GridCraft render so baked fills/bold/borders
+    /// are never snapshotted as user overrides by `preserve_formatting`.
+    pub baked_styles: bool,
 }
 
 /// What keeps a PivotTable read from a file from being refreshed ([`PivotImport::unrefreshable`]).
@@ -1043,6 +1062,7 @@ pub fn pivot_key(data_field: &str, items: &[(&str, &str, bool)]) -> String {
 struct LookupInner {
     cells: std::sync::OnceLock<Vec<PivotDataCell>>,
     keys: std::sync::OnceLock<std::collections::HashMap<String, usize>>,
+    label_keys: std::sync::OnceLock<std::collections::HashMap<(u32, u32), String>>,
 }
 
 /// A PivotTable's GETPIVOTDATA index. Clones share it, so `Workbook` clones per command stay
@@ -1060,6 +1080,16 @@ impl PivotLookup {
     /// Sets the value cells (the first set wins) and returns them.
     pub fn set_cells(&self, cells: Vec<PivotDataCell>) -> &[PivotDataCell] {
         self.0.cells.get_or_init(|| cells)
+    }
+
+    /// The semantic label/header/filter keys by report-relative `(row, col)`, if set.
+    pub fn label_keys(&self) -> Option<&std::collections::HashMap<(u32, u32), String>> {
+        self.0.label_keys.get()
+    }
+
+    /// Sets the semantic label/header/filter keys (the first set wins).
+    pub fn set_label_keys(&self, keys: std::collections::HashMap<(u32, u32), String>) {
+        let _ = self.0.label_keys.set(keys);
     }
 
     /// The cell with this value field and exactly these items, by hash.
@@ -1135,6 +1165,7 @@ impl Default for PivotTable {
             label_filters: vec![],
             value_filters: vec![],
             autofit_on_update: true,
+            preserve_formatting: true,
             layout: PivotLayout::Compact,
             enable_show_details: true,
             grand_totals_rows: true,
@@ -1152,6 +1183,7 @@ impl Default for PivotTable {
             data_caption: None,
             grand_total_caption: None,
             empty_caption: None,
+            error_caption: None,
             show_values_row: true,
             classic_layout: false,
             calculated_fields: vec![],

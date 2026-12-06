@@ -281,9 +281,22 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui, geo: &Geo, sh: &Sheet) {
     let outside_click = ctx.input(|i| i.pointer.any_pressed())
         && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| !resp.response.rect.contains(p) && !button.contains(p));
     if let Some(action) = picked {
+        let in_pivot = app
+            .session
+            .active()
+            .and_then(|d| d.wb.active().map(|s| s.pivots.iter().any(|pt| pt.last_range.is_some_and(|r| r.contains(d.selection.active)))))
+            .unwrap_or(false);
         app.grid.quick_analysis.open = None;
         match action {
-            Action::Run(id, params) => app.run_or_alert(id, params),
+            Action::Run(id, mut params) => {
+                if in_pivot
+                    && matches!(id, "insert.chart" | "insert.recommendedCharts")
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.remove("range");
+                }
+                app.run_or_alert(id, params);
+            }
             Action::Dialog(name, params) => app.open_dialog(name, params),
         }
     } else if outside_click

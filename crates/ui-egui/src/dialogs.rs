@@ -303,8 +303,23 @@ impl Dialog {
                 "pivotOptions",
                 "PivotTable Options",
                 "pivot.options",
-                vec![Field::Check { key: "enableShowDetails", label: "Enable show details" }],
-                json!({"pivot": pivot.id, "enableShowDetails": pivot.enable_show_details}),
+                vec![
+                    Field::Check { key: "enableShowDetails", label: "Enable show details" },
+                    Field::Check { key: "autofitOnUpdate", label: "Autofit column widths on update" },
+                    Field::Check { key: "preserveFormatting", label: "Preserve cell formatting on update" },
+                    Field::Text { key: "forEmptyCellsShow", label: "For empty cells show:" },
+                    Field::Check { key: "showErrorValues", label: "For error values show:" },
+                    Field::Text { key: "forErrorValuesShow", label: "Error display text:" },
+                ],
+                json!({
+                    "pivot": pivot.id,
+                    "enableShowDetails": pivot.enable_show_details,
+                    "autofitOnUpdate": pivot.autofit_on_update,
+                    "preserveFormatting": pivot.preserve_formatting,
+                    "forEmptyCellsShow": pivot.empty_caption,
+                    "showErrorValues": pivot.error_caption.is_some(),
+                    "forErrorValuesShow": pivot.error_caption.as_deref().unwrap_or(""),
+                }),
             )
         })
     }
@@ -1378,5 +1393,29 @@ mod tests {
         let d = Dialog::open(&mut app, "dataValidation", json!({})).unwrap();
         assert_eq!(d.values["type"], "list");
         assert!(d.values.get("formula1").is_none());
+    }
+
+    #[test]
+    fn pivot_options_dialog_does_not_trap_empty_error_caption() {
+        let mut session = gridcraft_engine::Session::default();
+        session.new_workbook();
+        session.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Sales"], ["East", 10]]})).unwrap();
+        session.execute("insert.pivotTable", json!({"source": "A1:B2", "rows": ["Region"], "values": ["Sales"]})).unwrap();
+        let mut app = SheetApp::new(session, Default::default());
+        let mut d = Dialog::open(&mut app, "pivotOptions", json!({})).unwrap();
+        assert_eq!(d.values["showErrorValues"], json!(false));
+        // Submitting without checking showErrorValues keeps error_caption as None.
+        app.run(d.command.unwrap(), build_params(&d)).unwrap();
+        assert_eq!(app.session.active().unwrap().wb.active().unwrap().pivots[0].error_caption, None);
+
+        // Checking showErrorValues with empty string sets Some(""), and unchecking restores None.
+        d.set_value("showErrorValues", json!(true));
+        d.set_value("forErrorValuesShow", json!(""));
+        app.run(d.command.unwrap(), build_params(&d)).unwrap();
+        assert_eq!(app.session.active().unwrap().wb.active().unwrap().pivots[0].error_caption.as_deref(), Some(""));
+
+        d.set_value("showErrorValues", json!(false));
+        app.run(d.command.unwrap(), build_params(&d)).unwrap();
+        assert_eq!(app.session.active().unwrap().wb.active().unwrap().pivots[0].error_caption, None);
     }
 }

@@ -1055,7 +1055,12 @@ pub fn read_pivots(
         let warned = cx.warn_count;
         if let Some(mut pt) = read_table(cx, &x, &cache, caches.next_id) {
             let losses = cache.lossy || cx.warn_count > warned;
-            pt.import = gridcraft_model::PivotImport { refresh_on_load: cache.refresh_on_load, losses, unrefreshable: pt.import.unrefreshable };
+            pt.import = gridcraft_model::PivotImport {
+                refresh_on_load: cache.refresh_on_load,
+                losses,
+                unrefreshable: pt.import.unrefreshable,
+                baked_styles: true,
+            };
             if cache.refresh_on_load && losses {
                 cx.warn(format!(
                     "PivotTable \"{}\" on sheet \"{sheet_name}\" is set to refresh when the file opens, but it uses something GridCraft can't compute (see the other warnings): it shows the result Excel last saved, not refreshed",
@@ -1313,6 +1318,8 @@ fn read_table_options(x: &El, first_axis: Option<&El>, pt: &mut PivotTable) {
     pt.data_caption = caption("dataCaption").filter(|c| c != "Values");
     pt.grand_total_caption = caption("grandTotalCaption");
     pt.empty_caption = caption("missingCaption").filter(|_| x.flag("showMissing", true));
+    pt.error_caption = x.flag("showError", false).then(|| x.attr("errorCaption").unwrap_or("").to_string());
+    pt.preserve_formatting = x.flag("preserveFormatting", true);
     pt.show_values_row = !x14_ext(x, EXT_X14_TABLE).is_some_and(|e| e.flag("hideValuesRow", false));
     pt.classic_layout = x.flag("gridDropZones", false);
 }
@@ -1457,6 +1464,7 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
                 let own_top = e.flag("subtotalTop", true);
                 f.subtotal_top = (own_top != table_subtotals_top).then_some(own_top);
                 f.repeat_labels = x14_ext(e, EXT_X14_FIELD).is_some_and(|x| x.flag("fillDownLabels", false));
+                f.insert_blank_row = e.flag("insertBlankRow", false);
                 if group == PivotDateGroup::None {
                     f.number_format = pivot_number_format(e, cx);
                 }

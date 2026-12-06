@@ -2073,6 +2073,15 @@ fn table_xml(pt: &PivotTable, name: &str, cache_id: u32, c: &Cache, axis_map: &[
     if let Some(c) = &pt.empty_caption {
         let _ = write!(s, " missingCaption=\"{}\"", esc_attr(c));
     }
+    if let Some(c) = &pt.error_caption {
+        s.push_str(" showError=\"1\"");
+        if !c.is_empty() {
+            let _ = write!(s, " errorCaption=\"{}\"", esc_attr(c));
+        }
+    }
+    if !pt.preserve_formatting {
+        s.push_str(" preserveFormatting=\"0\"");
+    }
     s.push_str(" updatedVersion=\"6\" minRefreshableVersion=\"3\"");
     if pt.autofit_on_update {
         s.push_str(" useAutoFormatting=\"1\"");
@@ -2126,20 +2135,24 @@ fn table_xml(pt: &PivotTable, name: &str, cache_id: u32, c: &Cache, axis_map: &[
     // The engine shows the Values row and the classic caption row only with field headers on.
     let values_row =
         col_idx.is_empty() && !compact && pt.show_headers && ((col_values.is_some() && pt.show_values_row) || (k == 1 && pt.classic_layout));
-    let first_data_row = if col_idx.is_empty() { 1 + usize::from(values_row) } else { 1 + col_idx.len() + usize::from(col_values.is_some()) };
+    let first_data_row = if col_idx.is_empty() {
+        usize::from(pt.show_headers || k > 0) + usize::from(values_row)
+    } else {
+        usize::from(pt.show_headers) + col_idx.len() + usize::from(col_values.is_some())
+    };
     let row_levels = row_idx.len() + usize::from(row_values.is_some());
-    let first_data_col = if row_levels == 0 && col_idx.is_empty() {
+    let first_data_col = if row_levels == 0 {
         0
     } else if compact {
         1
     } else {
-        row_levels.max(1)
+        row_levels
     };
     // Two or more value fields in Columns alone: Excel 365 adds a `Values` caption row
     // when field headers are shown. Page-filter layouts retain their classic header row
     // unless the table explicitly hides the Values row.
     let hide_values_row = col_values.is_some() && col_idx.is_empty() && (pages.is_empty() || !pt.show_values_row) && pt.show_headers;
-    let first_header_row = usize::from(!hide_values_row);
+    let first_header_row = if !pt.show_headers && !col_idx.is_empty() { 0 } else { usize::from(!hide_values_row).min(first_data_row) };
     let _ = write!(
         s,
         "<location ref=\"{}\" firstHeaderRow=\"{first_header_row}\" firstDataRow=\"{first_data_row}\" firstDataCol=\"{first_data_col}\"",
@@ -2480,6 +2493,9 @@ fn write_pivot_fields(
         let subtotals_top = af.and_then(|f| f.subtotal_top).unwrap_or(pt.subtotals_top);
         if !subtotals_top {
             s.push_str(" subtotalTop=\"0\"");
+        }
+        if af.is_some_and(|f| f.insert_blank_row) {
+            s.push_str(" insertBlankRow=\"1\"");
         }
         if axis.is_some() || ((f.itemized || f.group.is_some()) && (hidden.contains_key(&i) || c.slicer_fields.contains(&i))) {
             s.push('>');
