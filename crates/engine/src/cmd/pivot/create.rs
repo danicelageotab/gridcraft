@@ -30,15 +30,19 @@ pub fn default_source(s: &Session) -> Result<String> {
 pub(super) fn source_param(s: &Session, p: &Json) -> Result<String> {
     match str_param(p, "source").or_else(|| str_param(p, "range")) {
         Some(t) if !t.trim().is_empty() => {
-            // Bare ranges are on the active sheet; store them with the sheet name.
+            // Bare ranges and active-sheet-scoped defined names belong to the active sheet;
+            // store them with the sheet name so a PivotTable on a new or different sheet still resolves them.
             let d = s.doc()?;
-            let t = t.trim().trim_start_matches('=');
+            let t = t.trim().trim_start_matches('=').trim();
             if !t.contains('!')
-                && RangeRef::parse(t).is_some()
                 && let Some(sh) = d.wb.active()
-                && let Some(r) = RangeRef::parse(t)
             {
-                return Ok(pv::range_text(&sh.name, r));
+                if let Some(r) = RangeRef::parse(t) {
+                    return Ok(pv::range_text(&sh.name, r));
+                }
+                if d.wb.table(t).is_none() && d.wb.name_in_scope(t, Some(d.wb.active_sheet())).is_some() {
+                    return Ok(format!("{}!{t}", pv::quote_sheet(&sh.name)));
+                }
             }
             Ok(t.to_string())
         }
@@ -115,7 +119,8 @@ pub(super) fn insert_pivot(s: &mut Session, p: &Json) -> Result<Json> {
                 (at, CellRef::new(2, 0))
             }
         };
-        let mut pt = PivotTable { id, name: name.clone(), source: source.clone(), anchor, ..Default::default() };
+        let binding = cx.wb.bind_pivot_source(&source, si);
+        let mut pt = PivotTable { id, name: name.clone(), source: source.clone(), binding, anchor, ..Default::default() };
         let add = |pt: &mut PivotTable, list: &[Json], area: &str| -> Result<()> {
             for f in list {
                 match f {
@@ -157,6 +162,7 @@ pub(super) fn insert_pivot(s: &mut Session, p: &Json) -> Result<Json> {
         sh.pivots.push(pt);
         let pi = sh.pivots.len() - 1;
         let area = cx.refresh_pivot_report(si, pi, replace).map_err(other)?;
+        let anchor = cx.wb.sheet(si).and_then(|s| s.pivots.get(pi)).map(|p| p.anchor).unwrap_or(anchor);
         cx.wb.set_active_sheet(si);
         *cx.sel = crate::Selection::at(anchor);
         let sheet_name = cx.wb.sheet(si).map(|s| s.name.clone()).unwrap_or_default();
@@ -360,7 +366,7 @@ pub(super) fn pivot_json(wb: &Workbook, si: usize, pt: &PivotTable) -> Json {
         "source": pt.source,
         "rows": pt.rows.iter().map(field_json).collect::<Vec<_>>(),
         "columns": pt.columns.iter().map(field_json).collect::<Vec<_>>(),
-        "values": pt.values.iter().map(|v| json!({"field": v.source_col, "func": func_name(v.func), "name": v.name, "showAs": show_as_name(v.show_as), "numberFormat": v.number_format.as_ref().map(NumFmt::as_str)})).collect::<Vec<_>>(),
+        "values": pt.values.iter().map(|v| json!({"field": v.source_col, "func": func_name(v.func), "name": v.name, "showAs": show_as_name(v.show_as), "baseField": v.base_field, "numberFormat": v.number_format.as_ref().map(NumFmt::as_str)})).collect::<Vec<_>>(),
         "filters": pt.filters.iter().map(|f| json!({"field": f.source_col, "selected": f.selected, "report": !f.hidden && !in_axes(pt, &f.source_col)})).collect::<Vec<_>>(),
         "layout": layout_name(pt.layout),
         "grandTotalsRows": pt.grand_totals_rows,
@@ -369,6 +375,7 @@ pub(super) fn pivot_json(wb: &Workbook, si: usize, pt: &PivotTable) -> Json {
         "style": pt.style,
         "showHeaders": pt.show_headers,
         "calculatedFields": pt.calculated_fields.iter().map(|c| json!({"name": c.name, "formula": c.formula})).collect::<Vec<_>>(),
+        "calculatedItems": pt.calculated_items.iter().map(|c| json!({"field": c.field, "name": c.name, "formula": c.formula})).collect::<Vec<_>>(),
         "valuesOnRows": pt.values_on_rows,
         "valuesPosition": pt.values_position,
         "enableShowDetails": pt.enable_show_details,

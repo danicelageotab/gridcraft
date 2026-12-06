@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use gridcraft_core::{CellRef, RangeRef};
 use gridcraft_model::{
-    Anchor, Cell, Chart, ChartKind, LegendPos, NumFmt, PivotCalcField, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLayout, PivotShowAs,
-    PivotSort, PivotTable, PivotValue, Sheet, SlicerSource, StyleId, Workbook,
+    Anchor, Cell, Chart, ChartKind, LegendPos, NumFmt, PivotBaseField, PivotCalcField, PivotCalcItem, PivotDateGroup, PivotField, PivotFilter,
+    PivotFunc, PivotLayout, PivotShowAs, PivotSort, PivotTable, PivotValue, Sheet, SlicerSource, StyleId, Workbook,
 };
 use serde_json::{Value as Json, json};
 
@@ -32,7 +32,7 @@ pub use create::default_source;
 use create::{insert_pivot, options, show_details, summarize_table};
 #[cfg(test)]
 use fields::has_connected_slicer;
-use fields::{add_field, calculated_field, fields, list, move_field, remove_field, value_settings};
+use fields::{add_field, calculated_field, calculated_item, fields, list, move_field, remove_field, value_settings};
 use layout::{change_source, collapse, delete, filter, grand_totals, group, layout, refresh, refresh_all, sort};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -72,6 +72,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{pivot?, name, formula?: \"=Sales*0.1\" (fields bare or 'quoted'; evaluated on each cell's sums), delete?: bool, values?: bool (add a new field to Values, default true)} adds, changes or deletes a calculated field; without `name` opens the dialog → {name, formula, calculatedFields}",
             has_doc,
             calculated_field
+        ),
+        cmd!(
+            "pivot.calculatedItem",
+            "Calculated Item",
+            ["PivotTable Analyze", "Calculations"],
+            None,
+            "{pivot?, field, name, formula?: \"=East+West\" (items bare or 'quoted'), delete?: bool} adds, changes or deletes a calculated item on a Rows/Columns field → {field, name, formula, calculatedItems}",
+            has_doc,
+            calculated_item
         ),
         cmd!(
             "insert.pivotChart",
@@ -117,7 +126,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Value Field Settings",
             ["PivotTable Analyze", "Active Field"],
             None,
-            "{pivot?, field: caption or source field | index: n, func?, name?, showAs?: normal|percentOfGrandTotal|percentOfColumnTotal|percentOfRowTotal|runningTotal|rank, numberFormat?: \"#,##0\" | null, replace?}",
+            "{pivot?, field: caption or source field | index: n, func?, name?, showAs?: normal|percentOfGrandTotal|percentOfColumnTotal|percentOfRowTotal|runningTotal|rank, baseField?: string | null, numberFormat?: \"#,##0\" | null, replace?}",
             has_doc,
             value_settings
         ),

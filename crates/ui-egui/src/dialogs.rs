@@ -26,6 +26,7 @@ mod insert_function;
 mod names;
 mod paste;
 mod pivot;
+mod pivot_calc;
 mod ref_edit;
 mod show;
 mod sort_dialog;
@@ -1036,13 +1037,7 @@ impl Dialog {
                 dialog.result = Some(json!(go_to_entries(app)));
                 dialog
             }
-            "pivotCalculatedField" => Dialog::form(
-                "pivotCalculatedField",
-                "Insert Calculated Field",
-                "pivot.calculatedField",
-                vec![Text { key: "name", label: "Name:" }, Text { key: "formula", label: "Formula:" }],
-                json!({"pivot": p("pivot"), "name": p("name"), "formula": p("formula")}),
-            ),
+            "pivotCalculatedField" => pivot_calc::open(app, &params),
             "pivotOptions" | "pivotChangeSource" | "createPivotTable" | "recommendedPivotTables" | "pivotValueSettings" | "pivotGroup" => {
                 pivot::open(app, name, &params)?
             }

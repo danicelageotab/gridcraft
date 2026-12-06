@@ -1039,7 +1039,10 @@ fn keytip_htn_() {
 fn keytip_htp_() {
     let mut h = harness(blank());
     sequence(&mut h, "HTP", false);
-    assert!(h.state().message.is_some() || h.state().toast.is_some(), "HTP must invoke table.style and surface its missing-params error");
+    assert!(h.state().dialog.is_none(), "HTP must not open a dialog");
+    assert!(h.state().message.is_none(), "HTP must not open a message box");
+    assert!(h.state().toast.is_none(), "HTP must not raise a toast");
+    assert!(h.state().session.journal.is_empty(), "HTP must not journal");
 }
 
 #[test]
@@ -2742,7 +2745,8 @@ fn keytip_jts_() {
 fn keytip_jtv_() {
     let mut h = harness(blank());
     sequence(&mut h, "JTV", false);
-    assert!(h.state().message.is_some() || h.state().toast.is_some(), "JTV must invoke table.summarizePivot and surface its missing-params error");
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "JTV must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
 }
 
 #[test]

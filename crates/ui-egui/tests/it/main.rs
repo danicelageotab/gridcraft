@@ -101,6 +101,7 @@ mod pivot_filter_ui;
 mod pivot_pane;
 mod pivot_show_details;
 mod pivot_show_details_menu;
+mod pivot_ui_polish;
 mod pivot_ux_gaps;
 mod popup_dismissal;
 mod protect_password;

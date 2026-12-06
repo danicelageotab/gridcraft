@@ -156,7 +156,7 @@ pub(super) struct ColSpec {
 pub(super) struct Ctx<'a> {
     pub(super) pt: &'a PivotTable,
     pub(super) rows: Vec<&'a PivotField>,
-    pub(super) row_items: Vec<FieldItems>,
+    pub(super) row_items: &'a [FieldItems],
     pub(super) row_fmts: Vec<NumFmt>,
     /// Depth of Σ Values among the row fields when it sits in Rows (two or more value fields).
     pub(super) vpos: Option<usize>,
