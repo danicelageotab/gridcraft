@@ -815,7 +815,7 @@ impl KeptReader {
             }
         }
         // calcFeatures and the self-contained extensions (x14/x15 workbookPr, Mac entries); the
-        // table slicer list names the slicer caches the slicer reader reads.
+        // slicer lists name the slicer caches the slicer reader reads.
         let slicer_caches: HashSet<&str> =
             wb_rels.iter().filter(|r| !r.external && is_kind(r, &["slicerCache"]) && cx.pkg.has(&r.target)).map(|r| r.id.as_str()).collect();
         crate::extlist::keep_workbook(cx, wb_xml.child("extLst"), &mut p, &slicer_caches);
