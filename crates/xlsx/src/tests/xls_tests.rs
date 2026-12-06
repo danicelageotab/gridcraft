@@ -1449,3 +1449,507 @@ fn legacy_name_notice_checks_shared_and_array_callers_and_unanchored_consumers()
     assert!(first.contains("spelled like cells on the .xlsx grid") && first.contains("On2 (workbook)"), "{first}");
     assert!(!first.contains("These names from the Excel 97-2003 workbook"), "{first}");
 }
+
+// ---------------------------------------------------------------- GEOAPP-1899: BIFF8 PivotTable import
+
+fn xlstr_nocch(s: &str) -> Vec<u8> {
+    if s.is_empty() { vec![] } else { cat(&[&[0u8], s.as_bytes()]) }
+}
+
+fn boundsheet(pos: u32, name: &str) -> Vec<u8> {
+    rec(0x0085, &cat(&[&pos.to_le_bytes(), &[0, 0], &[name.len() as u8, 0], name.as_bytes()]))
+}
+
+fn sxdb(crdbdb: u32, idstm: u16, cfdbdb: u16, cfdb_tot: u16) -> Vec<u8> {
+    // [MS-XLS] §2.4.275: crdbdb(4), idstm(2), grbit(2), unused2(2), cfdbdb(2 @ off 10),
+    // cfdbTot(2 @ off 12), crdbUsed(2), vsType(2), cchWho(2 = 0xFFFF).
+    rec(0x00C6, &cat(&[&crdbdb.to_le_bytes(), &u16s(&[idstm, 0, 0, cfdbdb, cfdb_tot, 0, 1, 0xFFFF])]))
+}
+
+fn sxfdb(grbit: u16, base: u16, csxoper: u16, catm: u16, name: &str) -> Vec<u8> {
+    rec(0x00C7, &cat(&[&u16s(&[grbit, 0xFFFF, base, catm, csxoper, 0, catm]), &xlstr(name)]))
+}
+
+fn sxdtr(yr: u16, mon: u16, dom: u8, hr: u8, min: u8, sec: u8) -> Vec<u8> {
+    rec(0x00CE, &cat(&[&yr.to_le_bytes(), &mon.to_le_bytes(), &[dom, hr, min, sec]]))
+}
+
+fn build_xls_with_pivot(sxvs: u16, dcon: Option<Vec<u8>>, cache_stream: Option<Vec<u8>>) -> Vec<u8> {
+    // Build worksheet 0 ("Data") with real header + data rows so .xlsx round-trip resolves the source.
+    let label = |r: u16, c: u16, s: &str| rec(0x0204, &cat(&[&cell(r, c, 0), &xlstr(s)]));
+    let number = |r: u16, c: u16, v: f64| rec(0x0203, &cat(&[&cell(r, c, 0), &v.to_le_bytes()]));
+    let sheet0 = cat(&[
+        &bof(0x0010),
+        &label(0, 0, "Region"),
+        &label(0, 1, "Product"),
+        &label(0, 2, "Date"),
+        &label(0, 3, "Sales"),
+        &label(1, 0, "East"),
+        &label(1, 1, "Apples"),
+        &number(1, 2, 45292.0),
+        &number(1, 3, 100.0),
+        &eof(),
+    ]);
+    // Build worksheet 1 ("Report") containing SxView, 4 SxVd fields (Region, Product, Date, Sales),
+    // SxVi items, SxVdEx, SxIvd (rows=[0], cols=[-2, 1]), SxPi (page=[2]), SxDi (Sum+Count of Sales), SxEx.
+    let mut sxview_payload = u16s(&[
+        2, 8, 0, 4, // rwFirst..colLast (A3:E9)
+        2, 4, 1, // rwFirstHead, rwFirstData, colFirstData
+        0, 0, // iCache=0, reserved
+        2, 0, // sxaxis4Data=Col(2), ipos4Data=0
+        4, 1, 2, 1, 2, // cDim=4, cDimRw=1, cDimCol=2, cDimPg=1, cDimData=2
+        4, 4, // cRw, cCol
+        0x0003, 0, // grbit: fRwGrand | fColGrand
+        7, 0xFFFF, // cchName="SalesPT", cchData=absent
+    ]);
+    sxview_payload.extend_from_slice(&xlstr_nocch("SalesPT"));
+    let sxview = rec(0x00B0, &sxview_payload);
+
+    // Field 0 (Region): row axis, default subtotal on, Outline + subtotalTop=true, East collapsed, West hidden.
+    let vd0 = rec(0x00B1, &cat(&[&u16s(&[1, 1, 1, 2, 0xFFFF])]));
+    let vi0_0 = rec(0x00B2, &cat(&[&u16s(&[0, 0x0002, 0, 10]), &xlstr_nocch("East Coast")])); // collapsed + custom caption
+    let vi0_1 = rec(0x00B2, &u16s(&[0, 0x0001, 1, 0xFFFF])); // hidden
+    // [MS-XLS] §2.4.310: fAutoSort (0x0200) | fAscendSort (0x0400) | fOutline (0x0020_0000) | fSubtotalAtTop (0x0080_0000);
+    // offset 4 (i16) = isxdiAutoSort (0), offset 6 (i16) = isxdiAutoShow (-1), offset 8 = ifmt, offset 10 = cchSubName (0xFFFF).
+    let vdex0 = rec(0x0100, &cat(&[&(0x00A0_0600u32).to_le_bytes(), &u16s(&[0, 0xFFFF, 0, 0xFFFF])]));
+
+    // Field 1 (Product): col axis, default subtotal off, Tabular (outline=0), subtotalTop=false.
+    let vd1 = rec(0x00B1, &cat(&[&u16s(&[2, 0, 0, 1, 4]), &xlstr_nocch("Item")]));
+    let vi1_0 = rec(0x00B2, &u16s(&[0, 0, 0, 0xFFFF]));
+    let vdex1 = rec(0x0100, &cat(&[&0u32.to_le_bytes(), &u16s(&[0xFFFF, 0xFFFF, 0, 0xFFFF])]));
+
+    // Field 2 (Month grouped from Date): page axis, item 0 selected.
+    let vd2 = rec(0x00B1, &u16s(&[4, 1, 1, 1, 0xFFFF]));
+    let vi2_0 = rec(0x00B2, &u16s(&[0, 0, 0, 0xFFFF]));
+
+    // Field 3 (Sales): data axis.
+    let vd3 = rec(0x00B1, &u16s(&[8, 0, 0, 0, 0xFFFF]));
+
+    let ivd_row = rec(0x00B4, &u16s(&[0]));
+    let ivd_col = rec(0x00B4, &u16s(&[(-2i16) as u16, 1]));
+    let sxpi = rec(0x00B6, &u16s(&[2, 0, 0])); // field 2, item 0
+    let di0 = rec(0x00C5, &cat(&[&u16s(&[3, 0, 0, 0, 0, 0, 12]), &xlstr_nocch("Sum of Sales")]));
+    let di1 = rec(0x00C5, &cat(&[&u16s(&[3, 1, 7, 0, 0, 0, 14]), &xlstr_nocch("Count of Sales")])); // PctOfGrandTotal
+    // [MS-XLS] §2.4.282: crwPage at offset 10 (word 5); fEnableDrilldown is bit 1 at offset 16 (word 8).
+    let sxex = rec(0x00F1, &u16s(&[0, 0xFFFF, 0xFFFF, 0xFFFF, 0, 1, 1, 0x0002, 0x0000, 0xFFFF, 0xFFFF, 0xFFFF]));
+
+    let sheet1 = cat(&[
+        &bof(0x0010),
+        &sxview,
+        &vd0,
+        &vi0_0,
+        &vi0_1,
+        &vdex0,
+        &vd1,
+        &vi1_0,
+        &vdex1,
+        &vd2,
+        &vi2_0,
+        &vd3,
+        &ivd_row,
+        &ivd_col,
+        &sxpi,
+        &di0,
+        &di1,
+        &sxex,
+        &eof(),
+    ]);
+
+    let sx_globals = match dcon {
+        Some(d) => cat(&[&rec(0x00D5, &u16s(&[1])), &rec(0x00E3, &u16s(&[sxvs])), &d]),
+        None => cat(&[&rec(0x00D5, &u16s(&[1])), &rec(0x00E3, &u16s(&[sxvs]))]),
+    };
+    let head = cat(&[&bof(0x0005), &rec(0x0042, &u16s(&[1252])), &sx_globals]);
+    let bs0_len = boundsheet(0, "Data").len();
+    let bs1_len = boundsheet(0, "Report").len();
+    let s0_off = (head.len() + bs0_len + bs1_len + eof().len()) as u32;
+    let s1_off = s0_off + sheet0.len() as u32;
+    let workbook = cat(&[&head, &boundsheet(s0_off, "Data"), &boundsheet(s1_off, "Report"), &eof(), &sheet0, &sheet1]);
+
+    let mut streams: Vec<(&str, &[u8])> = vec![("Workbook", &workbook)];
+    if let Some(c) = &cache_stream {
+        streams.push(("_SX_DB_CUR/0001", c));
+    }
+    craft_cfb::write_streams(craft_cfb::Version::V3, &streams).unwrap()
+}
+
+#[test]
+fn xls_pivottable_imports_full_structure_and_roundtrips_to_xlsx() {
+    let dconref = {
+        // Data!$A$1:$D$5: rwFirst=0, rwLast=4, colFirst=0, colLast=3, stFile="\x02Data"
+        let mut p = u16s(&[0, 4]);
+        p.push(0);
+        p.push(3);
+        p.extend_from_slice(&5u16.to_le_bytes());
+        p.push(0); // compressed
+        p.push(2); // internal sheet marker
+        p.extend_from_slice(b"Data");
+        rec(0x0051, &p)
+    };
+    let cache = cat(&[
+        &sxdb(4, 1, 4, 4),
+        &sxfdb(0x0001, 0, 0, 2, "Region"),
+        &rec(0x00CD, &xlstr("East")),
+        &rec(0x00CD, &xlstr("West")),
+        &sxfdb(0x0001, 0, 0, 1, "Product"),
+        &rec(0x00CD, &xlstr("Apples")),
+        // Base date-grouped database field at idx 2 (< cfdbdb=4) with Excel's default ifdbBase=0:
+        // must bind to "Date", never column 0 ("Region").
+        &sxfdb(0x0011, 0, 1, 0, "Date"),
+        &rec(0x00CD, &xlstr("Jan")),
+        &rec(0x00D8, &u16s(&[5 << 2])), // SXRng: Months + 3 bound records (2 SXDtr + 1 SXInt)
+        &sxdtr(2024, 1, 1, 0, 0, 0),
+        &sxdtr(2024, 12, 31, 0, 0, 0),
+        &rec(0x00CC, &1i16.to_le_bytes()),
+        &sxfdb(0x0020, 0, 0, 0, "Sales"),
+        &rec(0x00C8, &[0, 0, 0]),
+        &rec(0x00C9, &100.0f64.to_le_bytes()),
+        &eof(),
+    ]);
+    let bytes = build_xls_with_pivot(1, Some(dconref), Some(cache));
+    let (wb, report) = read_xls(&bytes).unwrap();
+    assert!(report.warnings.iter().all(|w| !w.contains("PivotTables in .xls files are not imported yet")), "{:?}", report.warnings);
+    let report_sheet = wb.sheet(1).unwrap();
+    assert_eq!(report_sheet.pivots.len(), 1);
+    let pt = &report_sheet.pivots[0];
+    assert_xls_pivot_table_and_axes(pt);
+    assert_xls_pivot_values_and_filters(pt);
+
+    // Export to .xlsx and re-read preserves the imported PivotTable.
+    let xlsx = write_xlsx(&wb).unwrap();
+    let (reopened, _) = read_xlsx(&xlsx).unwrap();
+    let pt2 = &reopened.sheet(1).unwrap().pivots[0];
+    assert_eq!(pt2.name, "SalesPT");
+    assert_eq!(pt2.source, "Data!$A$1:$D$5");
+    assert_eq!(pt2.values_position, Some(0));
+    assert_eq!(pt2.columns[0].layout, Some(gridcraft_model::PivotLayout::Tabular));
+}
+
+fn assert_xls_pivot_table_and_axes(pt: &gridcraft_model::PivotTable) {
+    assert_eq!(pt.name, "SalesPT");
+    assert_eq!(pt.source, "Data!$A$1:$D$5");
+    assert_eq!(pt.anchor, CellRef::new(2, 0));
+    assert_eq!(pt.last_range, Some(RangeRef::new(CellRef::new(0, 0), CellRef::new(8, 4))));
+    assert_eq!(pt.layout, gridcraft_model::PivotLayout::Outline);
+    assert!(pt.subtotals_top);
+    assert!(!pt.enable_show_details);
+    assert!(!pt.values_on_rows);
+    assert_eq!(pt.values_position, Some(0));
+    assert_eq!(pt.rows.len(), 1);
+    assert_eq!(pt.rows[0].source_col, "Region");
+    assert_eq!(pt.rows[0].sort, gridcraft_model::PivotSort::Asc);
+    assert_eq!(pt.rows[0].sort_by.as_deref(), Some("Sum of Sales"));
+    assert_eq!(pt.rows[0].collapsed_items, vec!["East"]);
+    assert_eq!(pt.rows[0].item_captions, vec![("East".into(), "East Coast".into())]);
+    assert_eq!(pt.columns.len(), 1);
+    assert_eq!(pt.columns[0].source_col, "Product");
+    assert_eq!(pt.columns[0].caption.as_deref(), Some("Item"));
+    assert_eq!(pt.columns[0].layout, Some(gridcraft_model::PivotLayout::Tabular));
+    assert_eq!(pt.columns[0].subtotal, Some(false));
+    assert_eq!(pt.columns[0].subtotal_top, Some(false));
+}
+
+fn assert_xls_pivot_values_and_filters(pt: &gridcraft_model::PivotTable) {
+    assert_eq!(pt.values.len(), 2);
+    assert_eq!(pt.values[0].func, gridcraft_model::PivotFunc::Sum);
+    assert_eq!(pt.values[1].func, gridcraft_model::PivotFunc::Count);
+    assert_eq!(pt.values[1].show_as, gridcraft_model::PivotShowAs::PercentOfGrandTotal);
+    assert_eq!(pt.filters.len(), 2);
+    assert_eq!(pt.filters[0].source_col, "Region");
+    assert_eq!(pt.filters[0].selected, Some(vec!["East".into()]));
+    assert_eq!(pt.filters[1].source_col, "Date");
+    assert_eq!(pt.filters[1].date_group, gridcraft_model::PivotDateGroup::Months);
+    assert_eq!(pt.filters[1].selected, Some(vec!["Jan".into()]));
+}
+
+#[test]
+fn xls_pivottable_external_source_warns_and_keeps_plain_cells() {
+    let cache = cat(&[&sxdb(1, 1, 1, 1), &sxfdb(0x0001, 0, 0, 1, "Region"), &rec(0x00CD, &xlstr("East")), &eof()]);
+    let bytes = build_xls_with_pivot(2, None, Some(cache));
+    let (wb, report) = read_xls(&bytes).unwrap();
+    assert!(wb.sheet(1).unwrap().pivots.is_empty());
+    assert!(report.warnings.iter().any(|w| w.contains("external data source")), "{:?}", report.warnings);
+}
+
+#[test]
+fn xls_pivottable_spec_records_and_bit_positions() {
+    // Covers [MS-XLS] fixes: SXInt (0x00CC) vs SxNil (0x00CF) + placeholder on malformed item,
+    // SXDtr (dom u8 at off 4, hr u8 at off 5 -> Excel serial text), non-finite SXNum -> "#NUM!",
+    // SXFDB fShortIitms (0x0200) vs fCalculatedField (0x8000), SXDBB/catm/SXRng bounds,
+    // SXVDEx bits & offset 4 isxdiAutoSort, and SXEx offset 16 fEnableDrilldown.
+    let label = |r: u16, c: u16, s: &str| rec(0x0204, &cat(&[&cell(r, c, 0), &xlstr(s)]));
+    let number = |r: u16, c: u16, v: f64| rec(0x0203, &cat(&[&cell(r, c, 0), &v.to_le_bytes()]));
+    let sheet0 = cat(&[&bof(0x0010), &label(0, 0, "Mixed"), &label(0, 1, "Sales"), &number(1, 0, 1.0), &number(1, 1, 10.0), &eof()]);
+    let mut sxview_payload = u16s(&[
+        2, 8, 0, 3, // A3:D9
+        2, 4, 1, // head/data
+        0, 0, // iCache=0
+        2, 0, // sxaxis4Data=Col, ipos4Data=0
+        2, 1, 0, 0, 1, // cDim=2, cDimRw=1, cDimCol=0, cDimPg=0, cDimData=1
+        4, 2, // cRw, cCol
+        0x0003, 0, // grbit
+        6, 0xFFFF, // "SpecPT"
+    ]);
+    sxview_payload.extend_from_slice(&xlstr_nocch("SpecPT"));
+    let sxview = rec(0x00B0, &sxview_payload);
+    // Field 0 (Mixed): 6 items — hide item 1 ((blank)) so selected lists items 0, 2, 3, 4, 5.
+    let vd0 = rec(0x00B1, &u16s(&[1, 1, 1, 6, 0xFFFF]));
+    let vi0 = rec(0x00B2, &u16s(&[0, 0, 0, 0xFFFF])); // SXInt(-42)
+    let vi1 = rec(0x00B2, &u16s(&[0, 0x0001, 1, 0xFFFF])); // SxNil ((blank)) - hidden
+    let vi2 = rec(0x00B2, &u16s(&[0, 0, 2, 0xFFFF])); // malformed SXInt -> ""
+    let vi3 = rec(0x00B2, &u16s(&[0, 0, 3, 0xFFFF])); // SXDtr(2024-01-15 12:00:00) -> "45306.5"
+    let vi4 = rec(0x00B2, &u16s(&[0, 0, 4, 0xFFFF])); // SXNum(NaN) -> "#NUM!"
+    let vi5 = rec(0x00B2, &u16s(&[0, 0, 5, 0xFFFF])); // SXString("After")
+    // SXVDEx: fAutoSort (0x0200), descending (fAscendSort=0), fOutline (0x0020_0000),
+    // fInsertBlankRow (0x0040_0000) WITHOUT fSubtotalAtTop (0x0080_0000); isxdiAutoSort = 0 at offset 4.
+    let vdex0 = rec(0x0100, &cat(&[&(0x0060_0200u32).to_le_bytes(), &u16s(&[0, 0xFFFF, 0, 0xFFFF])]));
+    let vd1 = rec(0x00B1, &u16s(&[8, 0, 0, 0, 0xFFFF]));
+    let ivd_row = rec(0x00B4, &u16s(&[0]));
+    let di0 = rec(0x00C5, &cat(&[&u16s(&[1, 0, 0, 0, 0, 0, 12]), &xlstr_nocch("Sum of Sales")]));
+    // SXEx: offset 14 = 0x0000, offset 16 = 0x0002 (fEnableDrilldown = true).
+    let sxex = rec(0x00F1, &u16s(&[0, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0, 0x0000, 0x0002, 0xFFFF, 0xFFFF, 0xFFFF]));
+    let sheet1 = cat(&[&bof(0x0010), &sxview, &vd0, &vi0, &vi1, &vi2, &vi3, &vi4, &vi5, &vdex0, &vd1, &ivd_row, &di0, &sxex, &eof()]);
+
+    let dconref = {
+        let mut p = u16s(&[0, 2]);
+        p.push(0);
+        p.push(1);
+        p.extend_from_slice(&5u16.to_le_bytes());
+        p.push(0);
+        p.push(2);
+        p.extend_from_slice(b"Data");
+        rec(0x0051, &p)
+    };
+    let sx_globals = cat(&[&rec(0x00D5, &u16s(&[1])), &rec(0x00E3, &u16s(&[1])), &dconref]);
+    let head = cat(&[&bof(0x0005), &rec(0x0042, &u16s(&[1252])), &sx_globals]);
+    let s0_off = (head.len() + boundsheet(0, "Data").len() + boundsheet(0, "Report").len() + eof().len()) as u32;
+    let s1_off = s0_off + sheet0.len() as u32;
+    let workbook = cat(&[&head, &boundsheet(s0_off, "Data"), &boundsheet(s1_off, "Report"), &eof(), &sheet0, &sheet1]);
+
+    // Cache: Mixed has fAllAtoms (0x0001) | fShortIitms (0x0200) — must NOT warn about calculated fields!
+    // 6 items matching catm=6, followed by an extra trailing SXString past catm that must be ignored,
+    // then Sales with catm=0 and SXDBB + inline values that must be ignored.
+    let cache = cat(&[
+        &sxdb(2, 1, 2, 2),
+        &sxfdb(0x0201, 0, 0, 6, "Mixed"),
+        &rec(0x00CC, &(-42i16).to_le_bytes()), // idx 0: SXInt = -42
+        &rec(0x00CF, &[]),                     // idx 1: SxNil = "(blank)"
+        &rec(0x00CC, &[0x01]),                 // idx 2: malformed 1-byte SXInt -> "" (preserves idx 3..5)
+        &sxdtr(2024, 1, 15, 12, 0, 0),         // idx 3: SXDtr -> "45306.5"
+        &rec(0x00C9, &f64::NAN.to_le_bytes()), // idx 4: non-finite SXNum -> "#NUM!"
+        &rec(0x00CD, &xlstr("After")),         // idx 5: SXString("After")
+        &rec(0x00CD, &xlstr("ExtraPastCatm")), // past catm=6 -> ignored
+        &sxfdb(0x0020, 0, 0, 0, "Sales"),
+        &rec(0x00C8, &[0]),
+        &rec(0x00C9, &999.0f64.to_le_bytes()),
+        &eof(),
+    ]);
+    let bytes = craft_cfb::write_streams(craft_cfb::Version::V3, &[("Workbook", &workbook), ("_SX_DB_CUR/0001", &cache)]).unwrap();
+    let (wb, report) = read_xls(&bytes).unwrap();
+    assert!(
+        report.warnings.iter().all(|w| !w.contains("calculated fields")),
+        "fShortIitms (0x0200) must not trigger calculated-field warning: {:?}",
+        report.warnings
+    );
+    let pt = &wb.sheet(1).unwrap().pivots[0];
+    assert!(pt.enable_show_details, "SXEx offset 16 bit 1 enables drilldown");
+    assert!(!pt.subtotals_top, "SXVDEx bit 22 is fInsertBlankRow, not fSubtotalAtTop");
+    assert_eq!(pt.rows[0].sort, gridcraft_model::PivotSort::Desc);
+    assert_eq!(pt.rows[0].sort_by.as_deref(), Some("Sum of Sales"));
+    assert_eq!(pt.filters[0].selected, Some(vec!["-42".into(), "".into(), "45306.5".into(), "#NUM!".into(), "After".into()]));
+
+    // Now set bit 15 (0x8000 = fCalculatedField) on a third field and confirm the warning fires.
+    let cache_calc = cat(&[
+        &sxdb(2, 1, 2, 3),
+        &sxfdb(0x0001, 0, 0, 1, "Mixed"),
+        &rec(0x00CD, &xlstr("A")),
+        &sxfdb(0x0020, 0, 0, 0, "Sales"),
+        &sxfdb(0x8000, 0, 0, 0, "Calc"),
+        &eof(),
+    ]);
+    let bytes_calc = craft_cfb::write_streams(craft_cfb::Version::V3, &[("Workbook", &workbook), ("_SX_DB_CUR/0001", &cache_calc)]).unwrap();
+    let (_, report_calc) = read_xls(&bytes_calc).unwrap();
+    assert!(report_calc.warnings.iter().any(|w| w.contains("calculated fields")), "{:?}", report_calc.warnings);
+}
+
+#[test]
+fn xls_pivottable_encrypted_workbook_skips_ciphertext_with_warning() {
+    let dconref = {
+        let mut p = u16s(&[0, 4]);
+        p.push(0);
+        p.push(3);
+        p.extend_from_slice(&5u16.to_le_bytes());
+        p.push(0);
+        p.push(2);
+        p.extend_from_slice(b"Data");
+        rec(0x0051, &p)
+    };
+    let cache = cat(&[&sxdb(1, 1, 1, 1), &sxfdb(0x0001, 0, 0, 1, "Region"), &rec(0x00CD, &xlstr("East")), &eof()]);
+    // Build a normal pivot workbook, extract its Workbook stream, encrypt with Excel's default
+    // password ("VelvetSweatshop") so craft-xls decrypts and opens it, and re-pack into CFB.
+    let plain_bytes = build_xls_with_pivot(1, Some(dconref), Some(cache.clone()));
+    let cf = craft_cfb::CompoundFile::open(&plain_bytes).unwrap();
+    let wb_stream = cf.read(cf.child(0, "Workbook").unwrap()).unwrap();
+    let enc_stream = craft_xls::testing::encrypt_rc4(&wb_stream, "VelvetSweatshop").unwrap();
+    let enc_bytes = craft_cfb::write_streams(craft_cfb::Version::V3, &[("Workbook", &enc_stream), ("_SX_DB_CUR/0001", &cache)]).unwrap();
+
+    let (wb, report) = read_xls(&enc_bytes).unwrap();
+    assert!(wb.sheet(1).unwrap().pivots.is_empty(), "encrypted stream must not be parsed as raw ciphertext");
+    assert!(report.warnings.iter().any(|w| w.contains("encrypted .xls")), "expected encrypted pivot warning: {:?}", report.warnings);
+}
+
+#[test]
+fn xls_pivottable_enforces_limits_and_dedupes_caches_and_pages() {
+    let label = |r: u16, c: u16, s: &str| rec(0x0204, &cat(&[&cell(r, c, 0), &xlstr(s)]));
+    let sheet0 = cat(&[&bof(0x0010), &label(0, 0, "Region"), &label(1, 0, "East"), &eof()]);
+    let mut sxview_payload = u16s(&[2, 5, 0, 1, 2, 3, 1, 0, 0, 2, 0, 1, 0, 0, 1, 0, 1, 1, 0, 0, 4, 0xFFFF]);
+    sxview_payload.extend_from_slice(&xlstr_nocch("PT01"));
+    let sxview = rec(0x00B0, &sxview_payload);
+    let vd0 = rec(0x00B1, &u16s(&[4, 1, 1, 2, 0xFFFF]));
+    let vi0 = rec(0x00B2, &u16s(&[0, 0, 0, 0xFFFF]));
+    let vi1 = rec(0x00B2, &u16s(&[0, 0x0001, 1, 0xFFFF]));
+    // Repeat the same page field (isxvd=0, isxvi=0x7FFD) 200 times in one SXPI record.
+    let mut sxpi_payload = Vec::new();
+    for _ in 0..200 {
+        sxpi_payload.extend_from_slice(&u16s(&[0, 0x7FFD, 0]));
+    }
+    let sxpi = rec(0x00B6, &sxpi_payload);
+    let sheet1 = cat(&[&bof(0x0010), &sxview, &vd0, &vi0, &vi1, &sxpi, &eof()]);
+
+    let dconref = {
+        let mut p = u16s(&[0, 2]);
+        p.push(0);
+        p.push(0);
+        p.extend_from_slice(&5u16.to_le_bytes());
+        p.push(0);
+        p.push(2);
+        p.extend_from_slice(b"Data");
+        rec(0x0051, &p)
+    };
+    // Emit 500 duplicate REC_SXSTREAMID records all pointing to idstm=1.
+    let mut sx_globals = cat(&[&rec(0x00D5, &u16s(&[1])), &rec(0x00E3, &u16s(&[1])), &dconref]);
+    for _ in 0..500 {
+        sx_globals.extend_from_slice(&rec(0x00D5, &u16s(&[1])));
+    }
+    let head = cat(&[&bof(0x0005), &rec(0x0042, &u16s(&[1252])), &sx_globals]);
+    let s0_off = (head.len() + boundsheet(0, "Data").len() + boundsheet(0, "Report").len() + eof().len()) as u32;
+    let s1_off = s0_off + sheet0.len() as u32;
+    let workbook = cat(&[&head, &boundsheet(s0_off, "Data"), &boundsheet(s1_off, "Report"), &eof(), &sheet0, &sheet1]);
+    let cache = cat(&[&sxdb(2, 1, 1, 1), &sxfdb(0x0001, 0, 0, 2, "Region"), &rec(0x00CD, &xlstr("East")), &rec(0x00CD, &xlstr("West")), &eof()]);
+    let bytes = craft_cfb::write_streams(craft_cfb::Version::V3, &[("Workbook", &workbook), ("_SX_DB_CUR/0001", &cache)]).unwrap();
+
+    // Duplicate SXSTREAMIDs and duplicate SXPI page entries are deduplicated.
+    let (wb, _) = read_xls(&bytes).unwrap();
+    let pt = &wb.sheet(1).unwrap().pivots[0];
+    assert_eq!(pt.filters.len(), 1, "duplicate SXPI entries must be deduplicated");
+    assert_eq!(pt.filters[0].selected, Some(vec!["East".into()]));
+
+    // Tight read_xls_budgeted max_text limit stops PivotTable string allocation cleanly with a warning.
+    let (wb_tight, report_tight) =
+        crate::xls::read_xls_budgeted(&bytes, craft_xls::Limits { max_text: 24, ..Default::default() }, Default::default()).unwrap();
+    assert!(wb_tight.sheet(1).unwrap().pivots.is_empty());
+    assert!(report_tight.warnings.iter().any(|w| w.contains("exceeded import limits")), "expected limit warning: {:?}", report_tight.warnings);
+}
+
+#[test]
+fn xls_pivottable_date_grouping_respects_cfdbdb_for_base_and_derived_fields() {
+    // [MS-XLS] §2.4.275 / §2.4.283 / §2.2.5.3.7:
+    // - Database fields (idx < cfdbdb) write ifdbBase = 0 (including the base field of a date
+    //   grouping at col >= 1) and must keep their own column name ("Date"), not col 0 ("Region").
+    // - Derived parent date-grouping fields (idx >= cfdbdb) follow ifdbBase < cfdbdb to resolve
+    //   the base column name ("Date"), while out-of-range ifdbBase (>= cfdbdb) falls back safely.
+    let label = |r: u16, c: u16, s: &str| rec(0x0204, &cat(&[&cell(r, c, 0), &xlstr(s)]));
+    let number = |r: u16, c: u16, v: f64| rec(0x0203, &cat(&[&cell(r, c, 0), &v.to_le_bytes()]));
+    let sheet0 = cat(&[
+        &bof(0x0010),
+        &label(0, 0, "Region"),
+        &label(0, 1, "Product"),
+        &label(0, 2, "Date"),
+        &label(0, 3, "Sales"),
+        &label(1, 0, "East"),
+        &label(1, 1, "Apples"),
+        &number(1, 2, 45292.0),
+        &number(1, 3, 100.0),
+        &eof(),
+    ]);
+    // 6 cache fields: 4 database (Region=0, Product=1, Date/Months=2, Sales=3)
+    // + 2 derived (Years=4 with ifdbBase=2, Quarters=5 with invalid ifdbBase=4 >= cfdbdb).
+    let mut sxview_payload = u16s(&[
+        2, 8, 0, 4, // A3:E9
+        2, 4, 1, // head/data
+        0, 0, // iCache=0
+        2, 0, // sxaxis4Data=Col, ipos4Data=0
+        6, 3, 0, 0, 1, // cDim=6, cDimRw=3 (Years, Date/Months, Quarters), cDimCol=0, cDimPg=0, cDimData=1
+        4, 2, // cRw, cCol
+        0x0003, 0, // grbit
+        6, 0xFFFF, // "DatePT"
+    ]);
+    sxview_payload.extend_from_slice(&xlstr_nocch("DatePT"));
+    let sxview = rec(0x00B0, &sxview_payload);
+    let vd0 = rec(0x00B1, &u16s(&[0, 0, 0, 0, 0xFFFF])); // Region (unused)
+    let vd1 = rec(0x00B1, &u16s(&[0, 0, 0, 0, 0xFFFF])); // Product (unused)
+    let vd2 = rec(0x00B1, &u16s(&[1, 1, 1, 1, 0xFFFF])); // Date (Months, base field at idx 2)
+    let vi2 = rec(0x00B2, &u16s(&[0, 0, 0, 0xFFFF]));
+    let vd3 = rec(0x00B1, &u16s(&[8, 0, 0, 0, 0xFFFF])); // Sales (data)
+    let vd4 = rec(0x00B1, &u16s(&[1, 1, 1, 1, 0xFFFF])); // Years (derived field at idx 4, base=2)
+    let vi4 = rec(0x00B2, &u16s(&[0, 0, 0, 0xFFFF]));
+    let vd5 = rec(0x00B1, &u16s(&[1, 1, 1, 1, 0xFFFF])); // Quarters (derived field at idx 5, invalid base=4)
+    let vi5 = rec(0x00B2, &u16s(&[0, 0, 0, 0xFFFF]));
+    let ivd_row = rec(0x00B4, &u16s(&[4, 2, 5]));
+    let di0 = rec(0x00C5, &cat(&[&u16s(&[3, 0, 0, 0, 0, 0, 12]), &xlstr_nocch("Sum of Sales")]));
+    let sheet1 = cat(&[&bof(0x0010), &sxview, &vd0, &vd1, &vd2, &vi2, &vd3, &vd4, &vi4, &vd5, &vi5, &ivd_row, &di0, &eof()]);
+
+    let dconref = {
+        let mut p = u16s(&[0, 2]);
+        p.push(0);
+        p.push(3);
+        p.extend_from_slice(&5u16.to_le_bytes());
+        p.push(0);
+        p.push(2);
+        p.extend_from_slice(b"Data");
+        rec(0x0051, &p)
+    };
+    let sx_globals = cat(&[&rec(0x00D5, &u16s(&[1])), &rec(0x00E3, &u16s(&[1])), &dconref]);
+    let head = cat(&[&bof(0x0005), &rec(0x0042, &u16s(&[1252])), &sx_globals]);
+    let s0_off = (head.len() + boundsheet(0, "Data").len() + boundsheet(0, "Report").len() + eof().len()) as u32;
+    let s1_off = s0_off + sheet0.len() as u32;
+    let workbook = cat(&[&head, &boundsheet(s0_off, "Data"), &boundsheet(s1_off, "Report"), &eof(), &sheet0, &sheet1]);
+
+    let cache = cat(&[
+        &sxdb(1, 1, 4, 6),
+        &sxfdb(0x0001, 0, 0, 1, "Region"),
+        &rec(0x00CD, &xlstr("East")),
+        &sxfdb(0x0001, 0, 0, 1, "Product"),
+        &rec(0x00CD, &xlstr("Apples")),
+        // Base date-grouped field at idx 2 (< cfdbdb=4): Excel sets ifdbBase=0.
+        &sxfdb(0x0019, 0, 1, 0, "Date"),
+        &rec(0x00CD, &xlstr("Jan")),
+        &rec(0x00D8, &u16s(&[5 << 2])), // Months
+        &sxdtr(2024, 1, 1, 0, 0, 0),
+        &sxdtr(2024, 12, 31, 0, 0, 0),
+        &rec(0x00CC, &1i16.to_le_bytes()),
+        &sxfdb(0x0020, 0, 0, 0, "Sales"),
+        // Derived parent field at idx 4 (>= cfdbdb=4): ifdbBase=2 points to "Date".
+        &sxfdb(0x0011, 2, 1, 0, "Years"),
+        &rec(0x00CD, &xlstr("2024")),
+        &rec(0x00D8, &u16s(&[7 << 2])), // Years
+        &sxdtr(2024, 1, 1, 0, 0, 0),
+        &sxdtr(2024, 12, 31, 0, 0, 0),
+        &rec(0x00CC, &1i16.to_le_bytes()),
+        // Derived field at idx 5 with out-of-range ifdbBase=4 (>= cfdbdb=4): falls back to own name.
+        &sxfdb(0x0011, 4, 1, 0, "Quarters"),
+        &rec(0x00CD, &xlstr("Qtr1")),
+        &rec(0x00D8, &u16s(&[6 << 2])), // Quarters
+        &sxdtr(2024, 1, 1, 0, 0, 0),
+        &sxdtr(2024, 12, 31, 0, 0, 0),
+        &rec(0x00CC, &1i16.to_le_bytes()),
+        &eof(),
+    ]);
+    let bytes = craft_cfb::write_streams(craft_cfb::Version::V3, &[("Workbook", &workbook), ("_SX_DB_CUR/0001", &cache)]).unwrap();
+    let (wb, _) = read_xls(&bytes).unwrap();
+    let pt = &wb.sheet(1).unwrap().pivots[0];
+    assert_eq!(pt.rows.len(), 3);
+    assert_eq!((pt.rows[0].source_col.as_str(), pt.rows[0].date_group), ("Date", gridcraft_model::PivotDateGroup::Years));
+    assert_eq!((pt.rows[1].source_col.as_str(), pt.rows[1].date_group), ("Date", gridcraft_model::PivotDateGroup::Months));
+    assert_eq!((pt.rows[2].source_col.as_str(), pt.rows[2].date_group), ("Quarters", gridcraft_model::PivotDateGroup::Quarters));
+}
