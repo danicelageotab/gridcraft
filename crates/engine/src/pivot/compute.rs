@@ -1,8 +1,11 @@
-use super::items::{Acc, ByValue, CompiledGrouping, FieldItems, build_tree, collect_siblings, date_flags, distinct_labels, label_passes, selects};
+use super::items::{
+    Acc, ByValue, CompiledGrouping, FieldItems, FilterSelection, build_tree, collect_siblings, date_flags, distinct_labels, item_label_grouped,
+    label_passes, selects,
+};
 use super::output::{
     AggMap, CellKind, ColKind, ColSpec, Ctx, Grid, Line, LineKind, Output, RowKind, ValSrc, caption, data_cols_exceed_sheet, flatten_cols,
 };
-use super::show_as::{ShowCache, ShowContext, show_value};
+use super::show_as::{ShowCache, ShowContext, has_running_base, show_value};
 use gridcraft_model::PivotValueFilter;
 
 use super::{
@@ -86,8 +89,8 @@ struct AggregateInput<'a> {
     extra: &'a [usize],
     filters: &'a [(usize, &'a PivotFilter, CompiledGrouping<'a>, bool)],
     filter_fmts: &'a [NumFmt],
-    /// Each filter's selected Unicode-lowercase labels, so each record can probe by key.
-    filter_sets: &'a [Option<HashSet<String>>],
+    /// Each filter's compiled item selection (typed keys when set, else Unicode-lowercase labels).
+    filter_sets: &'a [Option<FilterSelection>],
     /// Label filters, with the source column, field grouping and number format of their field.
     label_filters: &'a [(usize, &'a gridcraft_model::PivotLabelFilter, CompiledGrouping<'a>, &'a NumFmt)],
     col_collapsed: &'a [HashSet<String>],
@@ -616,7 +619,10 @@ impl ValueLookup<'_> {
                         .col(name)
                         .and_then(|column| self.extra.iter().position(|extra_column| *extra_column == column))
                         .and_then(|index| accumulators.get(self.value_count + index))
-                        .map(|acc| acc.result(PivotFunc::Sum))
+                        .map(|acc| match acc.result(PivotFunc::Sum) {
+                            Value::Empty => Value::Number(0.0),
+                            v => v,
+                        })
                         .unwrap_or(Value::Number(0.0))
                 };
                 Some(self.calc.value(self.wb, *index, &sum))
@@ -664,7 +670,7 @@ impl ValueLookup<'_> {
             {
                 let fi = self.row_items.get(d)?;
                 let val = aci.set.value(self.wb, ci_idx, &|ref_name| {
-                    let Some(ref_id) = fi.find(ref_name) else { return Value::Empty };
+                    let Some(ref_id) = fi.find(ref_name, None) else { return Value::Empty };
                     let mut sub = row_path.to_vec();
                     sub[d] = ref_id;
                     self.get_inner(&sub, col_path, value_index, true).unwrap_or(Value::Empty)
@@ -679,7 +685,7 @@ impl ValueLookup<'_> {
             {
                 let fi = self.col_items.get(d)?;
                 let val = aci.set.value(self.wb, ci_idx, &|ref_name| {
-                    let Some(ref_id) = fi.find(ref_name) else { return Value::Empty };
+                    let Some(ref_id) = fi.find(ref_name, None) else { return Value::Empty };
                     let mut sub = col_path.to_vec();
                     sub[d] = ref_id;
                     self.get_inner(row_path, &sub, value_index, include_row_totals).unwrap_or(Value::Empty)
@@ -771,23 +777,33 @@ fn report_filter_caption(
     src: &Source,
     (col, filter, group, _): &ReportFilter<'_>,
     fmt: &NumFmt,
-    sel: Option<&HashSet<String>>,
+    sel: Option<&FilterSelection>,
 ) -> String {
-    match (&filter.selected, sel) {
-        (None, _) => "(All)".to_string(),
-        (Some(v), _) if v.is_empty() => "(None)".to_string(),
-        (Some(v), _) if v.len() == 1 => v.first().cloned().unwrap_or_default(),
-        (Some(v), Some(keys)) if keys.len() == 1 => v.first().cloned().unwrap_or_default(),
-        (Some(_), Some(keys))
-            if !src.rows.is_empty() && {
-                let code = fmt.display_code(wb.region);
-                src.rows.iter().all(|rec| selects(keys, wb, rec.get(*col).unwrap_or(&Value::Empty), group, code))
-            } =>
-        {
-            "(All)".to_string()
-        }
-        (Some(_), _) => "(Multiple Items)".to_string(),
+    let Some(s) = sel else {
+        return "(All)".to_string();
+    };
+    if s.is_empty() {
+        return "(None)".to_string();
     }
+    if s.len() == 1 {
+        if let Some(label) = filter.selected.as_deref().and_then(|v| v.first()) {
+            return label.clone();
+        }
+        let code = fmt.display_code(wb.region);
+        if let Some(label) = src.rows.iter().find_map(|rec| {
+            let v = rec.get(*col).unwrap_or(&Value::Empty);
+            selects(s, wb, v, group, code).then(|| item_label_grouped(wb, v, group, code))
+        }) {
+            return label;
+        }
+    }
+    if !src.rows.is_empty() {
+        let code = fmt.display_code(wb.region);
+        if src.rows.iter().all(|rec| selects(s, wb, rec.get(*col).unwrap_or(&Value::Empty), group, code)) {
+            return "(All)".to_string();
+        }
+    }
+    "(Multiple Items)".to_string()
 }
 
 fn values_position(pt: &PivotTable, src: &Source, value_count: usize) -> Option<usize> {
@@ -846,7 +862,10 @@ fn acc_value(input: &AggregateInput<'_>, calc: &CalcSet, accs: &[Acc], vi: usize
                     .col(name)
                     .and_then(|c| input.extra.iter().position(|x| *x == c))
                     .and_then(|j| accs.get(k + j))
-                    .map(|a| a.result(PivotFunc::Sum))
+                    .map(|a| match a.result(PivotFunc::Sum) {
+                        Value::Empty => Value::Number(0.0),
+                        v => v,
+                    })
                     .unwrap_or(Value::Number(0.0))
             };
             Some(calc.value(input.wb, *i, &sum))
@@ -1013,8 +1032,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
 
     // ---- aggregate
     let filter_fmts: Vec<_> = filters.iter().map(|f| fmt_of(f.0)).collect();
-    let filter_sets: Vec<Option<HashSet<String>>> =
-        filters.iter().map(|(_, field, _, _)| field.selected.as_ref().map(|s| s.iter().map(|v| v.to_lowercase()).collect())).collect();
+    let filter_sets: Vec<Option<FilterSelection>> = filters.iter().map(|(_, field, _, _)| FilterSelection::from_filter(field)).collect();
     let col_collapsed: Vec<HashSet<String>> = cols.iter().map(|(_, f)| f.collapsed_items.iter().map(|v| v.to_lowercase()).collect()).collect();
     let field_fmt = |c: usize, f: &PivotField| f.number_format.clone().unwrap_or_else(|| fmt_of(c));
     let row_fmts: Vec<_> = rows.iter().map(|(c, f)| field_fmt(*c, f)).collect();
@@ -1110,7 +1128,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
         let mut path = Vec::new();
         for ((_, o), oi) in others.iter().zip(other_items) {
             let Some(e) = f.sort_scope.iter().find(|e| e.is_of(o)) else { break };
-            match oi.find(&e.item) {
+            match oi.find(&e.item, e.item_key.as_deref()) {
                 Some(i) => path.push(i),
                 None => return Vec::new(),
             }
@@ -1351,6 +1369,14 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
     })
 }
 
+fn write_empty_caption(g: &mut Grid, r: usize, col: usize, ck: CellKind, pt: &PivotTable, data_fmt: &[Option<NumFmt>], vi: usize) {
+    if let Some(c) = &pt.empty_caption {
+        let v = c.trim().parse::<f64>().ok().filter(|x| x.is_finite()).map(Value::number).unwrap_or_else(|| Value::text(c.as_str()));
+        let fmt = if matches!(v, Value::Number(_)) { data_fmt.get(vi).cloned().flatten() } else { None };
+        g.set(r, col, v, ck, 0, fmt);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fill_line_values(
     g: &mut Grid,
@@ -1375,7 +1401,7 @@ fn fill_line_values(
         let cp = spec.path.as_slice();
         let raw = show.lookup.get(rp, cp, *vi);
         let has_records = raw.is_some();
-        let make_ctx = || ShowContext {
+        let context = ShowContext {
             row_path: rp,
             col_path: cp,
             value_index: *vi,
@@ -1388,53 +1414,46 @@ fn fill_line_values(
             cache: show.cache,
         };
         let shown = match raw {
-            Some(raw) => show_value(vdef, raw, show.lookup, &make_ctx()),
-            None if matches!(vdef.show_as, PivotShowAs::RunningTotal | PivotShowAs::PercentRunningTotal) => {
-                let carried = show_value(vdef, Value::Empty, show.lookup, &make_ctx());
-                if matches!(carried, Value::Empty) {
-                    if let Some(c) = &pt.empty_caption {
-                        let v = c.trim().parse::<f64>().ok().filter(|x| x.is_finite()).map(Value::number).unwrap_or_else(|| Value::text(c.as_str()));
-                        let fmt = if matches!(v, Value::Number(_)) { data_fmt.get(*vi).cloned().flatten() } else { None };
-                        g.set(r, l + j, v, ck, 0, fmt);
-                    }
-                    continue;
-                }
-                carried
+            Some(raw) => show_value(vdef, raw, show.lookup, &context),
+            None if matches!(vdef.show_as, PivotShowAs::RunningTotal | PivotShowAs::PercentRunningTotal)
+                && (!rp.is_empty() || !cp.is_empty())
+                && has_running_base(vdef, &context) =>
+            {
+                show_value(vdef, Value::Empty, show.lookup, &context)
             }
-            None => {
-                // No records: blank, or the "For empty cells show" caption (a number when it
-                // reads as one, as Excel stores `missingCaption="0"`).
-                if let Some(c) = &pt.empty_caption {
-                    let v = c.trim().parse::<f64>().ok().filter(|x| x.is_finite()).map(Value::number).unwrap_or_else(|| Value::text(c.as_str()));
-                    let fmt = if matches!(v, Value::Number(_)) { data_fmt.get(*vi).cloned().flatten() } else { None };
-                    g.set(r, l + j, v, ck, 0, fmt);
-                }
-                continue;
-            }
+            None => Value::Empty,
         };
-        if has_records {
-            if data.len() >= MAX_INDEXED_CELLS {
-                return Err(format!("A PivotTable report can have at most {MAX_INDEXED_CELLS} value cells."));
+        if !has_records && matches!(shown, Value::Empty) {
+            // No records and no carried-forward value: blank, or the "For empty cells show" caption
+            // (a number when it reads as one, as Excel stores `missingCaption="0"`).
+            write_empty_caption(g, r, l + j, ck, pt, data_fmt, *vi);
+            continue;
+        }
+        if data.len() >= MAX_INDEXED_CELLS {
+            return Err(format!("A PivotTable report can have at most {MAX_INDEXED_CELLS} value cells."));
+        }
+        let mut items = item_refs(show.row_fields, show.row_items, rp);
+        items.extend(item_refs(show.col_fields, show.col_items, cp));
+        data.push(PivotDataCell {
+            data_field: vdef.name.clone(),
+            source_col: vdef.source_col.clone(),
+            items,
+            row: u32::try_from(r).unwrap_or(u32::MAX),
+            col: u32::try_from(l + j).unwrap_or(u32::MAX),
+        });
+        if has_records && let Some(pr) = probe.as_deref_mut() {
+            if pr.at == Some((r, l + j)) {
+                pr.hit = Some((rp.to_vec(), cp.to_vec()));
             }
-            let mut items = item_refs(show.row_fields, show.row_items, rp);
-            items.extend(item_refs(show.col_fields, show.col_items, cp));
-            data.push(PivotDataCell {
-                data_field: vdef.name.clone(),
-                source_col: vdef.source_col.clone(),
-                items,
-                row: u32::try_from(r).unwrap_or(u32::MAX),
-                col: u32::try_from(l + j).unwrap_or(u32::MAX),
-            });
-            if let Some(pr) = probe.as_deref_mut() {
-                if pr.at == Some((r, l + j)) {
-                    pr.hit = Some((rp.to_vec(), cp.to_vec()));
-                }
-                if let Some(cells) = pr.cells.as_mut() {
-                    cells.insert((r, l + j));
-                }
+            if let Some(cells) = pr.cells.as_mut() {
+                cells.insert((r, l + j));
             }
         }
-        g.set(r, l + j, shown, ck, 0, data_fmt.get(*vi).cloned().flatten());
+        if matches!(shown, Value::Empty) && pt.empty_caption.is_some() {
+            write_empty_caption(g, r, l + j, ck, pt, data_fmt, *vi);
+        } else {
+            g.set(r, l + j, shown, ck, 0, data_fmt.get(*vi).cloned().flatten());
+        }
     }
     Ok(())
 }

@@ -540,6 +540,7 @@ fn review_r2_high_2_and_medium_5_reloaded_date_filter_and_running_total_overflow
         p.filters.push(gridcraft_model::PivotFilter {
             source_col: "Date".into(),
             selected: Some(vec!["2025".into()]),
+            selected_keys: None,
             hidden: false,
             date_group: PivotDateGroup::None,
             numeric_group: None,

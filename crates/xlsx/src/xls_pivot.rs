@@ -1179,7 +1179,7 @@ fn build_pivot(view: &RawView, id: u32, ctx: &mut BuildCtx<'_>) -> Option<PivotT
         let Some((col, group)) = cache_field_ref(cache, vd_idx) else { continue };
         let source_col = ctx.budget.clone_str(col)?;
         let selected = resolve_page_selection(view.vds.get(vd_idx), cache.fields.get(vd_idx), vi_idx, ctx.budget)?;
-        filters.push(PivotFilter { source_col, selected, hidden: false, date_group: group, ..PivotFilter::default() });
+        filters.push(PivotFilter { source_col, selected, selected_keys: None, hidden: false, date_group: group, ..PivotFilter::default() });
         page_count += 1;
     }
 
@@ -1297,7 +1297,7 @@ fn populate_field_items(vd: &RawVd, labels: &[String], col: &str, group: PivotDa
             }
         }
         let source_col = ctx.budget.clone_str(col)?;
-        ctx.filters.push(PivotFilter { source_col, selected: Some(shown), hidden: false, date_group: group, ..PivotFilter::default() });
+        ctx.filters.push(PivotFilter { source_col, selected: Some(shown), selected_keys: None, hidden: false, date_group: group, ..PivotFilter::default() });
     }
     Some(())
 }

@@ -162,6 +162,25 @@ impl CField {
             None => self.items.iter().map(label).collect(),
         }
     }
+
+    /// Canonical typed item identity keys parallel to [`Self::item_labels`].
+    fn item_keys(&self) -> Vec<String> {
+        let sys = DateSystem::default();
+        match &self.group {
+            Some(g) => g
+                .items
+                .iter()
+                .map(|l| match g.kind {
+                    GroupKind::Date { by, .. } => gridcraft_model::pivot_date_group_key(by, l)
+                        .unwrap_or_else(|| gridcraft_model::pivot_item_key(sys, &Value::text(l.as_str()), PivotDateGroup::None)),
+                    GroupKind::Numeric(_) | GroupKind::Manual { .. } => {
+                        gridcraft_model::pivot_item_key(sys, &Value::text(l.as_str()), PivotDateGroup::None)
+                    }
+                })
+                .collect(),
+            None => self.items.iter().map(|v| gridcraft_model::pivot_item_key(sys, v, PivotDateGroup::None)).collect(),
+        }
+    }
 }
 
 /// A calculated item written to `<calculatedItems>` in `<pivotCacheDefinition>`.
@@ -208,6 +227,8 @@ pub struct SlicerField {
     pub name: String,
     /// The captions its item indices refer to.
     pub labels: Vec<String>,
+    /// Canonical typed item identity keys parallel to `labels`.
+    pub keys: Vec<String>,
     /// The items are date groups, in date order.
     pub grouped: bool,
 }
@@ -784,7 +805,7 @@ impl PivotWriter {
                 .slicer_fields
                 .iter()
                 .filter_map(|&i| cache.fields.get(i))
-                .map(|f| SlicerField { name: f.name.clone(), labels: f.item_labels(), grouped: f.group.is_some() })
+                .map(|f| SlicerField { name: f.name.clone(), labels: f.item_labels(), keys: f.item_keys(), grouped: f.group.is_some() })
                 .collect();
             for (key, _) in &members {
                 self.slicer_info.insert(*key, self.infos.len());
@@ -1333,7 +1354,22 @@ fn kept_slicer_fields(pp: &gridcraft_model::PreservedPivot, fields: &[String], s
     let x = crate::xml::parse(&part.data).ok()?;
     x.child("extLst")?.kids("ext").flat_map(|e| e.kids("x14:pivotCacheDefinition")).find_map(|d| d.attr_u32("pivotCacheId"))?;
     let cache_fields = x.child("cacheFields")?;
-    let labels = |items: &crate::xml::El| -> Vec<String> { items.children.iter().map(|e| super::read::item_label_val_el(e, sys).0).collect() };
+    let label_keys = |items: &crate::xml::El, group: Option<PivotDateGroup>| -> (Vec<String>, Vec<String>) {
+        items
+            .children
+            .iter()
+            .map(|e| {
+                let (l, v) = super::read::item_label_val_el(e, sys);
+                let k = match group {
+                    Some(g) => {
+                        gridcraft_model::pivot_date_group_key(g, &l).unwrap_or_else(|| gridcraft_model::pivot_item_key(sys, &v, PivotDateGroup::None))
+                    }
+                    None => gridcraft_model::pivot_item_key(sys, &v, PivotDateGroup::None),
+                };
+                (l, k)
+            })
+            .unzip()
+    };
     fields
         .iter()
         .map(|name| {
@@ -1341,18 +1377,25 @@ fn kept_slicer_fields(pp: &gridcraft_model::PreservedPivot, fields: &[String], s
             if !f.flag("databaseField", true) {
                 return None;
             }
-            let (labels, grouped) = match f.child("fieldGroup") {
-                None => (labels(f.child("sharedItems")?), false),
+            let (labels, keys, grouped) = match f.child("fieldGroup") {
+                None => {
+                    let (labels, keys) = label_keys(f.child("sharedItems")?, None);
+                    (labels, keys, false)
+                }
                 // The date groupings the reader takes a slicer's selection in (`slicer_labels`).
                 Some(g) => {
-                    let by = g.child("rangePr")?.attr("groupBy")?;
-                    if !matches!(by, "years" | "quarters" | "months" | "days") {
-                        return None;
-                    }
-                    (labels(g.child("groupItems")?), true)
+                    let by = match g.child("rangePr")?.attr("groupBy")? {
+                        "years" => PivotDateGroup::Years,
+                        "quarters" => PivotDateGroup::Quarters,
+                        "months" => PivotDateGroup::Months,
+                        "days" => PivotDateGroup::Days,
+                        _ => return None,
+                    };
+                    let (labels, keys) = label_keys(g.child("groupItems")?, Some(by));
+                    (labels, keys, true)
                 }
             };
-            (!labels.is_empty()).then(|| SlicerField { name: name.clone(), labels, grouped })
+            (!labels.is_empty()).then(|| SlicerField { name: name.clone(), labels, keys, grouped })
         })
         .collect()
 }
@@ -2101,14 +2144,22 @@ fn cache_xml(
 
 /// A field's `<items>` order (cache item indexes): its manual order when it isn't auto-sorted
 /// (unlisted items after), else cache order.
-fn written_order(labels: &[String], af: Option<&PivotField>) -> Vec<usize> {
+fn written_order(labels: &[String], keys: &[String], af: Option<&PivotField>) -> Vec<usize> {
     let mut order: Vec<usize> = (0..labels.len()).collect();
-    if let Some(af) = af.filter(|f| f.sort == PivotSort::None && !f.item_order.is_empty()) {
-        let mut rank: HashMap<String, usize> = HashMap::with_capacity(af.item_order.len());
-        for (r, o) in af.item_order.iter().enumerate() {
-            rank.entry(o.to_lowercase()).or_insert(r);
+    if let Some(af) = af.filter(|f| f.sort == PivotSort::None) {
+        if !af.item_order_keys.is_empty() {
+            let mut rank: HashMap<&str, usize> = HashMap::with_capacity(af.item_order_keys.len());
+            for (r, o) in af.item_order_keys.iter().enumerate() {
+                rank.entry(o.as_str()).or_insert(r);
+            }
+            order.sort_by_cached_key(|x| keys.get(*x).and_then(|k| rank.get(k.as_str()).copied()).unwrap_or(usize::MAX));
+        } else if !af.item_order.is_empty() {
+            let mut rank: HashMap<String, usize> = HashMap::with_capacity(af.item_order.len());
+            for (r, o) in af.item_order.iter().enumerate() {
+                rank.entry(o.to_lowercase()).or_insert(r);
+            }
+            order.sort_by_cached_key(|x| labels.get(*x).and_then(|l| rank.get(&l.to_lowercase()).copied()).unwrap_or(usize::MAX));
         }
-        order.sort_by_cached_key(|x| labels.get(*x).and_then(|l| rank.get(&l.to_lowercase()).copied()).unwrap_or(usize::MAX));
     }
     order
 }
@@ -2681,10 +2732,28 @@ fn write_pivot_fields(
         }
         let filter = hidden.get(&i).copied();
         let labels = f.item_labels();
+        let keys = f.item_keys();
         let is_page = axis == Some("axisPage");
         // Hidden items; never hide every item (a field needs one visible item).
-        let mut hide: Vec<bool> = match filter.and_then(|f| f.selected.as_ref()) {
-            Some(sel) if !(is_page && sel.len() == 1) => labels.iter().map(|l| !sel.iter().any(|x| same(x, l))).collect(),
+        let mut hide: Vec<bool> = match filter {
+            Some(fl) if fl.selected_keys.is_some() => {
+                let ks = fl.selected_keys.as_deref().unwrap_or(&[]);
+                if is_page && ks.len() == 1 {
+                    vec![false; keys.len()]
+                } else {
+                    let keep: HashSet<&str> = ks.iter().map(String::as_str).collect();
+                    keys.iter().map(|k| !keep.contains(k.as_str())).collect()
+                }
+            }
+            Some(fl) if fl.selected.is_some() => {
+                let sel = fl.selected.as_deref().unwrap_or(&[]);
+                if is_page && sel.len() == 1 {
+                    vec![false; labels.len()]
+                } else {
+                    let keep: HashSet<String> = sel.iter().map(|x| x.to_lowercase()).collect();
+                    labels.iter().map(|l| !keep.contains(&l.to_lowercase())).collect()
+                }
+            }
             _ => vec![false; labels.len()],
         };
         if !hide.is_empty() && hide.iter().all(|h| *h) {
@@ -2718,7 +2787,7 @@ fn write_pivot_fields(
         }
         if axis.is_some() || ((f.itemized || f.group.is_some()) && (hidden.contains_key(&i) || c.slicer_fields.contains(&i))) {
             s.push('>');
-            write_field_items(s, af, &labels, &hide, subtotals);
+            write_field_items(s, af, &labels, &keys, &hide, subtotals);
             // Sort by a value field: the scope references the Values field's data item, then
             // the other axis's items it takes the values from (index into their `<items>`), as
             // the engine resolves them: outer field first, up to the first field it doesn't
@@ -2741,26 +2810,54 @@ fn axis_field<'a>(pt: &'a PivotTable, axis_map: &[Option<usize>], i: usize) -> O
     pt.rows.iter().chain(&pt.columns).nth(p)
 }
 
-fn write_field_items(s: &mut String, af: Option<&PivotField>, labels: &[String], hide: &[bool], subtotals: bool) {
+fn write_field_items(s: &mut String, af: Option<&PivotField>, labels: &[String], keys: &[String], hide: &[bool], subtotals: bool) {
     let count = labels.len() + usize::from(subtotals);
     // CT_PivotField makes items optional; CT_Items requires at least one child.
     if count == 0 {
         return;
     }
-    let collapsed: &[String] = af.map(|f| f.collapsed_items.as_slice()).unwrap_or(&[]);
-    let captions: &[(String, String)] = af.map(|f| f.item_captions.as_slice()).unwrap_or(&[]);
+    let collapsed: HashSet<String> = af.map(|f| f.collapsed_items.iter().map(|cl| cl.to_lowercase()).collect()).unwrap_or_default();
+    let caption_keys: HashMap<&str, &str> = af
+        .map(|f| {
+            let mut m = HashMap::with_capacity(f.item_caption_keys.len());
+            for (ik, n) in &f.item_caption_keys {
+                m.entry(ik.as_str()).or_insert(n.as_str());
+            }
+            m
+        })
+        .unwrap_or_default();
+    let captions: HashMap<String, &str> = if caption_keys.is_empty() {
+        af.map(|f| {
+            let mut m = HashMap::with_capacity(f.item_captions.len());
+            for (il, n) in &f.item_captions {
+                m.entry(il.to_lowercase()).or_insert(n.as_str());
+            }
+            m
+        })
+        .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
     let _ = write!(s, "<items count=\"{count}\">");
-    for x in written_order(labels, af) {
+    for x in written_order(labels, keys, af) {
         let l = &labels[x];
+        let k = keys.get(x).map(String::as_str).unwrap_or("");
         s.push_str("<item");
-        if let Some((_, n)) = captions.iter().find(|(il, _)| same(il, l)) {
+        let cap = if !caption_keys.is_empty() {
+            caption_keys.get(k).copied()
+        } else if !captions.is_empty() {
+            captions.get(&l.to_lowercase()).copied()
+        } else {
+            None
+        };
+        if let Some(n) = cap {
             let _ = write!(s, " n=\"{}\"", esc_attr(n));
         }
         let _ = write!(s, " x=\"{x}\"");
         if hide[x] {
             s.push_str(" h=\"1\"");
         }
-        if collapsed.iter().any(|cl| same(cl, l)) {
+        if !collapsed.is_empty() && collapsed.contains(&l.to_lowercase()) {
             s.push_str(" sd=\"0\"");
         }
         s.push_str("/>");
@@ -2793,7 +2890,15 @@ fn write_auto_sort_scope(
             let Some(j) = axis_map.get(base + q).copied().flatten() else { continue };
             let Some(e) = af.sort_scope.iter().find(|e| e.is_of(o)) else { break };
             let labels = c.fields.get(j).map(CField::item_labels).unwrap_or_default();
-            match written_order(&labels, Some(o)).iter().position(|x| labels.get(*x).is_some_and(|l| same(l, &e.item))) {
+            let keys = c.fields.get(j).map(CField::item_keys).unwrap_or_default();
+            let matched = written_order(&labels, &keys, Some(o)).iter().position(|x| {
+                if let Some(ek) = e.item_key.as_deref() {
+                    keys.get(*x).is_some_and(|k| k == ek)
+                } else {
+                    labels.get(*x).is_some_and(|l| same(l, &e.item))
+                }
+            });
+            match matched {
                 Some(pos) => refs.push((j.to_string(), pos)),
                 None => {
                     refs.truncate(1);
@@ -2816,7 +2921,14 @@ fn write_page_fields(s: &mut String, c: &Cache, pages: &[(usize, &PivotFilter)])
     let _ = write!(s, "<pageFields count=\"{}\">", pages.len());
     for (i, f) in pages {
         let _ = write!(s, "<pageField fld=\"{i}\"");
-        if let Some(sel) = &f.selected
+        if let Some(ks) = &f.selected_keys
+            && ks.len() == 1
+            && let Some(one) = ks.first()
+            && let Some(x) = c.fields.get(*i).and_then(|cf| cf.item_keys().iter().position(|k| k == one))
+        {
+            let _ = write!(s, " item=\"{x}\"");
+        } else if f.selected_keys.is_none()
+            && let Some(sel) = &f.selected
             && sel.len() == 1
             && let Some(one) = sel.first()
             && let Some(x) = c.fields.get(*i).and_then(|cf| cf.item_labels().iter().position(|l| same(l, one)))
@@ -3001,8 +3113,9 @@ fn resolve_base_item_idx(
             let Some(bfi) = base_field_idx else { return OOXML_SENTINEL_ITEM };
             let Some(cf) = c.fields.get(bfi) else { return OOXML_SENTINEL_ITEM };
             let labels = cf.item_labels();
+            let keys = cf.item_keys();
             let af = axis_field(pt, axis_map, bfi);
-            written_order(&labels, af)
+            written_order(&labels, &keys, af)
                 .iter()
                 .position(|&x| labels.get(x).is_some_and(|it| same(it, lbl)))
                 .and_then(|i| u32::try_from(i).ok())

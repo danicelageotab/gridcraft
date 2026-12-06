@@ -2,7 +2,8 @@ use std::collections::HashSet;
 
 use super::{
     CellError, HashMap, MONTHS, Ordering, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotManualGroup, PivotNumericBucket,
-    PivotNumericGroup, PivotSort, PivotTable, SlicerCrossFilter, Source, Value, Workbook, datetime_from_serial, number_to_text, read_pivot_source,
+    PivotNumericGroup, PivotSort, PivotTable, SlicerCrossFilter, Source, Value, Workbook, datetime_from_serial, number_to_text, pivot_item_key,
+    read_pivot_source,
 };
 
 // ---------------------------------------------------------------- items
@@ -125,6 +126,7 @@ impl<'a> CompiledGrouping<'a> {
 }
 #[derive(Clone, Debug)]
 pub(super) struct Item {
+    pub(super) key: String,
     pub(super) value: Value,
     pub(super) label: String,
     class: u8,
@@ -184,7 +186,8 @@ fn cmp_items_desc(a: &Item, b: &Item) -> Ordering {
 /// (identity key, item) for a source value under a field's grouping; `date` marks a number
 /// whose cell has a date format.
 fn make_item(wb: &Workbook, v: &Value, group: &CompiledGrouping<'_>, fmt: &str, date: bool, first: usize) -> (String, Item) {
-    let it = |value: Value, label: String, class: u8, num: f64, formatted: bool| Item {
+    let it = |key: String, value: Value, label: String, class: u8, num: f64, formatted: bool| Item {
+        key,
         text: label.to_lowercase(),
         value,
         label,
@@ -203,20 +206,27 @@ fn make_item(wb: &Workbook, v: &Value, group: &CompiledGrouping<'_>, fmt: &str, 
             .or_else(|| orig_item.formatted.then(|| number_to_text(orig_item.num).to_lowercase()).and_then(|r| members.get(&r).copied()));
         if let Some(group_name) = matched {
             let label = group_name.to_string();
-            return (format!("mg{}", label.to_lowercase()), it(Value::text(group_name), label, 1, 0.0, false));
+            let key = format!("\0m:{}", label.to_lowercase());
+            return (key.clone(), it(key, Value::text(group_name), label, 1, 0.0, false));
         }
         return (orig_key, orig_item);
     }
+    let date_group = match group {
+        CompiledGrouping::Date(dg) => *dg,
+        _ => PivotDateGroup::None,
+    };
+    let key = pivot_item_key(wb.date_system, v, date_group);
     match v {
-        Value::Empty => ("b".into(), it(Value::Empty, "(blank)".into(), BLANK_CLASS, 0.0, false)),
+        Value::Empty => (key.clone(), it(key, Value::Empty, "(blank)".into(), BLANK_CLASS, 0.0, false)),
         Value::Number(n) => {
+            let n = if *n == 0.0 { 0.0 } else { *n };
             if let CompiledGrouping::Date(dg) = group
                 && *dg != PivotDateGroup::None
-                && let Some(dt) = datetime_from_serial(wb.date_system, *n)
+                && let Some(dt) = datetime_from_serial(wb.date_system, n)
                 && dt.day > 0
             {
                 let mon = MONTHS.get(dt.month.saturating_sub(1) as usize).copied().unwrap_or("Jan");
-                let (label, key) = match dg {
+                let (label, gkey) = match dg {
                     PivotDateGroup::Years => (dt.year.to_string(), dt.year as f64),
                     PivotDateGroup::Quarters => {
                         let q = (dt.month.saturating_sub(1)) / 3 + 1;
@@ -225,29 +235,30 @@ fn make_item(wb: &Workbook, v: &Value, group: &CompiledGrouping<'_>, fmt: &str, 
                     PivotDateGroup::Months => (mon.to_string(), dt.month as f64),
                     _ => (format!("{}-{mon}", dt.day), (dt.month * 100 + dt.day) as f64),
                 };
-                return (format!("g{key}"), it(Value::text(label.as_str()), label, DATE_CLASS, key, false));
+                return (key.clone(), it(key, Value::text(label.as_str()), label, DATE_CLASS, gkey, false));
             }
             if let CompiledGrouping::Numeric(ng) = group
-                && let Some(bucket) = ng.bucket_of(*n)
+                && let Some(bucket) = ng.bucket_of(n)
             {
                 let label = ng.label_of(bucket);
-                let (key, sort_num) = match bucket {
-                    PivotNumericBucket::Below => ("nb<".to_string(), -1.0),
-                    PivotNumericBucket::Bucket(k) => (format!("nb{k}"), k as f64),
-                    PivotNumericBucket::Above => ("nb>".to_string(), f64::MAX),
+                let (nkey, sort_num) = match bucket {
+                    PivotNumericBucket::Below => ("\0nb:<".to_string(), -1.0),
+                    PivotNumericBucket::Bucket(k) => (format!("\0nb:{k}"), k as f64),
+                    PivotNumericBucket::Above => ("\0nb:>".to_string(), f64::MAX),
                 };
-                return (key, it(Value::text(label.as_str()), label, 0, sort_num, false));
+                return (nkey.clone(), it(nkey, Value::text(label.as_str()), label, 0, sort_num, false));
             }
-            let shown = crate::display::format(v, fmt, wb);
+            let v_norm = Value::Number(n);
+            let shown = crate::display::format(&v_norm, fmt, wb);
             let class = if date { DATE_CLASS } else { 0 };
-            (format!("n{}", n.to_bits()), it(v.clone(), shown.text, class, *n, true))
+            (key.clone(), it(key, v_norm, shown.text, class, n, true))
         }
-        Value::Text(t) => (format!("t{}", t.to_lowercase()), it(v.clone(), t.to_string(), 1, 0.0, false)),
+        Value::Text(t) => (key.clone(), it(key, v.clone(), t.to_string(), 1, 0.0, false)),
         Value::Bool(b) => {
             let l = if *b { "TRUE" } else { "FALSE" };
-            (format!("l{l}"), it(Value::Bool(*b), l.into(), 2, *b as u8 as f64, false))
+            (key.clone(), it(key, Value::Bool(*b), l.into(), 2, *b as u8 as f64, false))
         }
-        Value::Error(e) => (format!("e{}", e.as_str()), it(v.clone(), e.as_str().into(), 3, 0.0, false)),
+        Value::Error(e) => (key.clone(), it(key, v.clone(), e.as_str().into(), 3, 0.0, false)),
         Value::Array(_) => make_item(wb, &v.scalar(), group, fmt, date, first),
     }
 }
@@ -267,12 +278,13 @@ impl FieldItems {
     /// Refuses any name that already exists (by Unicode case-insensitive match or intern key).
     pub(super) fn intern_calc_item(&mut self, name: &str, first: usize) -> Option<u32> {
         let lower = name.to_lowercase();
-        let key = format!("t{lower}");
-        if self.index.contains_key(&key) || self.find(name).is_some() {
+        let key = format!("\0t:{lower}");
+        if self.index.contains_key(&key) || self.find(name, None).is_some() {
             return None;
         }
         let i = self.items.len() as u32;
         self.items.push(Item {
+            key: key.clone(),
             value: Value::text(name),
             label: name.to_string(),
             class: 1,
@@ -298,37 +310,70 @@ impl FieldItems {
     pub(super) fn shown_label(&self, i: u32) -> String {
         self.get(i).map(|x| x.shown_label().to_string()).unwrap_or_default()
     }
-    /// The item a setting names by label (or, for a number item, its unformatted number text).
-    pub(super) fn find(&self, label: &str) -> Option<u32> {
+    /// The item a setting names by exact typed key (when present), else by label (preferring exact
+    /// raw-number / unformatted matches before formatted display text).
+    pub(super) fn find(&self, label: &str, key: Option<&str>) -> Option<u32> {
+        if let Some(k) = key {
+            return self.index.get(k).copied();
+        }
         let l = label.to_lowercase();
-        let i = self.items.iter().position(|it| it.text == l || (it.formatted && number_to_text(it.num).to_lowercase() == l))?;
+        let i = self
+            .items
+            .iter()
+            .position(|it| (!it.formatted && it.text == l) || (it.formatted && number_to_text(it.num).to_lowercase() == l))
+            .or_else(|| self.items.iter().position(|it| it.formatted && it.text == l))?;
         u32::try_from(i).ok()
     }
-    /// Applies a field's renamed items and manual item order. Settings name items by label; a
-    /// number item also matches its unformatted number text (how a file's cache names it).
+    /// Applies a field's renamed items and manual item order. Uses exact typed keys when present,
+    /// falling back to labels (preferring unformatted number text before formatted display text).
     pub(super) fn apply(&mut self, f: &PivotField) {
-        if f.item_captions.is_empty() && f.item_order.is_empty() {
+        if f.item_captions.is_empty() && f.item_caption_keys.is_empty() && f.item_order.is_empty() && f.item_order_keys.is_empty() {
             return;
         }
+        let mut order_keys: HashMap<&str, usize> = HashMap::new();
+        for (i, k) in f.item_order_keys.iter().enumerate() {
+            order_keys.entry(k.as_str()).or_insert(i);
+        }
         let mut order: HashMap<String, usize> = HashMap::new();
-        for (i, l) in f.item_order.iter().enumerate() {
-            order.entry(l.to_lowercase()).or_insert(i);
+        if order_keys.is_empty() {
+            for (i, l) in f.item_order.iter().enumerate() {
+                order.entry(l.to_lowercase()).or_insert(i);
+            }
+        }
+        let mut caption_keys: HashMap<&str, &str> = HashMap::new();
+        for (k, c) in &f.item_caption_keys {
+            caption_keys.entry(k.as_str()).or_insert(c.as_str());
         }
         let mut captions: HashMap<String, &str> = HashMap::new();
-        for (l, c) in &f.item_captions {
-            captions.entry(l.to_lowercase()).or_insert(c.as_str());
+        if caption_keys.is_empty() {
+            for (l, c) in &f.item_captions {
+                captions.entry(l.to_lowercase()).or_insert(c.as_str());
+            }
         }
         for it in &mut self.items {
             let raw = if it.formatted { Some(number_to_text(it.num).to_lowercase()) } else { None };
-            it.rank = order.get(&it.text).or_else(|| raw.as_ref().and_then(|r| order.get(r))).copied();
-            it.caption = captions.get(&it.text).or_else(|| raw.as_ref().and_then(|r| captions.get(r))).map(|c| c.to_string());
+            it.rank = if !order_keys.is_empty() {
+                order_keys.get(it.key.as_str()).copied()
+            } else {
+                raw.as_ref().and_then(|r| order.get(r)).or_else(|| order.get(&it.text)).copied()
+            };
+            it.caption = if !caption_keys.is_empty() {
+                caption_keys.get(it.key.as_str()).map(|c| (*c).to_string())
+            } else {
+                raw.as_ref().and_then(|r| captions.get(r)).or_else(|| captions.get(&it.text)).map(|c| (*c).to_string())
+            };
         }
     }
 }
 
 /// The label of a source value under a date grouping (for filters and field lists).
 pub fn item_label(wb: &Workbook, v: &Value, group: PivotDateGroup, fmt: &str) -> String {
-    make_item(wb, v, &CompiledGrouping::from_date(group), fmt, false, 0).1.label
+    item_label_grouped(wb, v, &CompiledGrouping::from_date(group), fmt)
+}
+
+/// The label of a source value under any compiled field grouping (date, numeric, or manual).
+pub(super) fn item_label_grouped(wb: &Workbook, v: &Value, group: &CompiledGrouping<'_>, fmt: &str) -> String {
+    make_item(wb, v, group, fmt, false, 0).1.label
 }
 
 /// The Unicode lowercase label used for matching a record against a filter's selection.
@@ -339,7 +384,30 @@ pub(super) fn item_label_key(wb: &Workbook, v: &Value, group: &CompiledGrouping<
     }
 }
 
-fn distinct_labels_grouped(wb: &Workbook, src: &Source, col: usize, group: &CompiledGrouping<'_>, limit: usize) -> Vec<String> {
+/// A distinct PivotTable item with its exact typed identity key and formatted display label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DistinctItem {
+    /// Canonical typed item identity ([`pivot_item_key`]).
+    pub key: String,
+    /// Display label as shown in the report and checklists.
+    pub label: String,
+    /// Unformatted lowercase number text when this item is a formatted number.
+    raw_key: Option<String>,
+}
+
+impl DistinctItem {
+    /// Unformatted lowercase number text when this item is a formatted number.
+    pub fn raw_key(&self) -> Option<&str> {
+        self.raw_key.as_deref()
+    }
+}
+
+/// Distinct typed items of a source column, sorted like the field list shows them.
+pub fn distinct_items(wb: &Workbook, src: &Source, col: usize, group: PivotDateGroup, limit: usize) -> Vec<DistinctItem> {
+    distinct_items_grouped(wb, src, col, &CompiledGrouping::from_date(group), limit)
+}
+
+fn distinct_items_grouped(wb: &Workbook, src: &Source, col: usize, group: &CompiledGrouping<'_>, limit: usize) -> Vec<DistinctItem> {
     let mut fi = FieldItems::default();
     let fmt = src.formats.get(col).map(|fmt| fmt.display_code(wb.region)).unwrap_or("General");
     let dates = date_flags(wb, src, col, group);
@@ -353,33 +421,106 @@ fn distinct_labels_grouped(wb: &Workbook, src: &Source, col: usize, group: &Comp
     }
     let mut items = fi.items;
     items.sort_by(cmp_items);
-    items.into_iter().take(limit).map(|i| i.label).collect()
+    items
+        .into_iter()
+        .take(limit)
+        .map(|i| DistinctItem { key: i.key, label: i.label, raw_key: i.formatted.then(|| number_to_text(i.num).to_lowercase()) })
+        .collect()
 }
 
 /// Distinct item labels of a source column, sorted like the field list shows them.
 pub fn distinct_labels(wb: &Workbook, src: &Source, col: usize, group: PivotDateGroup, limit: usize) -> Vec<String> {
-    distinct_labels_grouped(wb, src, col, &CompiledGrouping::from_date(group), limit)
+    distinct_items(wb, src, col, group, limit).into_iter().map(|i| i.label).collect()
 }
 
 /// Distinct item labels of a source column under any axis field grouping (date, numeric, or manual).
 pub fn distinct_labels_for_field(wb: &Workbook, src: &Source, col: usize, field: &PivotField, limit: usize) -> Vec<String> {
-    distinct_labels_grouped(wb, src, col, &CompiledGrouping::from_field(field), limit)
+    distinct_items_grouped(wb, src, col, &CompiledGrouping::from_field(field), limit).into_iter().map(|i| i.label).collect()
 }
 
-/// Whether the Unicode-lowercase selection includes the display label or the raw number key.
-pub(super) fn selects(sel: &HashSet<String>, wb: &Workbook, v: &Value, group: &CompiledGrouping<'_>, fmt: &str) -> bool {
-    if group.is_none()
-        && let Value::Number(n) = v.scalar()
-    {
-        let mut key = number_to_text(n);
-        key.make_ascii_lowercase();
-        if sel.contains(&key) {
-            return true;
+/// Compiled item selection for a [`PivotFilter`]: exact typed item keys when set, else legacy
+/// Unicode-lowercase labels.
+pub enum FilterSelection {
+    Keys(HashSet<String>),
+    Labels(HashSet<String>),
+}
+
+impl FilterSelection {
+    pub fn from_filter(f: &PivotFilter) -> Option<Self> {
+        if let Some(keys) = &f.selected_keys {
+            return Some(Self::Keys(keys.iter().cloned().collect()));
+        }
+        f.selected.as_ref().map(|s| Self::Labels(s.iter().map(|v| v.to_lowercase()).collect()))
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Keys(keys) => keys.len(),
+            Self::Labels(labels) => labels.len(),
         }
     }
-    sel.contains(&item_label_key(wb, v, group, fmt))
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Whether this compiled selection includes `item` (O(1) average lookup).
+    pub fn matches_distinct_item(&self, item: &DistinctItem) -> bool {
+        match self {
+            Self::Keys(keys) => keys.contains(&item.key),
+            Self::Labels(labels) => {
+                if item.raw_key.as_deref().is_some_and(|raw| labels.contains(raw)) {
+                    return true;
+                }
+                labels.contains(&item.label.to_lowercase())
+            }
+        }
+    }
+
+    pub(super) fn matches_item(&self, it: &Item) -> bool {
+        match self {
+            Self::Keys(keys) => keys.contains(&it.key),
+            Self::Labels(labels) => {
+                if it.formatted {
+                    let mut raw = number_to_text(it.num);
+                    raw.make_ascii_lowercase();
+                    if labels.contains(&raw) {
+                        return true;
+                    }
+                }
+                labels.contains(&it.text)
+            }
+        }
+    }
 }
 
+/// Whether the filter selection includes the source value (by typed identity when keys are set,
+/// else by display label or raw number text).
+pub(super) fn selects(sel: &FilterSelection, wb: &Workbook, v: &Value, group: &CompiledGrouping<'_>, fmt: &str) -> bool {
+    match sel {
+        FilterSelection::Keys(keys) => {
+            let key = match group {
+                CompiledGrouping::None => pivot_item_key(wb.date_system, v, PivotDateGroup::None),
+                CompiledGrouping::Date(dg) => pivot_item_key(wb.date_system, v, *dg),
+                CompiledGrouping::Numeric(_) | CompiledGrouping::Manual(_) => make_item(wb, v, group, fmt, false, 0).0,
+            };
+            keys.contains(&key)
+        }
+        FilterSelection::Labels(labels) => {
+            if group.is_none()
+                && let Value::Number(n) = v.scalar()
+            {
+                let n = if n == 0.0 { 0.0 } else { n };
+                let mut key = number_to_text(n);
+                key.make_ascii_lowercase();
+                if labels.contains(&key) {
+                    return true;
+                }
+            }
+            labels.contains(&item_label_key(wb, v, group, fmt))
+        }
+    }
+}
 /// Whether a source value's item passes a label filter. The item's label is what the report
 /// shows (numbers in the field's format); text compares without case, with `*`, `?` and `~` for
 /// the equal, begins, ends and contains tests, and in Excel's text order for the others. An item
@@ -427,6 +568,8 @@ pub struct SlicerTile {
     /// The label a [`PivotFilter`] selects the item by: the plain number text for numbers (as
     /// files store them), else the label.
     pub key: String,
+    /// Exact typed item identity ([`pivot_item_key`]) for PivotTable tiles, or `key` for table tiles.
+    pub identity: String,
     pub selected: bool,
     /// Some source row with this item passes the PivotTable's other filters.
     pub has_data: bool,
@@ -486,13 +629,12 @@ pub fn slicer_tiles(wb: &Workbook, pt: &PivotTable, sheet: usize, field: &str, s
     };
     let target_group = CompiledGrouping::compile(target_raw);
     let own_level = |f: &PivotFilter| f.source_col.eq_ignore_ascii_case(source_col) && same_grouping(filter_grouping(pt, f), target_raw);
-    let keys = |values: &[String]| values.iter().map(|value| value.to_lowercase()).collect::<HashSet<_>>();
-    let own = pt.filters.iter().find(|f| own_level(f)).and_then(|f| f.selected.as_deref()).map(keys);
-    let others: Vec<(usize, HashSet<String>, CompiledGrouping<'_>)> = pt
+    let own = pt.filters.iter().find(|f| own_level(f)).and_then(FilterSelection::from_filter);
+    let others: Vec<(usize, FilterSelection, CompiledGrouping<'_>)> = pt
         .filters
         .iter()
         .filter(|f| !own_level(f))
-        .filter_map(|f| Some((src.col(&f.source_col)?, keys(f.selected.as_deref()?), CompiledGrouping::from_filter(pt, f))))
+        .filter_map(|f| Some((src.col(&f.source_col)?, FilterSelection::from_filter(f)?, CompiledGrouping::from_filter(pt, f))))
         .collect();
     let dates = date_flags(wb, &src, col, &target_group);
     let mut fi = FieldItems::default();
@@ -530,11 +672,8 @@ pub fn slicer_tiles(wb: &Workbook, pt: &PivotTable, sheet: usize, field: &str, s
                 Value::Number(n) => gridcraft_core::number_to_text(*n),
                 _ => it.label.clone(),
             };
-            let selected = own.as_ref().is_none_or(|sel| {
-                sel.contains(&it.text)
-                    || matches!(it.value, Value::Number(_)) && (sel.contains(&key) || key.contains('E') && sel.contains(&key.to_ascii_lowercase()))
-            });
-            SlicerTile { label: it.label, key, selected, has_data: has_data || cross == SlicerCrossFilter::None }
+            let selected = own.as_ref().is_none_or(|sel| sel.matches_item(&it));
+            SlicerTile { label: it.label, key, identity: it.key, selected, has_data: has_data || cross == SlicerCrossFilter::None }
         })
         .collect()
 }
@@ -621,9 +760,12 @@ impl Acc {
     pub(super) fn result(&self, f: PivotFunc) -> Value {
         let n = self.nums as f64;
         match f {
-            PivotFunc::Count => return Value::number(self.count as f64),
-            PivotFunc::CountNumbers => return Value::number(n),
-            PivotFunc::DistinctCount => return Value::number(self.distinct.as_ref().map_or(0, HashSet::len) as f64),
+            PivotFunc::Count => return if self.count == 0 { Value::Empty } else { Value::number(self.count as f64) },
+            PivotFunc::CountNumbers => return if self.nums == 0 { Value::Empty } else { Value::number(n) },
+            PivotFunc::DistinctCount => {
+                let count = self.distinct.as_ref().map_or(0, HashSet::len);
+                return if count == 0 { Value::Empty } else { Value::number(count as f64) };
+            }
             _ => {}
         }
         if let Some(e) = self.err {
@@ -631,7 +773,13 @@ impl Acc {
         }
         let div0 = Value::Error(CellError::Div0);
         match f {
-            PivotFunc::Sum => Value::number(self.sum),
+            PivotFunc::Sum => {
+                if self.nums == 0 {
+                    Value::Empty
+                } else {
+                    Value::number(self.sum)
+                }
+            }
             PivotFunc::Average => {
                 if self.nums == 0 {
                     div0
@@ -639,9 +787,27 @@ impl Acc {
                     Value::number(self.sum / n)
                 }
             }
-            PivotFunc::Max => Value::number(if self.nums == 0 { 0.0 } else { self.max }),
-            PivotFunc::Min => Value::number(if self.nums == 0 { 0.0 } else { self.min }),
-            PivotFunc::Product => Value::number(if self.nums == 0 { 0.0 } else { self.prod }),
+            PivotFunc::Max => {
+                if self.nums == 0 {
+                    Value::Empty
+                } else {
+                    Value::number(self.max)
+                }
+            }
+            PivotFunc::Min => {
+                if self.nums == 0 {
+                    Value::Empty
+                } else {
+                    Value::number(self.min)
+                }
+            }
+            PivotFunc::Product => {
+                if self.nums == 0 {
+                    Value::Empty
+                } else {
+                    Value::number(self.prod)
+                }
+            }
             PivotFunc::StdDev | PivotFunc::Var => {
                 if self.nums < 2 {
                     div0

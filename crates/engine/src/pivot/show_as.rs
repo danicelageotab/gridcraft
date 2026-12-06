@@ -141,6 +141,10 @@ fn axis_lookup(lookup: &ValueLookup<'_>, axis: BaseAxis, prefix: &[u32], item: u
     }
 }
 
+pub(super) fn has_running_base(def: &PivotValue, ctx: &ShowContext<'_>) -> bool {
+    matches!(resolve_base_field(def.base_field.as_ref(), ctx), Ok(Some(_)))
+}
+
 fn ensure_items_by_slice(lookup: &ValueLookup<'_>, axis: BaseAxis, ctx: &ShowContext<'_>) {
     let key = axis.key();
     let mut cache = ctx.cache.items_by_slice.borrow_mut();
@@ -249,7 +253,7 @@ fn resolve_relative_base(def: &PivotValue, raw: &Value, lookup: &ValueLookup<'_>
             next
         }
         PivotBaseItem::Item(label) => {
-            let Some(item_id) = items_list.get(d).and_then(|fi| fi.find(label)) else { return BaseLookup::NotFound };
+            let Some(item_id) = items_list.get(d).and_then(|fi| fi.find(label, None)) else { return BaseLookup::NotFound };
             if item_id == cur {
                 return BaseLookup::SameItem(raw.clone());
             }
