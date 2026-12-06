@@ -162,8 +162,14 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
     if crate::import_rules::follow_sheet_renames(&mut wb, &stored, &sheet_names) {
         report.warn(crate::import_rules::REPAIRED_ONLY);
     }
-    let pivot_summary = crate::xls_pivot::import_xls_pivots(bytes, &mut wb, &stored, &sheet_names, &mut report);
-    if had_pivot_warning && pivot_summary.imported == 0 && pivot_summary.skipped == 0 {
+    let pivot_summary = if had_pivot_warning || read.warnings.len() >= 1000 {
+        crate::xls_pivot::import_xls_pivots(bytes, limits, &mut wb, &stored, &sheet_names, &mut report)
+    } else {
+        crate::xls_pivot::XlsPivotSummary::default()
+    };
+    if had_pivot_warning && pivot_summary.encrypted {
+        report.warn("PivotTables in encrypted .xls files are not imported; their values were kept.");
+    } else if had_pivot_warning && pivot_summary.imported == 0 && pivot_summary.skipped == 0 {
         report.warn(warning(&x::Warning::PivotTables));
     }
     // Every .xls formula is a legacy (pre-dynamic-array) one: read with Excel's implicit `@`, like

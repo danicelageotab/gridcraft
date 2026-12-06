@@ -467,6 +467,12 @@ pub(super) fn move_pivot(s: &mut Session, p: &Json) -> Result<Json> {
             let area = pt.last_range.unwrap_or_else(|| RangeRef::new(pt.anchor, pt.anchor));
             return Ok(json!({"name": pt.name, "sheet": sh.name, "anchor": pt.anchor.a1(), "range": area.a1()}));
         }
+        if let Some((t_si, _)) = target
+            && t_si != si
+            && d.wb.sheet(t_si).is_some_and(|dest_sh| dest_sh.pivots.iter().any(|x| x.name.eq_ignore_ascii_case(&pt.name)))
+        {
+            return Err(other("A PivotTable with that name already exists."));
+        }
         (sh.name.clone(), pt.name.clone(), target)
     };
     edit(s, |cx| {
@@ -501,9 +507,10 @@ pub(super) fn move_pivot(s: &mut Session, p: &Json) -> Result<Json> {
             crate::cmd::slicer::retarget_pivot(&mut cx.wb, &old_sheet, &pt_name, &dest_sheet, &pt_name);
         }
         let area = cx.refresh_pivot_report(dest_si, dest_pi, replace).map_err(other)?;
+        let final_anchor = cx.wb.sheet(dest_si).and_then(|sh| sh.pivots.get(dest_pi)).map_or(anchor, |pt| pt.anchor);
         cx.wb.set_active_sheet(dest_si);
-        *cx.sel = crate::Selection::at(anchor);
+        *cx.sel = crate::Selection::at(final_anchor);
         cx.structural = true;
-        Ok(json!({"name": pt_name, "sheet": dest_sheet, "anchor": anchor.a1(), "range": area.a1()}))
+        Ok(json!({"name": pt_name, "sheet": dest_sheet, "anchor": final_anchor.a1(), "range": area.a1()}))
     })
 }

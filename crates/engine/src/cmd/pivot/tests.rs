@@ -3725,6 +3725,42 @@ fn pivot_move_updates_links_qualifies_source_and_undoes() {
         Some(gridcraft_model::PivotUnrefreshable::CalculatedItems);
     assert!(s.execute("pivot.move", json!({"destination": "M1"})).is_err());
 }
+
+#[test]
+fn pivot_move_rejects_destination_sheet_name_collision_and_selects_post_refresh_anchor() {
+    let mut s = sales();
+    s.execute(
+        "insert.pivotTable",
+        json!({"source": "A1:E13", "destination": "F1", "name": "DupPT", "rows": ["Region"], "values": ["Sales"], "filters": ["Product"]}),
+    )
+    .unwrap();
+    s.execute("home.insertSheet", json!({"name": "Dest"})).unwrap();
+    s.execute(
+        "insert.pivotTable",
+        json!({"source": "Sheet1!A1:E13", "destination": "Dest!A3", "name": "OtherPT", "rows": ["Product"], "values": ["Sales"]}),
+    )
+    .unwrap();
+    // Simulate an imported Excel workbook where two sheets share a PivotTable name (case-insensitively).
+    let dest_si = s.doc().unwrap().wb.sheet_index("Dest").unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(dest_si).unwrap().pivots[0].name = "duppt".into();
+
+    // Moving Sheet1's DupPT onto Dest must be rejected without mutating either sheet.
+    s.execute("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
+    let before = s.doc().unwrap().wb.clone();
+    let err = s.execute("pivot.move", json!({"pivot": "DupPT", "destination": "Dest!H3"})).unwrap_err();
+    assert!(err.to_string().contains("already exists"), "{err}");
+    assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().wb, &before));
+
+    // Moving to a non-colliding sheet succeeds and returns/selects the post-refresh pt.anchor.
+    s.execute("home.insertSheet", json!({"name": "Clean"})).unwrap();
+    s.execute("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
+    let moved = s.execute("pivot.move", json!({"pivot": "DupPT", "destination": "Clean!B1"})).unwrap();
+    let actual_anchor = pt(&s).anchor;
+    assert_eq!(moved["anchor"].as_str(), Some(actual_anchor.a1().as_str()));
+    assert_eq!(s.doc().unwrap().selection.active, actual_anchor);
+    assert_eq!(s.doc().unwrap().selection.anchor, actual_anchor);
+}
+
 #[test]
 fn per_field_subtotal_top_renders_per_field_and_clears_on_layout() {
     let mut s = sales();
