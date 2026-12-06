@@ -134,7 +134,7 @@ pub(super) fn base_field_param(cmd: &str, pt: &PivotTable, src_headers: &[String
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| bad(cmd, "`baseField` object requires `field`"))?;
-            let date_group = match o.get("dateGroup").or_else(|| o.get("date_group")) {
+            let date_group = match o.get("dateGroup").or_else(|| o.get("date_group")).or_else(|| o.get("group")) {
                 None | Some(Json::Null) => PivotDateGroup::None,
                 Some(Json::String(dg)) => group_param(Some(dg)).ok_or_else(|| bad(cmd, format!("unknown dateGroup `{dg}`")))?,
                 Some(_) => return Err(bad(cmd, "`baseField.dateGroup` must be a string")),

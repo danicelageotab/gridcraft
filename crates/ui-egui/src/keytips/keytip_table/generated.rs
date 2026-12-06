@@ -367,7 +367,7 @@ pub const SEQUENCES: &[(&str, Entry)] = &[
     ("JCA", Entry::Finish(Action::Command("chart.addElement"))),    // Excel: Chart: Add Chart Element; containment(Add Chart Element)
     ("JCC", Entry::Finish(Action::Command("chart.changeType"))),    // Excel: Chart: Change Chart Type; containment(Change Chart Type)
     ("JTS", Entry::Finish(Action::Command("table.style"))),         // Excel: Table: table style
-    ("JTV", Entry::Finish(Action::Command("table.summarizePivot"))), // Excel: Table: Summarize with PivotTable; containment(Summarize with PivotTable)
+    ("JTV", Entry::Finish(Action::Control("table.summarizePivot"))), // Excel: Table: Summarize with PivotTable; containment(Summarize with PivotTable)
     ("JP", Entry::Tab("PivotTable Analyze")),
     ("JPC", Entry::Finish(Action::Control("pivot.collapse"))),
     ("JPD", Entry::Finish(Action::Control("pivot.delete"))),

@@ -164,6 +164,14 @@ impl CField {
     }
 }
 
+/// A calculated item written to `<calculatedItems>` in `<pivotCacheDefinition>`.
+#[derive(Clone, PartialEq, Eq)]
+struct CCalcItem {
+    field: usize,
+    item: u32,
+    formula: String,
+}
+
 /// A cache built from the source of one or more PivotTables.
 #[derive(Clone)]
 struct Cache {
@@ -173,6 +181,8 @@ struct Cache {
     source_sheet: usize,
     source_range: RangeRef,
     fields: Vec<CField>,
+    /// Calculated items written after `<cacheFields>` in `<pivotCacheDefinition>`.
+    calculated_items: Vec<CCalcItem>,
     /// The `cacheSource` content.
     source_xml: String,
     records: Option<(u64, String)>,
@@ -226,6 +236,7 @@ fn cache_compatible(a: &Cache, b: &Cache) -> bool {
                     _ => false,
                 }
         })
+        && a.calculated_items == b.calculated_items
 }
 /// PivotTables being written; the tables themselves are finished after the styles part (their
 /// value number formats need style number-format ids).
@@ -419,6 +430,30 @@ impl PivotWriter {
                 }
             };
             written(out);
+            if !pt.calculated_items.is_empty() {
+                let c = &self.built[cache].3;
+                let dropped: Vec<&str> = pt
+                    .calculated_items
+                    .iter()
+                    .filter(|ci| {
+                        let name = ci.name.trim().to_lowercase();
+                        !c.calculated_items.iter().any(|w| {
+                            c.fields.get(w.field).is_some_and(|cf| {
+                                same(&cf.name, &ci.field) && cf.items.get(w.item as usize).is_some_and(|v| label(v).trim().to_lowercase() == name)
+                            })
+                        })
+                    })
+                    .map(|ci| ci.name.as_str())
+                    .collect();
+                if !dropped.is_empty() {
+                    out.warn(format!(
+                        "PivotTable \"{}\" on sheet \"{}\": calculated item(s) {} could not be saved to the pivot cache.",
+                        pt.name,
+                        sheet.name,
+                        dropped.join(", ")
+                    ));
+                }
+            }
             self.tables += 1;
             let t = self.tables;
             rels.add("pivotTable", &format!("../pivotTables/pivotTable{t}.xml"));
@@ -1433,42 +1468,27 @@ pub(crate) fn can_share(wb: &Workbook, catalog: &Workbook, members: &[(usize, us
         v.dedup_by(|a, b| a.0 == b.0);
         v
     };
+    let calc_items = |pt: &PivotTable| -> Vec<(String, String, String)> {
+        let mut v: Vec<(String, String, String)> =
+            pt.calculated_items.iter().map(|ci| (ci.field.trim().to_lowercase(), ci.name.trim().to_lowercase(), formula(&ci.formula))).collect();
+        v.sort();
+        v.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        v
+    };
     let first = pts.first().map(|(pt, _)| calc(pt)).unwrap_or_default();
-    pts.iter().all(|(pt, _)| calc(pt) == first)
+    let first_items = pts.first().map(|(pt, _)| calc_items(pt)).unwrap_or_default();
+    pts.iter().all(|(pt, _)| calc(pt) == first && calc_items(pt) == first_items)
 }
 
-/// The cache of `tables` (PivotTable, its sheet), which [`can_share`] one, and each table's axis
-/// map. `slicer_fields`: fields slicers filter, which need shared items.
-fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)], slicer_fields: &[String]) -> Option<(Cache, Vec<AxisMap>)> {
-    let (first, pivot_sheet) = tables.first()?;
-    let (si, r, source_xml) = resolve_pivot(wb, catalog, first, *pivot_sheet)?;
-    if r.count() > MAX_SOURCE_CELLS {
-        return None;
-    }
-    let sh = wb.sheet(si)?;
-    let (mut fields, rows) = source_fields_and_rows(sh, r);
+fn collect_axis_maps(fields: &mut [CField], tables: &[(&PivotTable, usize)]) -> (Vec<AxisMap>, Vec<PendingManual>) {
     let find = |fields: &[CField], name: &str| fields.iter().position(|f| f.col.is_some() && same(&f.name, name));
-
-    // How dates are grouped, by the axis fields and the filters (a filtered field in no area keeps
-    // its grouping): per base column, the base field takes the finest grouping and coarser ones
-    // become extra (non-database) fields chained through `par`, as Excel lays them out.
-    let used: Vec<(&str, PivotDateGroup)> = tables
-        .iter()
-        .flat_map(|(pt, _)| {
-            let axis = pt.rows.iter().chain(pt.columns.iter()).map(|f| (f.source_col.as_str(), f.date_group));
-            axis.chain(pt.filters.iter().map(|f| (f.source_col.as_str(), pt.filter_group(f))))
-        })
-        .collect();
-    apply_date_groupings(&mut fields, &used, wb.date_system);
-    apply_numeric_groupings(&mut fields, tables);
     let mut axis_maps: Vec<AxisMap> = Vec::with_capacity(tables.len());
     let mut pending_manual: Vec<PendingManual> = Vec::new();
     for (ti, (pt, _)) in tables.iter().enumerate() {
         let mut axis_map: AxisMap = Vec::with_capacity(pt.rows.len() + pt.columns.len());
-        // Rows take precedence over Columns; keep holes for offsets and sort scopes.
         let mut on_axis = HashSet::new();
         for (pos, pf) in pt.rows.iter().chain(pt.columns.iter()).enumerate() {
-            let Some(b) = find(&fields, &pf.source_col) else {
+            let Some(b) = find(fields, &pf.source_col) else {
                 axis_map.push(None);
                 continue;
             };
@@ -1502,11 +1522,10 @@ fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)
             axis_map.push(first.then_some(i));
         }
         axis_maps.push(axis_map);
-        // Page/hidden filters need items too (including manual-grouped filters not on an axis).
         for f in &pt.filters {
             let on_axis = pt.rows.iter().chain(pt.columns.iter()).any(|a| same(&a.source_col, &f.source_col));
             if !f.manual_groups.is_empty()
-                && let Some(b) = find(&fields, &f.source_col)
+                && let Some(b) = find(fields, &f.source_col)
                 && !pending_manual.iter().any(|pm| pm.base == b && pm.groups == f.manual_groups)
             {
                 fields[b].itemized = true;
@@ -1514,13 +1533,49 @@ fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)
                 pending_manual.push(PendingManual { axis_slot: None, base: b, name, groups: f.manual_groups.clone(), fmt: None });
             }
             if !on_axis
-                && let Some(i) = find(&fields, &f.source_col)
+                && let Some(i) = find(fields, &f.source_col)
                 && let Some(cf) = fields.get_mut(i)
             {
                 cf.itemized = true;
             }
         }
+        for ci in &pt.calculated_items {
+            if let Some(i) = find(fields, &ci.field)
+                && let Some(cf) = fields.get_mut(i)
+                && cf.group.is_none()
+            {
+                cf.itemized = true;
+            }
+        }
     }
+    (axis_maps, pending_manual)
+}
+
+/// The cache of `tables` (PivotTable, its sheet), which [`can_share`] one, and each table's axis
+/// map. `slicer_fields`: fields slicers filter, which need shared items.
+fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)], slicer_fields: &[String]) -> Option<(Cache, Vec<AxisMap>)> {
+    let (first, pivot_sheet) = tables.first()?;
+    let (si, r, source_xml) = resolve_pivot(wb, catalog, first, *pivot_sheet)?;
+    if r.count() > MAX_SOURCE_CELLS {
+        return None;
+    }
+    let sh = wb.sheet(si)?;
+    let (mut fields, rows) = source_fields_and_rows(sh, r);
+    let find = |fields: &[CField], name: &str| fields.iter().position(|f| f.col.is_some() && same(&f.name, name));
+
+    // How dates are grouped, by the axis fields and the filters (a filtered field in no area keeps
+    // its grouping): per base column, the base field takes the finest grouping and coarser ones
+    // become extra (non-database) fields chained through `par`, as Excel lays them out.
+    let used: Vec<(&str, PivotDateGroup)> = tables
+        .iter()
+        .flat_map(|(pt, _)| {
+            let axis = pt.rows.iter().chain(pt.columns.iter()).map(|f| (f.source_col.as_str(), f.date_group));
+            axis.chain(pt.filters.iter().map(|f| (f.source_col.as_str(), pt.filter_group(f))))
+        })
+        .collect();
+    apply_date_groupings(&mut fields, &used, wb.date_system);
+    apply_numeric_groupings(&mut fields, tables);
+    let (mut axis_maps, pending_manual) = collect_axis_maps(&mut fields, tables);
     let slicer_idx: Vec<usize> = slicer_fields.iter().filter_map(|n| find(&fields, n)).collect();
     for &i in &slicer_idx {
         if let Some(f) = fields.get_mut(i) {
@@ -1587,6 +1642,34 @@ fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)
             formula: Some(f.to_string()),
         });
     }
+    // Calculated items: appended to their database field's shared items after records are encoded
+    // (so source records never index into calculated items).
+    let mut calculated_items: Vec<CCalcItem> = Vec::new();
+    let mut seen_calc_items: HashSet<(usize, String)> = HashSet::new();
+    for ci in tables.iter().flat_map(|(pt, _)| pt.calculated_items.iter()) {
+        let name = ci.name.trim();
+        let f = ci.formula.trim();
+        let f = f.strip_prefix('=').unwrap_or(f).trim();
+        if name.is_empty() || f.is_empty() {
+            continue;
+        }
+        let Some(fi) = find(&fields, &ci.field) else { continue };
+        if fields[fi].group.is_some() {
+            continue;
+        }
+        let lower = name.to_lowercase();
+        if !seen_calc_items.insert((fi, lower.clone())) {
+            continue;
+        }
+        if fields[fi].items.iter().any(|v| label(v).trim().to_lowercase() == lower) || fields[fi].items.len() >= MAX_ITEMS {
+            continue;
+        }
+        let item_idx = fields[fi].items.len() as u32;
+        let val = Value::text(name);
+        fields[fi].stats.add(&val);
+        fields[fi].items.push(val);
+        calculated_items.push(CCalcItem { field: fi, item: item_idx, formula: f.to_string() });
+    }
     Some((
         Cache {
             cache_id: first.cache_id.0,
@@ -1594,6 +1677,7 @@ fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)
             source_sheet: si,
             source_range: r,
             fields,
+            calculated_items,
             source_xml,
             records,
             slicer_fields: slicer_idx,
@@ -1715,6 +1799,7 @@ fn cached_cache(cached: &PivotCachedSource, pt: &PivotTable, si: usize, source_t
         source_sheet: si,
         source_range: RangeRef::default(),
         fields,
+        calculated_items: vec![],
         source_xml,
         records,
         slicer_fields: vec![],
@@ -1991,6 +2076,19 @@ fn cache_xml(
         s.push_str("</cacheField>");
     }
     s.push_str("</cacheFields>");
+    if !c.calculated_items.is_empty() {
+        let _ = write!(s, "<calculatedItems count=\"{}\">", c.calculated_items.len());
+        for ci in &c.calculated_items {
+            let _ = write!(
+                s,
+                "<calculatedItem formula=\"{}\"><pivotArea cacheIndex=\"1\" outline=\"0\" fieldPosition=\"0\"><references count=\"1\"><reference field=\"{}\" count=\"1\"><x v=\"{}\"/></reference></references></pivotArea></calculatedItem>",
+                esc_attr(&ci.formula),
+                ci.field,
+                ci.item
+            );
+        }
+        s.push_str("</calculatedItems>");
+    }
     if let Some(id) = c.slicer_id {
         let _ = write!(
             s,

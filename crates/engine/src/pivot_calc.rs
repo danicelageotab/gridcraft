@@ -132,8 +132,9 @@ pub fn compile(formula: &str, field: &dyn Fn(&str) -> Option<String>) -> Result<
                     j += 1;
                 }
                 let is_call = at(j) == Some('(');
+                let is_bool = word.eq_ignore_ascii_case("TRUE") || word.eq_ignore_ascii_case("FALSE");
                 match field(&word) {
-                    Some(canon) if !is_call => out.push_str(&slot(canon, &mut refs)),
+                    Some(canon) if !is_call && !is_bool => out.push_str(&slot(canon, &mut refs)),
                     _ => out.push_str(&word),
                 }
             }
@@ -312,6 +313,124 @@ impl CalcSet {
     }
 }
 
+/// A PivotTable field's calculated items, compiled against the field's source item labels.
+pub struct CalcItemSet {
+    names: Vec<String>,
+    compiled: Vec<Result<Compiled, String>>,
+}
+
+impl CalcItemSet {
+    pub fn new(pt: &PivotTable, field: &str, source_items: &[String]) -> CalcItemSet {
+        let field_lower = field.trim().to_lowercase();
+        let source_lower: std::collections::HashSet<String> = source_items.iter().map(|s| s.trim().to_lowercase()).collect();
+        let mut names: Vec<String> = Vec::new();
+        let mut names_lower: Vec<String> = Vec::new();
+        let mut formulas: Vec<&str> = Vec::new();
+        for c in pt.calculated_items.iter().filter(|c| c.field.trim().to_lowercase() == field_lower) {
+            if names.len() >= MAX_CALC_FIELDS {
+                break;
+            }
+            let lower = c.name.trim().to_lowercase();
+            if lower.is_empty() || source_lower.contains(&lower) || names_lower.contains(&lower) {
+                continue;
+            }
+            names.push(c.name.clone());
+            names_lower.push(lower);
+            formulas.push(&c.formula);
+        }
+        let lookup = |n: &str| -> Option<String> {
+            let lower = n.trim().to_lowercase();
+            source_items.iter().chain(names.iter()).find(|h| h.trim().to_lowercase() == lower).cloned()
+        };
+        let compiled = formulas.into_iter().map(|f| compile(f, &lookup)).collect();
+        CalcItemSet { names, compiled }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    pub fn index(&self, name: &str) -> Option<usize> {
+        let lower = name.trim().to_lowercase();
+        self.names.iter().position(|n| n.trim().to_lowercase() == lower)
+    }
+
+    pub fn error(&self, i: usize) -> Option<&str> {
+        self.compiled.get(i).and_then(|c| c.as_ref().err()).map(String::as_str)
+    }
+
+    pub fn is_cyclic(&self, i: usize) -> bool {
+        let mut seen = vec![false; self.names.len()];
+        let mut stack: Vec<usize> = match self.compiled.get(i) {
+            Some(Ok(c)) => c.refs.iter().filter_map(|r| self.index(r)).collect(),
+            _ => vec![],
+        };
+        while let Some(j) = stack.pop() {
+            if j == i {
+                return true;
+            }
+            if seen.get(j).copied().unwrap_or(true) {
+                continue;
+            }
+            if let Some(s) = seen.get_mut(j) {
+                *s = true;
+            }
+            if let Some(Ok(c)) = self.compiled.get(j) {
+                stack.extend(c.refs.iter().filter_map(|r| self.index(r)));
+            }
+        }
+        false
+    }
+
+    /// Evaluates calculated item `i` for one report slice; `item_val` gives a sibling item's value.
+    pub fn value(&self, wb: &Workbook, i: usize, item_val: &dyn Fn(&str) -> Value) -> Value {
+        let mut memo: Vec<Option<Value>> = vec![None; self.names.len()];
+        let mut active = vec![false; self.names.len()];
+        self.value_in(wb, i, item_val, &mut memo, &mut active, 0)
+    }
+
+    fn value_in(
+        &self,
+        wb: &Workbook,
+        i: usize,
+        item_val: &dyn Fn(&str) -> Value,
+        memo: &mut [Option<Value>],
+        active: &mut [bool],
+        depth: usize,
+    ) -> Value {
+        if let Some(Some(v)) = memo.get(i) {
+            return v.clone();
+        }
+        if depth > MAX_DEPTH || active.get(i).copied().unwrap_or(true) {
+            return Value::Error(CellError::Ref);
+        }
+        let Some(Ok(c)) = self.compiled.get(i) else { return Value::Error(CellError::Name) };
+        if let Some(a) = active.get_mut(i) {
+            *a = true;
+        }
+        let args: Vec<Value> = c
+            .refs
+            .iter()
+            .map(|r| match self.index(r) {
+                Some(j) => self.value_in(wb, j, item_val, memo, active, depth + 1),
+                None => item_val(r),
+            })
+            .collect();
+        let v = eval(wb, c, &args);
+        if let Some(a) = active.get_mut(i) {
+            *a = false;
+        }
+        if let Some(m) = memo.get_mut(i) {
+            *m = Some(v.clone());
+        }
+        v
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,5 +492,52 @@ mod tests {
         assert!(set.is_cyclic(0));
         assert_eq!(set.value(&wb, 0, &sum), Value::Error(CellError::Ref));
         assert_eq!(set.source_refs(0), Vec::<String>::new());
+    }
+
+    #[test]
+    fn boolean_literals_are_not_hijacked_by_true_false_field_names() {
+        let cols = ["Sales", "TRUE", "FALSE"];
+        let lookup = |name: &str| cols.iter().find(|c| c.eq_ignore_ascii_case(name)).map(|c| (*c).to_string());
+        let c = compile("=IF(Sales>100, TRUE, FALSE)", &lookup).unwrap();
+        assert_eq!(c.refs, vec!["Sales"]);
+        let wb = Workbook::new();
+        assert_eq!(eval(&wb, &c, &[Value::Number(150.0)]), Value::Bool(true));
+        assert_eq!(eval(&wb, &c, &[Value::Number(50.0)]), Value::Bool(false));
+
+        // Single-quoted 'TRUE' / 'FALSE' still explicitly reference columns named TRUE / FALSE.
+        let quoted = compile("='TRUE'+'FALSE'", &lookup).unwrap();
+        assert_eq!(quoted.refs, vec!["TRUE", "FALSE"]);
+        assert_eq!(eval(&wb, &quoted, &[Value::Number(10.0), Value::Number(25.0)]), Value::Number(35.0));
+    }
+
+    #[test]
+    fn calculated_item_set_evaluates_chains_and_guards_cycles() {
+        let mut pt = PivotTable::default();
+        pt.calculated_items.push(gridcraft_model::PivotCalcItem { field: "Region".into(), name: "Coasts".into(), formula: "=East+West".into() });
+        pt.calculated_items.push(gridcraft_model::PivotCalcItem { field: "Region".into(), name: "Margin".into(), formula: "=Coasts-'North'".into() });
+        pt.calculated_items.push(gridcraft_model::PivotCalcItem { field: "Region".into(), name: "LoopA".into(), formula: "=LoopB+1".into() });
+        pt.calculated_items.push(gridcraft_model::PivotCalcItem { field: "Region".into(), name: "LoopB".into(), formula: "=LoopA+1".into() });
+        let source_items = vec!["East".to_string(), "West".to_string(), "North".to_string()];
+        let set = CalcItemSet::new(&pt, "Region", &source_items);
+        let wb = Workbook::new();
+        let item_val = |name: &str| match name {
+            "East" => Value::Number(100.0),
+            "West" => Value::Number(70.0),
+            "North" => Value::Number(40.0),
+            _ => Value::Number(0.0),
+        };
+        assert_eq!(set.value(&wb, set.index("Coasts").unwrap(), &item_val), Value::Number(170.0));
+        assert_eq!(set.value(&wb, set.index("Margin").unwrap(), &item_val), Value::Number(130.0));
+        assert!(set.is_cyclic(set.index("LoopA").unwrap()));
+        assert_eq!(set.value(&wb, set.index("LoopA").unwrap(), &item_val), Value::Error(CellError::Ref));
+    }
+
+    #[test]
+    fn calculated_item_set_rejects_unicode_case_collision_with_source() {
+        let mut pt = PivotTable::default();
+        pt.calculated_items.push(gridcraft_model::PivotCalcItem { field: "City".into(), name: "école".into(), formula: "=ÉCOLE*2".into() });
+        let source_items = vec!["ÉCOLE".to_string(), "Paris".to_string()];
+        let set = CalcItemSet::new(&pt, "City", &source_items);
+        assert!(set.is_empty(), "Unicode-case colliding calculated item must be skipped");
     }
 }

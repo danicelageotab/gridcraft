@@ -1,8 +1,8 @@
 use super::create::pivot_json;
 use super::params::{area_param, base_field_param, base_item_param, func_param, position_param, show_as_param};
 use super::{
-    Json, PivotCalcField, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotShowAs, PivotTable, PivotValue, Result, Session, SlicerSource,
-    Workbook, bad, bool_param, edit, find_pivot, json, ok, other, pv, str_param, u32_param,
+    Json, PivotCalcField, PivotCalcItem, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotShowAs, PivotTable, PivotValue, Result, Session,
+    SlicerSource, Workbook, bad, bool_param, edit, find_pivot, json, ok, other, pv, str_param, u32_param,
 };
 
 // ---------------------------------------------------------------- layout editing (pure)
@@ -508,6 +508,75 @@ pub(super) fn calculated_field(s: &mut Session, p: &Json) -> Result<Json> {
             "name": canon,
             "formula": formula,
             "calculatedFields": pt.calculated_fields.iter().map(|c| json!({"name": c.name, "formula": c.formula})).collect::<Vec<_>>(),
+        }))
+    })
+}
+
+pub(super) fn calculated_item(s: &mut Session, p: &Json) -> Result<Json> {
+    const C: &str = "pivot.calculatedItem";
+    let field = str_param(p, "field").ok_or_else(|| bad(C, "missing `field`"))?.trim().to_string();
+    let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?.trim().to_string();
+    if name.is_empty() || name.chars().count() > 255 {
+        return Err(bad(C, "`name` must be 1 to 255 characters"));
+    }
+    let delete = bool_param(p, "delete").unwrap_or(false);
+    let formula = str_param(p, "formula").map(|f| {
+        let f = f.trim();
+        if f.starts_with('=') { f.to_string() } else { format!("={f}") }
+    });
+    if !delete && formula.is_none() {
+        return Err(bad(C, "missing `formula`"));
+    }
+    update(s, p, |pt, src, wb| {
+        let col = src.col(&field).ok_or_else(|| bad(C, format!("no field `{field}` in the source data")))?;
+        let canon_field = src.headers.get(col).cloned().unwrap_or_else(|| field.clone());
+        let field_lower = canon_field.trim().to_lowercase();
+        let name_lower = name.to_lowercase();
+        let existing =
+            pt.calculated_items.iter().position(|c| c.field.trim().to_lowercase() == field_lower && c.name.trim().to_lowercase() == name_lower);
+        if delete {
+            let i = existing.ok_or_else(|| bad(C, format!("no calculated item `{name}` on `{canon_field}`")))?;
+            let gone = pt.calculated_items.remove(i);
+            return Ok(json!({"field": gone.field, "name": gone.name, "deleted": true}));
+        }
+        let grouped =
+            pt.rows.iter().chain(pt.columns.iter()).any(|f| f.source_col.eq_ignore_ascii_case(&canon_field) && f.date_group != PivotDateGroup::None);
+        if grouped {
+            return Err(other("A calculated item can't be added to a grouped field."));
+        }
+        let source_items = pv::distinct_labels(wb, src, col, PivotDateGroup::None, 100_000);
+        if source_items.iter().any(|s| s.trim().to_lowercase() == name_lower) {
+            return Err(other("PivotTable item name already exists."));
+        }
+        let formula = formula.clone().unwrap_or_default();
+        let canon_name = match existing {
+            Some(i) => {
+                let c = pt.calculated_items.get_mut(i).ok_or_else(|| other("There's no such calculated item."))?;
+                c.formula = formula.clone();
+                c.name.clone()
+            }
+            None => {
+                let field_count = pt.calculated_items.iter().filter(|c| c.field.eq_ignore_ascii_case(&canon_field)).count();
+                if field_count >= crate::pivot_calc::MAX_CALC_FIELDS {
+                    return Err(other(format!("A PivotTable field can have at most {} calculated items.", crate::pivot_calc::MAX_CALC_FIELDS)));
+                }
+                pt.calculated_items.push(PivotCalcItem { field: canon_field.clone(), name: name.clone(), formula: formula.clone() });
+                name.clone()
+            }
+        };
+        let set = crate::pivot_calc::CalcItemSet::new(pt, &canon_field, &source_items);
+        let i = set.index(&canon_name).ok_or_else(|| other("There's no such calculated item."))?;
+        if let Some(e) = set.error(i) {
+            return Err(bad(C, e.to_string()));
+        }
+        if set.is_cyclic(i) {
+            return Err(bad(C, format!("`{canon_name}` refers to itself through its formula")));
+        }
+        Ok(json!({
+            "field": canon_field,
+            "name": canon_name,
+            "formula": formula,
+            "calculatedItems": pt.calculated_items.iter().map(|c| json!({"field": c.field, "name": c.name, "formula": c.formula})).collect::<Vec<_>>(),
         }))
     })
 }

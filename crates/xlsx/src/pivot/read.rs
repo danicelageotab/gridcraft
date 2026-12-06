@@ -1,5 +1,5 @@
 use gridcraft_core::{CellError, Value};
-use gridcraft_model::{PivotBaseField, PivotBaseItem, PivotDataCell, PivotItemRef, PivotManualGroup, PivotNumericGroup, pivot_key};
+use gridcraft_model::{PivotBaseItem, PivotDataCell, PivotItemRef, PivotManualGroup, PivotNumericGroup, pivot_key};
 use std::{
     collections::{BTreeMap, HashSet},
     sync::Arc,
@@ -7,10 +7,10 @@ use std::{
 
 use super::{
     CUSTOM_SUBTOTALS, CellRef, Ctx, DateSystem, EXT_GC_DATA_FIELD, EXT_X14_FIELD, EXT_X14_TABLE, EXT_XPDL_TABLE, El, HashMap, IoError, LABEL_FILTERS,
-    MAX_FIELDS, PivotCalcField, PivotColRole, PivotCustomStyle, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLabelFilter, PivotLabelOp,
-    PivotLayout, PivotRowRole, PivotScopeItem, PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions,
-    PivotTable, PivotValue, PivotValueFilter, PivotValueOp, RangeRef, VALUE_FILTERS, VALUES_FIELD, abs_range, func_caption, func_from,
-    number_to_text, quote_sheet, same, serial_from_iso_ymd,
+    MAX_FIELDS, PivotBaseField, PivotCalcField, PivotCalcItem, PivotColRole, PivotCustomStyle, PivotDateGroup, PivotField, PivotFilter, PivotFunc,
+    PivotLabelFilter, PivotLabelOp, PivotLayout, PivotRowRole, PivotScopeItem, PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid,
+    PivotStyleLayout, PivotStyleOptions, PivotTable, PivotValue, PivotValueFilter, PivotValueOp, RangeRef, VALUE_FILTERS, VALUES_FIELD, abs_range,
+    func_caption, func_from, number_to_text, quote_sheet, same, serial_from_iso_ymd,
 };
 use crate::xml::decode_xstring;
 use gridcraft_model::{
@@ -100,9 +100,11 @@ struct CacheIn {
     refresh_on_load: bool,
     /// Reading the cache raised a warning: something its PivotTables use isn't modelled.
     lossy: bool,
-    /// The cache definition has calculated items (`<calculatedItems>`), which GridCraft doesn't
-    /// compute.
-    calculated_items: bool,
+    /// Single-field calculated items (`<calculatedItems>`) parsed cleanly from the cache definition.
+    calculated_items: Vec<PivotCalcItem>,
+    /// True when `<calculatedItems>` contains any item GridCraft cannot parse/evaluate safely,
+    /// keeping the PivotTable unrefreshable and preserving its raw XML parts.
+    unparsed_calculated_items: bool,
 }
 
 /// Source parts of a PivotTable read from an XLSX sheet, used to preserve raw pivot XML
@@ -416,8 +418,10 @@ fn read_cache(
             reference: w.attr("ref").map(str::to_owned),
         })
     });
+    let (calculated_items, unparsed_calculated_items) = read_calculated_items(&x, &fields);
     Some(CacheIn {
-        calculated_items: x.child("calculatedItems").is_some_and(|c| c.kids("calculatedItem").next().is_some()),
+        calculated_items,
+        unparsed_calculated_items,
         source,
         fields,
         slicer_id,
@@ -428,6 +432,78 @@ fn read_cache(
         lossy: cx.warn_count > warned,
         ..Default::default()
     })
+}
+
+/// Parses simple single-field `<calculatedItems>` from `<pivotCacheDefinition>`.
+/// Returns `(parsed, false)` when every entry resolves cleanly to a database field and a named
+/// item in that field's `<sharedItems>`; returns `(vec![], true)` when any entry is unsupported
+/// or unresolvable so the PivotTable stays unrefreshable and preserves Excel's raw XML.
+fn read_calculated_items(x: &El, fields: &[FieldIn]) -> (Vec<PivotCalcItem>, bool) {
+    let Some(ci_el) = x.child("calculatedItems") else {
+        return (Vec::new(), false);
+    };
+    let mut items = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut per_field: HashMap<usize, usize> = HashMap::new();
+    for el in ci_el.kids("calculatedItem") {
+        let Some(raw_formula) = el.attr("formula").map(str::trim).filter(|s| !s.is_empty()) else {
+            return (Vec::new(), true);
+        };
+        if raw_formula.len() > 8192 || raw_formula.contains('[') {
+            return (Vec::new(), true);
+        }
+        let Some(pa) = el.child("pivotArea") else {
+            return (Vec::new(), true);
+        };
+        if !pa.flag("cacheIndex", false)
+            || pa.attr("type").is_some_and(|t| t != "normal")
+            || pa.attr("axis").is_some()
+            || pa.flag("grandRow", false)
+            || pa.flag("grandCol", false)
+        {
+            return (Vec::new(), true);
+        }
+        let Some(refs) = pa.child("references") else {
+            return (Vec::new(), true);
+        };
+        let mut ref_iter = refs.kids("reference");
+        let (Some(r), None) = (ref_iter.next(), ref_iter.next()) else {
+            return (Vec::new(), true);
+        };
+        let Some(fi) = r.attr_u32("field").map(|v| v as usize) else {
+            return (Vec::new(), true);
+        };
+        if el.attr("field").is_some() && el.attr_u32("field").map(|v| v as usize) != Some(fi) {
+            return (Vec::new(), true);
+        }
+        let mut x_iter = r.kids("x");
+        let (Some(x_el), None) = (x_iter.next(), x_iter.next()) else {
+            return (Vec::new(), true);
+        };
+        let Some(ii) = x_el.attr_u32("v").map(|v| v as usize) else {
+            return (Vec::new(), true);
+        };
+        let Some(f) = fields.get(fi).filter(|f| f.group.is_none() && f.formula.is_none()) else {
+            return (Vec::new(), true);
+        };
+        let Some(item_name) = f.items.get(ii).filter(|s| !s.trim().is_empty()) else {
+            return (Vec::new(), true);
+        };
+        if items.len() >= 1024 {
+            return (Vec::new(), true);
+        }
+        let count = per_field.entry(fi).or_insert(0);
+        if *count >= 256 {
+            return (Vec::new(), true);
+        }
+        *count += 1;
+        if !seen.insert((f.name.trim().to_lowercase(), item_name.trim().to_lowercase())) {
+            return (Vec::new(), true);
+        }
+        let formula = if raw_formula.starts_with('=') { raw_formula.to_string() } else { format!("={raw_formula}") };
+        items.push(PivotCalcItem { field: f.name.clone(), name: item_name.clone(), formula });
+    }
+    (items, false)
 }
 
 /// The cache fields of a pivot cache definition `x` (part `part`); `None`, with a warning, when it
@@ -1336,6 +1412,48 @@ fn parse_data_field_show_as(
     (show_as, base_field, base_item)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn read_data_fields(
+    cx: &mut Ctx<'_>,
+    x: &El,
+    cache: &CacheIn,
+    pfs: &[&El],
+    axis_ix: &[usize],
+    pt: &mut PivotTable,
+    truncated: &mut bool,
+) -> Vec<Option<usize>> {
+    let mut data_value: Vec<Option<usize>> = Vec::new();
+    let Some(df) = x.child("dataFields") else { return data_value };
+    *truncated |= df.kids("dataField").nth(MAX_FIELDS).is_some();
+    for d in df.kids("dataField").take(MAX_FIELDS) {
+        data_value.push(None);
+        let Some(i) = d.attr_u32("fld").map(|i| i as usize) else { continue };
+        let Some(f) = cache.fields.get(i) else { continue };
+        let func = match d.attr("subtotal") {
+            None => PivotFunc::Sum,
+            Some(s) => func_from(s).unwrap_or_else(|| {
+                cx.warn(format!("PivotTable function {s} is not supported; using Sum"));
+                PivotFunc::Sum
+            }),
+        };
+        let exts = || d.child("extLst").into_iter().flat_map(|l| l.kids("ext"));
+        let distinct = exts()
+            .filter(|e| e.attr("uri") == Some(EXT_GC_DATA_FIELD))
+            .filter_map(|e| e.child("summary"))
+            .any(|e| e.attr("func") == Some("distinctCount"));
+        let func = if distinct && func == PivotFunc::Count { PivotFunc::DistinctCount } else { func };
+        let ext = exts().filter_map(|e| e.child("dataField")).find_map(|e| e.attr("pivotShowAs").map(str::to_string));
+        let (show_as, base_field, base_item) = parse_data_field_show_as(cx, d, ext.as_deref(), cache, pfs, axis_ix, pt);
+        let number_format = pivot_number_format(d, cx);
+        let name = d.attr("name").map(str::to_string).unwrap_or_else(|| format!("{} of {}", func_caption(func), f.name));
+        if let Some(last) = data_value.last_mut() {
+            *last = Some(pt.values.len());
+        }
+        pt.values.push(PivotValue { source_col: f.name.clone(), func, name, show_as, base_field, base_item, number_format });
+    }
+    data_value
+}
+
 fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<PivotTable> {
     let mut pt = PivotTable { id, cache_id: gridcraft_model::PivotCacheId(Some(cache.id)), ..PivotTable::default() };
     pt.had_x14_cache_id.0 = cache.slicer_id.is_some();
@@ -1373,12 +1491,13 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
     let first_axis = row_x.iter().chain(col_x.iter()).find(|i| **i >= 0).and_then(|i| pf(*i as usize));
     read_table_options(x, first_axis, &mut pt);
     pt.autofit_on_update = x.flag("useAutoFormatting", false);
-    // Calculated items (defined in the cache) aren't computed here: a refresh would drop them and
-    // change every total, so the PivotTable isn't refreshed, and a save keeps them as the file had
-    // them.
-    if cache.calculated_items {
+    // Simple single-field calculated items are parsed into `pt.calculated_items`; unsupported or
+    // unresolvable ones keep the PivotTable unrefreshable and preserve Excel's raw XML on save.
+    if cache.unparsed_calculated_items {
         cx.warn(format!("PivotTable \"{}\": calculated items are not supported, so the PivotTable can't be refreshed here", pt.name));
         pt.import.unrefreshable = Some(PivotUnrefreshable::CalculatedItems);
+    } else if !cache.calculated_items.is_empty() {
+        pt.calculated_items = cache.calculated_items.clone();
     }
 
     let mut filters: Vec<PivotFilter> = Vec::new();
@@ -1561,38 +1680,7 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
 
     // Values.
     // dataFields position -> value index.
-    let mut data_value: Vec<Option<usize>> = Vec::new();
-    if let Some(df) = x.child("dataFields") {
-        truncated |= df.kids("dataField").nth(MAX_FIELDS).is_some();
-        for d in df.kids("dataField").take(MAX_FIELDS) {
-            data_value.push(None);
-            let Some(i) = d.attr_u32("fld").map(|i| i as usize) else { continue };
-            let Some(f) = cache.fields.get(i) else { continue };
-            let func = match d.attr("subtotal") {
-                None => PivotFunc::Sum,
-                Some(s) => func_from(s).unwrap_or_else(|| {
-                    cx.warn(format!("PivotTable function {s} is not supported; using Sum"));
-                    PivotFunc::Sum
-                }),
-            };
-            let exts = || d.child("extLst").into_iter().flat_map(|l| l.kids("ext"));
-            // GridCraft's marker for a Distinct Count written as Count; ignored when the subtotal
-            // was changed to something else since.
-            let distinct = exts()
-                .filter(|e| e.attr("uri") == Some(EXT_GC_DATA_FIELD))
-                .filter_map(|e| e.child("summary"))
-                .any(|e| e.attr("func") == Some("distinctCount"));
-            let func = if distinct && func == PivotFunc::Count { PivotFunc::DistinctCount } else { func };
-            let ext = exts().filter_map(|e| e.child("dataField")).find_map(|e| e.attr("pivotShowAs").map(str::to_string));
-            let (show_as, base_field, base_item) = parse_data_field_show_as(cx, d, ext.as_deref(), cache, &pfs, &axis_ix, &pt);
-            let number_format = pivot_number_format(d, cx);
-            let name = d.attr("name").map(str::to_string).unwrap_or_else(|| format!("{} of {}", func_caption(func), f.name));
-            if let Some(last) = data_value.last_mut() {
-                *last = Some(pt.values.len());
-            }
-            pt.values.push(PivotValue { source_col: f.name.clone(), func, name, show_as, base_field, base_item, number_format });
-        }
-    }
+    let data_value = read_data_fields(cx, x, cache, &pfs, &axis_ix, &mut pt, &mut truncated);
     // Filters on Rows and Columns fields; a value filter names one of the value fields just read.
     if let Some(why) = read_filters(cx, x, cache, &mut pt, (&row_x, &col_x), &data_value) {
         pt.import.unrefreshable = pt.import.unrefreshable.or(Some(why));

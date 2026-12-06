@@ -449,6 +449,9 @@ pub(super) fn group(s: &mut Session, p: &Json) -> Result<Json> {
     update(s, p, |pt, src, _| {
         let (is_row, pos) = axis_field_pos(pt, &field).ok_or_else(|| bad(C, format!("`{field}` isn't in the rows or columns area")))?;
         let template = if is_row { pt.rows[pos].clone() } else { pt.columns[pos].clone() };
+        if !matches!(spec, GroupSpec::Ungroup) && pt.calculated_items.iter().any(|ci| ci.field.eq_ignore_ascii_case(&template.source_col)) {
+            return Err(other("Cannot group a field that has calculated items."));
+        }
         match spec {
             GroupSpec::Ungroup => {
                 let count =
@@ -655,6 +658,7 @@ pub(super) fn change_source(s: &mut Session, p: &Json) -> Result<Json> {
         let calculated = &pt.calculated_fields;
         pt.values.retain(|f| calculated.iter().any(|c| c.name.eq_ignore_ascii_case(f.source_col.trim())) || keep(&f.source_col, &mut dropped));
         pt.filters.retain(|f| keep(&f.source_col, &mut dropped));
+        pt.calculated_items.retain(|ci| src.col(&ci.field).is_some());
         drop(src);
         let area = cx.refresh_pivot_report(si, pi, replace).map_err(other)?;
         Ok(json!({"source": source, "dropped": dropped, "range": area.a1()}))

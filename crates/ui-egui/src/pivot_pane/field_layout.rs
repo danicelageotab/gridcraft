@@ -89,6 +89,14 @@ impl<'a> FieldLayout<'a> {
         self.info["fields"].as_array().map_or(&[], Vec::as_slice)
     }
 
+    pub(super) fn pivot(&self) -> &'a str {
+        self.pivot
+    }
+
+    pub(super) fn info(&self) -> &'a Json {
+        self.info
+    }
+
     pub(super) fn add_menu(&self, app: &mut SheetApp, ui: &mut Ui, field: &str, calculated: bool) {
         let lang = i18n::current(ui.ctx());
         let label = lang.tr("Add to…");
@@ -221,7 +229,7 @@ impl<'a> FieldLayout<'a> {
             self.axis_menu(app, ui, chip.caption);
         }
         if ui.button(lang.tr("Remove Field")).clicked() {
-            app.run_or_alert("pivot.removeField", json!({"pivot": self.pivot, "index": index, "area": area.key()}));
+            self.dispatch(app, "pivot.removeField", json!({"pivot": self.pivot, "index": index, "area": area.key()}));
             ui.close();
         }
     }
@@ -240,7 +248,7 @@ impl<'a> FieldLayout<'a> {
                 continue;
             }
             if ui.button(lang.tr(label)).clicked() {
-                app.run_or_alert("pivot.valueSettings", json!({"pivot": self.pivot, "index": index, "func": func}));
+                self.dispatch(app, "pivot.valueSettings", json!({"pivot": self.pivot, "index": index, "func": func}));
                 ui.close();
             }
         }
@@ -251,7 +259,7 @@ impl<'a> FieldLayout<'a> {
             ("rank", "Show as Rank"),
         ] {
             if ui.button(lang.tr(label)).clicked() {
-                app.run_or_alert("pivot.valueSettings", json!({"pivot": self.pivot, "index": index, "showAs": show}));
+                self.dispatch(app, "pivot.valueSettings", json!({"pivot": self.pivot, "index": index, "showAs": show}));
                 ui.close();
             }
         }
@@ -286,13 +294,13 @@ impl<'a> FieldLayout<'a> {
         let lang = i18n::current(ui.ctx());
         for (order, label) in [("asc", "Sort A to Z"), ("desc", "Sort Z to A")] {
             if ui.button(lang.tr(label)).clicked() {
-                app.run_or_alert("pivot.sort", json!({"pivot": self.pivot, "field": field, "order": order}));
+                self.dispatch(app, "pivot.sort", json!({"pivot": self.pivot, "field": field, "order": order}));
                 ui.close();
             }
         }
         for (by, label) in [("years", "Group by Years"), ("quarters", "Group by Quarters"), ("months", "Group by Months"), ("none", "Ungroup")] {
             if ui.button(lang.tr(label)).clicked() {
-                app.run_or_alert("pivot.group", json!({"pivot": self.pivot, "field": field, "by": by}));
+                self.dispatch(app, "pivot.group", json!({"pivot": self.pivot, "field": field, "by": by}));
                 ui.close();
             }
         }
@@ -324,7 +332,11 @@ impl<'a> FieldLayout<'a> {
         if let Some(pos) = pos {
             params["panePosition"] = json!(pos);
         }
-        app.run_or_alert(command, params);
+        self.dispatch(app, command, params);
+    }
+
+    fn dispatch(&self, app: &mut SheetApp, command: &'static str, params: Json) {
+        super::dispatch_layout(app, self.info, command, params);
     }
 
     fn drop_in_well(&self, app: &mut SheetApp, ui: &Ui, area: Area, chips: &[Chip<'_>], rects: &[Rect], zone: Rect) {

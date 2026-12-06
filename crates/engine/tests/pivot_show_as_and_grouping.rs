@@ -64,12 +64,12 @@ fn show_as_existing_modes_regression_check() {
     assert_close(&val(&s, "B4"), 415.0 / TOTAL, "East % of grand total");
     assert_close(&val(&s, "B7"), 1.0, "Grand Total % of grand total");
 
-    // Running Total: East=415, North=550, West=835, Grand=835 (matches Excel / integrated).
+    // Running Total: East=415, North=550, West=835, Grand=blank (matches Excel / integrated #17).
     s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "runningTotal"})).unwrap();
     assert_close(&val(&s, "B4"), 415.0, "East running total");
     assert_close(&val(&s, "B5"), 550.0, "North running total");
     assert_close(&val(&s, "B6"), TOTAL, "West running total");
-    assert_close(&val(&s, "B7"), TOTAL, "Grand Total running total");
+    assert_eq!(val(&s, "B7"), Value::Empty, "Grand Total running total is blank");
 
     // Rank Largest to Smallest: East=1 (415), North=3 (135), West=2 (285)
     s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "rank"})).unwrap();
@@ -564,20 +564,26 @@ fn review_r2_high_2_and_medium_5_reloaded_date_filter_and_running_total_overflow
     ov.execute(
         "range.setValues",
         json!({
-            "range": "A1:B4",
+            "range": "A1:B5",
             "values": [
                 ["Item", "Val"],
                 ["A", 1e308],
                 ["B", 1e308],
                 ["C", "=1/0"],
+                ["D", 10],
             ]
         }),
     )
     .unwrap();
-    ov.execute("insert.pivotTable", json!({"source": "Sheet1!A1:B4", "rows": ["Item"], "values": [{"field": "Val", "showAs": "runningTotal"}]}))
-        .unwrap();
+    ov.execute(
+        "insert.pivotTable",
+        json!({"source": "Sheet1!A1:B5", "rows": ["Item"], "values": [{"field": "Val", "func": "sum", "showAs": "runningTotal"}]}),
+    )
+    .unwrap();
     let row_b = find_row(&ov, "B").unwrap();
     let row_c = find_row(&ov, "C").unwrap();
+    let row_d = find_row(&ov, "D").unwrap();
     assert_eq!(val(&ov, &CellRef::new(row_b, 1).a1()), Value::Error(CellError::Num));
     assert_eq!(val(&ov, &CellRef::new(row_c, 1).a1()), Value::Error(CellError::Num));
+    assert_eq!(val(&ov, &CellRef::new(row_d, 1).a1()), Value::Error(CellError::Num));
 }

@@ -4651,3 +4651,124 @@ fn pivot_slicer_lists_warn_only_for_unmodelled_extensions() {
         }
     }
 }
+
+/// GEOAPP-1897 (M5): explicit base_field on Rank and RunningTotal round-trips through XLSX `<dataField baseField="...">`.
+#[test]
+fn rank_and_running_total_base_field_round_trips() {
+    let mut wb = Workbook::new();
+    wb.sheets[0] = workbook().sheets[0].clone();
+    let mut p = PivotTable {
+        name: "BaseFieldPivot".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: CellRef::new(0, 7),
+        rows: vec![
+            PivotField { source_col: "Region".into(), ..PivotField::default() },
+            PivotField { source_col: "Product".into(), ..PivotField::default() },
+        ],
+        values: vec![
+            PivotValue {
+                source_col: "Sales".into(),
+                func: PivotFunc::Sum,
+                name: "Rank by Product".into(),
+                show_as: PivotShowAs::Rank,
+                base_field: Some(PivotBaseField { source_col: "Product".into(), date_group: PivotDateGroup::None }),
+                ..PivotValue::default()
+            },
+            PivotValue {
+                source_col: "Sales".into(),
+                func: PivotFunc::Sum,
+                name: "Run by Product".into(),
+                show_as: PivotShowAs::RunningTotal,
+                base_field: Some(PivotBaseField { source_col: "Product".into(), date_group: PivotDateGroup::None }),
+                ..PivotValue::default()
+            },
+            PivotValue {
+                source_col: "Sales".into(),
+                func: PivotFunc::Sum,
+                name: "Rank Default".into(),
+                show_as: PivotShowAs::Rank,
+                base_field: None,
+                ..PivotValue::default()
+            },
+        ],
+        ..PivotTable::default()
+    };
+    p.last_range = Some(RangeRef::new(CellRef::new(0, 7), CellRef::new(10, 11)));
+    Arc::make_mut(&mut wb.sheets[0]).pivots.push(p);
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let table_xml = String::from_utf8(unzip(&bytes)["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+    assert!(table_xml.contains(r#"name="Rank by Product" fld="4" baseField="1""#), "{table_xml}");
+    assert!(table_xml.contains(r#"name="Run by Product" fld="4" showDataAs="runTotal" baseField="1""#), "{table_xml}");
+    assert!(table_xml.contains(r#"name="Rank Default" fld="4" baseField="0""#), "{table_xml}");
+
+    let (back, report) = read_xlsx(&bytes).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let got = &back.sheet(0).unwrap().pivots[0];
+    assert_eq!(got.values[0].base_field, Some(PivotBaseField { source_col: "Product".into(), date_group: PivotDateGroup::None }));
+    assert_eq!(got.values[1].base_field, Some(PivotBaseField { source_col: "Product".into(), date_group: PivotDateGroup::None }));
+    assert_eq!(got.values[2].base_field, None);
+}
+
+/// GEOAPP-1897: multi-level date-grouped `PivotBaseField` round-trips cleanly through XLSX `<dataField baseField="...">`.
+#[test]
+fn multi_level_date_group_base_field_round_trips_in_xlsx() {
+    let mut wb = Workbook::new();
+    wb.sheets[0] = workbook().sheets[0].clone();
+    let mut p = PivotTable {
+        name: "DateBasePivot".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: CellRef::new(0, 7),
+        rows: vec![
+            PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Years, ..PivotField::default() },
+            PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Months, ..PivotField::default() },
+        ],
+        values: vec![PivotValue {
+            source_col: "Sales".into(),
+            func: PivotFunc::Sum,
+            name: "Run by Months".into(),
+            show_as: PivotShowAs::RunningTotal,
+            base_field: Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Months }),
+            ..PivotValue::default()
+        }],
+        ..PivotTable::default()
+    };
+    p.last_range = Some(RangeRef::new(CellRef::new(0, 7), CellRef::new(10, 9)));
+    Arc::make_mut(&mut wb.sheets[0]).pivots.push(p);
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let (back, report) = read_xlsx(&bytes).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let got = &back.sheet(0).unwrap().pivots[0];
+    assert_eq!(got.values[0].base_field, Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Months }));
+}
+
+/// GEOAPP-1897: model `calculated_items` serialize to `<calculatedItems>` and parse back cleanly without warnings.
+#[test]
+fn model_calculated_items_round_trip_through_xlsx() {
+    let mut wb = Workbook::new();
+    wb.sheets[0] = workbook().sheets[0].clone();
+    let mut p = PivotTable {
+        name: "CalcItemPivot".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: CellRef::new(0, 7),
+        rows: vec![PivotField { source_col: "Region".into(), ..PivotField::default() }],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        calculated_items: vec![PivotCalcItem { field: "Region".into(), name: "Coasts".into(), formula: "=East+West".into() }],
+        ..PivotTable::default()
+    };
+    p.last_range = Some(RangeRef::new(CellRef::new(0, 7), CellRef::new(10, 9)));
+    Arc::make_mut(&mut wb.sheets[0]).pivots.push(p);
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let cache_xml = String::from_utf8(parts["xl/pivotCache/pivotCacheDefinition1.xml"].clone()).unwrap();
+    assert!(cache_xml.contains(r#"<s v="Coasts"/>"#), "{cache_xml}");
+    assert!(cache_xml.contains(r#"<calculatedItems count="1"><calculatedItem formula="East+West">"#), "{cache_xml}");
+
+    let (back, report) = read_xlsx(&bytes).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let got = &back.sheet(0).unwrap().pivots[0];
+    assert_eq!(got.import.unrefreshable, None);
+    assert_eq!(got.calculated_items, vec![PivotCalcItem { field: "Region".into(), name: "Coasts".into(), formula: "=East+West".into() }]);
+}

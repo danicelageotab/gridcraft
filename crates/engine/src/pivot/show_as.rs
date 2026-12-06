@@ -67,50 +67,50 @@ fn ratio(a: Value, b: Option<Value>) -> Value {
     }
 }
 
-fn resolve_base_field(base_field: Option<&PivotBaseField>, ctx: &ShowContext<'_>) -> Option<BaseAxis> {
+fn resolve_base_field(base_field: Option<&PivotBaseField>, ctx: &ShowContext<'_>) -> Result<Option<BaseAxis>, CellError> {
     if let Some(bf) = base_field.filter(|bf| !bf.source_col.trim().is_empty()) {
         let name = bf.source_col.trim();
         if bf.date_group != PivotDateGroup::None {
             if let Some(d) = ctx.row_fields.iter().position(|f| f.source_col.eq_ignore_ascii_case(name) && f.date_group == bf.date_group) {
-                return Some(BaseAxis::Row(d));
+                return Ok(Some(BaseAxis::Row(d)));
             }
             if let Some(d) = ctx.col_fields.iter().position(|f| f.source_col.eq_ignore_ascii_case(name) && f.date_group == bf.date_group) {
-                return Some(BaseAxis::Col(d));
+                return Ok(Some(BaseAxis::Col(d)));
             }
-            return None;
+            return Err(CellError::NA);
         }
         if let Some(d) = ctx.row_fields.iter().position(|f| f.header().eq_ignore_ascii_case(name) && f.date_group == PivotDateGroup::None) {
-            return Some(BaseAxis::Row(d));
+            return Ok(Some(BaseAxis::Row(d)));
         }
         if let Some(d) = ctx.col_fields.iter().position(|f| f.header().eq_ignore_ascii_case(name) && f.date_group == PivotDateGroup::None) {
-            return Some(BaseAxis::Col(d));
+            return Ok(Some(BaseAxis::Col(d)));
         }
         if let Some(d) = ctx.row_fields.iter().position(|f| f.header().eq_ignore_ascii_case(name)) {
-            return Some(BaseAxis::Row(d));
+            return Ok(Some(BaseAxis::Row(d)));
         }
         if let Some(d) = ctx.col_fields.iter().position(|f| f.header().eq_ignore_ascii_case(name)) {
-            return Some(BaseAxis::Col(d));
+            return Ok(Some(BaseAxis::Col(d)));
         }
         if let Some(d) = ctx.row_fields.iter().position(|f| f.source_col.eq_ignore_ascii_case(name) && f.date_group == PivotDateGroup::None) {
-            return Some(BaseAxis::Row(d));
+            return Ok(Some(BaseAxis::Row(d)));
         }
         if let Some(d) = ctx.col_fields.iter().position(|f| f.source_col.eq_ignore_ascii_case(name) && f.date_group == PivotDateGroup::None) {
-            return Some(BaseAxis::Col(d));
+            return Ok(Some(BaseAxis::Col(d)));
         }
         if let Some(d) = ctx.row_fields.iter().position(|f| f.source_col.eq_ignore_ascii_case(name)) {
-            return Some(BaseAxis::Row(d));
+            return Ok(Some(BaseAxis::Row(d)));
         }
         if let Some(d) = ctx.col_fields.iter().position(|f| f.source_col.eq_ignore_ascii_case(name)) {
-            return Some(BaseAxis::Col(d));
+            return Ok(Some(BaseAxis::Col(d)));
         }
-        return None;
+        return Err(CellError::NA);
     }
     if !ctx.row_fields.is_empty() {
-        Some(BaseAxis::Row(0))
+        Ok(Some(BaseAxis::Row(0)))
     } else if !ctx.col_fields.is_empty() {
-        Some(BaseAxis::Col(0))
+        Ok(Some(BaseAxis::Col(0)))
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -175,8 +175,10 @@ fn ensure_items_by_slice(lookup: &ValueLookup<'_>, axis: BaseAxis, ctx: &ShowCon
 }
 
 fn percent_of_parent_total(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, ctx: &ShowContext<'_>) -> Value {
-    let Some(axis) = resolve_base_field(def.base_field.as_ref(), ctx) else {
-        return Value::Error(CellError::NA);
+    let axis = match resolve_base_field(def.base_field.as_ref(), ctx) {
+        Ok(Some(axis)) => axis,
+        Ok(None) => return Value::Empty,
+        Err(err) => return Value::Error(err),
     };
     let parent = match axis {
         BaseAxis::Row(d) if ctx.row_path.len() > d + 1 => lookup.get(&ctx.row_path[..=d], ctx.col_path, ctx.value_index),
@@ -220,8 +222,10 @@ enum BaseLookup {
 }
 
 fn resolve_relative_base(def: &PivotValue, raw: &Value, lookup: &ValueLookup<'_>, ctx: &ShowContext<'_>) -> BaseLookup {
-    let Some(axis) = resolve_base_field(def.base_field.as_ref(), ctx) else {
-        return BaseLookup::NotFound;
+    let axis = match resolve_base_field(def.base_field.as_ref(), ctx) {
+        Ok(Some(axis)) => axis,
+        Ok(None) => return BaseLookup::Blank,
+        Err(_) => return BaseLookup::NotFound,
     };
     let Some(AxisParts { prefix, cur, suffix, other }) = axis_parts(axis, ctx) else {
         return BaseLookup::Blank;
@@ -294,18 +298,15 @@ fn percent_of_item(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, ctx: 
     }
 }
 
-fn running_total(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, ctx: &ShowContext<'_>, as_percent: bool) -> Value {
-    let Some(axis) = resolve_base_field(def.base_field.as_ref(), ctx) else {
-        return Value::Error(CellError::NA);
+fn running_total(def: &PivotValue, lookup: &ValueLookup<'_>, ctx: &ShowContext<'_>, as_percent: bool) -> Value {
+    let axis = match resolve_base_field(def.base_field.as_ref(), ctx) {
+        Ok(Some(axis)) => axis,
+        Ok(None) => return Value::Empty,
+        Err(err) => return Value::Error(err),
     };
     let Some(AxisParts { prefix, cur, suffix, other }) = axis_parts(axis, ctx) else {
-        // Keep Grand Total / above-base-field rows matching `integrated` (`0173a9ba`) & PR #21 for RunningTotal;
-        // `% Running Total In` leaves Grand Total blank.
-        return if as_percent { Value::Empty } else { raw };
+        return Value::Empty;
     };
-    if matches!(raw, Value::Error(_)) {
-        return raw;
-    }
     ensure_items_by_slice(lookup, axis, ctx);
     let (is_row, d) = axis.key();
     let cur_pos = {
@@ -317,12 +318,20 @@ fn running_total(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, ctx: &S
     let slice_key = (is_row, d, prefix.to_vec(), suffix.to_vec(), other.to_vec(), ctx.value_index);
     let mut cache = ctx.cache.running.borrow_mut();
     let (entries, final_total) = cache.entry(slice_key).or_insert_with(|| {
+        let siblings = match axis {
+            BaseAxis::Row(_) => ctx.row_siblings,
+            BaseAxis::Col(_) => ctx.col_siblings,
+        };
         let index = ctx.cache.items_by_slice.borrow();
         let Some((positions, by_slice)) = index.get(&(is_row, d)) else {
             return (Vec::new(), Value::Empty);
         };
         let pos_map = positions.get(prefix);
-        let items = by_slice.get(&(prefix.to_vec(), suffix.to_vec(), other.to_vec())).map(Vec::as_slice).unwrap_or(&[]);
+        let items: &[u32] = if suffix.is_empty() || lookup.has_calc_items() {
+            siblings.get(prefix).map(Vec::as_slice).unwrap_or(&[])
+        } else {
+            by_slice.get(&(prefix.to_vec(), suffix.to_vec(), other.to_vec())).map(Vec::as_slice).unwrap_or(&[])
+        };
         let mut total = 0.0;
         let mut has_num = false;
         let mut err: Option<CellError> = None;
@@ -367,32 +376,40 @@ fn running_total(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, ctx: &S
 }
 
 fn ranked_value(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, ctx: &ShowContext<'_>, ascending: bool) -> Value {
-    let axis = if def.base_field.as_ref().is_some_and(|bf| !bf.source_col.trim().is_empty()) {
-        let Some(axis) = resolve_base_field(def.base_field.as_ref(), ctx) else {
-            return Value::Error(CellError::NA);
-        };
-        axis
-    } else if !ctx.row_path.is_empty() {
-        BaseAxis::Row(ctx.row_path.len() - 1)
-    } else if ctx.row_fields.is_empty() && !ctx.col_path.is_empty() {
-        BaseAxis::Col(ctx.col_path.len() - 1)
-    } else {
-        return Value::Empty;
+    let axis = match resolve_base_field(def.base_field.as_ref(), ctx) {
+        Ok(Some(axis)) => axis,
+        Ok(None) => return Value::Empty,
+        Err(err) => return Value::Error(err),
     };
     let Some(AxisParts { prefix, suffix, other, .. }) = axis_parts(axis, ctx) else {
         return Value::Empty;
     };
     let Some(me) = raw.as_f64() else { return raw };
-    ensure_items_by_slice(lookup, axis, ctx);
     let (is_row, d) = axis.key();
+    let siblings = match axis {
+        BaseAxis::Row(_) => ctx.row_siblings,
+        BaseAxis::Col(_) => ctx.col_siblings,
+    };
     let slice_key = (is_row, d, prefix.to_vec(), suffix.to_vec(), other.to_vec(), ctx.value_index);
     let mut cache = ctx.cache.ranks.borrow_mut();
     let sorted = cache.entry(slice_key).or_insert_with(|| {
-        let index = ctx.cache.items_by_slice.borrow();
-        let items =
-            index.get(&(is_row, d)).and_then(|(_, m)| m.get(&(prefix.to_vec(), suffix.to_vec(), other.to_vec()))).map(Vec::as_slice).unwrap_or(&[]);
-        let mut all: Vec<f64> =
-            items.iter().filter_map(|&item| number(&axis_lookup(lookup, axis, prefix, item, suffix, other, ctx.value_index))).collect();
+        let mut all: Vec<f64> = if suffix.is_empty() || lookup.has_calc_items() {
+            siblings
+                .get(prefix)
+                .into_iter()
+                .flatten()
+                .filter_map(|&item| number(&axis_lookup(lookup, axis, prefix, item, suffix, other, ctx.value_index)))
+                .collect()
+        } else {
+            ensure_items_by_slice(lookup, axis, ctx);
+            let index = ctx.cache.items_by_slice.borrow();
+            let items = index
+                .get(&(is_row, d))
+                .and_then(|(_, m)| m.get(&(prefix.to_vec(), suffix.to_vec(), other.to_vec())))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            items.iter().filter_map(|&item| number(&axis_lookup(lookup, axis, prefix, item, suffix, other, ctx.value_index))).collect()
+        };
         all.sort_by(f64::total_cmp);
         all.dedup();
         all
@@ -420,8 +437,8 @@ pub(super) fn show_value(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_>,
         PivotShowAs::DifferenceFrom => difference_from(def, raw, lookup, ctx, false),
         PivotShowAs::PercentDifferenceFrom => difference_from(def, raw, lookup, ctx, true),
         PivotShowAs::PercentOf => percent_of_item(def, raw, lookup, ctx),
-        PivotShowAs::RunningTotal => running_total(def, raw, lookup, ctx, false),
-        PivotShowAs::PercentRunningTotal => running_total(def, raw, lookup, ctx, true),
+        PivotShowAs::RunningTotal => running_total(def, lookup, ctx, false),
+        PivotShowAs::PercentRunningTotal => running_total(def, lookup, ctx, true),
         PivotShowAs::RankSmallestToLargest => ranked_value(def, raw, lookup, ctx, true),
         PivotShowAs::Rank => ranked_value(def, raw, lookup, ctx, false),
         PivotShowAs::Index => index_value(raw, lookup, ctx),

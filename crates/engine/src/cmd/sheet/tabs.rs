@@ -242,14 +242,12 @@ fn copied_pivot_names(wb: &gridcraft_model::Workbook, pivots: &[gridcraft_model:
     let mut next = 1usize;
     pivots
         .iter()
-        .map(|_| {
-            loop {
-                let candidate = format!("PivotTable{next}");
-                next += 1;
-                let taken = wb.sheets.iter().any(|s| s.pivots.iter().any(|p| p.name.eq_ignore_ascii_case(&candidate)));
-                if !taken && allocated.insert(candidate.to_ascii_lowercase()) {
-                    return candidate;
-                }
+        .map(|_| loop {
+            let candidate = format!("PivotTable{next}");
+            next += 1;
+            let taken = wb.sheets.iter().any(|s| s.pivots.iter().any(|p| p.name.eq_ignore_ascii_case(&candidate)));
+            if !taken && allocated.insert(candidate.to_ascii_lowercase()) {
+                return candidate;
             }
         })
         .collect()

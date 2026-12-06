@@ -1,4 +1,4 @@
-use super::items::{Acc, ByValue, CompiledGrouping, FieldItems, build_tree, collect_siblings, date_flags, label_passes, selects};
+use super::items::{Acc, ByValue, CompiledGrouping, FieldItems, build_tree, collect_siblings, date_flags, distinct_labels, label_passes, selects};
 use super::output::{
     AggMap, CellKind, ColKind, ColSpec, Ctx, Grid, Line, LineKind, Output, RowKind, ValSrc, caption, data_cols_exceed_sheet, flatten_cols,
 };
@@ -6,8 +6,9 @@ use super::show_as::{ShowCache, ShowContext, show_value};
 use gridcraft_model::PivotValueFilter;
 
 use super::{
-    CalcSet, CellRef, HashMap, HashSet, MAX_AXIS_FIELDS, MAX_COLS, MAX_INDEXED_CELLS, MAX_VALUE_FIELDS, NumFmt, PivotDataCell, PivotDateGroup,
-    PivotField, PivotFilter, PivotFunc, PivotItemRef, PivotLayout, PivotShowAs, PivotTable, PivotValue, Source, Value, Workbook, read_pivot_source,
+    CalcItemSet, CalcSet, CellError, CellRef, HashMap, HashSet, MAX_AXIS_FIELDS, MAX_COLS, MAX_INDEXED_CELLS, MAX_VALUE_FIELDS, NumFmt,
+    PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotItemRef, PivotLayout, PivotShowAs, PivotTable, PivotValue, Source, Value,
+    Workbook, read_pivot_source,
 };
 
 /// Why Show Details turns a cell down when it isn't a value cell of a PivotTable (the front end
@@ -127,19 +128,50 @@ fn aggregate_record(
     if input.keep.is_some_and(|keep| !keep.get(ri).copied().unwrap_or(false)) {
         return Ok(());
     }
+    let calc_axis_depth = |col: usize| -> Option<(bool, usize)> {
+        if input.pt.calculated_items.is_empty() {
+            return None;
+        }
+        if let Some(d) = input.rows.iter().position(|(rc, rf)| {
+            *rc == col
+                && rf.date_group == PivotDateGroup::None
+                && input.pt.calculated_items.iter().any(|ci| ci.field.eq_ignore_ascii_case(&rf.source_col))
+        }) {
+            return Some((true, d));
+        }
+        if let Some(d) = input.cols.iter().position(|(cc, cf)| {
+            *cc == col
+                && cf.date_group == PivotDateGroup::None
+                && input.pt.calculated_items.iter().any(|ci| ci.field.eq_ignore_ascii_case(&cf.source_col))
+        }) {
+            return Some((false, d));
+        }
+        None
+    };
+    let mut min_row_depth = 0usize;
+    let mut min_col_depth = 0usize;
     for (((c, _, group, _), fmt), selected) in input.filters.iter().zip(input.filter_fmts).zip(input.filter_sets) {
         if let Some(selected) = selected {
             let value = rec.get(*c).unwrap_or(&Value::Empty);
             if !selects(selected, input.wb, value, group, fmt.display_code(input.wb.region)) {
-                return Ok(());
+                match calc_axis_depth(*c) {
+                    Some((true, d)) => min_row_depth = min_row_depth.max(d + 1),
+                    Some((false, d)) => min_col_depth = min_col_depth.max(d + 1),
+                    None => return Ok(()),
+                }
             }
         }
     }
     for (c, filter, group, fmt) in input.label_filters {
         if !label_passes(filter, input.wb, rec.get(*c).unwrap_or(&Value::Empty), group, fmt.display_code(input.wb.region)) {
-            return Ok(());
+            match calc_axis_depth(*c) {
+                Some((true, d)) => min_row_depth = min_row_depth.max(d + 1),
+                Some((false, d)) => min_col_depth = min_col_depth.max(d + 1),
+                None => return Ok(()),
+            }
         }
     }
+    let visible = min_row_depth == 0 && min_col_depth == 0;
     if input.empty {
         return Ok(());
     }
@@ -157,8 +189,8 @@ fn aggregate_record(
         let date = dates.get(ri).copied().unwrap_or(false);
         col_path.push(items.intern(input.wb, rec.get(*column).unwrap_or(&Value::Empty), group, fmt.display_code(input.wb.region), date, ri));
     }
-    for row_depth in 0..=row_path.len() {
-        for col_depth in 0..=col_path.len() {
+    for row_depth in min_row_depth..=row_path.len() {
+        for col_depth in min_col_depth..=col_path.len() {
             let accs = data.aggs.entry((row_path[..row_depth].to_vec(), col_path[..col_depth].to_vec())).or_insert_with(|| {
                 input
                     .vals
@@ -177,24 +209,26 @@ fn aggregate_record(
             }
         }
     }
-    let shown_depth = input
-        .col_collapsed
-        .iter()
-        .zip(&data.col_items)
-        .zip(&col_path)
-        .position(|((collapsed, items), &item)| !collapsed.is_empty() && items.label_key(item).is_some_and(|key| collapsed.contains(key)))
-        .map_or(col_path.len(), |depth| depth + 1);
-    data.col_leaves.insert(col_path[..shown_depth].to_vec());
-    if let Some(paths) = probe.as_deref_mut().and_then(|value| value.paths.as_mut()) {
-        paths.push((ri, row_path.clone(), col_path.clone()));
-    }
-    if let Some(paths) = data.paths.as_mut() {
-        paths.push((ri, row_path.clone(), col_path.clone()));
-    }
-    data.row_set.insert(row_path);
-    data.col_set.insert(col_path);
-    if !input.cols.is_empty() && data_cols_exceed_sheet(data.col_leaves.len(), input.pt.grand_totals_rows, input.vals.len()) {
-        return Err("The PivotTable report will not fit on the sheet.".into());
+    if visible {
+        let shown_depth = input
+            .col_collapsed
+            .iter()
+            .zip(&data.col_items)
+            .zip(&col_path)
+            .position(|((collapsed, items), &item)| !collapsed.is_empty() && items.label_key(item).is_some_and(|key| collapsed.contains(key)))
+            .map_or(col_path.len(), |depth| depth + 1);
+        data.col_leaves.insert(col_path[..shown_depth].to_vec());
+        if let Some(paths) = probe.as_deref_mut().and_then(|value| value.paths.as_mut()) {
+            paths.push((ri, row_path.clone(), col_path.clone()));
+        }
+        if let Some(paths) = data.paths.as_mut() {
+            paths.push((ri, row_path.clone(), col_path.clone()));
+        }
+        data.row_set.insert(row_path);
+        data.col_set.insert(col_path);
+        if !input.cols.is_empty() && data_cols_exceed_sheet(data.col_leaves.len(), input.pt.grand_totals_rows, input.vals.len()) {
+            return Err("The PivotTable report will not fit on the sheet.".into());
+        }
     }
     // Each entry holds one accumulator per value field and calculated-field source column, so the
     // width counts too: a handful of groups over hundreds of fields is large as well.
@@ -368,6 +402,189 @@ fn write_headers(g: &mut Grid, input: HeaderInput<'_>) -> Result<(), String> {
 
     Ok(())
 }
+
+struct AxisCalcItems {
+    set: CalcItemSet,
+    /// Visible (non-filtered) calculated items: `(interned item id, index in set)`.
+    visible: Vec<(u32, usize)>,
+    /// Fast lookup from interned item id to index in `set`.
+    by_id: HashMap<u32, usize>,
+}
+
+fn build_axis_calc_items(input: &AggregateInput<'_>, axis: &[(usize, &PivotField)], axis_items: &mut [FieldItems]) -> Vec<Option<AxisCalcItems>> {
+    if input.pt.calculated_items.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(axis.len());
+    for ((col, field), fi) in axis.iter().zip(axis_items.iter_mut()) {
+        if field.date_group != PivotDateGroup::None || !input.pt.calculated_items.iter().any(|c| c.field.eq_ignore_ascii_case(&field.source_col)) {
+            out.push(None);
+            continue;
+        }
+        let source_labels = distinct_labels(input.wb, input.src, *col, PivotDateGroup::None, 100_000);
+        let set = CalcItemSet::new(input.pt, &field.source_col, &source_labels);
+        if set.is_empty() {
+            out.push(None);
+            continue;
+        }
+        let source_lower: HashSet<String> = source_labels.iter().map(|s| s.trim().to_lowercase()).collect();
+        let mut visible = Vec::new();
+        let mut by_id = HashMap::new();
+        for (ci_idx, name) in set.names().iter().enumerate() {
+            if source_lower.contains(&name.trim().to_lowercase()) {
+                continue;
+            }
+            let v = Value::text(name.as_str());
+            let passes_filter = input.filters.iter().zip(input.filter_fmts).zip(input.filter_sets).all(|(((fc, _, group, _), fmt), selected)| {
+                if *fc != *col || !group.is_none() {
+                    return true;
+                }
+                let Some(selected) = selected else { return true };
+                selects(selected, input.wb, &v, &CompiledGrouping::None, fmt.display_code(input.wb.region))
+            });
+            let passes_label = input.label_filters.iter().all(|(lc, lf, group, fmt)| {
+                if *lc != *col || !group.is_none() {
+                    return true;
+                }
+                label_passes(lf, input.wb, &v, &CompiledGrouping::None, fmt.display_code(input.wb.region))
+            });
+            if passes_filter
+                && passes_label
+                && let Some(id) = fi.intern_calc_item(name, input.src.rows.len().saturating_add(ci_idx))
+            {
+                visible.push((id, ci_idx));
+                by_id.insert(id, ci_idx);
+            }
+        }
+        out.push(Some(AxisCalcItems { set, visible, by_id }));
+    }
+    out
+}
+
+fn expand_calc_paths(axis_set: &mut HashSet<Vec<u32>>, calc: &[Option<AxisCalcItems>]) -> Result<(), String> {
+    for (d, aci) in calc.iter().enumerate() {
+        let Some(aci) = aci else { continue };
+        if aci.visible.is_empty() {
+            continue;
+        }
+        let existing: Vec<Vec<u32>> = axis_set.iter().cloned().collect();
+        let mut added: Vec<Vec<u32>> = Vec::new();
+        if existing.is_empty() && calc.len() == 1 {
+            for &(cid, _) in &aci.visible {
+                added.push(vec![cid]);
+            }
+        }
+        for path in &existing {
+            if path.len() <= d {
+                continue;
+            }
+            for &(cid, _) in &aci.visible {
+                let mut next = path.clone();
+                next[d] = cid;
+                added.push(next);
+            }
+            if axis_set.len().saturating_add(added.len()) > MAX_ACCUMULATORS {
+                return Err("The PivotTable report is too large.".into());
+            }
+        }
+        axis_set.extend(added);
+    }
+    Ok(())
+}
+
+fn has_visible_calc_from(calc: &[Option<AxisCalcItems>], from_depth: usize) -> bool {
+    calc.get(from_depth..).is_some_and(|s| s.iter().any(|c| c.as_ref().is_some_and(|a| !a.visible.is_empty())))
+}
+
+/// Maps each visible source prefix on an axis to its sorted, deduplicated visible source child item ids.
+fn build_source_children(axis_set: &HashSet<Vec<u32>>) -> HashMap<Vec<u32>, Vec<u32>> {
+    let mut by_prefix: HashMap<Vec<u32>, Vec<u32>> = HashMap::new();
+    for path in axis_set {
+        for d in 0..path.len() {
+            by_prefix.entry(path[..d].to_vec()).or_default().push(path[d]);
+        }
+    }
+    for children in by_prefix.values_mut() {
+        children.sort_unstable();
+        children.dedup();
+    }
+    by_prefix
+}
+
+fn combine_total(func: PivotFunc, base: Option<Value>, extras: Vec<Value>) -> Option<Value> {
+    if extras.is_empty() {
+        return base;
+    }
+    match func {
+        PivotFunc::Sum => {
+            let mut acc = match base {
+                Some(Value::Error(e)) => return Some(Value::Error(e)),
+                Some(Value::Number(n)) => Some(n),
+                _ => None,
+            };
+            for v in extras {
+                match v {
+                    Value::Error(e) => return Some(Value::Error(e)),
+                    Value::Number(n) => acc = Some(acc.unwrap_or(0.0) + n),
+                    _ => {}
+                }
+            }
+            acc.map(Value::number).or(base)
+        }
+        PivotFunc::Max => {
+            let mut acc = match base {
+                Some(Value::Error(e)) => return Some(Value::Error(e)),
+                Some(Value::Number(n)) => Some(n),
+                _ => None,
+            };
+            for v in extras {
+                match v {
+                    Value::Error(e) => return Some(Value::Error(e)),
+                    Value::Number(n) => acc = Some(acc.map_or(n, |cur| cur.max(n))),
+                    _ => {}
+                }
+            }
+            acc.map(Value::number).or(base)
+        }
+        PivotFunc::Min => {
+            let mut acc = match base {
+                Some(Value::Error(e)) => return Some(Value::Error(e)),
+                Some(Value::Number(n)) => Some(n),
+                _ => None,
+            };
+            for v in extras {
+                match v {
+                    Value::Error(e) => return Some(Value::Error(e)),
+                    Value::Number(n) => acc = Some(acc.map_or(n, |cur| cur.min(n))),
+                    _ => {}
+                }
+            }
+            acc.map(Value::number).or(base)
+        }
+        PivotFunc::Product => {
+            let mut acc = match base {
+                Some(Value::Error(e)) => return Some(Value::Error(e)),
+                Some(Value::Number(n)) => Some(n),
+                _ => None,
+            };
+            for v in extras {
+                match v {
+                    Value::Error(e) => return Some(Value::Error(e)),
+                    Value::Number(n) => acc = Some(acc.map_or(n, |cur| cur * n)),
+                    _ => {}
+                }
+            }
+            acc.map(Value::number).or(base)
+        }
+        _ => base,
+    }
+}
+
+type CalcMemoKey = (Vec<u32>, Vec<u32>, usize, bool);
+
+/// Maximum recursive depth of `ValueLookup::get_inner` across calculated items and nested totals.
+const MAX_CALC_DEPTH: usize = 128;
+
 pub(super) struct ValueLookup<'a> {
     wb: &'a Workbook,
     source: &'a Source,
@@ -376,10 +593,19 @@ pub(super) struct ValueLookup<'a> {
     extra: &'a [usize],
     aggs: &'a AggMap,
     value_count: usize,
+    row_items: &'a [FieldItems],
+    col_items: &'a [FieldItems],
+    row_calc: &'a [Option<AxisCalcItems>],
+    col_calc: &'a [Option<AxisCalcItems>],
+    row_children: &'a HashMap<Vec<u32>, Vec<u32>>,
+    col_children: &'a HashMap<Vec<u32>, Vec<u32>>,
+    has_calc_items: bool,
+    calc_memo: std::cell::RefCell<HashMap<CalcMemoKey, Option<Value>>>,
+    calc_active: std::cell::RefCell<HashSet<CalcMemoKey>>,
 }
 
 impl ValueLookup<'_> {
-    pub(super) fn get(&self, row_path: &[u32], col_path: &[u32], value_index: usize) -> Option<Value> {
+    fn raw_agg(&self, row_path: &[u32], col_path: &[u32], value_index: usize) -> Option<Value> {
         let (source, definition) = self.vals.get(value_index)?;
         let accumulators = self.aggs.get(&(row_path.to_vec(), col_path.to_vec()))?;
         match source {
@@ -400,6 +626,118 @@ impl ValueLookup<'_> {
 
     pub(super) fn keys(&self) -> impl Iterator<Item = (&[u32], &[u32])> {
         self.aggs.keys().map(|(r, c)| (r.as_slice(), c.as_slice()))
+    }
+
+    pub(super) fn has_calc_items(&self) -> bool {
+        self.has_calc_items
+    }
+
+    pub(super) fn get(&self, row_path: &[u32], col_path: &[u32], value_index: usize) -> Option<Value> {
+        if !self.has_calc_items {
+            return self.raw_agg(row_path, col_path, value_index);
+        }
+        self.get_inner(row_path, col_path, value_index, true)
+    }
+
+    fn get_inner(&self, row_path: &[u32], col_path: &[u32], value_index: usize, include_row_totals: bool) -> Option<Value> {
+        let key = (row_path.to_vec(), col_path.to_vec(), value_index, include_row_totals);
+        if let Some(cached) = self.calc_memo.borrow().get(&key) {
+            return cached.clone();
+        }
+        {
+            let mut active = self.calc_active.borrow_mut();
+            if active.len() >= MAX_CALC_DEPTH || !active.insert(key.clone()) {
+                return Some(Value::Error(CellError::Ref));
+            }
+        }
+        let result = self.eval_inner(row_path, col_path, value_index, include_row_totals);
+        self.calc_active.borrow_mut().remove(&key);
+        self.calc_memo.borrow_mut().insert(key, result.clone());
+        result
+    }
+
+    fn eval_inner(&self, row_path: &[u32], col_path: &[u32], value_index: usize, include_row_totals: bool) -> Option<Value> {
+        // 1. Row calculated item on `row_path`.
+        for (d, &item) in row_path.iter().enumerate() {
+            if let Some(Some(aci)) = self.row_calc.get(d)
+                && let Some(&ci_idx) = aci.by_id.get(&item)
+            {
+                let fi = self.row_items.get(d)?;
+                let val = aci.set.value(self.wb, ci_idx, &|ref_name| {
+                    let Some(ref_id) = fi.find(ref_name) else { return Value::Empty };
+                    let mut sub = row_path.to_vec();
+                    sub[d] = ref_id;
+                    self.get_inner(&sub, col_path, value_index, true).unwrap_or(Value::Empty)
+                });
+                return Some(val);
+            }
+        }
+        // 2. Column calculated item on `col_path`.
+        for (d, &item) in col_path.iter().enumerate() {
+            if let Some(Some(aci)) = self.col_calc.get(d)
+                && let Some(&ci_idx) = aci.by_id.get(&item)
+            {
+                let fi = self.col_items.get(d)?;
+                let val = aci.set.value(self.wb, ci_idx, &|ref_name| {
+                    let Some(ref_id) = fi.find(ref_name) else { return Value::Empty };
+                    let mut sub = col_path.to_vec();
+                    sub[d] = ref_id;
+                    self.get_inner(row_path, &sub, value_index, include_row_totals).unwrap_or(Value::Empty)
+                });
+                return Some(val);
+            }
+        }
+        let (source, definition) = self.vals.get(value_index)?;
+        let total_func = match source {
+            ValSrc::Col(_) => definition.func,
+            ValSrc::Calc(_) => PivotFunc::Sum,
+        };
+        // 3. Subtotal / Grand Total over row levels containing calculated items.
+        if include_row_totals && has_visible_calc_from(self.row_calc, row_path.len()) {
+            let base = self.get_inner(row_path, col_path, value_index, false);
+            let mut extras = Vec::new();
+            self.collect_axis_calc_extras(true, row_path, col_path, value_index, &mut extras);
+            return combine_total(total_func, base, extras);
+        }
+        // 4. Subtotal / Grand Total over column levels containing calculated items.
+        if has_visible_calc_from(self.col_calc, col_path.len()) {
+            let base = self.raw_agg(row_path, col_path, value_index);
+            let mut extras = Vec::new();
+            self.collect_axis_calc_extras(false, row_path, col_path, value_index, &mut extras);
+            return combine_total(total_func, base, extras);
+        }
+        self.raw_agg(row_path, col_path, value_index)
+    }
+
+    /// Collects the evaluated values of visible calculated items nested beneath a subtotal/Grand
+    /// Total prefix on rows (`on_rows == true`) or columns (`on_rows == false`).
+    fn collect_axis_calc_extras(&self, on_rows: bool, row_path: &[u32], col_path: &[u32], value_index: usize, out: &mut Vec<Value>) {
+        let (prefix, calc, children) =
+            if on_rows { (row_path, self.row_calc, self.row_children) } else { (col_path, self.col_calc, self.col_children) };
+        let d = prefix.len();
+        if let Some(Some(aci)) = calc.get(d) {
+            for &(cid, _) in &aci.visible {
+                let mut p = prefix.to_vec();
+                p.push(cid);
+                let v = if on_rows { self.get_inner(&p, col_path, value_index, true) } else { self.get_inner(row_path, &p, value_index, false) };
+                if let Some(v) = v {
+                    out.push(v);
+                }
+            }
+        }
+        if has_visible_calc_from(calc, d + 1)
+            && let Some(items) = children.get(prefix)
+        {
+            for &item in items {
+                let mut p = prefix.to_vec();
+                p.push(item);
+                if on_rows {
+                    self.collect_axis_calc_extras(true, &p, col_path, value_index, out);
+                } else {
+                    self.collect_axis_calc_extras(false, row_path, &p, value_index, out);
+                }
+            }
+        }
     }
 }
 
@@ -605,11 +943,18 @@ fn value_filter_keep(input: AggregateInput<'_>, calc: &CalcSet) -> Result<Option
     let mut keep: Option<Vec<bool>> = None;
     for (on_rows, depth, vi, f) in filters {
         let data = aggregate_source(AggregateInput { keep: keep.as_deref(), record_paths: true, ..input }, &mut None)?;
+        // Only visible items (not manually/label-hidden items retained in `aggs` for calculated
+        // items) participate in value / Top-N / Top-% / Top-Sum ranking.
+        let visible_axis = if on_rows { &data.row_set } else { &data.col_set };
+        let visible_prefixes: HashSet<&[u32]> = visible_axis.iter().filter_map(|p| p.get(..=depth)).collect();
         // Each item's value at the filter's depth, by the items outside it (its parent path).
         let mut groups: HashMap<&[u32], Vec<(u32, Option<f64>)>> = HashMap::new();
         for ((rp, cp), accs) in &data.aggs {
             let (path, other) = if on_rows { (rp, cp) } else { (cp, rp) };
             let (Some(&item), true) = (path.get(depth), other.is_empty() && path.len() == depth + 1) else { continue };
+            if !visible_prefixes.contains(path.as_slice()) {
+                continue;
+            }
             let value = acc_value(&input, calc, accs, vi).as_ref().and_then(Value::as_f64);
             groups.entry(&path[..depth]).or_default().push((item, value));
         }
@@ -713,7 +1058,19 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
     };
     let keep = value_filter_keep(base, &calc)?;
     let aggregate = aggregate_source(AggregateInput { keep: keep.as_deref(), ..base }, &mut probe)?;
-    let AggregateData { mut row_items, mut col_items, aggs, row_set, col_set, col_leaves: _, paths: _ } = aggregate;
+    let AggregateData { mut row_items, mut col_items, aggs, mut row_set, mut col_set, col_leaves: _, paths: _ } = aggregate;
+    let row_calc = build_axis_calc_items(&base, &rows, &mut row_items);
+    let col_calc = build_axis_calc_items(&base, &cols, &mut col_items);
+    let has_calc_items = has_visible_calc_from(&row_calc, 0) || has_visible_calc_from(&col_calc, 0);
+    let (row_source_children, col_source_children) = if has_calc_items {
+        let rc = build_source_children(&row_set);
+        let cc = build_source_children(&col_set);
+        expand_calc_paths(&mut row_set, &row_calc)?;
+        expand_calc_paths(&mut col_set, &col_calc)?;
+        (rc, cc)
+    } else {
+        (HashMap::new(), HashMap::new())
+    };
 
     for (fi, (_, f)) in row_items.iter_mut().zip(rows.iter()) {
         fi.apply(f);
@@ -722,7 +1079,24 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
         fi.apply(f);
     }
 
-    let get = |rp: &[u32], cp: &[u32], vi: usize| -> Option<Value> { acc_value(&base, &calc, aggs.get(&(rp.to_vec(), cp.to_vec()))?, vi) };
+    let lookup = ValueLookup {
+        wb,
+        source: src,
+        calc: &calc,
+        vals: &vals,
+        extra: &extra,
+        aggs: &aggs,
+        value_count: k,
+        row_items: &row_items,
+        col_items: &col_items,
+        row_calc: &row_calc,
+        col_calc: &col_calc,
+        row_children: &row_source_children,
+        col_children: &col_source_children,
+        has_calc_items,
+        calc_memo: std::cell::RefCell::new(HashMap::new()),
+        calc_active: std::cell::RefCell::new(HashSet::new()),
+    };
 
     // ---- axes
     let row_fields: Vec<&PivotField> = rows.iter().map(|(_, f)| *f).collect();
@@ -747,8 +1121,8 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
         let vi = f.sort_by.as_deref().and_then(|n| vals.iter().position(|(_, v)| v.name.eq_ignore_ascii_case(n)))?;
         Some((vi, scope_path(f, others, other_items)))
     };
-    let row_value = |p: &[u32], other: &[u32], vi: usize| get(p, other, vi).as_ref().and_then(Value::as_f64);
-    let col_value = |p: &[u32], other: &[u32], vi: usize| get(other, p, vi).as_ref().and_then(Value::as_f64);
+    let row_value = |p: &[u32], other: &[u32], vi: usize| lookup.get(p, other, vi).as_ref().and_then(Value::as_f64);
+    let col_value = |p: &[u32], other: &[u32], vi: usize| lookup.get(other, p, vi).as_ref().and_then(Value::as_f64);
     let row_by = ByValue { fields: row_fields.iter().map(|f| sorting(f, &cols, &col_items)).collect(), value: &row_value };
     let col_by = ByValue { fields: col_fields.iter().map(|f| sorting(f, &rows, &row_items)).collect(), value: &col_value };
     let row_tree = build_tree(&row_paths, 0, &row_fields, &row_items, &row_by);
@@ -760,7 +1134,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
 
     let val_names: Vec<String> = vals.iter().map(|(_, v)| v.name.clone()).collect();
     let grand_caption = pt.grand_total_caption.as_deref().unwrap_or("Grand Total");
-    let ctx = Ctx { pt, rows: row_fields.clone(), row_items, row_fmts: row_fmts.clone(), vpos, val_names: val_names.clone() };
+    let ctx = Ctx { pt, rows: row_fields.clone(), row_items: &row_items, row_fmts: row_fmts.clone(), vpos, val_names: val_names.clone() };
     let mut lines: Vec<Line> = Vec::new();
     if row_levels == 0 {
         lines.push(Line { kind: LineKind::Item(false), leaf: true, path: vec![], values: true, labels: vec![], vi: None });
@@ -898,13 +1272,12 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
             }
         })
         .collect();
-    let lookup = ValueLookup { wb, source: src, calc: &calc, vals: &vals, extra: &extra, aggs: &aggs, value_count: k };
     let show_cache = ShowCache::default();
     let show_env = ShowEnv {
         lookup: &lookup,
         row_fields: &row_fields,
         col_fields: &col_fields,
-        row_items: &ctx.row_items,
+        row_items: ctx.row_items,
         col_items: &col_items,
         row_siblings: &row_siblings,
         col_siblings: &col_siblings,
