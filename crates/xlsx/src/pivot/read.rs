@@ -1202,13 +1202,14 @@ fn group_base_field(cache: &CacheIn, idx: usize) -> Option<&FieldIn> {
     let mut cur = idx;
     for _ in 0..cache.fields.len() {
         let f = cache.fields.get(cur)?;
-        if let Some(b) = f.group.as_ref().and_then(|g| g.base)
-            && b != cur
-        {
-            cur = b;
-            continue;
+        if f.database {
+            return Some(f);
         }
-        return (cur != idx || f.database).then_some(f);
+        let next = f.group.as_ref().and_then(|g| g.base)?;
+        if next == cur {
+            return None;
+        }
+        cur = next;
     }
     None
 }
