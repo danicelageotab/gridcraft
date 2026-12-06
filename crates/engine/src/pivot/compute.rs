@@ -1153,7 +1153,7 @@ fn fill_line_values(
             row: u32::try_from(r).unwrap_or(u32::MAX),
             col: u32::try_from(l + j).unwrap_or(u32::MAX),
         });
-        if let Some(pr) = probe.as_deref_mut() {
+        if has_records && let Some(pr) = probe.as_deref_mut() {
             if pr.at == Some((r, l + j)) {
                 pr.hit = Some((rp.to_vec(), cp.to_vec()));
             }

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::create::source_param;
 use super::fields::{canonical, shift_values, update};
@@ -29,8 +29,12 @@ pub(super) fn filter(s: &mut Session, p: &Json) -> Result<Json> {
         }
         Some(_) => return Err(bad(C, "`keys` is a list of item identity strings or null")),
     };
-    let mut inferred_keys: Option<Vec<String>> = None;
-    let mut has_numeric_inferred = false;
+    enum SelectedEntry {
+        Typed { label: String, key: String, is_number: bool },
+        Label(String),
+    }
+    let mut entries: Vec<SelectedEntry> = Vec::new();
+    let mut has_typed = false;
     let selected: Option<Vec<String>> = match p.get("selected") {
         None | Some(Json::Null) => None,
         Some(Json::Array(a)) => {
@@ -38,43 +42,45 @@ pub(super) fn filter(s: &mut Session, p: &Json) -> Result<Json> {
                 return Err(bad(C, "too many items"));
             }
             let mut labels = Vec::with_capacity(a.len());
-            let mut typed = Vec::with_capacity(a.len());
-            let mut all_typed = !a.is_empty();
+            entries.reserve(a.len());
             for x in a {
                 match x {
                     Json::String(s) => {
                         labels.push(s.clone());
-                        all_typed = false;
+                        entries.push(SelectedEntry::Label(s.clone()));
                     }
                     Json::Null => {
                         labels.push("(blank)".into());
-                        typed.push("\0b".into());
+                        entries.push(SelectedEntry::Typed { label: "(blank)".into(), key: "\0b".into(), is_number: false });
+                        has_typed = true;
                     }
                     Json::Bool(b) => {
-                        labels.push(if *b { "TRUE" } else { "FALSE" }.into());
-                        typed.push(if *b { "\0l:TRUE" } else { "\0l:FALSE" }.into());
+                        let label = if *b { "TRUE" } else { "FALSE" };
+                        let key = if *b { "\0l:TRUE" } else { "\0l:FALSE" };
+                        labels.push(label.into());
+                        entries.push(SelectedEntry::Typed { label: label.into(), key: key.into(), is_number: false });
+                        has_typed = true;
                     }
                     Json::Number(num) => {
-                        labels.push(num.to_string());
+                        let label = num.to_string();
+                        labels.push(label.clone());
                         if let Some(n) = num.as_f64() {
                             let n = if n == 0.0 { 0.0 } else { n };
-                            typed.push(format!("\0n:{}", n.to_bits()));
-                            has_numeric_inferred = true;
+                            entries.push(SelectedEntry::Typed { label, key: format!("\0n:{}", n.to_bits()), is_number: true });
+                            has_typed = true;
                         } else {
-                            all_typed = false;
+                            entries.push(SelectedEntry::Label(label));
                         }
                     }
                     other => {
-                        labels.push(other.to_string());
-                        all_typed = false;
+                        let label = other.to_string();
+                        labels.push(label.clone());
+                        entries.push(SelectedEntry::Label(label));
                     }
                 }
             }
             if labels.is_empty() {
                 return Err(other("You must select at least one item."));
-            }
-            if all_typed {
-                inferred_keys = Some(typed);
             }
             Some(labels)
         }
@@ -85,12 +91,74 @@ pub(super) fn filter(s: &mut Session, p: &Json) -> Result<Json> {
         let field = canonical(C, src, &field)?;
         let group =
             pt.filters.iter().find(|f| f.source_col.eq_ignore_ascii_case(&field)).map_or_else(|| pt.implied_group(&field), |f| pt.filter_group(f));
-        let keys = explicit_keys.or_else(|| inferred_keys.filter(|_| !(has_numeric_inferred && group != PivotDateGroup::None)));
+        let inferred_keys = if explicit_keys.is_none() && has_typed {
+            let numeric_unsupported = group != PivotDateGroup::None
+                && entries.iter().any(|e| {
+                    matches!(
+                        e,
+                        SelectedEntry::Typed { label, is_number: true, .. }
+                            if gridcraft_model::pivot_date_group_key(group, label).is_none()
+                    )
+                });
+            if numeric_unsupported {
+                None
+            } else {
+                let has_label = entries.iter().any(|e| matches!(e, SelectedEntry::Label(_)));
+                let by_label: HashMap<String, Vec<String>> = if has_label {
+                    let items = src.col(&field).map(|c| pv::distinct_items(wb, src, c, group, 100_000)).unwrap_or_default();
+                    let mut map: HashMap<String, Vec<String>> = HashMap::with_capacity(items.len());
+                    for it in items {
+                        map.entry(it.label.to_lowercase()).or_default().push(it.key.clone());
+                        if let Some(raw) = it.raw_key() {
+                            map.entry(raw.to_string()).or_default().push(it.key);
+                        }
+                    }
+                    map
+                } else {
+                    HashMap::new()
+                };
+                let mut resolved = Vec::with_capacity(entries.len());
+                let mut seen = HashSet::with_capacity(entries.len());
+                for entry in &entries {
+                    match entry {
+                        SelectedEntry::Typed { label, key, is_number } => {
+                            let k = if *is_number && group != PivotDateGroup::None {
+                                gridcraft_model::pivot_date_group_key(group, label).unwrap_or_else(|| key.clone())
+                            } else {
+                                key.clone()
+                            };
+                            if seen.insert(k.clone()) {
+                                resolved.push(k);
+                            }
+                        }
+                        SelectedEntry::Label(label) => {
+                            let lower = label.to_lowercase();
+                            if let Some(ks) = by_label.get(&lower) {
+                                for k in ks {
+                                    if seen.insert(k.clone()) {
+                                        resolved.push(k.clone());
+                                    }
+                                }
+                            } else {
+                                let fallback = gridcraft_model::pivot_date_group_key(group, label).unwrap_or_else(|| format!("\0t:{lower}"));
+                                if seen.insert(fallback.clone()) {
+                                    resolved.push(fallback);
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(resolved)
+            }
+        } else {
+            None
+        };
+        let keys = explicit_keys.or(inferred_keys);
         let selected = match (selected, &keys) {
             (Some(sel), _) => Some(sel),
             (None, Some(ks)) => {
                 let items = src.col(&field).map(|c| pv::distinct_items(wb, src, c, group, 100_000)).unwrap_or_default();
-                let by_key: std::collections::HashMap<&str, &str> = items.iter().map(|it| (it.key.as_str(), it.label.as_str())).collect();
+                let by_key: HashMap<&str, &str> = items.iter().map(|it| (it.key.as_str(), it.label.as_str())).collect();
                 Some(ks.iter().map(|k| by_key.get(k.as_str()).copied().unwrap_or(k.as_str()).to_string()).collect())
             }
             (None, None) => None,

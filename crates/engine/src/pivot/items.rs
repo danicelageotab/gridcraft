@@ -206,17 +206,9 @@ pub struct DistinctItem {
 }
 
 impl DistinctItem {
-    /// Whether `filter` selects this item (using typed keys when present, else label fallback).
-    pub fn is_selected_by(&self, filter: &PivotFilter) -> bool {
-        if let Some(keys) = &filter.selected_keys {
-            return keys.iter().any(|k| k == &self.key);
-        }
-        let Some(selected) = &filter.selected else { return true };
-        let label_lower = self.label.to_lowercase();
-        selected.iter().any(|s| {
-            let sl = s.to_lowercase();
-            sl == label_lower || self.raw_key.as_deref() == Some(sl.as_str())
-        })
+    /// Unformatted lowercase number text when this item is a formatted number.
+    pub fn raw_key(&self) -> Option<&str> {
+        self.raw_key.as_deref()
     }
 }
 
@@ -249,17 +241,30 @@ pub fn distinct_labels(wb: &Workbook, src: &Source, col: usize, group: PivotDate
 
 /// Compiled item selection for a [`PivotFilter`]: exact typed item keys when set, else legacy
 /// Unicode-lowercase labels.
-pub(super) enum FilterSelection {
+pub enum FilterSelection {
     Keys(HashSet<String>),
     Labels(HashSet<String>),
 }
 
 impl FilterSelection {
-    pub(super) fn from_filter(f: &PivotFilter) -> Option<Self> {
+    pub fn from_filter(f: &PivotFilter) -> Option<Self> {
         if let Some(keys) = &f.selected_keys {
             return Some(Self::Keys(keys.iter().cloned().collect()));
         }
         f.selected.as_ref().map(|s| Self::Labels(s.iter().map(|v| v.to_lowercase()).collect()))
+    }
+
+    /// Whether this compiled selection includes `item` (O(1) average lookup).
+    pub fn matches_distinct_item(&self, item: &DistinctItem) -> bool {
+        match self {
+            Self::Keys(keys) => keys.contains(&item.key),
+            Self::Labels(labels) => {
+                if item.raw_key.as_deref().is_some_and(|raw| labels.contains(raw)) {
+                    return true;
+                }
+                labels.contains(&item.label.to_lowercase())
+            }
+        }
     }
 
     pub(super) fn matches_item(&self, it: &Item) -> bool {

@@ -1,7 +1,7 @@
 use gridcraft_core::{CellError, CellRef, DateSystem, Value};
 use gridcraft_engine::Session;
-use gridcraft_engine::pivot::{distinct_items, read_pivot_source, slicer_tiles};
-use gridcraft_model::{PivotDateGroup, PivotSort, SlicerCrossFilter, pivot_item_key};
+use gridcraft_engine::pivot::{FilterSelection, detail_cells, detail_records, distinct_items, read_pivot_source, slicer_tiles};
+use gridcraft_model::{PivotDateGroup, PivotFilter, PivotSort, SlicerCrossFilter, pivot_date_group_key, pivot_item_key};
 use serde_json::json;
 
 fn val(s: &Session, a1: &str) -> Value {
@@ -380,4 +380,166 @@ fn h6_format_and_date_detection_scans_past_blank_or_general_first_row() {
     s.execute("pivot.group", json!({"field": "DateBlankFirst", "by": "months"})).unwrap();
     assert!(find_row(&s, "Jan").is_some());
     assert!(find_row(&s, "Feb").is_some());
+}
+
+#[test]
+fn running_total_carried_forward_empty_cells_not_show_details_targets() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["Step", "Region", "Sales"],
+                ["1-Jan", "East", 100],
+                ["2-Feb", "West", 30]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute("selection.set", json!({"cell": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Step"], "columns": ["Region"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.valueSettings", json!({"index": 0, "func": "sum", "showAs": "runningTotal"})).unwrap();
+
+    let jan_row = find_row(&s, "1-Jan").unwrap();
+    let feb_row = find_row(&s, "2-Feb").unwrap();
+    // (2-Feb, East) carries forward 100.0 even though no source record exists at that intersection.
+    assert_eq!(val(&s, &CellRef::new(jan_row, 1).a1()), Value::Number(100.0));
+    assert_eq!(val(&s, &CellRef::new(feb_row, 1).a1()), Value::Number(100.0));
+
+    {
+        let d = s.active().unwrap();
+        let si = d.wb.active_sheet();
+        let pt = &d.wb.sheet(si).unwrap().pivots[0];
+        let r = pt.last_range.unwrap();
+        let jan_rel = (jan_row - r.start.row, 1 - r.start.col);
+        let feb_rel = (feb_row - r.start.row, 1 - r.start.col);
+        let cells = detail_cells(&d.wb, pt, si).unwrap();
+        assert!(cells.contains(&jan_rel), "populated intersection must be a Show Details target");
+        assert!(!cells.contains(&feb_rel), "carried-forward empty RunningTotal cell must NOT be a Show Details target");
+        assert_eq!(detail_records(&d.wb, pt, si, jan_rel.0, jan_rel.1).unwrap().map(|(_, recs)| recs.len()), Some(1));
+        assert!(detail_records(&d.wb, pt, si, feb_rel.0, feb_rel.1).unwrap().is_none());
+    }
+
+    // GETPIVOTDATA still reads the carried-forward RunningTotal value.
+    s.execute("cell.set", json!({"cell": "F1", "input": r#"=GETPIVOTDATA("Sales",$A$3,"Step","2-Feb","Region","East")"#})).unwrap();
+    assert_eq!(val(&s, "F1"), Value::Number(100.0));
+}
+
+#[test]
+fn getpivotdata_matches_date_grouped_report_filter_with_typed_keys() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["Date", "Region", "Sales"],
+                [45306, "East", 100],
+                [45342, "East", 250],
+                [45667, "East", 40]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute("home.formatCells", json!({"range": "A2:A4", "style": {"num_fmt": "yyyy-mm-dd"}})).unwrap();
+    s.execute("selection.set", json!({"cell": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Date"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.group", json!({"field": "Date", "by": "months"})).unwrap();
+    s.execute("pivot.moveField", json!({"field": "Date", "from": "columns", "to": "filters"})).unwrap();
+    // Simulate UI checklist submitting typed date-group key "\0g:1" for "Jan".
+    let jan_key = pivot_date_group_key(PivotDateGroup::Months, "Jan").unwrap();
+    s.execute("pivot.filter", json!({"field": "Date", "selected": ["Jan"], "keys": [jan_key]})).unwrap();
+
+    s.execute("cell.set", json!({"cell": "F1", "input": r#"=GETPIVOTDATA("Sales",$A$3,"Date","Jan")"#})).unwrap();
+    s.execute("cell.set", json!({"cell": "F2", "input": r#"=GETPIVOTDATA("Sales",$A$3,"Date","Feb")"#})).unwrap();
+    s.execute("cell.set", json!({"cell": "F3", "input": r#"=GETPIVOTDATA("Sales",$A$3,"Date","")"#})).unwrap();
+    s.execute("cell.set", json!({"cell": "F4", "input": r#"=GETPIVOTDATA("Sales",$A$3,"Date",45306)"#})).unwrap();
+    assert_eq!(val(&s, "F1"), Value::Number(140.0));
+    assert_eq!(val(&s, "F2"), Value::Error(CellError::Ref));
+    assert_eq!(val(&s, "F3"), Value::Error(CellError::Ref));
+    assert_eq!(val(&s, "F4"), Value::Number(140.0));
+
+    // Also verify Years grouping with both string "2024" and numeric 2024 in GETPIVOTDATA.
+    s.execute("pivot.filter", json!({"field": "Date", "selected": null})).unwrap();
+    s.execute("pivot.moveField", json!({"field": "Date", "from": "filters", "to": "columns"})).unwrap();
+    s.execute("pivot.group", json!({"field": "Date", "by": "years"})).unwrap();
+    s.execute("pivot.moveField", json!({"field": "Date", "from": "columns", "to": "filters"})).unwrap();
+    let y2024_key = pivot_date_group_key(PivotDateGroup::Years, "2024").unwrap();
+    s.execute("pivot.filter", json!({"field": "Date", "selected": ["2024"], "keys": [y2024_key]})).unwrap();
+    s.execute("cell.set", json!({"cell": "F5", "input": r#"=GETPIVOTDATA("Sales",$A$3,"Date","2024")"#})).unwrap();
+    s.execute("cell.set", json!({"cell": "F6", "input": r#"=GETPIVOTDATA("Sales",$A$3,"Date",2024)"#})).unwrap();
+    s.execute("cell.set", json!({"cell": "F7", "input": r#"=GETPIVOTDATA("Sales",$A$3,"Date","2025")"#})).unwrap();
+    assert_eq!(val(&s, "F5"), Value::Number(350.0));
+    assert_eq!(val(&s, "F6"), Value::Number(350.0));
+    assert_eq!(val(&s, "F7"), Value::Error(CellError::Ref));
+}
+
+#[test]
+fn mixed_type_json_filter_preserves_typed_keys() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["Code", "BlankField", "Sales"],
+                [100, null, 10],
+                ["100", "(blank)", 20],
+                ["Other", "Alpha", 5]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute("cell.set", json!({"cell": "A3", "input": "'100"})).unwrap();
+    s.execute("selection.set", json!({"cell": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Code"], "values": ["Sales"]})).unwrap();
+
+    // Mixed JSON filter [100, "Other"] must keep typed key for numeric 100 and exclude text "100".
+    s.execute("pivot.filter", json!({"field": "Code", "selected": [100, "Other"]})).unwrap();
+    let gt_row = find_row(&s, "Grand Total").unwrap();
+    assert_eq!(val(&s, &CellRef::new(gt_row, 1).a1()), Value::Number(15.0));
+    {
+        let d = s.active().unwrap();
+        let pt = &d.wb.active().unwrap().pivots[0];
+        let f = pt.filters.iter().find(|f| f.source_col == "Code").unwrap();
+        assert!(f.selected_keys.is_some(), "mixed JSON filter must retain typed keys");
+    }
+
+    // Mixed JSON filter [null, "Alpha"] must keep typed blank key and exclude literal "(blank)".
+    s.execute("pivot.filter", json!({"field": "Code", "selected": null})).unwrap();
+    s.execute("pivot.filter", json!({"field": "BlankField", "selected": [null, "Alpha"]})).unwrap();
+    let gt_row = find_row(&s, "Grand Total").unwrap();
+    assert_eq!(val(&s, &CellRef::new(gt_row, 1).a1()), Value::Number(15.0));
+}
+
+#[test]
+fn filter_selection_matches_distinct_items_without_quadratic_scan() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let mut rows = Vec::with_capacity(5001);
+    rows.push(json!(["Id", "Val"]));
+    for i in 0..5000 {
+        rows.push(json!([format!("Item{i}"), 1]));
+    }
+    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    s.execute("selection.set", json!({"cell": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Id"], "values": ["Val"]})).unwrap();
+
+    let d = s.active().unwrap();
+    let si = d.wb.active_sheet();
+    let pt = &d.wb.sheet(si).unwrap().pivots[0];
+    let src = read_pivot_source(&d.wb, pt, si).unwrap();
+    let items = distinct_items(&d.wb, &src, 0, PivotDateGroup::None, 10_000);
+    assert_eq!(items.len(), 5000);
+
+    let keys: Vec<String> = items.iter().skip(1).map(|it| it.key.clone()).collect();
+    let filter = PivotFilter { source_col: "Id".into(), selected: None, selected_keys: Some(keys), ..PivotFilter::default() };
+    let sel = FilterSelection::from_filter(&filter).unwrap();
+    let checked_count = items.iter().filter(|it| sel.matches_distinct_item(it)).count();
+    assert_eq!(checked_count, 4999);
+    assert!(!sel.matches_distinct_item(&items[0]));
 }

@@ -315,12 +315,22 @@ impl Evaluator<'_> {
                 continue;
             }
             if let Some(filter) = pt.filters.iter().find(|f| same_text(&f.source_col, &field)) {
+                let group = pt.filter_group(filter);
                 let shown = match (filter.selected_keys.as_deref(), filter.selected.as_deref()) {
                     (Some([one_key]), _) => {
                         if is_blank_query(&item) {
                             one_key == "\0b"
                         } else {
-                            gridcraft_model::pivot_item_key(wb.date_system, &item, pt.filter_group(filter)) == *one_key
+                            let direct = gridcraft_model::pivot_item_key(wb.date_system, &item, group) == *one_key;
+                            let grouped = group != gridcraft_model::PivotDateGroup::None
+                                && match &item {
+                                    Value::Text(s) => gridcraft_model::pivot_date_group_key(group, s).as_deref() == Some(one_key.as_str()),
+                                    Value::Number(n) if group == gridcraft_model::PivotDateGroup::Years && n.fract() == 0.0 => {
+                                        gridcraft_model::pivot_date_group_key(group, &number_to_text(*n)).as_deref() == Some(one_key.as_str())
+                                    }
+                                    _ => false,
+                                };
+                            direct || grouped
                         }
                     }
                     (None, Some([one])) => {

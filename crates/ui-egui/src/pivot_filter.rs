@@ -2,7 +2,7 @@
 
 use egui::{Id, Popup, PopupCloseBehavior, Rect, SetOpenCommand, Ui};
 use gridcraft_engine::model::{PivotFilter, PivotTable};
-use gridcraft_engine::pivot::{distinct_items, read_pivot_source};
+use gridcraft_engine::pivot::{FilterSelection, distinct_items, read_pivot_source};
 use serde_json::json;
 
 use crate::SheetApp;
@@ -39,11 +39,11 @@ impl Checklist {
         if items.len() > LIMIT {
             return Err("This field has too many items to filter from the checklist.".into());
         }
-        let filter = pivot.filters.iter().find(|f| f.source_col.eq_ignore_ascii_case(field));
+        let selection = pivot.filters.iter().find(|f| f.source_col.eq_ignore_ascii_case(field)).and_then(FilterSelection::from_filter);
         let choices: Vec<_> = items
             .into_iter()
             .map(|item| {
-                let checked = filter.is_none_or(|f| item.is_selected_by(f));
+                let checked = selection.as_ref().is_none_or(|sel| sel.matches_distinct_item(&item));
                 Choice { key: item.key, label: item.label, checked }
             })
             .collect();

@@ -2344,11 +2344,21 @@ fn write_pivot_fields(
         let mut hide: Vec<bool> = match filter {
             Some(fl) if fl.selected_keys.is_some() => {
                 let ks = fl.selected_keys.as_deref().unwrap_or(&[]);
-                if is_page && ks.len() == 1 { vec![false; keys.len()] } else { keys.iter().map(|k| !ks.iter().any(|x| x == k)).collect() }
+                if is_page && ks.len() == 1 {
+                    vec![false; keys.len()]
+                } else {
+                    let keep: HashSet<&str> = ks.iter().map(String::as_str).collect();
+                    keys.iter().map(|k| !keep.contains(k.as_str())).collect()
+                }
             }
             Some(fl) if fl.selected.is_some() => {
                 let sel = fl.selected.as_deref().unwrap_or(&[]);
-                if is_page && sel.len() == 1 { vec![false; labels.len()] } else { labels.iter().map(|l| !sel.iter().any(|x| same(x, l))).collect() }
+                if is_page && sel.len() == 1 {
+                    vec![false; labels.len()]
+                } else {
+                    let keep: HashSet<String> = sel.iter().map(|x| x.to_lowercase()).collect();
+                    labels.iter().map(|l| !keep.contains(&l.to_lowercase())).collect()
+                }
             }
             _ => vec![false; labels.len()],
         };
@@ -2407,18 +2417,39 @@ fn write_field_items(s: &mut String, af: Option<&PivotField>, labels: &[String],
     if count == 0 {
         return;
     }
-    let collapsed: &[String] = af.map(|f| f.collapsed_items.as_slice()).unwrap_or(&[]);
-    let captions: &[(String, String)] = af.map(|f| f.item_captions.as_slice()).unwrap_or(&[]);
-    let caption_keys: &[(String, String)] = af.map(|f| f.item_caption_keys.as_slice()).unwrap_or(&[]);
+    let collapsed: HashSet<String> = af.map(|f| f.collapsed_items.iter().map(|cl| cl.to_lowercase()).collect()).unwrap_or_default();
+    let caption_keys: HashMap<&str, &str> = af
+        .map(|f| {
+            let mut m = HashMap::with_capacity(f.item_caption_keys.len());
+            for (ik, n) in &f.item_caption_keys {
+                m.entry(ik.as_str()).or_insert(n.as_str());
+            }
+            m
+        })
+        .unwrap_or_default();
+    let captions: HashMap<String, &str> = if caption_keys.is_empty() {
+        af.map(|f| {
+            let mut m = HashMap::with_capacity(f.item_captions.len());
+            for (il, n) in &f.item_captions {
+                m.entry(il.to_lowercase()).or_insert(n.as_str());
+            }
+            m
+        })
+        .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
     let _ = write!(s, "<items count=\"{count}\">");
     for x in written_order(labels, keys, af) {
         let l = &labels[x];
         let k = keys.get(x).map(String::as_str).unwrap_or("");
         s.push_str("<item");
         let cap = if !caption_keys.is_empty() {
-            caption_keys.iter().find(|(ik, _)| ik == k).map(|(_, n)| n.as_str())
+            caption_keys.get(k).copied()
+        } else if !captions.is_empty() {
+            captions.get(&l.to_lowercase()).copied()
         } else {
-            captions.iter().find(|(il, _)| same(il, l)).map(|(_, n)| n.as_str())
+            None
         };
         if let Some(n) = cap {
             let _ = write!(s, " n=\"{}\"", esc_attr(n));
@@ -2427,7 +2458,7 @@ fn write_field_items(s: &mut String, af: Option<&PivotField>, labels: &[String],
         if hide[x] {
             s.push_str(" h=\"1\"");
         }
-        if collapsed.iter().any(|cl| same(cl, l)) {
+        if !collapsed.is_empty() && collapsed.contains(&l.to_lowercase()) {
             s.push_str(" sd=\"0\"");
         }
         s.push_str("/>");

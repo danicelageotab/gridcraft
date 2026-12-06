@@ -33,7 +33,7 @@ pub use cached::SCENARIO_REFRESH;
 pub use charts::{chart_link, chart_series, clear_output, links_to, parse_chart_link};
 use compute::compute_from;
 pub use compute::{NOT_A_VALUE_CELL, detail_cells, detail_records};
-pub use items::{DistinctItem, SlicerTile, distinct_items, distinct_labels, func_caption, item_label, slicer_tiles};
+pub use items::{DistinctItem, FilterSelection, SlicerTile, distinct_items, distinct_labels, func_caption, item_label, slicer_tiles};
 use output::cell_style;
 #[cfg(test)]
 use output::data_cols_exceed_sheet;

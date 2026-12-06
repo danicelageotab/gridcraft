@@ -398,17 +398,13 @@ pub fn resolve(
         // takes the cache's selection; with everything selected it still keeps the field's
         // grouping (the cache field's, ECMA-376 §18.10.1.33) when no Rows/Columns field has it.
         let field = caches.slicer_labels(cache_id, &def.source);
-        let group = field.as_ref().map(|(_, _, g)| *g).unwrap_or_default();
+        let group = field.as_ref().map(|(_, _, g, _)| *g).unwrap_or_default();
         let (selected, selected_keys): (Option<Vec<String>>, Option<Vec<String>>) = match &field {
-            Some((labels, keys, _)) => {
+            Some((labels, keys, _, needs_keys)) => {
                 let sel: Vec<String> = tab.items.iter().filter(|(_, s)| *s).filter_map(|(x, _)| labels.get(*x as usize).cloned()).collect();
-                let has_collision = {
-                    let mut seen = HashSet::with_capacity(labels.len());
-                    labels.iter().any(|l| !seen.insert(l.to_lowercase()))
-                };
                 if tab.items.iter().any(|(_, s)| !s) && !sel.is_empty() {
                     let sel_keys =
-                        has_collision.then(|| tab.items.iter().filter(|(_, s)| *s).filter_map(|(x, _)| keys.get(*x as usize).cloned()).collect());
+                        needs_keys.then(|| tab.items.iter().filter(|(_, s)| *s).filter_map(|(x, _)| keys.get(*x as usize).cloned()).collect());
                     (Some(sel), sel_keys)
                 } else {
                     (None, None)
