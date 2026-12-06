@@ -315,8 +315,15 @@ impl Evaluator<'_> {
                 continue;
             }
             if let Some(filter) = pt.filters.iter().find(|f| same_text(&f.source_col, &field)) {
-                let shown = match filter.selected.as_deref() {
-                    Some([one]) => {
+                let shown = match (filter.selected_keys.as_deref(), filter.selected.as_deref()) {
+                    (Some([one_key]), _) => {
+                        if is_blank_query(&item) {
+                            one_key == "\0b"
+                        } else {
+                            gridcraft_model::pivot_item_key(wb.date_system, &item, pt.filter_group(filter)) == *one_key
+                        }
+                    }
+                    (None, Some([one])) => {
                         if is_blank_query(&item) {
                             same_text(one, "(blank)")
                         } else {

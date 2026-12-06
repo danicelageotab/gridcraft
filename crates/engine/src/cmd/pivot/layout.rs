@@ -11,7 +11,7 @@ use super::{
 pub(super) fn filter(s: &mut Session, p: &Json) -> Result<Json> {
     const C: &str = "pivot.filter";
     let field = str_param(p, "field").ok_or_else(|| bad(C, "missing `field`"))?.to_string();
-    let selected: Option<Vec<String>> = match p.get("selected") {
+    let explicit_keys: Option<Vec<String>> = match p.get("keys") {
         None | Some(Json::Null) => None,
         Some(Json::Array(a)) => {
             if a.len() > 100_000 {
@@ -19,31 +19,90 @@ pub(super) fn filter(s: &mut Session, p: &Json) -> Result<Json> {
             }
             let v: Vec<String> = a
                 .iter()
-                .map(|x| match x {
-                    Json::String(s) => s.clone(),
-                    Json::Null => "(blank)".into(),
-                    other => other.to_string(),
-                })
-                .collect();
+                .map(|x| x.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| bad(C, "`keys` is a list of item identity strings or null"))?;
             if v.is_empty() {
                 return Err(other("You must select at least one item."));
             }
             Some(v)
         }
+        Some(_) => return Err(bad(C, "`keys` is a list of item identity strings or null")),
+    };
+    let mut inferred_keys: Option<Vec<String>> = None;
+    let mut has_numeric_inferred = false;
+    let selected: Option<Vec<String>> = match p.get("selected") {
+        None | Some(Json::Null) => None,
+        Some(Json::Array(a)) => {
+            if a.len() > 100_000 {
+                return Err(bad(C, "too many items"));
+            }
+            let mut labels = Vec::with_capacity(a.len());
+            let mut typed = Vec::with_capacity(a.len());
+            let mut all_typed = !a.is_empty();
+            for x in a {
+                match x {
+                    Json::String(s) => {
+                        labels.push(s.clone());
+                        all_typed = false;
+                    }
+                    Json::Null => {
+                        labels.push("(blank)".into());
+                        typed.push("\0b".into());
+                    }
+                    Json::Bool(b) => {
+                        labels.push(if *b { "TRUE" } else { "FALSE" }.into());
+                        typed.push(if *b { "\0l:TRUE" } else { "\0l:FALSE" }.into());
+                    }
+                    Json::Number(num) => {
+                        labels.push(num.to_string());
+                        if let Some(n) = num.as_f64() {
+                            let n = if n == 0.0 { 0.0 } else { n };
+                            typed.push(format!("\0n:{}", n.to_bits()));
+                            has_numeric_inferred = true;
+                        } else {
+                            all_typed = false;
+                        }
+                    }
+                    other => {
+                        labels.push(other.to_string());
+                        all_typed = false;
+                    }
+                }
+            }
+            if labels.is_empty() {
+                return Err(other("You must select at least one item."));
+            }
+            if all_typed {
+                inferred_keys = Some(typed);
+            }
+            Some(labels)
+        }
         Some(Json::String(s)) => Some(vec![s.clone()]),
         Some(_) => return Err(bad(C, "`selected` is a list of item labels or null")),
     };
-    update(s, p, |pt, src, _| {
+    update(s, p, |pt, src, wb| {
         let field = canonical(C, src, &field)?;
+        let group =
+            pt.filters.iter().find(|f| f.source_col.eq_ignore_ascii_case(&field)).map_or_else(|| pt.implied_group(&field), |f| pt.filter_group(f));
+        let keys = explicit_keys.or_else(|| inferred_keys.filter(|_| !(has_numeric_inferred && group != PivotDateGroup::None)));
+        let selected = match (selected, &keys) {
+            (Some(sel), _) => Some(sel),
+            (None, Some(ks)) => {
+                let items = src.col(&field).map(|c| pv::distinct_items(wb, src, c, group, 100_000)).unwrap_or_default();
+                let by_key: std::collections::HashMap<&str, &str> = items.iter().map(|it| (it.key.as_str(), it.label.as_str())).collect();
+                Some(ks.iter().map(|k| by_key.get(k.as_str()).copied().unwrap_or(k.as_str()).to_string()).collect())
+            }
+            (None, None) => None,
+        };
         match pt.filters.iter().find(|f| f.source_col.eq_ignore_ascii_case(&field)) {
-            Some(f) => {
-                let group = pt.filter_group(f);
-                pt.set_filter(&field, selected, group);
+            Some(_) => {
+                pt.set_filter_with_keys(&field, selected, keys, group);
             }
             // A field in no area becomes a report filter.
             None => {
                 if let Some(sel) = selected {
-                    pt.filters.push(PivotFilter { source_col: field.clone(), selected: Some(sel), ..PivotFilter::default() });
+                    pt.filters.push(PivotFilter { source_col: field.clone(), selected: Some(sel), selected_keys: keys, ..PivotFilter::default() });
                 }
             }
         }

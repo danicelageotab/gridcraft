@@ -1,10 +1,8 @@
 //! Item checklist shared by the worksheet PivotTable headers and the Fields pane.
 
-use std::collections::HashSet;
-
 use egui::{Id, Popup, PopupCloseBehavior, Rect, SetOpenCommand, Ui};
 use gridcraft_engine::model::{PivotFilter, PivotTable};
-use gridcraft_engine::pivot::{distinct_labels, read_pivot_source};
+use gridcraft_engine::pivot::{distinct_items, read_pivot_source};
 use serde_json::json;
 
 use crate::SheetApp;
@@ -14,6 +12,7 @@ pub(crate) fn selection<'a>(filters: &'a [PivotFilter], field: &str) -> Option<&
 }
 
 struct Choice {
+    key: String,
     label: String,
     checked: bool,
 }
@@ -36,19 +35,16 @@ impl Checklist {
             .map_or_else(|| pivot.implied_group(field), |f| pivot.filter_group(f));
         // Match the command limit. Refuse a partial checklist instead of losing hidden items.
         const LIMIT: usize = 100_000;
-        let labels = distinct_labels(&d.wb, &src, col, group, LIMIT + 1);
-        if labels.len() > LIMIT {
+        let items = distinct_items(&d.wb, &src, col, group, LIMIT + 1);
+        if items.len() > LIMIT {
             return Err("This field has too many items to filter from the checklist.".into());
         }
-        let selected: Option<HashSet<String>> = selection(&pivot.filters, field).map(|v| v.iter().map(|s| s.to_lowercase()).collect());
-        let mut seen = HashSet::new();
-        let choices: Vec<_> = labels
+        let filter = pivot.filters.iter().find(|f| f.source_col.eq_ignore_ascii_case(field));
+        let choices: Vec<_> = items
             .into_iter()
-            .filter_map(|label| {
-                let key = label.to_lowercase();
-                let checked = selected.as_ref().is_none_or(|s| s.contains(&key));
-                // The command uses display labels, so equivalent labels are one checkbox.
-                seen.insert(key).then_some(Choice { label, checked })
+            .map(|item| {
+                let checked = filter.is_none_or(|f| item.is_selected_by(f));
+                Choice { key: item.key, label: item.label, checked }
             })
             .collect();
         let visible = (0..choices.len()).collect();
@@ -78,13 +74,16 @@ impl Checklist {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             for &i in &self.visible[rows] {
                 let c = &mut self.choices[i];
-                ui.checkbox(&mut c.checked, c.label.as_str());
+                ui.push_id(&c.key, |ui| {
+                    ui.checkbox(&mut c.checked, c.label.as_str());
+                });
             }
         });
     }
 
-    fn selected(&self) -> Option<Vec<&str>> {
-        (!self.choices.iter().all(|c| c.checked)).then(|| self.choices.iter().filter(|c| c.checked).map(|c| c.label.as_str()).collect())
+    fn selected(&self) -> Option<(Vec<&str>, Vec<&str>)> {
+        (!self.choices.iter().all(|c| c.checked))
+            .then(|| self.choices.iter().filter(|c| c.checked).map(|c| (c.label.as_str(), c.key.as_str())).unzip())
     }
 }
 
@@ -142,12 +141,18 @@ pub(crate) fn show(app: &mut SheetApp, ui: &Ui) {
     match action {
         Some(Action::Apply | Action::Clear) => {
             Popup::close_id(ctx, id);
-            let selected = if action == Some(Action::Apply) {
-                picker.lists[picker.field].as_ref().and_then(|r| r.as_ref().ok()).and_then(Checklist::selected)
+            let (selected, keys) = if action == Some(Action::Apply) {
+                match picker.lists[picker.field].as_ref().and_then(|r| r.as_ref().ok()).and_then(Checklist::selected) {
+                    Some((labels, keys)) => (Some(labels), Some(keys)),
+                    None => (None, None),
+                }
             } else {
-                None
+                (None, None)
             };
-            app.run_or_alert("pivot.filter", json!({"pivot": picker.pivot, "field": picker.fields[picker.field], "selected": selected}));
+            app.run_or_alert(
+                "pivot.filter",
+                json!({"pivot": picker.pivot, "field": picker.fields[picker.field], "selected": selected, "keys": keys}),
+            );
         }
         Some(Action::KeepOpen) if Popup::is_id_open(ctx, id) => app.grid.pivot_filter = Some(picker),
         _ => Popup::close_id(ctx, id),

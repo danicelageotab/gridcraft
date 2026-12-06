@@ -930,10 +930,7 @@ fn axis_filters_and_calculated_fields_dedupe_ignoring_case() {
     let (wb, report) = read_xlsx(&with_pivot(table, Some(cache))).unwrap();
     let pt = &wb.sheet(0).unwrap().pivots[0];
     assert_eq!((pt.rows.len(), pt.columns.len()), (1, 1), "{:?}", report.warnings);
-    assert_eq!(
-        pt.filters,
-        vec![PivotFilter { source_col: "K".into(), selected: Some(vec!["a".into()]), hidden: false, date_group: Default::default() }]
-    );
+    assert_eq!(pt.filters, vec![PivotFilter { source_col: "K".into(), selected: Some(vec!["a".into()]), ..PivotFilter::default() }]);
     assert_eq!(pt.calculated_fields, vec![PivotCalcField { name: "Price".into(), formula: "=1".into() }]);
 }
 
@@ -4240,4 +4237,58 @@ fn calculated_items_are_kept_on_save() {
 fn an_empty_calculated_items_list_leaves_the_pivot_refreshable() {
     let (wb, report) = read_xlsx(&pivot_with("", false, r#"<calculatedItems count="0"/>"#)).unwrap();
     assert_eq!(wb.sheet(0).unwrap().pivots[0].import.unrefreshable, None, "{:?}", report.warnings);
+}
+
+#[test]
+fn typed_filter_identity_round_trips_number_vs_text_and_blank_vs_literal() {
+    let mut wb = Workbook::new();
+    {
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.name = "Data".into();
+        let rows: [[Value; 3]; 4] = [
+            [Value::text("Code"), Value::text("BlankCol"), Value::text("Sales")],
+            [Value::Number(100.0), Value::Empty, Value::Number(10.0)],
+            [Value::text("100"), Value::text("(blank)"), Value::Number(20.0)],
+            [Value::text("Other"), Value::text("Alpha"), Value::Number(5.0)],
+        ];
+        for (r, row) in rows.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                sh.set_cell(CellRef::new(r as u32, c as u32), Cell::value(v.clone()));
+            }
+        }
+    }
+    let num_100_key = gridcraft_model::pivot_item_key(gridcraft_core::DateSystem::default(), &Value::Number(100.0), PivotDateGroup::None);
+    let blank_key = gridcraft_model::pivot_item_key(gridcraft_core::DateSystem::default(), &Value::Empty, PivotDateGroup::None);
+    let pt = PivotTable {
+        name: "TypedFilterPivot".into(),
+        source: "Data!$A$1:$C$4".into(),
+        anchor: at("E1"),
+        rows: vec![field("Code")],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        filters: vec![
+            PivotFilter {
+                source_col: "Code".into(),
+                selected: Some(vec!["100".into()]),
+                selected_keys: Some(vec![num_100_key.clone()]),
+                ..PivotFilter::default()
+            },
+            PivotFilter {
+                source_col: "BlankCol".into(),
+                selected: Some(vec!["(blank)".into()]),
+                selected_keys: Some(vec![blank_key.clone()]),
+                ..PivotFilter::default()
+            },
+        ],
+        ..PivotTable::default()
+    };
+    wb.sheet_mut(0).unwrap().pivots.push(pt);
+
+    let saved = write_xlsx(&wb).unwrap();
+    let (back, report) = read_xlsx(&saved).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let bpt = &back.sheet(0).unwrap().pivots[0];
+    let code_f = bpt.filters.iter().find(|f| f.source_col == "Code").unwrap();
+    assert_eq!(code_f.selected_keys.as_deref(), Some(&[num_100_key][..]));
+    let blank_f = bpt.filters.iter().find(|f| f.source_col == "BlankCol").unwrap();
+    assert_eq!(blank_f.selected_keys.as_deref(), Some(&[blank_key][..]));
 }

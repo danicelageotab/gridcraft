@@ -225,7 +225,7 @@ fn place_in_area(pt: &mut PivotTable, src: &pv::Source, placement: AreaPlacement
             take_from_axes(pt, &field);
             let entry = match existing {
                 Some(i) => PivotFilter { hidden: false, date_group: group, ..pt.filters.remove(i) },
-                None => PivotFilter { source_col: field, selected: None, hidden: false, date_group: group },
+                None => PivotFilter { source_col: field, selected: None, selected_keys: None, hidden: false, date_group: group },
             };
             insert_report_filter(pt, entry, position);
         }

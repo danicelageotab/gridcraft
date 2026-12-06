@@ -1,4 +1,4 @@
-use super::items::{Acc, ByValue, FieldItems, build_tree, collect_siblings, date_flags, label_passes, selects};
+use super::items::{Acc, ByValue, FieldItems, FilterSelection, build_tree, collect_siblings, date_flags, label_passes, selects};
 use super::output::{
     AggMap, CellKind, ColKind, ColSpec, Ctx, Grid, Line, LineKind, Output, RowKind, ValSrc, caption, data_cols_exceed_sheet, flatten_cols,
 };
@@ -83,8 +83,8 @@ struct AggregateInput<'a> {
     extra: &'a [usize],
     filters: &'a [(usize, &'a PivotFilter, PivotDateGroup, bool)],
     filter_fmts: &'a [NumFmt],
-    /// Each filter's selected Unicode-lowercase labels, so each record can probe by key.
-    filter_sets: &'a [Option<HashSet<String>>],
+    /// Each filter's compiled item selection (typed keys when set, else Unicode-lowercase labels).
+    filter_sets: &'a [Option<FilterSelection>],
     /// Label filters, with the source column, date grouping and number format of their field.
     label_filters: &'a [(usize, &'a gridcraft_model::PivotLabelFilter, PivotDateGroup, &'a NumFmt)],
     col_collapsed: &'a [HashSet<String>],
@@ -398,7 +398,10 @@ impl ValueLookup<'_> {
                         .col(name)
                         .and_then(|column| self.extra.iter().position(|extra_column| *extra_column == column))
                         .and_then(|index| accumulators.get(self.value_count + index))
-                        .map(|acc| acc.result(PivotFunc::Sum))
+                        .map(|acc| match acc.result(PivotFunc::Sum) {
+                            Value::Empty => Value::Number(0.0),
+                            v => v,
+                        })
                         .unwrap_or(Value::Number(0.0))
                 };
                 Some(self.calc.value(self.wb, *index, &sum))
@@ -433,30 +436,28 @@ fn ratio(a: Value, b: Option<Value>) -> Value {
 /// What Running Total and Rank need from other cells, computed once per sibling set instead of
 /// once per displayed value (which rescanned the whole set every time).
 type ShowKey = (Vec<u32>, Vec<u32>, usize);
-/// Cumulative values by top-level item, and the total of all of them.
-type RunningTotals = (HashMap<u32, f64>, f64);
+/// Cumulative values sorted by top-level item position.
+type RunningTotals = Vec<(usize, Value)>;
 /// Top-level items by (rest of a row path, column path).
 type ItemsByRest = HashMap<(Vec<u32>, Vec<u32>), Vec<u32>>;
+/// Top-level item positions alongside `ItemsByRest`.
+type RunningIndex = (HashMap<u32, usize>, ItemsByRest);
 
 #[derive(Default)]
 struct ShowCache {
     /// Ranked values' sibling numbers, sorted ascending without repeats, by (parent, column, value).
     ranks: std::cell::RefCell<HashMap<ShowKey, Vec<f64>>>,
-    /// Running totals by top-level item, with the total of all of them, by (rest of path, column, value).
+    /// Cumulative running totals sorted by top-level item position, by (rest of path, column, value).
     running: std::cell::RefCell<HashMap<ShowKey, RunningTotals>>,
-    /// The top-level items that have a row path ending in `rest` (with column path `col`), in
-    /// top-level order, by (`rest`, `col`): built once from the report's cells, so a running total
-    /// visits the items that can hold a number, not every top-level item per distinct `rest`.
-    items_by_rest: std::cell::RefCell<Option<ItemsByRest>>,
+    /// Top-level item positions and the top-level items that have a row path ending in `rest`
+    /// (with column path `col`), in top-level order, built once from the report's cells.
+    items_by_rest: std::cell::RefCell<Option<RunningIndex>>,
 }
 
 fn running_total(raw: Value, lookup: &ValueLookup<'_>, context: &ShowContext<'_>) -> Value {
     let Some((first, rest)) = context.row_path.split_first() else { return raw };
-    if !matches!(raw, Value::Number(_)) {
-        return raw;
-    }
     let mut index = context.cache.items_by_rest.borrow_mut();
-    let items_by_rest = index.get_or_insert_with(|| {
+    let (position, items_by_rest) = index.get_or_insert_with(|| {
         let position: HashMap<u32, usize> = context.level0.iter().enumerate().rev().map(|(at, item)| (*item, at)).collect();
         let mut map = ItemsByRest::new();
         for (row, col) in lookup.aggs.keys() {
@@ -469,24 +470,35 @@ fn running_total(raw: Value, lookup: &ValueLookup<'_>, context: &ShowContext<'_>
         for items in map.values_mut() {
             items.sort_by_key(|item| position.get(item).copied().unwrap_or(usize::MAX));
         }
-        map
+        (position, map)
     });
+    let Some(&pos) = position.get(first) else { return Value::Empty };
     let mut cache = context.cache.running.borrow_mut();
-    let (by_item, all) = cache.entry((rest.to_vec(), context.col_path.to_vec(), context.value_index)).or_insert_with(|| {
+    let entries = cache.entry((rest.to_vec(), context.col_path.to_vec(), context.value_index)).or_insert_with(|| {
         let mut total = 0.0;
-        let mut by_item = HashMap::new();
+        let mut entries = Vec::new();
         for item in items_by_rest.get(&(rest.to_vec(), context.col_path.to_vec())).into_iter().flatten() {
+            let Some(&item_pos) = position.get(item) else { continue };
             let mut path = Vec::with_capacity(rest.len() + 1);
             path.push(*item);
             path.extend_from_slice(rest);
-            // An item with no number here adds nothing and is not stored (the shown cell always has one).
-            let Some(value) = number(&lookup.get(&path, context.col_path, context.value_index)) else { continue };
-            total += value;
-            by_item.entry(*item).or_insert(total);
+            match lookup.get(&path, context.col_path, context.value_index) {
+                Some(Value::Number(value)) => {
+                    total += value;
+                    entries.push((item_pos, Value::number(total)));
+                }
+                Some(Value::Error(e)) => {
+                    entries.push((item_pos, Value::Error(e)));
+                    break;
+                }
+                Some(Value::Empty) | None => {}
+                Some(_) => {}
+            }
         }
-        (by_item, total)
+        entries
     });
-    Value::number(by_item.get(first).copied().unwrap_or(*all))
+    let idx = entries.partition_point(|(p, _)| *p <= pos);
+    if idx == 0 { Value::Empty } else { entries[idx - 1].1.clone() }
 }
 
 fn ranked_value(raw: Value, lookup: &ValueLookup<'_>, context: &ShowContext<'_>) -> Value {
@@ -599,7 +611,10 @@ fn acc_value(input: &AggregateInput<'_>, calc: &CalcSet, accs: &[Acc], vi: usize
                     .col(name)
                     .and_then(|c| input.extra.iter().position(|x| *x == c))
                     .and_then(|j| accs.get(k + j))
-                    .map(|a| a.result(PivotFunc::Sum))
+                    .map(|a| match a.result(PivotFunc::Sum) {
+                        Value::Empty => Value::Number(0.0),
+                        v => v,
+                    })
                     .unwrap_or(Value::Number(0.0))
             };
             Some(calc.value(input.wb, *i, &sum))
@@ -758,8 +773,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
 
     // ---- aggregate
     let filter_fmts: Vec<_> = filters.iter().map(|f| fmt_of(f.0)).collect();
-    let filter_sets: Vec<Option<HashSet<String>>> =
-        filters.iter().map(|(_, field, _, _)| field.selected.as_ref().map(|s| s.iter().map(|v| v.to_lowercase()).collect())).collect();
+    let filter_sets: Vec<Option<FilterSelection>> = filters.iter().map(|(_, field, _, _)| FilterSelection::from_filter(field)).collect();
     let col_collapsed: Vec<HashSet<String>> = cols.iter().map(|(_, f)| f.collapsed_items.iter().map(|v| v.to_lowercase()).collect()).collect();
     let field_fmt = |c: usize, f: &PivotField| f.number_format.clone().unwrap_or_else(|| fmt_of(c));
     let row_fmts: Vec<_> = rows.iter().map(|(c, f)| field_fmt(*c, f)).collect();
@@ -822,7 +836,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
         let mut path = Vec::new();
         for ((_, o), oi) in others.iter().zip(other_items) {
             let Some(e) = f.sort_scope.iter().find(|e| e.is_of(o)) else { break };
-            match oi.find(&e.item) {
+            match oi.find(&e.item, e.item_key.as_deref()) {
                 Some(i) => path.push(i),
                 None => return Vec::new(),
             }
@@ -1072,6 +1086,14 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
     })
 }
 
+fn write_empty_caption(g: &mut Grid, r: usize, col: usize, ck: CellKind, pt: &PivotTable, data_fmt: &[Option<NumFmt>], vi: usize) {
+    if let Some(c) = &pt.empty_caption {
+        let v = c.trim().parse::<f64>().ok().filter(|x| x.is_finite()).map(Value::number).unwrap_or_else(|| Value::text(c.as_str()));
+        let fmt = if matches!(v, Value::Number(_)) { data_fmt.get(vi).cloned().flatten() } else { None };
+        g.set(r, col, v, ck, 0, fmt);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fill_line_values(
     g: &mut Grid,
@@ -1100,18 +1122,25 @@ fn fill_line_values(
         let (Some(spec), Some(vi)) = (specs.get(*si), &line_vi) else { continue };
         let Some((_, vdef)) = vals.get(*vi) else { continue };
         let cp = spec.path.as_slice();
-        let Some(raw) = lookup.get(rp, cp, *vi) else {
-            // No records: blank, or the "For empty cells show" caption (a number when it
-            // reads as one, as Excel stores `missingCaption="0"`).
-            if let Some(c) = &pt.empty_caption {
-                let v = c.trim().parse::<f64>().ok().filter(|x| x.is_finite()).map(Value::number).unwrap_or_else(|| Value::text(c.as_str()));
-                let fmt = if matches!(v, Value::Number(_)) { data_fmt.get(*vi).cloned().flatten() } else { None };
-                g.set(r, l + j, v, ck, 0, fmt);
+        let raw = lookup.get(rp, cp, *vi);
+        let has_records = raw.is_some();
+        let shown = match raw {
+            Some(raw) => {
+                let context = ShowContext { row_path: rp, col_path: cp, value_index: *vi, level0, siblings, cache: show_cache };
+                show_value(vdef, raw, lookup, &context)
             }
-            continue;
+            None if vdef.show_as == PivotShowAs::RunningTotal && !rp.is_empty() => {
+                let context = ShowContext { row_path: rp, col_path: cp, value_index: *vi, level0, siblings, cache: show_cache };
+                show_value(vdef, Value::Empty, lookup, &context)
+            }
+            None => Value::Empty,
         };
-        let context = ShowContext { row_path: rp, col_path: cp, value_index: *vi, level0, siblings, cache: show_cache };
-        let shown = show_value(vdef, raw, lookup, &context);
+        if !has_records && matches!(shown, Value::Empty) {
+            // No records and no carried-forward value: blank, or the "For empty cells show" caption
+            // (a number when it reads as one, as Excel stores `missingCaption="0"`).
+            write_empty_caption(g, r, l + j, ck, pt, data_fmt, *vi);
+            continue;
+        }
         if data.len() >= MAX_INDEXED_CELLS {
             return Err(format!("A PivotTable report can have at most {MAX_INDEXED_CELLS} value cells."));
         }
@@ -1132,7 +1161,11 @@ fn fill_line_values(
                 cells.insert((r, l + j));
             }
         }
-        g.set(r, l + j, shown, ck, 0, data_fmt.get(*vi).cloned().flatten());
+        if matches!(shown, Value::Empty) && pt.empty_caption.is_some() {
+            write_empty_caption(g, r, l + j, ck, pt, data_fmt, *vi);
+        } else {
+            g.set(r, l + j, shown, ck, 0, data_fmt.get(*vi).cloned().flatten());
+        }
     }
     Ok(())
 }
