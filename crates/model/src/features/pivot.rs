@@ -68,6 +68,7 @@ pub fn pivot_item_key(date_system: gridcraft_core::DateSystem, v: &Value, group:
             let n = if *n == 0.0 { 0.0 } else { *n };
             if group != PivotDateGroup::None
                 && let Some(dt) = gridcraft_core::date::datetime_from_serial(date_system, n)
+                && dt.day > 0
             {
                 let key = match group {
                     PivotDateGroup::Years => dt.year as f64,
@@ -99,11 +100,27 @@ pub fn pivot_date_group_key(group: PivotDateGroup, label: &str) -> Option<String
     let l = label.trim().to_ascii_lowercase();
     let key = match group {
         PivotDateGroup::Years => l.parse::<i32>().ok()? as f64,
-        PivotDateGroup::Quarters => l.strip_prefix("qtr")?.parse::<u32>().ok()? as f64,
+        PivotDateGroup::Quarters => {
+            let q_str = l.strip_prefix("qtr")?;
+            if q_str.is_empty() || !q_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let q: u32 = q_str.parse().ok()?;
+            if !(1..=4).contains(&q) {
+                return None;
+            }
+            q as f64
+        }
         PivotDateGroup::Months => (MONTHS.iter().position(|&m| m == l)? + 1) as f64,
         PivotDateGroup::Days => {
             let (day, mon) = l.split_once('-')?;
+            if day.is_empty() || !day.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
             let d: u32 = day.parse().ok()?;
+            if !(1..=31).contains(&d) {
+                return None;
+            }
             let m = (MONTHS.iter().position(|&x| x == mon)? + 1) as u32;
             (m * 100 + d) as f64
         }

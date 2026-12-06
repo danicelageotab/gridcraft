@@ -558,3 +558,85 @@ fn report_filter_caption_handles_selected_keys_only_filters() {
     set_keys(&mut s, vec![num_100, text_100, other]);
     assert_eq!(val(&s, "B1"), Value::text("(All)"));
 }
+
+#[test]
+fn getpivotdata_cross_type_queries_match_keyed_single_item_report_filters() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["Year", "When", "Flag", "Region", "Sales"],
+                [2024, 45292, true, "East", 100],
+                [2024, 45323, false, "East", 40],
+                [2025, 45658, true, "East", 250]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute("home.formatCells", json!({"range": "B2:B4", "style": {"num_fmt": "yyyy-mm-dd"}})).unwrap();
+    s.execute("selection.set", json!({"cell": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"filters": ["Year", "When", "Flag"], "rows": ["Region"], "values": ["Sales"]})).unwrap();
+
+    let anchor = {
+        let d = s.active().unwrap();
+        let pt = &d.wb.active().unwrap().pivots[0];
+        pt.anchor.a1()
+    };
+    let gp = |s: &mut Session, cell: &str, field: &str, item_expr: &str| -> Value {
+        let formula = format!(r#"=GETPIVOTDATA("Sales",{anchor},"{field}",{item_expr})"#);
+        s.execute("cell.set", json!({"cell": cell, "input": formula})).unwrap();
+        val(s, cell)
+    };
+
+    // 1) Numeric report filter Year = 2024 with typed selected_keys.
+    let y2024_key = pivot_item_key(DateSystem::default(), &Value::Number(2024.0), PivotDateGroup::None);
+    s.execute("pivot.filter", json!({"field": "Year", "selected": ["2024"], "keys": [y2024_key]})).unwrap();
+    assert_eq!(gp(&mut s, "H1", "Year", r#""2024""#), Value::Number(140.0));
+    assert_eq!(gp(&mut s, "H2", "Year", "2024"), Value::Number(140.0));
+    assert_eq!(gp(&mut s, "H3", "Year", r#""2025""#), Value::Error(CellError::Ref));
+    assert_eq!(gp(&mut s, "H4", "Year", "TRUE"), Value::Error(CellError::Ref));
+
+    // 2) Formatted date report filter When = 2024-01-01 (serial 45292) with typed selected_keys.
+    let d_jan_key = pivot_item_key(DateSystem::default(), &Value::Number(45292.0), PivotDateGroup::None);
+    s.execute("pivot.filter", json!({"field": "When", "selected": ["2024-01-01"], "keys": [d_jan_key]})).unwrap();
+    assert_eq!(gp(&mut s, "H5", "When", r#""2024-01-01""#), Value::Number(100.0));
+    assert_eq!(gp(&mut s, "H6", "When", "45292"), Value::Number(100.0));
+    assert_eq!(gp(&mut s, "H7", "When", r#""45292""#), Value::Number(100.0));
+    assert_eq!(gp(&mut s, "H8", "When", r#""2024-02-01""#), Value::Error(CellError::Ref));
+
+    // 3) Boolean report filter Flag = TRUE with typed selected_keys.
+    let true_key = pivot_item_key(DateSystem::default(), &Value::Bool(true), PivotDateGroup::None);
+    s.execute("pivot.filter", json!({"field": "Flag", "selected": ["TRUE"], "keys": [true_key]})).unwrap();
+    assert_eq!(gp(&mut s, "H9", "Flag", r#""TRUE""#), Value::Number(100.0));
+    assert_eq!(gp(&mut s, "H10", "Flag", "TRUE"), Value::Number(100.0));
+    assert_eq!(gp(&mut s, "H11", "Flag", r#""FALSE""#), Value::Error(CellError::Ref));
+    assert_eq!(gp(&mut s, "H12", "Flag", "1"), Value::Error(CellError::Ref));
+}
+
+#[test]
+fn pivot_date_group_key_bounds_days_and_quarters_without_overflow_or_aliasing() {
+    // Days: reject out-of-range values that would overflow u32 or alias another month.
+    assert_eq!(pivot_date_group_key(PivotDateGroup::Days, "4294967295-Jan"), None);
+    assert_eq!(pivot_date_group_key(PivotDateGroup::Days, "101-Jan"), None);
+    assert_eq!(pivot_date_group_key(PivotDateGroup::Days, "0-Jan"), None);
+    assert_eq!(pivot_date_group_key(PivotDateGroup::Days, "32-Jan"), None);
+    assert_eq!(pivot_date_group_key(PivotDateGroup::Days, "+1-Jan"), None);
+    assert_eq!(pivot_date_group_key(PivotDateGroup::Days, "1-Jan").as_deref(), Some("\0g:101"));
+    assert_eq!(pivot_date_group_key(PivotDateGroup::Days, "1-Feb").as_deref(), Some("\0g:201"));
+    assert_eq!(pivot_date_group_key(PivotDateGroup::Days, "31-Dec").as_deref(), Some("\0g:1231"));
+
+    // Quarters: bound strictly to 1..=4.
+    assert_eq!(pivot_date_group_key(PivotDateGroup::Quarters, "Qtr0"), None);
+    assert_eq!(pivot_date_group_key(PivotDateGroup::Quarters, "Qtr5"), None);
+    assert_eq!(pivot_date_group_key(PivotDateGroup::Quarters, "Qtr4294967295"), None);
+    assert_eq!(pivot_date_group_key(PivotDateGroup::Quarters, "Qtr+1"), None);
+    assert_eq!(pivot_date_group_key(PivotDateGroup::Quarters, "Qtr1").as_deref(), Some("\0g:1"));
+    assert_eq!(pivot_date_group_key(PivotDateGroup::Quarters, "Qtr4").as_deref(), Some("\0g:4"));
+
+    // Time-only serials under D1900 (dt.day == 0) stay plain numeric keys, matching make_item.
+    let k = pivot_item_key(DateSystem::D1900, &Value::Number(0.5), PivotDateGroup::Days);
+    assert!(k.starts_with("\0n:"), "expected plain numeric key for time-only serial, got {k:?}");
+}
