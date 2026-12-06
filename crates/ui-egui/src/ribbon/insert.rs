@@ -162,6 +162,13 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
             }
         });
     });
+    let target = selected_pivot(app).map(|pt| pt.id);
+    let chart = big_button(ui, Icon::Chart, "PivotChart", "Insert PivotChart", false);
+    control_keytip(app, ui, &chart, "insert.pivotChart");
+    if chart.clicked() || invoke(app, "insert.pivotChart") {
+        let params = target.map_or_else(|| json!({}), |id| json!({"pivot": id}));
+        act(app, "insert.pivotChart", params);
+    }
     sep(ui);
     slicer_button(app, ui, None);
     sep(ui);
