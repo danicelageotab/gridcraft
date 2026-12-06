@@ -5,10 +5,10 @@ use std::fmt::Write as _;
 use super::{
     BASE_ITEM_NEXT, BASE_ITEM_NONE, BASE_ITEM_PREVIOUS, CT_PIVOT_CACHE_DEF, CT_PIVOT_CACHE_REC, CT_PIVOT_TABLE, CellRef, DateSystem,
     EXT_GC_DATA_FIELD, EXT_X14_CACHE_ID, EXT_X14_DATA_FIELD, EXT_X14_FIELD, EXT_X14_TABLE, EXT_XPDL_TABLE, HashMap, Key, LABEL_FILTERS, MAX_ITEMS,
-    MAX_RECORD_CELLS, MAX_SOURCE_CELLS, MONTHS, NS_GC, NS_MAIN, NS_REL, NS_X14, NS_XPDL, Out, PivotBaseItem, PivotDateGroup, PivotField,
-    PivotFilter, PivotFunc, PivotLabelOp, PivotLayout, PivotShowAs, PivotSort, PivotTable, PivotValue, PivotValueOp, RangeRef, Rels, VALUE_FILTERS,
-    VALUES_FIELD, Value, Workbook, XML_DECL, datetime_from_serial, esc_attr, func_caption, func_name, group_by_name, group_caption, iso, key, label,
-    mdy, number_to_text, same,
+    MAX_RECORD_CELLS, MAX_SOURCE_CELLS, MONTHS, NS_GC, NS_MAIN, NS_REL, NS_X14, NS_XPDL, Out, PivotBaseItem, PivotDateGroup, PivotField, PivotFilter,
+    PivotFunc, PivotLabelOp, PivotLayout, PivotShowAs, PivotSort, PivotTable, PivotValue, PivotValueOp, RangeRef, Rels, VALUE_FILTERS, VALUES_FIELD,
+    Value, Workbook, XML_DECL, datetime_from_serial, esc_attr, func_caption, func_name, group_by_name, group_caption, iso, key, label, mdy,
+    number_to_text, same,
 };
 use gridcraft_model::{
     FoundSource, NumFmt, PivotCacheKind, PivotCachedSource, PivotConsolidation, PivotManualGroup, PivotNumericGroup, PivotSource, SavedSource,
@@ -1507,14 +1507,22 @@ pub(crate) fn can_share(wb: &Workbook, catalog: &Workbook, members: &[(usize, us
         }
         source = Some(here);
     }
-    // The base grouping a table gives a column (finest of its axis fields' and its filter's).
+    // The base grouping a table gives a column (finest of its axis fields', filters', and values' base_field).
     let base = |pt: &PivotTable, col: &str| -> Option<PivotDateGroup> {
         let axis = pt.rows.iter().chain(pt.columns.iter()).filter(|f| same(&f.source_col, col)).map(|f| f.date_group);
-        axis.chain(pt.filters.iter().filter(|f| same(&f.source_col, col)).map(|f| pt.filter_group(f))).min_by_key(|g| g.coarseness())
+        let filters = pt.filters.iter().filter(|f| same(&f.source_col, col)).map(|f| pt.filter_group(f));
+        let base_fields = pt.values.iter().filter_map(|v| v.base_field.as_ref()).filter(|bf| same(&bf.source_col, col)).map(|bf| bf.date_group);
+        axis.chain(filters).chain(base_fields).min_by_key(|g| g.coarseness())
     };
     let uses = |pt: &PivotTable, col: &str| base(pt, col).is_some() || slicer_fields.iter().any(|f| same(f, col));
     for (pt, _) in &pts {
-        let cols = pt.rows.iter().chain(pt.columns.iter()).map(|f| &f.source_col).chain(pt.filters.iter().map(|f| &f.source_col));
+        let cols = pt
+            .rows
+            .iter()
+            .chain(pt.columns.iter())
+            .map(|f| &f.source_col)
+            .chain(pt.filters.iter().map(|f| &f.source_col))
+            .chain(pt.values.iter().filter_map(|v| v.base_field.as_ref().map(|bf| &bf.source_col)));
         for col in cols {
             let want = base(pt, col);
             if want.is_some_and(|g| g != PivotDateGroup::None) && pts.iter().any(|(o, _)| uses(o, col) && base(o, col) != want) {
@@ -1688,14 +1696,17 @@ fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)
     let (mut fields, rows) = source_fields_and_rows(sh, r);
     let find = |fields: &[CField], name: &str| fields.iter().position(|f| f.col.is_some() && same(&f.name, name));
 
-    // How dates are grouped, by the axis fields and the filters (a filtered field in no area keeps
-    // its grouping): per base column, the base field takes the finest grouping and coarser ones
-    // become extra (non-database) fields chained through `par`, as Excel lays them out.
+    // How dates are grouped, by the axis fields, filters (a filtered field in no area keeps its
+    // grouping), and value `base_field` references: per base column, the base field takes the
+    // finest grouping and coarser ones become extra (non-database) fields chained through `par`,
+    // as Excel lays them out.
     let used: Vec<(&str, PivotDateGroup)> = tables
         .iter()
         .flat_map(|(pt, _)| {
             let axis = pt.rows.iter().chain(pt.columns.iter()).map(|f| (f.source_col.as_str(), f.date_group));
-            axis.chain(pt.filters.iter().map(|f| (f.source_col.as_str(), pt.filter_group(f))))
+            let filters = pt.filters.iter().map(|f| (f.source_col.as_str(), pt.filter_group(f)));
+            let base_fields = pt.values.iter().filter_map(|v| v.base_field.as_ref().map(|bf| (bf.source_col.as_str(), bf.date_group)));
+            axis.chain(filters).chain(base_fields)
         })
         .collect();
     apply_date_groupings(&mut fields, &used, wb.date_system);

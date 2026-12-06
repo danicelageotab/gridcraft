@@ -1197,6 +1197,22 @@ fn extract_manual_groups(cache: &CacheIn, g: &FieldGroupIn) -> Option<Vec<PivotM
     (!groups.is_empty()).then_some(groups)
 }
 
+/// Walk `fieldGroup/@base` down to the underlying database cacheField (bounded by `cache.fields.len()`).
+fn group_base_field(cache: &CacheIn, idx: usize) -> Option<&FieldIn> {
+    let mut cur = idx;
+    for _ in 0..cache.fields.len() {
+        let f = cache.fields.get(cur)?;
+        if let Some(b) = f.group.as_ref().and_then(|g| g.base)
+            && b != cur
+        {
+            cur = b;
+            continue;
+        }
+        return (cur != idx || f.database).then_some(f);
+    }
+    None
+}
+
 /// Source column and grouping of a cache field used on an axis or filter.
 fn field_ref(cx: &mut Ctx<'_>, cache: &CacheIn, i: usize) -> Option<ResolvedField> {
     let f = cache.fields.get(i)?;
@@ -1206,7 +1222,7 @@ fn field_ref(cx: &mut Ctx<'_>, cache: &CacheIn, i: usize) -> Option<ResolvedFiel
     }
     match &f.group {
         Some(g) => {
-            let base_field = if f.database { Some(f) } else { g.base.and_then(|b| cache.fields.get(b)) };
+            let base_field = group_base_field(cache, i);
             if let Some(base) = base_field {
                 let base_name = base.name.clone();
                 if let Some(by) = g.by {
@@ -1239,7 +1255,7 @@ fn field_ref(cx: &mut Ctx<'_>, cache: &CacheIn, i: usize) -> Option<ResolvedFiel
                 }
             }
             cx.warn(format!("PivotTable grouping of \"{}\" is not supported; the field is ungrouped", f.name));
-            let base = base_field.filter(|b| b.database)?;
+            let base = if f.database { Some(f) } else { g.base.and_then(|b| cache.fields.get(b)) }.filter(|b| b.database)?;
             Some(ResolvedField {
                 source_col: base.name.clone(),
                 date_group: PivotDateGroup::None,
@@ -1494,7 +1510,7 @@ fn parse_data_field_show_as(
             if let Some(g) = &cf.group
                 && let Some(by) = g.by
             {
-                let base_name = if cf.database { cf.name.clone() } else { g.base.and_then(|b| cache.fields.get(b))?.name.clone() };
+                let base_name = group_base_field(cache, bfi)?.name.clone();
                 return Some(PivotBaseField { source_col: base_name, date_group: by });
             }
             Some(PivotBaseField { source_col: cf.name.clone(), date_group: PivotDateGroup::None })

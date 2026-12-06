@@ -6415,3 +6415,138 @@ fn geoapp_1893_r4_l1_unplaced_filter_on_malformed_discrete_pr_ignored() {
     let pt_back = &back.sheet(1).unwrap().pivots[0];
     assert!(pt_back.filters.is_empty(), "malformed <discretePr> unplaced filter must not attach to base column: {:?}", pt_back.filters);
 }
+
+#[test]
+fn geoapp_1893_h19_unplaced_date_group_base_field_round_trip_and_cache_sharing() {
+    // 1. pt.rows = [Region, Date/Months] (no Date/Years on axes/filters), while values reference
+    //    base_field = Date/Years with both Next and concrete Item("2024") across 2 round-trips.
+    let mut wb = workbook();
+    let report = wb.sheet_mut(1).unwrap();
+    report.pivots.clear();
+    report.pivots.push(PivotTable {
+        id: 1,
+        name: "UnplacedYearsBase".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![field("Region"), PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Months, ..PivotField::default() }],
+        values: vec![
+            PivotValue {
+                source_col: "Sales".into(),
+                func: PivotFunc::Sum,
+                name: "Next Year".into(),
+                show_as: PivotShowAs::DifferenceFrom,
+                base_field: Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Years }),
+                base_item: Some(PivotBaseItem::Next),
+                ..PivotValue::default()
+            },
+            PivotValue {
+                source_col: "Sales".into(),
+                func: PivotFunc::Sum,
+                name: "Vs 2024".into(),
+                show_as: PivotShowAs::PercentDifferenceFrom,
+                base_field: Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Years }),
+                base_item: Some(PivotBaseItem::Item("2024".into())),
+                ..PivotValue::default()
+            },
+        ],
+        ..PivotTable::default()
+    });
+
+    let bytes1 = write_xlsx(&wb).unwrap();
+    let parts1 = unzip(&bytes1);
+    let cache1 = String::from_utf8(parts1["xl/pivotCache/pivotCacheDefinition1.xml"].clone()).unwrap();
+    assert!(cache1.contains(r#"groupBy="years""#), "expected derived Years <cacheField> in cache XML: {cache1}");
+    assert!(cache1.contains(r#"groupBy="months""#), "expected base Months <cacheField> in cache XML: {cache1}");
+
+    let (back1, rep1) = read_xlsx(&bytes1).unwrap();
+    assert!(rep1.warnings.iter().all(|w| !w.to_lowercase().contains("pivot")), "{:?}", rep1.warnings);
+    let bytes2 = write_xlsx(&back1).unwrap();
+    let (back2, rep2) = read_xlsx(&bytes2).unwrap();
+    assert!(rep2.warnings.iter().all(|w| !w.to_lowercase().contains("pivot")), "{:?}", rep2.warnings);
+
+    for (pass, wb_back) in [("pass1", &back1), ("pass2", &back2)] {
+        let pt = &wb_back.sheet(1).unwrap().pivots[0];
+        assert_eq!(pt.rows[1].date_group, PivotDateGroup::Months, "{pass}: row Date must stay Months");
+        assert_eq!(
+            pt.values[0].base_field,
+            Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Years }),
+            "{pass}: Next Year.base_field must stay Date/Years"
+        );
+        assert_eq!(pt.values[0].base_item, Some(PivotBaseItem::Next), "{pass}: Next Year.base_item must stay Next");
+        assert_eq!(
+            pt.values[1].base_field,
+            Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Years }),
+            "{pass}: Vs 2024.base_field must stay Date/Years"
+        );
+        assert_eq!(pt.values[1].base_item, Some(PivotBaseItem::Item("2024".into())), "{pass}: Vs 2024.base_item must stay 2024");
+    }
+
+    // 2. Reverse case: pt.rows = [Region, Date/Years], value references finer base_field = Date/Months.
+    let mut wb_rev = workbook();
+    let report_rev = wb_rev.sheet_mut(1).unwrap();
+    report_rev.pivots.clear();
+    report_rev.pivots.push(PivotTable {
+        id: 1,
+        name: "UnplacedMonthsBase".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![field("Region"), PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Years, ..PivotField::default() }],
+        values: vec![PivotValue {
+            source_col: "Sales".into(),
+            func: PivotFunc::Sum,
+            name: "Prev Month".into(),
+            show_as: PivotShowAs::DifferenceFrom,
+            base_field: Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Months }),
+            base_item: Some(PivotBaseItem::Previous),
+            ..PivotValue::default()
+        }],
+        ..PivotTable::default()
+    });
+    let rev_bytes1 = write_xlsx(&wb_rev).unwrap();
+    let (rev_back1, _) = read_xlsx(&rev_bytes1).unwrap();
+    let rev_bytes2 = write_xlsx(&rev_back1).unwrap();
+    let (rev_back2, _) = read_xlsx(&rev_bytes2).unwrap();
+    for (pass, wb_back) in [("rev1", &rev_back1), ("rev2", &rev_back2)] {
+        let pt = &wb_back.sheet(1).unwrap().pivots[0];
+        assert_eq!(pt.rows[1].date_group, PivotDateGroup::Years, "{pass}: row Date must stay Years");
+        assert_eq!(
+            pt.values[0].base_field,
+            Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Months }),
+            "{pass}: Prev Month.base_field must stay Date/Months"
+        );
+        assert_eq!(pt.values[0].base_item, Some(PivotBaseItem::Previous), "{pass}: Prev Month.base_item must stay Previous");
+    }
+
+    // 3. can_share: two PivotTables on the same source that differ only in v.base_field date grouping
+    //    must NOT share one cache with conflicting base date groupings.
+    let mut wb_share = workbook();
+    let report_share = wb_share.sheet_mut(1).unwrap();
+    report_share.pivots.clear();
+    let make_pt = |id: u32, name: &str, anchor: &str, dg: PivotDateGroup| PivotTable {
+        id,
+        name: name.into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at(anchor),
+        rows: vec![field("Region")],
+        values: vec![PivotValue {
+            source_col: "Sales".into(),
+            func: PivotFunc::Sum,
+            name: "Delta".into(),
+            show_as: PivotShowAs::DifferenceFrom,
+            base_field: Some(PivotBaseField { source_col: "Date".into(), date_group: dg }),
+            base_item: Some(PivotBaseItem::Previous),
+            ..PivotValue::default()
+        }],
+        ..PivotTable::default()
+    };
+    report_share.pivots.push(make_pt(1, "ByMonths", "A3", PivotDateGroup::Months));
+    report_share.pivots.push(make_pt(2, "ByYears", "G3", PivotDateGroup::Years));
+    let share_bytes = write_xlsx(&wb_share).unwrap();
+    let share_parts = unzip(&share_bytes);
+    let cache_count = share_parts.keys().filter(|k| k.starts_with("xl/pivotCache/pivotCacheDefinition") && k.ends_with(".xml")).count();
+    assert_eq!(cache_count, 2, "tables differing in v.base_field date_group must get separate pivot caches");
+    let (share_back, _) = read_xlsx(&share_bytes).unwrap();
+    let pts_back = &share_back.sheet(1).unwrap().pivots;
+    assert_eq!(pts_back[0].values[0].base_field, Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Months }));
+    assert_eq!(pts_back[1].values[0].base_field, Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Years }));
+}
