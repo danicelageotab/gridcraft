@@ -250,7 +250,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
     }
 
     let mut ext_xml = String::new();
-    write_sheet_extensions(&mut ext_xml, sheet, &x14_cf, &out.slicers.on_sheet(si), out, &mut rels);
+    write_sheet_extensions(&mut ext_xml, sheet, &kept, &x14_cf, &out.slicers.on_sheet(si), out, &mut rels);
     push_fragment_kids(&mut part.root, &ext_xml);
 
     // Build the compact worksheet shell once with empty rows, then splice streamed `<sheetData>`.
@@ -530,12 +530,21 @@ fn named_reading(wb: &Workbook, sheet: &Sheet, at: CellRef, cell: Option<&Cell>)
     }
 }
 
-fn write_sheet_extensions(s: &mut String, sheet: &Sheet, x14_cf: &str, slicers: &[crate::slicer::SheetSlicer], out: &mut Out, rels: &mut Rels) {
+fn write_sheet_extensions(
+    s: &mut String,
+    sheet: &Sheet,
+    kept: &crate::passthrough::SheetKept<'_>,
+    x14_cf: &str,
+    slicers: &[crate::slicer::SheetSlicer],
+    out: &mut Out,
+    rels: &mut Rels,
+) {
     // Excel 2010 extensions: conditional formats, sparklines, PivotTable slicers, then Excel 2013's
-    // table slicers, then kept extensions.
+    // table slicers and kept timelines, then kept extensions.
     let slicer_ext = crate::slicer::SlicerWriter::sheet_part(sheet, slicers, out, rels);
+    let timeline_ext = kept.timeline_ext();
     let has_kept_exts = !crate::extlist::sheet_exts(sheet, "").is_empty();
-    let has_exts = !x14_cf.is_empty() || !sheet.sparklines.is_empty() || !slicer_ext.is_empty() || has_kept_exts;
+    let has_exts = !x14_cf.is_empty() || !sheet.sparklines.is_empty() || !slicer_ext.is_empty() || !timeline_ext.is_empty() || has_kept_exts;
     if has_exts {
         s.push_str("<extLst>");
     }
@@ -568,6 +577,7 @@ fn write_sheet_extensions(s: &mut String, sheet: &Sheet, x14_cf: &str, slicers: 
         s.push_str("</x14:sparklineGroups></ext>");
     }
     s.push_str(&slicer_ext);
+    s.push_str(&timeline_ext);
     if has_exts {
         // Only a sheet with kept extensions scans what was just written for their URIs.
         if has_kept_exts {

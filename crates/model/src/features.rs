@@ -10,11 +10,12 @@ mod pivot;
 mod print;
 
 pub use pivot::{
-    Binding, BindingKind, MAX_PIVOT_CACHE_RECORD_CELLS, PIVOT_INDEXER, PivotCacheField, PivotCacheId, PivotCacheKind, PivotCacheOptions,
-    PivotCachedSource, PivotCalcField, PivotColRole, PivotConsolidation, PivotCustomStyle, PivotDataCell, PivotDateGroup, PivotField, PivotFilter,
-    PivotFunc, PivotImport, PivotIndexError, PivotIndexer, PivotItemRef, PivotLabelFilter, PivotLabelOp, PivotLayout, PivotLookup, PivotRangeSet,
-    PivotRowRole, PivotScopeItem, PivotSharedItems, PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions,
-    PivotTable, PivotUnrefreshable, PivotValue, PivotValueFilter, PivotValueOp, SourceBinding, WorksheetSourceAttrs, X14CacheId, pivot_key,
+    Binding, BindingKind, MAX_PIVOT_CACHE_RECORD_CELLS, PIVOT_INDEXER, PivotBaseField, PivotBaseItem, PivotCacheField, PivotCacheId, PivotCacheKind,
+    PivotCacheOptions, PivotCachedSource, PivotCalcField, PivotColRole, PivotConsolidation, PivotCustomStyle, PivotDataCell, PivotDateGroup,
+    PivotField, PivotFilter, PivotFunc, PivotImport, PivotIndexError, PivotIndexer, PivotItemRef, PivotLabelFilter, PivotLabelOp, PivotLayout,
+    PivotLookup, PivotRangeSet, PivotRowRole, PivotScopeItem, PivotSharedItems, PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid,
+    PivotStyleLayout, PivotStyleOptions, PivotTable, PivotUnrefreshable, PivotValue, PivotValueFilter, PivotValueOp, SourceBinding,
+    WorksheetSourceAttrs, X14CacheId, pivot_key,
 };
 pub use print::{EditRange, HfPage, LineInfo, Orientation, PageOrder, PrintSettings, SheetProtection, password_hash};
 

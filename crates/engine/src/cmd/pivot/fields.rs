@@ -211,7 +211,7 @@ fn place_in_area(pt: &mut PivotTable, src: &pv::Source, placement: AreaPlacement
                 _ => auto_name(f, &field),
             };
             let nm = unique_value_name(pt, &base, None);
-            let v = PivotValue { source_col: field, func: f, name: nm, show_as: PivotShowAs::Normal, number_format: None };
+            let v = PivotValue { source_col: field, func: f, name: nm, show_as: PivotShowAs::Normal, number_format: None, ..PivotValue::default() };
             let at = position.clamped(pt.values.len());
             pt.values.insert(at, v);
         }

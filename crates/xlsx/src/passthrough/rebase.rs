@@ -178,6 +178,21 @@ impl<'a> SheetKept<'a> {
         self.slot(SLOT_CUSTOM_PROPERTIES)
     }
 
+    /// The sheet's kept `<x15:timelineRefs>` extension, or empty when the sheet has no timelines.
+    pub fn timeline_ext(&self) -> String {
+        let Some(p) = self.p else { return String::new() };
+        let mut refs = String::new();
+        for e in p.elements.iter().filter(|e| e.slot == SLOT_TIMELINE_REF) {
+            if let Some(id) = self.ids.get(&e.xml) {
+                let _ = write!(refs, "<x15:timelineRef r:id=\"{}\"/>", esc_attr(id));
+            }
+        }
+        if refs.is_empty() {
+            return String::new();
+        }
+        format!("<ext uri=\"{EXT_SHEET_TIMELINES}\" xmlns:x15=\"{NS_X15}\"><x15:timelineRefs>{refs}</x15:timelineRefs></ext>")
+    }
+
     fn slot(&self, slot: &str) -> String {
         let Some(p) = self.p else { return String::new() };
         p.elements.iter().filter(|e| e.slot == slot).filter_map(|e| remap(&e.xml, &self.ids)).collect()

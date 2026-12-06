@@ -30,7 +30,7 @@ pub enum PivotSort {
 }
 
 /// Grouping of a date field (values are date serials).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PivotDateGroup {
     #[default]
     None,
@@ -50,6 +50,10 @@ impl PivotDateGroup {
             PivotDateGroup::Years => 3,
             PivotDateGroup::None => 4,
         }
+    }
+
+    pub fn is_none(&self) -> bool {
+        *self == PivotDateGroup::None
     }
 }
 
@@ -147,6 +151,26 @@ pub enum PivotShowAs {
     Rank,
 }
 
+/// Reference field of a Show-Values-As calculation (`<dataField baseField>`).
+/// Keeps source column and date grouping together so multi-level date fields stay distinct.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PivotBaseField {
+    pub source_col: String,
+    #[serde(skip_serializing_if = "PivotDateGroup::is_none")]
+    pub date_group: PivotDateGroup,
+}
+
+/// Reference item of a Show-Values-As calculation (`<dataField baseItem>`).
+/// ECMA-376 §18.10.1.22: sentinel `1048828` is `(previous)`, `1048829` is `(next)`,
+/// and any other index names an item of the base field.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PivotBaseItem {
+    Previous,
+    Next,
+    Item(String),
+}
+
 /// A field in the Values area.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -157,6 +181,14 @@ pub struct PivotValue {
     pub name: String,
     pub show_as: PivotShowAs,
     pub number_format: Option<NumFmt>,
+    /// Explicit base field for Show-Values-As calculations (`<dataField baseField>`).
+    /// `None` uses the default base field (first axis field for `RunningTotal`/`Rank`, else `-1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_field: Option<PivotBaseField>,
+    /// Explicit base item for Show-Values-As calculations (`<dataField baseItem>`).
+    /// `None` emits `1048832` when an explicit `base_field` is set on non-running/rank modes, else `0`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_item: Option<PivotBaseItem>,
 }
 
 /// A report filter (or, for a field also in Rows/Columns, its hidden-items filter).

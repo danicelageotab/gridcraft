@@ -237,6 +237,8 @@ pub struct Ctx<'a> {
     pub sheet_exts: Vec<(String, String)>,
     /// URIs of the current sheet's extensions that were dropped.
     pub sheet_exts_dropped: Vec<String>,
+    /// Relationship ids of `<x15:timelineRef>` entries in the current sheet's `<extLst>`.
+    pub sheet_timeline_refs: Vec<String>,
     /// Cells of the worksheet being read whose formulas lack dynamic-array metadata (legacy
     /// formulas, evaluated with implicit intersection), collected per sheet.
     pub legacy_formulas: Vec<gridcraft_core::CellRef>,
@@ -784,6 +786,7 @@ pub fn read_xlsx<'a>(
         slicers: Default::default(),
         sheet_exts: vec![],
         sheet_exts_dropped: vec![],
+        sheet_timeline_refs: vec![],
         legacy_formulas: vec![],
         shared_formula_bytes: 0,
         known_function,
@@ -1045,7 +1048,7 @@ pub fn read_xlsx<'a>(
     }
     preserve_unresolvable_pivots(&mut cx, &mut kept, &mut wb, pending_pivot_sources);
     // The kept macro sheets name their text by shared-string index: they are resolved here.
-    wb.preserved = kept.workbook(&mut cx, &wb_part, &wb_xml, &file_to_model, &names_by_file);
+    wb.preserved = kept.workbook(&mut cx, &wb_part, &wb_xml, &wb.sheets, &file_to_model, &names_by_file);
     if let Some(q) = &qualifiers {
         q.rewrite_kept(&mut wb, &mut cx);
     }

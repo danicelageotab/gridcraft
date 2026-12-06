@@ -43,9 +43,9 @@ use gridcraft_core::date::{datetime_from_serial, iso_ymd, serial_from_iso_ymd};
 use gridcraft_core::{CellRef, DateSystem, RangeRef, Value, number_to_text};
 use gridcraft_formula::quote_sheet;
 use gridcraft_model::{
-    PivotCalcField, PivotColRole, PivotCustomStyle, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLabelFilter, PivotLabelOp, PivotLayout,
-    PivotRowRole, PivotScopeItem, PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions, PivotTable,
-    PivotValue, PivotValueFilter, PivotValueOp, Workbook,
+    PivotBaseField, PivotBaseItem, PivotCalcField, PivotColRole, PivotCustomStyle, PivotDateGroup, PivotField, PivotFilter, PivotFunc,
+    PivotLabelFilter, PivotLabelOp, PivotLayout, PivotRowRole, PivotScopeItem, PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid,
+    PivotStyleLayout, PivotStyleOptions, PivotTable, PivotValue, PivotValueFilter, PivotValueOp, Workbook,
 };
 
 use crate::IoError;
@@ -62,6 +62,12 @@ pub(crate) use write::{can_share, resolve_source, rewrite_preserved_pivot_table,
 pub const CT_PIVOT_TABLE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml";
 pub const CT_PIVOT_CACHE_DEF: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml";
 pub const CT_PIVOT_CACHE_REC: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml";
+/// OOXML `<dataField baseItem>` sentinel for `(previous)` (ECMA-376 §18.10.1.22).
+const BASE_ITEM_PREVIOUS: u32 = 1_048_828;
+/// OOXML `<dataField baseItem>` sentinel for `(next)` (ECMA-376 §18.10.1.22).
+const BASE_ITEM_NEXT: u32 = 1_048_829;
+/// OOXML `<dataField baseItem>` sentinel for unused/no base item (ECMA-376 §18.10.1.22).
+const BASE_ITEM_NONE: u32 = 1_048_832;
 
 /// The parts of a PivotTable read into the model whose cache the writer may not rebuild (a source
 /// that is a defined name), noted for pass-through.

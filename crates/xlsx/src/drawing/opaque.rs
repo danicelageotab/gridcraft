@@ -17,6 +17,7 @@ const DIAGRAM: &str = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
 const STRICT_DIAGRAM: &str = "http://purl.oclc.org/ooxml/drawingml/diagram";
 const DSP: &str = "http://schemas.microsoft.com/office/drawing/2008/diagram";
 const DIAGRAM_DRAWING: &str = "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing";
+const TIMELINE: &str = "http://schemas.microsoft.com/office/drawing/2012/timeslicer";
 
 pub(super) const NAMES: craft_xml::Canonical<'static> =
     craft_xml::Canonical { element: Some(&|n| (n.uri == STRICT_DIAGRAM).then_some("dgm")), ..craft_xlsx::ns::CANONICAL };
@@ -34,15 +35,35 @@ pub(super) fn source_anchor(e: &El) -> Option<&El> {
 
 enum Kind<'a> {
     Diagram(&'a El),
+    Timeline(&'a El),
     Linked(&'a str),
+}
+
+fn timeline_frame(e: &El) -> Option<&El> {
+    if e.name != "xdr:graphicFrame" {
+        return None;
+    }
+    let gd = e.path(&["a:graphic", "a:graphicData"])?;
+    (gd.attr("uri") == Some(TIMELINE) && gd.elements().any(|c| c.name == "timeslicer" || c.name.ends_with(":timeslicer"))).then_some(e)
+}
+
+pub(super) fn is_timeline_ac(e: &El) -> bool {
+    e.name == "mc:AlternateContent"
+        && e.elements().find(|c| c.name == "mc:Choice").and_then(|c| c.child("xdr:graphicFrame")).and_then(timeline_frame).is_some()
 }
 
 fn kind<'a>(e: &'a El, external_images: &HashSet<&str>) -> Option<Kind<'a>> {
     match e.name.as_str() {
+        "mc:AlternateContent" => {
+            let frame = e.elements().find(|c| c.name == "mc:Choice").and_then(|c| c.child("xdr:graphicFrame")).and_then(timeline_frame)?;
+            Some(Kind::Timeline(frame))
+        }
         "xdr:graphicFrame" => {
             let gd = e.path(&["a:graphic", "a:graphicData"])?;
-            matches!(gd.attr("uri"), Some(DIAGRAM | STRICT_DIAGRAM)).then_some(())?;
-            gd.child("dgm:relIds").map(Kind::Diagram)
+            if matches!(gd.attr("uri"), Some(DIAGRAM | STRICT_DIAGRAM)) {
+                return gd.child("dgm:relIds").map(Kind::Diagram);
+            }
+            timeline_frame(e).map(Kind::Timeline)
         }
         "xdr:pic" => {
             let blip = e.path(&["xdr:blipFill", "a:blip"])?;
@@ -92,9 +113,17 @@ impl<'a> Reader<'a> {
         }
         // A Strict package's fragment is renamed to Transitional, like its kept parts.
         let xml = self.kept.kept_xml(self.fragments.remove(&std::ptr::from_ref(e)).ok_or("its XML is damaged or too large")?);
-        let nonvisual = if matches!(object, Kind::Diagram(_)) { "xdr:nvGraphicFramePr" } else { "xdr:nvPicPr" };
-        if e.path(&[nonvisual, "xdr:cNvPr"]).and_then(|p| p.attr("id")).is_none() {
+        let (target_el, nonvisual) = match object {
+            Kind::Diagram(_) => (e, "xdr:nvGraphicFramePr"),
+            Kind::Timeline(frame) => (frame, "xdr:nvGraphicFramePr"),
+            Kind::Linked(_) => (e, "xdr:nvPicPr"),
+        };
+        if target_el.path(&[nonvisual, "xdr:cNvPr"]).and_then(|p| p.attr("id")).is_none() {
             return Err("its nonvisual properties have no object ID".into());
+        }
+        if matches!(object, Kind::Timeline(_)) {
+            self.kept.charge_opaque_drawing(xml.len())?;
+            return Ok((xml, OpaqueDrawingParts { roots: vec![], parts: vec![] }));
         }
         let rels = self
             .rels
@@ -129,6 +158,7 @@ impl<'a> Reader<'a> {
                 }
                 ids.attr("r:dm")
             }
+            Kind::Timeline(_) => None,
         };
         let mut pending = vec![e];
         let mut ids = Vec::new();
@@ -199,15 +229,17 @@ fn backlinks(data: &[u8]) -> Result<Vec<String>, String> {
 /// and the span reader use the same XML reader and name rules; qualification is never rebuilt
 /// from local names. Only matched object elements are copied.
 fn fragments(bytes: &[u8], root: &El, external_images: &HashSet<&str>, opts: Options<'_>, mut budget: usize) -> Option<HashMap<*const El, String>> {
-    let mut pending = vec![root];
+    let mut pending = vec![(root, false)];
     let mut selected = HashMap::new();
     let mut i = 0;
-    while let Some(e) = pending.pop() {
-        if kind(e, external_images).is_some() {
+    while let Some((e, inside_kept_ac)) = pending.pop() {
+        let matched_ac = !inside_kept_ac && is_timeline_ac(e);
+        if !inside_kept_ac && kind(e, external_images).is_some() {
             selected.insert(i, std::ptr::from_ref(e));
         }
+        let child_inside = inside_kept_ac || matched_ac;
         pending.extend(e.children.iter().rev().filter_map(|n| match n {
-            craft_xml::Node::El(e) => Some(e),
+            craft_xml::Node::El(c) => Some((c, child_inside)),
             _ => None,
         }));
         i += 1;
@@ -314,7 +346,9 @@ pub(super) fn write(out: &mut String, o: &OpaqueDrawing, id: usize, transform: O
             Event::Start { name, attrs } => {
                 path.push(name);
                 let span = events.span();
-                let eligible = |a: &str, b: &str, c: &str| path.iter().map(String::as_str).eq([a, b, c]);
+                let eligible = |a: &str, b: &str, c: &str| {
+                    path.iter().map(String::as_str).eq([a, b, c]) || path.iter().map(String::as_str).eq(["mc:AlternateContent", "mc:Choice", a, b, c])
+                };
                 if eligible("xdr:graphicFrame", "xdr:nvGraphicFramePr", "xdr:cNvPr") || eligible("xdr:pic", "xdr:nvPicPr", "xdr:cNvPr") {
                     if attrs.iter().find(|(k, _)| k == "id").and_then(|(_, v)| v.parse::<usize>().ok()) != Some(id)
                         && let Some((_, r, _)) = attribute_spans(&xml[span.clone()]).into_iter().find(|(name, _, _)| *name == "id")
@@ -325,7 +359,9 @@ pub(super) fn write(out: &mut String, o: &OpaqueDrawing, id: usize, transform: O
                         pos = r.end;
                     }
                 } else if transform.is_some()
-                    && (eligible("xdr:pic", "xdr:spPr", "a:xfrm") || path.iter().map(String::as_str).eq(["xdr:graphicFrame", "xdr:xfrm"]))
+                    && (eligible("xdr:pic", "xdr:spPr", "a:xfrm")
+                        || path.iter().map(String::as_str).eq(["xdr:graphicFrame", "xdr:xfrm"])
+                        || path.iter().map(String::as_str).eq(["mc:AlternateContent", "mc:Choice", "xdr:graphicFrame", "xdr:xfrm"]))
                 {
                     xfrm_end = Some(path.len());
                 } else if let (Some(t), Some(depth)) = (transform, xfrm_end)

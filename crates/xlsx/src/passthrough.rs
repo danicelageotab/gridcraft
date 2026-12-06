@@ -125,8 +125,8 @@ pub(crate) use write::sheet_names_in;
 pub(crate) use write::write_opaque_drawing_parts;
 pub(crate) use write::{ChartSave, attach_chart_user_shapes, attach_svg_blips, chart_save_plans};
 pub use write::{
-    KeptOut, SheetIds, WorkbookKept, cell_meta_holds, cell_meta_index, finish_style_ids, metadata_fits_dynamic_arrays, workbook_elements,
-    write_kept_chart, write_metadata, write_package_rels, write_rich_types, write_theme, write_workbook,
+    KeptOut, SheetIds, WorkbookKept, cell_meta_holds, cell_meta_index, finish_style_ids, finish_timeline_caches, metadata_fits_dynamic_arrays,
+    workbook_elements, write_kept_chart, write_metadata, write_package_rels, write_rich_types, write_theme, write_workbook,
 };
 pub use write::{chart_drawing_parents, place_after_open_sizing};
 pub(crate) use write::{fingerprint_image, fingerprint_shape};
@@ -137,6 +137,22 @@ pub(crate) const SLOT_DRAWING_SVG_BLIP: &str = "drawingSvgBlip";
 pub(crate) const SLOT_CHART_USER_SHAPES: &str = "chartUserShapes";
 /// Slot for a PivotTable whose source is external or unresolvable, kept as raw XML parts.
 pub(crate) const SLOT_PIVOT_PASSTHROUGH: &str = "pivotPassthrough";
+/// Slot for a sheet's preserved `<x15:timelineRef r:id="..."/>` relationship id.
+pub(crate) const SLOT_TIMELINE_REF: &str = "timelineRef";
+/// Slot for a workbook's preserved `<x15:timelineCacheRef r:id="..."/>` relationship id.
+pub(crate) const SLOT_TIMELINE_CACHE_REF: &str = "timelineCacheRef";
+/// Slot for a workbook's preserved `<x15:timelineCachePivotCaches><pivotCache .../>` entry.
+pub(crate) const SLOT_TIMELINE_PIVOT_CACHE: &str = "timelineCachePivotCache";
+/// Slot mapping an imported PivotTable's `(file_id, name)` to its stable `PivotTable::id` for timeline remapping.
+pub(crate) const SLOT_TIMELINE_PIVOT_BINDING: &str = "timelinePivotBinding";
+/// Sheet `<ext>` URI for `<x15:timelineRefs>` ([MS-XLSX] §2.2.4.12).
+pub(crate) const EXT_SHEET_TIMELINES: &str = "{7E03D99C-DC04-49d9-9315-930204A7B6E9}";
+/// Workbook `<ext>` URI for `<x15:timelineCacheRefs>` ([MS-XLSX] §2.2.4.11).
+pub(crate) const EXT_WB_TIMELINE_CACHES: &str = "{D0CA8CA8-9F24-4464-BF8E-62219DCF47F9}";
+/// Workbook `<ext>` URI for `<x15:timelineCachePivotCaches>` ([MS-XLSX] §2.2.4.11).
+pub(crate) const EXT_WB_TIMELINE_PIVOT_CACHES: &str = "{A2CB5862-8E78-49c6-8D9D-AF26E26ADB89}";
+/// Excel 2013 (`x15`) spreadsheetml namespace URI.
+pub(crate) const NS_X15: &str = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main";
 /// Relationship URI of a chart's user shapes drawing part.
 pub(crate) const REL_CHART_USER_SHAPES: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartUserShapes";
 /// Extension URI for `<asvg:svgBlip>` inside `<a:blip><a:extLst>`.
@@ -388,6 +404,8 @@ const OWN_DIRS: &[&str] = &[
     "xl/model/",
     "xl/metadata.xml",
     "xl/richdata/",
+    "xl/timelines/",
+    "xl/timelinecaches/",
 ];
 
 fn kind(rel_type: &str) -> &str {

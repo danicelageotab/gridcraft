@@ -291,12 +291,19 @@ pub struct WorkbookKept {
     sheets: Vec<KeptSheet>,
     /// Kept pivot caches: (`cacheId`, new relationship id).
     pivot_caches: Vec<(u32, String)>,
+    /// Kept workbook `<x15:timelineCacheRef r:id="..."/>` relationship ids.
+    timeline_cache_refs: Vec<String>,
+    /// Kept workbook `<x15:timelineCachePivotCaches><pivotCache .../>` entries: (`cacheId`, new relationship id).
+    timeline_pivot_caches: Vec<(u32, String)>,
+    /// Written package paths of kept `timelineCache*.xml` parts, patched once PivotTables finish.
+    timeline_cache_parts: Vec<String>,
 }
 
 impl WorkbookKept {
-    /// The `cacheId`s of the kept pivot caches (written PivotTables must not reuse them).
+    /// The `cacheId`s of the kept pivot caches and dedicated timeline pivot caches
+    /// (written PivotTables must not reuse them).
     pub fn pivot_cache_ids(&self) -> Vec<u32> {
-        self.pivot_caches.iter().map(|(id, _)| *id).collect()
+        self.pivot_caches.iter().chain(&self.timeline_pivot_caches).map(|(id, _)| *id).collect()
     }
 
     /// The `<pivotCache>` entries of the kept pivot caches.
@@ -308,6 +315,26 @@ impl WorkbookKept {
         x
     }
 
+    /// Workbook `<extLst>` entries for kept PivotTable Timelines (`timelineCachePivotCaches`
+    /// and `timelineCacheRefs`).
+    pub fn timeline_exts(&self) -> String {
+        let mut x = String::new();
+        if !self.timeline_pivot_caches.is_empty() {
+            let _ = write!(x, "<ext uri=\"{EXT_WB_TIMELINE_PIVOT_CACHES}\" xmlns:x15=\"{NS_X15}\"><x15:timelineCachePivotCaches>");
+            for (id, rid) in &self.timeline_pivot_caches {
+                let _ = write!(x, "<pivotCache cacheId=\"{id}\" r:id=\"{}\"/>", esc_attr(rid));
+            }
+            x.push_str("</x15:timelineCachePivotCaches></ext>");
+        }
+        if !self.timeline_cache_refs.is_empty() {
+            let _ = write!(x, "<ext uri=\"{EXT_WB_TIMELINE_CACHES}\" xmlns:x15=\"{NS_X15}\"><x15:timelineCacheRefs>");
+            for rid in &self.timeline_cache_refs {
+                let _ = write!(x, "<x15:timelineCacheRef r:id=\"{}\"/>", esc_attr(rid));
+            }
+            x.push_str("</x15:timelineCacheRefs></ext>");
+        }
+        x
+    }
     /// Where the model's sheet `i` is in the file's sheet list: chart sheets come between worksheets.
     pub fn file_index(&self, i: usize) -> usize {
         i + self.sheets.iter().filter(|s| s.before <= i).count()
@@ -607,13 +634,49 @@ pub fn write_workbook(wb: &Workbook, wb_rels: &mut Rels, out: &mut Out, macros: 
             .filter_map(|part| xml::parse(&part.data).ok()?.attr_u32("cacheId"))
             .filter_map(|id| cache_of_id.get(&id).cloned()),
     );
+    // Timeline caches whose sheets were deleted are pruned along with any dedicated timeline pivot
+    // caches only they use.
+    let used_timeline_caches: HashSet<String> = sheet_parts()
+        .filter(|part| part.content_type.eq_ignore_ascii_case("application/vnd.ms-excel.timeline+xml"))
+        .filter_map(|part| xml::parse(&part.data).ok())
+        .flat_map(|el| el.kids("timeline").filter_map(|t| t.attr("cache").map(str::to_ascii_lowercase)).collect::<Vec<_>>())
+        .collect();
+    let mut used_timeline_pivot_ids: HashSet<u32> = HashSet::new();
+    let mut unused_timeline_caches: Vec<&PreservedRel> = Vec::new();
+    for r in p.rels.iter().filter(|r| !r.external && is_kind(r, &["timelineCache"])) {
+        let target = normalize(&r.target);
+        let parsed = p.parts.iter().find(|q| normalize(&q.name) == target).and_then(|q| xml::parse(&q.data).ok());
+        let live_cache = parsed.as_ref().and_then(|el| el.attr("name")).is_some_and(|n| used_timeline_caches.contains(&n.to_ascii_lowercase()));
+        if live_cache {
+            if let Some(id) = parsed.as_ref().and_then(|el| el.child("state")).and_then(|s| s.attr_u32("pivotCacheId")) {
+                used_timeline_pivot_ids.insert(id);
+            }
+        } else {
+            unused_timeline_caches.push(r);
+        }
+    }
+    for e in p.elements.iter().filter(|e| e.slot == SLOT_TIMELINE_PIVOT_CACHE) {
+        if let Ok(x) = xml::parse(e.xml.as_bytes())
+            && let Some(id) = x.attr_u32("cacheId")
+            && used_timeline_pivot_ids.contains(&id)
+            && let Some(rel) = p.rels.iter().find(|r| Some(r.id.as_str()) == x.attr("id"))
+        {
+            used_caches.insert(normalize(&rel.target));
+        }
+    }
     let unused_caches: Vec<&PreservedRel> =
         p.rels.iter().filter(|r| !r.external && is_kind(r, &["pivotCacheDefinition"]) && !used_caches.contains(&normalize(&r.target))).collect();
     let mut dropped_ids: HashSet<&str> = dropped.iter().map(|s| s.rel_id.as_str()).collect();
     dropped_ids.extend(unused_caches.iter().map(|r| r.id.as_str()));
-    // Parts reached only by dropped chart sheets and pivot caches go with them.
-    let mut gone: HashSet<String> =
-        dropped.iter().filter_map(|s| root_of(s)).chain(unused_caches.iter().copied()).flat_map(|r| reachable(p, r)).collect();
+    dropped_ids.extend(unused_timeline_caches.iter().map(|r| r.id.as_str()));
+    // Parts reached only by dropped chart sheets, pivot caches, and timeline caches go with them.
+    let mut gone: HashSet<String> = dropped
+        .iter()
+        .filter_map(|s| root_of(s))
+        .chain(unused_caches.iter().copied())
+        .chain(unused_timeline_caches.iter().copied())
+        .flat_map(|r| reachable(p, r))
+        .collect();
     if !gone.is_empty() {
         let others = p.rels.iter().filter(|r| !dropped_ids.contains(r.id.as_str())).flat_map(|r| reachable(p, r));
         for n in others {
@@ -644,10 +707,26 @@ pub fn write_workbook(wb: &Workbook, wb_rels: &mut Rels, out: &mut Out, macros: 
             Some((x.attr_u32("cacheId")?, ids.get(x.attr("id")?)?.clone()))
         })
         .collect();
+    let timeline_cache_refs: Vec<String> =
+        p.elements.iter().filter(|e| e.slot == SLOT_TIMELINE_CACHE_REF).filter_map(|e| ids.get(&e.xml).cloned()).collect();
+    let timeline_pivot_caches: Vec<(u32, String)> = p
+        .elements
+        .iter()
+        .filter(|e| e.slot == SLOT_TIMELINE_PIVOT_CACHE)
+        .filter_map(|e| {
+            let x = xml::parse(e.xml.as_bytes()).ok()?;
+            Some((x.attr_u32("cacheId")?, ids.get(x.attr("id")?)?.clone()))
+        })
+        .collect();
+    let timeline_cache_parts: Vec<String> =
+        rels.iter().filter(|r| !r.external && is_kind(r, &["timelineCache"])).filter_map(|r| names.get(&normalize(&r.target)).cloned()).collect();
     out.kept.wb_names = names;
     out.kept.cache_ids = pivot_caches.iter().map(|(id, _)| *id).collect();
     let mut kept = WorkbookKept {
         pivot_caches,
+        timeline_cache_refs,
+        timeline_pivot_caches,
+        timeline_cache_parts,
         elements: p.elements.iter().filter(|e| e.slot == "externalReferences").filter_map(|e| remap(&e.xml, &ids)).collect(),
         ..WorkbookKept::default()
     };
@@ -669,6 +748,142 @@ pub fn write_workbook(wb: &Workbook, wb_rels: &mut Rels, out: &mut Out, macros: 
         kept.sheets.push(KeptSheet { before: s.before, name: s.name.clone(), visibility: s.visibility, rid, sheet_id: s.sheet_id });
     }
     kept
+}
+
+/// Updates `<pivotTable tabId="..." name="..."/>` and shared `<state pivotCacheId="..."/>` inside
+/// kept `timelineCache*.xml` parts after PivotTable names, sheet IDs, and cache IDs are final.
+pub fn finish_timeline_caches(wb: &Workbook, sheet_ids: &[usize], pivots: &crate::pivot::PivotWriter, kept: &WorkbookKept, out: &mut Out) {
+    if kept.timeline_cache_parts.is_empty() {
+        return;
+    }
+    let fixed_cache_ids: HashSet<u32> = kept.pivot_cache_ids().into_iter().collect();
+    let mut by_tab_name: HashMap<(u32, String), (u32, String, Option<u32>)> = HashMap::new();
+    let mut by_pt_id: HashMap<u32, (u32, String, Option<u32>)> = HashMap::new();
+    let mut by_old_cache_id: HashMap<u32, u32> = HashMap::new();
+    for (si, sheet) in wb.sheets.iter().enumerate() {
+        let Some(new_tab_id) = sheet_ids.get(si).and_then(|&id| u32::try_from(id).ok()) else { continue };
+        let old_tab_id = if sheet.file_id != 0 { sheet.file_id } else { new_tab_id };
+        for (pi, pt) in sheet.pivots.iter().enumerate() {
+            let new_name = pivots.renamed_table(si, pi).unwrap_or(&pt.name).to_string();
+            let new_cache_id = pivots.table_cache_id(si, pi);
+            let target = (new_tab_id, new_name, new_cache_id);
+            by_pt_id.insert(pt.id, target.clone());
+            by_tab_name.insert((old_tab_id, pt.name.to_ascii_lowercase()), target);
+            if let (Some(old_cid), Some(new_cid)) = (pt.cache_id.0, new_cache_id) {
+                by_old_cache_id.entry(old_cid).or_insert(new_cid);
+            }
+        }
+    }
+    if let Some(p) = wb.preserved.as_deref() {
+        for el in p.elements.iter().filter(|e| e.slot == SLOT_TIMELINE_PIVOT_BINDING) {
+            let mut parts = el.xml.splitn(3, ':');
+            let (Some(id), Some(old_tab), Some(old_name)) = (parts.next(), parts.next(), parts.next()) else { continue };
+            let (Ok(pt_id), Ok(old_tab_id)) = (id.parse::<u32>(), old_tab.parse::<u32>()) else { continue };
+            if let Some(target) = by_pt_id.get(&pt_id) {
+                by_tab_name.insert((old_tab_id, old_name.to_ascii_lowercase()), target.clone());
+            }
+        }
+    }
+    for part_name in &kept.timeline_cache_parts {
+        let Some(bytes) = out.get(part_name) else { continue };
+        if let Some(patched) = patch_timeline_cache_xml(bytes, &fixed_cache_ids, &by_tab_name, &by_old_cache_id) {
+            out.replace(part_name, patched);
+        }
+    }
+}
+
+/// Patches `<pivotTable tabId name>` and shared `<state pivotCacheId>` in a `timelineCache*.xml`
+/// part, returning `Some(bytes)` only when at least one attribute actually changed.
+fn patch_timeline_cache_xml(
+    data: &[u8],
+    fixed_cache_ids: &HashSet<u32>,
+    by_tab_name: &HashMap<(u32, String), (u32, String, Option<u32>)>,
+    by_old_cache_id: &HashMap<u32, u32>,
+) -> Option<Vec<u8>> {
+    let text = xml::to_utf8(data);
+    let mut reader = Reader::from_reader(text.as_ref());
+    let mut writer = Writer::new(Vec::with_capacity(data.len()));
+    let mut buf = Vec::new();
+    let mut changed = false;
+    let mut linked_cache_id: Option<u32> = None;
+    let mut rewrite = |e: &BytesStart<'_>| -> Option<BytesStart<'static>> {
+        let local = e.name().local_name();
+        let mut out = BytesStart::new(e.name().as_ref().to_owned());
+        if local.as_ref() == "pivotTable" {
+            let mut attrs: Vec<(String, String)> = Vec::new();
+            let mut tab_id = None;
+            let mut pt_name = None;
+            for a in e.attributes().with_checks(false) {
+                let a = a.ok()?;
+                let k = a.key.as_ref().to_owned();
+                let v = a.value.to_string();
+                if a.key.local_name().as_ref() == "tabId" {
+                    tab_id = v.trim().parse::<u32>().ok();
+                } else if a.key.local_name().as_ref() == "name" {
+                    pt_name = Some(v.clone());
+                }
+                attrs.push((k, v));
+            }
+            let mapped = tab_id.zip(pt_name).and_then(|(t, n)| by_tab_name.get(&(t, n.to_ascii_lowercase())));
+            if let Some((new_tab, new_name, new_cid)) = mapped {
+                if linked_cache_id.is_none() {
+                    linked_cache_id = *new_cid;
+                }
+                for (k, v) in attrs {
+                    let local_k = k.rsplit(':').next().unwrap_or(&k);
+                    if local_k == "tabId" {
+                        let next = new_tab.to_string();
+                        if v != next {
+                            changed = true;
+                        }
+                        out.push_attribute((k.as_str(), next.as_str()));
+                    } else if local_k == "name" {
+                        if v != *new_name {
+                            changed = true;
+                        }
+                        out.push_attribute((k.as_str(), new_name.as_str()));
+                    } else {
+                        out.push_attribute((k.as_str(), v.as_str()));
+                    }
+                }
+            } else {
+                for (k, v) in attrs {
+                    out.push_attribute((k.as_str(), v.as_str()));
+                }
+            }
+        } else if local.as_ref() == "state" {
+            for a in e.attributes().with_checks(false) {
+                let a = a.ok()?;
+                if a.key.local_name().as_ref() == "pivotCacheId"
+                    && let Ok(old_id) = a.value.trim().parse::<u32>()
+                    && !fixed_cache_ids.contains(&old_id)
+                    && let Some(new_id) = linked_cache_id.or_else(|| by_old_cache_id.get(&old_id).copied())
+                    && new_id != old_id
+                {
+                    changed = true;
+                    out.push_attribute(Attribute { key: a.key, value: Cow::Owned(new_id.to_string()) });
+                } else {
+                    out.push_attribute(Attribute { key: a.key, value: Cow::Owned(a.value.to_string()) });
+                }
+            }
+        } else {
+            for a in e.attributes().with_checks(false) {
+                let a = a.ok()?;
+                out.push_attribute(Attribute { key: a.key, value: Cow::Owned(a.value.to_string()) });
+            }
+        }
+        Some(out)
+    };
+    loop {
+        match reader.read_event_into(&mut buf).ok()? {
+            Event::Eof => break,
+            Event::Start(e) => writer.write_event(Event::Start(rewrite(&e)?)).ok()?,
+            Event::Empty(e) => writer.write_event(Event::Empty(rewrite(&e)?)).ok()?,
+            ev => writer.write_event(ev).ok()?,
+        }
+        buf.clear();
+    }
+    changed.then(|| writer.into_inner())
 }
 
 /// The bytes of a kept sheet part with each of its `indexes` replaced by the index of what it

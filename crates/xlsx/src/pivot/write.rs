@@ -3,11 +3,12 @@ use std::collections::{HashSet, hash_map::Entry};
 use std::fmt::Write as _;
 
 use super::{
-    CT_PIVOT_CACHE_DEF, CT_PIVOT_CACHE_REC, CT_PIVOT_TABLE, CellRef, DateSystem, EXT_GC_DATA_FIELD, EXT_X14_CACHE_ID, EXT_X14_DATA_FIELD,
-    EXT_X14_FIELD, EXT_X14_TABLE, EXT_XPDL_TABLE, HashMap, Key, LABEL_FILTERS, MAX_ITEMS, MAX_RECORD_CELLS, MAX_SOURCE_CELLS, MONTHS, NS_GC, NS_MAIN,
-    NS_REL, NS_X14, NS_XPDL, Out, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLabelOp, PivotLayout, PivotShowAs, PivotSort, PivotTable,
-    PivotValue, PivotValueOp, RangeRef, Rels, VALUE_FILTERS, VALUES_FIELD, Value, Workbook, XML_DECL, datetime_from_serial, esc_attr, func_caption,
-    func_name, group_by_name, group_caption, iso, key, label, mdy, number_to_text, same,
+    BASE_ITEM_NEXT, BASE_ITEM_NONE, BASE_ITEM_PREVIOUS, CT_PIVOT_CACHE_DEF, CT_PIVOT_CACHE_REC, CT_PIVOT_TABLE, CellRef, DateSystem,
+    EXT_GC_DATA_FIELD, EXT_X14_CACHE_ID, EXT_X14_DATA_FIELD, EXT_X14_FIELD, EXT_X14_TABLE, EXT_XPDL_TABLE, HashMap, Key, LABEL_FILTERS, MAX_ITEMS,
+    MAX_RECORD_CELLS, MAX_SOURCE_CELLS, MONTHS, NS_GC, NS_MAIN, NS_REL, NS_X14, NS_XPDL, Out, PivotBaseItem, PivotDateGroup, PivotField, PivotFilter,
+    PivotFunc, PivotLabelOp, PivotLayout, PivotShowAs, PivotSort, PivotTable, PivotValue, PivotValueOp, RangeRef, Rels, VALUE_FILTERS, VALUES_FIELD,
+    Value, Workbook, XML_DECL, datetime_from_serial, esc_attr, func_caption, func_name, group_by_name, group_caption, iso, key, label, mdy,
+    number_to_text, same,
 };
 use gridcraft_model::{FoundSource, NumFmt, PivotCacheKind, PivotCachedSource, PivotConsolidation, PivotSource, SavedSource};
 
@@ -240,6 +241,8 @@ pub struct PivotWriter {
     /// `<pivotCache>` entries of the kept caches.
     kept_entries: String,
     next_id: u32,
+    /// Written `cacheId` of every emitted PivotTable `(sheet, idx)` for timeline cache linking.
+    table_cache_ids: HashMap<(usize, usize), u32>,
 }
 
 pub(crate) type PivotRenames = HashMap<(usize, String), String>;
@@ -289,7 +292,7 @@ impl PivotWriter {
                 self.add_cached(wb, si, idx, cached, out, rels);
                 continue;
             }
-            if has_external_preserved(sheet, pt) && self.write_preserved(sheet, pt, si, out, rels) {
+            if has_external_preserved(sheet, pt) && self.write_preserved(sheet, pt, si, idx, out, rels) {
                 continue;
             }
             let not_saved =
@@ -347,6 +350,7 @@ impl PivotWriter {
                     _ => None,
                 };
                 if let Some(cache_id) = self.add_kept(pp, pt, wb, si, &bound, out, rels) {
+                    self.table_cache_ids.insert((si, idx), cache_id);
                     // The fields slicers filter it on that its kept cache can't serve.
                     let mut left = if unrefreshable.is_some() { slicer_fields_on(wb, &sheet.name, &pt.name) } else { vec![] };
                     if let Some(fields) = fields {
@@ -383,7 +387,7 @@ impl PivotWriter {
                     let Some(x) = self.write_cache(wb, catalog, si, idx, out) else {
                         // Not rebuilt from the model: the raw parts kept for a source that can't be
                         // resolved here go back as the file had them.
-                        if found.rebound.is_none() && self.write_preserved(sheet, pt, si, out, rels) {
+                        if found.rebound.is_none() && self.write_preserved(sheet, pt, si, idx, out, rels) {
                             written(out);
                             continue;
                         }
@@ -401,6 +405,7 @@ impl PivotWriter {
                 }
             };
             written(out);
+            self.table_cache_ids.insert((si, idx), cache_id);
             self.tables += 1;
             let t = self.tables;
             rels.add("pivotTable", &format!("../pivotTables/pivotTable{t}.xml"));
@@ -421,7 +426,7 @@ impl PivotWriter {
 
     /// Writes a PivotTable whose source is external or unresolvable from its preserved raw XML
     /// parts, reusing an already-written preserved cache if another table shares it.
-    fn write_preserved(&mut self, sheet: &gridcraft_model::Sheet, pt: &PivotTable, si: usize, out: &mut Out, rels: &mut Rels) -> bool {
+    fn write_preserved(&mut self, sheet: &gridcraft_model::Sheet, pt: &PivotTable, si: usize, idx: usize, out: &mut Out, rels: &mut Rels) -> bool {
         let Some(p) = sheet.preserved.as_deref() else { return false };
         let Some(meta) = find_passthrough_meta(p, pt) else { return false };
         let table_key = crate::package::normalize(meta.table_part);
@@ -437,6 +442,7 @@ impl PivotWriter {
         } else {
             self.write_preserved_cache(p, cache_key, cache_part, out)
         };
+        self.table_cache_ids.insert((si, idx), cache_id);
         self.tables += 1;
         let t = self.tables;
         rels.add("pivotTable", &format!("../pivotTables/pivotTable{t}.xml"));
@@ -667,6 +673,7 @@ impl PivotWriter {
         out.part(&cache_part, Some(CT_PIVOT_CACHE_DEF), xml.into_bytes());
         cache.records = None;
         self.caches.push((cache_id, format!("pivotCache/pivotCacheDefinition{n}.xml")));
+        self.table_cache_ids.insert((si, idx), cache_id);
         self.tables += 1;
         let t = self.tables;
         rels.add("pivotTable", &format!("../pivotTables/pivotTable{t}.xml"));
@@ -768,6 +775,11 @@ impl PivotWriter {
     /// Slicer data of the PivotTable `idx` on sheet `si`, when it was written for a slicer.
     pub fn slicer_info(&self, si: usize, idx: usize) -> Option<&PivotSlicerInfo> {
         self.slicer_info.get(&(si, idx)).and_then(|&i| self.infos.get(i))
+    }
+
+    /// Written `cacheId` of PivotTable `idx` on sheet `si`, when it was emitted.
+    pub fn table_cache_id(&self, si: usize, idx: usize) -> Option<u32> {
+        self.table_cache_ids.get(&(si, idx)).copied()
     }
 
     /// Adds the workbook relationships to the caches; returns the `<pivotCaches>` element (empty
@@ -1407,12 +1419,26 @@ fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)
             axis_map.push(first.then_some(i));
         }
         axis_maps.push(axis_map);
-        // Page fields (filters not on an axis) need items too.
+        // Page fields (filters not on an axis at their own date level) and ShowAs base fields
+        // referenced by item label need shared items in the cache.
         for f in &pt.filters {
-            let on_axis = pt.rows.iter().chain(pt.columns.iter()).any(|a| same(&a.source_col, &f.source_col));
+            let g = pt.filter_group(f);
+            let on_axis = pt.rows.iter().chain(pt.columns.iter()).any(|a| same(&a.source_col, &f.source_col) && a.date_group == g);
             if !on_axis
                 && let Some(i) = find(&fields, &f.source_col)
                 && let Some(cf) = fields.get_mut(i)
+                && cf.group.is_none()
+            {
+                cf.itemized = true;
+            }
+        }
+        for v in &pt.values {
+            if matches!(v.base_item, Some(PivotBaseItem::Item(_)))
+                && let Some(bf) = &v.base_field
+                && bf.date_group == PivotDateGroup::None
+                && let Some(i) = find(&fields, &bf.source_col)
+                && let Some(cf) = fields.get_mut(i)
+                && cf.group.is_none()
             {
                 cf.itemized = true;
             }
@@ -1900,9 +1926,9 @@ fn table_xml(pt: &PivotTable, name: &str, cache_id: u32, c: &Cache, axis_map: &[
     let mut pages: Vec<(usize, &PivotFilter)> = Vec::new();
     for f in &pt.filters {
         let g = pt.filter_group(f);
-        let mut axis = pt.rows.iter().chain(pt.columns.iter());
-        let on_axis = axis.clone().any(|a| same(&a.source_col, &f.source_col));
-        let level = axis.position(|a| same(&a.source_col, &f.source_col) && a.date_group == g).and_then(|p| axis_map.get(p).copied().flatten());
+        let axis_pos = pt.rows.iter().chain(pt.columns.iter()).position(|a| same(&a.source_col, &f.source_col) && a.date_group == g);
+        let on_axis = axis_pos.is_some();
+        let level = axis_pos.and_then(|p| axis_map.get(p).copied().flatten());
         let grouped = || {
             let b = find_db(&f.source_col)?;
             c.fields.iter().position(|cf| cf.group.as_ref().is_some_and(|gr| gr.base == b && gr.by == g))
@@ -2459,7 +2485,37 @@ fn write_data_fields(
     for (_, v) in vals {
         names.reserve(&v.name);
     }
-    let base_field = row_idx.first().or(col_idx.first()).copied().unwrap_or(0);
+    let default_axis_base_field = row_idx.first().or(col_idx.first()).copied().unwrap_or(0);
+    let resolve_base_field = |bf: &gridcraft_model::PivotBaseField| -> Option<usize> {
+        let axis_pos = pt.rows.iter().chain(pt.columns.iter()).position(|a| same(&a.source_col, &bf.source_col) && a.date_group == bf.date_group);
+        if let Some(i) = axis_pos.and_then(|p| axis_map.get(p).copied().flatten()) {
+            return Some(i);
+        }
+        if bf.date_group != PivotDateGroup::None
+            && let Some(b) = c.fields.iter().position(|f| f.col.is_some() && same(&f.name, &bf.source_col))
+            && let Some(i) = c.fields.iter().position(|cf| cf.group.as_ref().is_some_and(|gr| gr.base == b && gr.by == bf.date_group))
+        {
+            return Some(i);
+        }
+        c.fields.iter().position(|f| (f.col.is_some() || f.formula.is_some()) && same(&f.name, &bf.source_col))
+    };
+    let resolve_base_item = |bf_idx: usize, bi: Option<&PivotBaseItem>| -> u32 {
+        match bi {
+            None => 0,
+            Some(PivotBaseItem::Previous) => BASE_ITEM_PREVIOUS,
+            Some(PivotBaseItem::Next) => BASE_ITEM_NEXT,
+            Some(PivotBaseItem::Item(label)) => {
+                let Some(cf) = c.fields.get(bf_idx) else { return 0 };
+                let labels = cf.item_labels();
+                let af = axis_field(pt, axis_map, bf_idx);
+                let pos = written_order(&labels, af)
+                    .iter()
+                    .position(|&x| labels.get(x).is_some_and(|l| same(l, label)))
+                    .or_else(|| labels.iter().position(|l| same(l, label)));
+                pos.and_then(|p| u32::try_from(p).ok()).unwrap_or(0)
+            }
+        }
+    };
     for (i, v) in vals {
         let explicit = !v.name.trim().is_empty();
         let base = if explicit { Cow::Borrowed(v.name.as_str()) } else { Cow::Owned(format!("{} of {}", func_caption(v.func), c.fields[*i].name)) };
@@ -2468,18 +2524,25 @@ fn write_data_fields(
         if v.func != PivotFunc::Sum {
             let _ = write!(s, " subtotal=\"{}\"", func_name(v.func));
         }
-        match v.show_as {
-            PivotShowAs::Normal => s.push_str(" baseField=\"0\" baseItem=\"0\""),
-            PivotShowAs::PercentOfGrandTotal => s.push_str(" showDataAs=\"percentOfTotal\" baseField=\"0\" baseItem=\"0\""),
-            PivotShowAs::PercentOfColumnTotal => s.push_str(" showDataAs=\"percentOfCol\" baseField=\"0\" baseItem=\"0\""),
-            PivotShowAs::PercentOfRowTotal => s.push_str(" showDataAs=\"percentOfRow\" baseField=\"0\" baseItem=\"0\""),
-            PivotShowAs::RunningTotal => {
-                let _ = write!(s, " showDataAs=\"runTotal\" baseField=\"{base_field}\" baseItem=\"0\"");
-            }
-            PivotShowAs::Rank => {
-                let _ = write!(s, " baseField=\"{base_field}\" baseItem=\"0\"");
-            }
-        }
+        let default_bf = match v.show_as {
+            PivotShowAs::RunningTotal | PivotShowAs::Rank => Some(default_axis_base_field),
+            _ => None,
+        };
+        let bf_opt = v.base_field.as_ref().and_then(resolve_base_field).or(default_bf);
+        let bf_attr = bf_opt.and_then(|i| i64::try_from(i).ok()).unwrap_or(-1);
+        let bi_attr = match (bf_opt, v.base_item.as_ref()) {
+            (Some(bf_idx), Some(bi)) => resolve_base_item(bf_idx, Some(bi)),
+            (Some(_), None) if !matches!(v.show_as, PivotShowAs::RunningTotal | PivotShowAs::Rank) => BASE_ITEM_NONE,
+            _ => 0,
+        };
+        let show_attr = match v.show_as {
+            PivotShowAs::Normal | PivotShowAs::Rank => "",
+            PivotShowAs::PercentOfGrandTotal => " showDataAs=\"percentOfTotal\"",
+            PivotShowAs::PercentOfColumnTotal => " showDataAs=\"percentOfCol\"",
+            PivotShowAs::PercentOfRowTotal => " showDataAs=\"percentOfRow\"",
+            PivotShowAs::RunningTotal => " showDataAs=\"runTotal\"",
+        };
+        let _ = write!(s, "{show_attr} baseField=\"{bf_attr}\" baseItem=\"{bi_attr}\"");
         if let Some(id) = v.number_format.as_ref().and_then(fmt_id) {
             let _ = write!(s, " numFmtId=\"{id}\"");
         }
