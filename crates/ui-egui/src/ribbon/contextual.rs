@@ -38,6 +38,11 @@ pub(super) fn table_design(app: &mut SheetApp, ui: &mut Ui) {
         app.open_dialog("tableResize", json!({}));
     }
     sep(ui);
+    let __k = big_button(ui, Icon::PivotTable, "Summarize with\nPivotTable", "Summarize with PivotTable", false);
+    control_keytip(app, ui, &__k, "table.summarizePivot");
+    if __k.clicked() {
+        act(app, "table.summarizePivot", json!({"table": tname}));
+    }
     let __k = big_button(ui, Icon::Duplicates, "Remove\nDuplicates", "Remove Duplicates", false);
     control_keytip(app, ui, &__k, "data.removeDuplicates");
     if __k.clicked() {
