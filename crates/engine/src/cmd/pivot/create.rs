@@ -104,16 +104,11 @@ pub(super) fn insert_pivot(s: &mut Session, p: &Json) -> Result<Json> {
     let columns = field_list(p.get("columns"));
     let values = field_list(p.get("values"));
     let filters = field_list(p.get("filters"));
-    let mut new_sheet_at: Option<usize> = None;
-    let res = edit(s, |cx| {
+    edit(s, |cx| {
         let id = next_pivot_id(&cx.wb);
         let (si, anchor) = match target {
             Some(t) => t,
-            None => {
-                let at = insert_sheet_before_active(cx);
-                new_sheet_at = Some(at);
-                (at, CellRef::new(2, 0))
-            }
+            None => (insert_sheet_before_active(cx), CellRef::new(2, 0)),
         };
         let mut pt = PivotTable { id, name: name.clone(), source: source.clone(), anchor, ..Default::default() };
         let add = |pt: &mut PivotTable, list: &[Json], area: &str| -> Result<()> {
@@ -169,21 +164,22 @@ pub(super) fn insert_pivot(s: &mut Session, p: &Json) -> Result<Json> {
             "source": source,
             "fields": src.headers,
         }))
-    })?;
-    if let Some(at) = new_sheet_at
-        && let Ok(d) = s.doc_mut()
-    {
-        d.sheet_selections.insert(at.min(d.sheet_selections.len()), crate::Selection::default());
-    }
-    Ok(res)
+    })
 }
 
 /// Inserts a new, empty sheet before the active one (Excel's place for a new PivotTable or a
 /// Show Details sheet); returns its index.
-fn insert_sheet_before_active(cx: &mut Ctx) -> usize {
+pub(super) fn insert_sheet_before_active(cx: &mut Ctx) -> usize {
     let at = cx.wb.active_sheet().min(cx.wb.sheets.len());
+    if cx.sheet_selections.len() < cx.wb.sheets.len() {
+        cx.sheet_selections.resize(cx.wb.sheets.len(), crate::Selection::default());
+    }
+    if let Some(slot) = cx.sheet_selections.get_mut(cx.wb.active_sheet()) {
+        *slot = cx.sel.clone();
+    }
     let nm = cx.wb.next_sheet_name();
     cx.wb.sheets.insert(at, Arc::new(Sheet::new(nm)));
+    cx.sheet_selections.insert(at, crate::Selection::default());
     for n in cx.wb.names.iter_mut() {
         if let Some(sc) = n.scope.as_mut()
             && *sc >= at
@@ -218,10 +214,8 @@ pub(super) fn show_details(s: &mut Session, p: &Json) -> Result<Json> {
         return Err(other("The workbook is protected and cannot be changed."));
     }
     let count = records.len();
-    let mut new_sheet_at: Option<usize> = None;
-    let res = edit(s, |cx| {
+    edit(s, |cx| {
         let si = insert_sheet_before_active(cx);
-        new_sheet_at = Some(si);
         let base = cx.wb.styles.get(StyleId::default()).clone();
         let fmts: Vec<StyleId> = src
             .formats
@@ -278,13 +272,7 @@ pub(super) fn show_details(s: &mut Session, p: &Json) -> Result<Json> {
         *cx.sel = crate::Selection::at(CellRef::new(0, 0));
         cx.structural = true;
         Ok(json!({"sheet": name, "records": count}))
-    })?;
-    if let Some(at) = new_sheet_at
-        && let Ok(d) = s.doc_mut()
-    {
-        d.sheet_selections.insert(at.min(d.sheet_selections.len()), crate::Selection::default());
-    }
-    Ok(res)
+    })
 }
 
 /// The message Show Details gives while Enable show details is off.

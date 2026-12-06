@@ -77,6 +77,7 @@ pub struct HistoryEntry {
     pub label: String,
     pub wb: Arc<Workbook>,
     pub selection: Selection,
+    pub sheet_selections: Vec<Selection>,
     /// Estimate of storage this snapshot retains beyond the next workbook version.
     pub retained_bytes: usize,
 }
@@ -107,6 +108,7 @@ struct OpenGroup {
     start: usize,
     wb: Arc<Workbook>,
     selection: Selection,
+    sheet_selections: Vec<Selection>,
     /// The redo stack when the group began (a rollback puts it back).
     redo: Vec<HistoryEntry>,
     /// Where the recording was when the group began (`None` when nothing was recording): a
@@ -125,6 +127,7 @@ struct GroupStep {
     doc: u64,
     after: Arc<Workbook>,
     selection: Selection,
+    sheet_selections: Vec<Selection>,
     len: usize,
     stepped: bool,
 }
@@ -300,8 +303,15 @@ fn history_retained_bytes(older: &Workbook, newer: &Workbook) -> usize {
     bytes
 }
 
-fn push_history(history: &mut Vec<HistoryEntry>, label: String, wb: Arc<Workbook>, next: &Workbook, selection: Selection) {
-    push_history_with_budget(history, label, wb, next, selection, UNDO_BYTES_LIMIT);
+fn push_history(
+    history: &mut Vec<HistoryEntry>,
+    label: String,
+    wb: Arc<Workbook>,
+    next: &Workbook,
+    selection: Selection,
+    sheet_selections: Vec<Selection>,
+) {
+    push_history_with_budget(history, label, wb, next, selection, sheet_selections, UNDO_BYTES_LIMIT);
 }
 
 fn push_history_with_budget(
@@ -310,17 +320,25 @@ fn push_history_with_budget(
     wb: Arc<Workbook>,
     next: &Workbook,
     selection: Selection,
+    sheet_selections: Vec<Selection>,
     byte_budget: usize,
 ) {
-    push_entry(history, label, wb, next, selection);
+    push_entry(history, label, wb, next, selection, sheet_selections);
     trim_to_budget(history, byte_budget);
 }
 
 /// Adds a step without applying the limits: inside a command they wait for the outermost
 /// command to collapse its steps (see [`Session::trim_history`]).
-fn push_entry(history: &mut Vec<HistoryEntry>, label: String, wb: Arc<Workbook>, next: &Workbook, selection: Selection) {
+fn push_entry(
+    history: &mut Vec<HistoryEntry>,
+    label: String,
+    wb: Arc<Workbook>,
+    next: &Workbook,
+    selection: Selection,
+    sheet_selections: Vec<Selection>,
+) {
     let retained_bytes = history_retained_bytes(&wb, next);
-    history.push(HistoryEntry { label, wb, selection, retained_bytes });
+    history.push(HistoryEntry { label, wb, selection, sheet_selections, retained_bytes });
 }
 
 /// Drops the oldest steps past [`UNDO_LIMIT`] or `byte_budget`, always keeping the latest one
@@ -852,7 +870,7 @@ impl Session {
         if locked && !macros::debug::runs_while_locked(id, query) {
             return Err(EngineError::Disabled(id.to_string(), macros::debug::BUSY.into()));
         }
-        let before = self.active().map(|d| (d.uid, d.wb.clone(), d.selection.clone()));
+        let before = self.active().map(|d| (d.uid, d.wb.clone(), d.selection.clone(), d.sheet_selections.clone()));
         // A dry run inside this command that a panic cuts short leaves journaling paused and its
         // touch log open; the panic branch puts both back.
         let paused_before = self.journal_paused;
@@ -871,10 +889,13 @@ impl Session {
             self.docs.iter().find(|d| d.uid == *uid).map(|d| (d.undo.clone(), d.redo.clone()))
         });
         // The groups open on the document before the command (usually none), for the same reason.
-        let groups_before: Vec<(u64, String, Arc<Workbook>, Selection)> = match &before {
-            Some((uid, ..)) => {
-                self.groups.iter().filter(|g| g.doc == *uid).map(|g| (g.id, g.label.clone(), g.wb.clone(), g.selection.clone())).collect()
-            }
+        let groups_before: Vec<_> = match &before {
+            Some((uid, ..)) => self
+                .groups
+                .iter()
+                .filter(|g| g.doc == *uid)
+                .map(|g| (g.id, g.label.clone(), g.wb.clone(), g.selection.clone(), g.sheet_selections.clone()))
+                .collect(),
             None => Vec::new(),
         };
         // The recorder keeps top-level calls with the place they ran in.
@@ -904,11 +925,12 @@ impl Session {
                 // command opened.
                 self.groups.retain(|g| g.id < first_group);
                 let group_open = before.as_ref().is_some_and(|(uid, ..)| self.groups.iter().any(|g| g.doc == *uid));
-                if let Some((uid, wb, sel)) = &before
+                if let Some((uid, wb, sel, sheet_sels)) = &before
                     && let Some(d) = self.docs.iter_mut().find(|d| d.uid == *uid)
                 {
                     d.wb = wb.clone();
                     d.selection = sel.clone();
+                    d.sheet_selections = sheet_sels.clone();
                     if let Some((undo, redo)) = history_before {
                         d.undo = undo;
                         d.redo = redo;
@@ -917,10 +939,10 @@ impl Session {
                     // ended (its token went with the command), and keeps a step from its start to
                     // the restored workbook, so Undo still returns to the state before the group.
                     if !group_open
-                        && let Some((_, label, wb, selection)) = groups_before.into_iter().min_by_key(|g| g.0)
+                        && let Some((_, label, wb, selection, sheet_selections)) = groups_before.into_iter().min_by_key(|g| g.0)
                         && !Arc::ptr_eq(&wb, &d.wb)
                     {
-                        push_entry(&mut d.undo, label, wb, &d.wb, selection);
+                        push_entry(&mut d.undo, label, wb, &d.wb, selection, sheet_selections);
                         d.redo.clear();
                     }
                     d.calc.rebuild(&d.wb);
@@ -956,7 +978,7 @@ impl Session {
             // a menu-style step) is recorded: the edit happened, and the dialog's confirming call
             // is a step of its own.
             let opened_dialog = self.ui_requests.get(requests_before..).is_some_and(|new| new.iter().any(|q| matches!(q, UiRequest::Dialog(..))));
-            let changed = before.as_ref().is_some_and(|(uid, wb, _)| self.docs.iter().any(|d| d.uid == *uid && !Arc::ptr_eq(&d.wb, wb)));
+            let changed = before.as_ref().is_some_and(|(uid, wb, ..)| self.docs.iter().any(|d| d.uid == *uid && !Arc::ptr_eq(&d.wb, wb)));
             if let Some((doc, sheet, sheet_name, selection)) = place.filter(|_| (!opened_dialog || changed) && !record::NOT_RECORDED.contains(&id))
                 && let Some(rec) = self.recorder.as_mut()
             {
@@ -989,7 +1011,7 @@ impl Session {
         let in_group_now = before.as_ref().is_some_and(|(uid, ..)| self.in_group(*uid));
         let was_open = start.is_some_and(|(was_open, _)| was_open);
         if spec.undoable
-            && let Some((uid, wb, sel)) = before
+            && let Some((uid, wb, sel, sheet_sels)) = before
             && let Some(d) = self.docs.iter_mut().find(|d| d.uid == uid)
             && !Arc::ptr_eq(&d.wb, &wb)
         {
@@ -1005,6 +1027,7 @@ impl Session {
                     g.start = len;
                     g.wb = wb;
                     g.selection = sel;
+                    g.sheet_selections = sheet_sels;
                 }
             } else if epoch_changed && was_open {
                 // The group it ended made its step; changes after the end, whether direct or by
@@ -1013,7 +1036,7 @@ impl Session {
                     && (d.undo.len() > step.len || !Arc::ptr_eq(&step.after, &d.wb))
                 {
                     d.undo.truncate(step.len);
-                    push_entry(&mut d.undo, label, step.after.clone(), &d.wb, step.selection.clone());
+                    push_entry(&mut d.undo, label, step.after.clone(), &d.wb, step.selection.clone(), step.sheet_selections.clone());
                     d.redo.clear();
                 }
             } else {
@@ -1033,7 +1056,7 @@ impl Session {
                     }
                     d.undo.truncate(len);
                 }
-                push_entry(&mut d.undo, label, wb, &d.wb, sel);
+                push_entry(&mut d.undo, label, wb, &d.wb, sel, sheet_sels);
                 d.redo.clear();
             }
             // Inside a group the redo history waits for the group: `group_end` clears it when the
@@ -1093,6 +1116,7 @@ impl Session {
             start: d.undo.len(),
             wb: d.wb.clone(),
             selection: d.selection.clone(),
+            sheet_selections: d.sheet_selections.clone(),
             redo: d.redo.clone(),
             recorded: self.recorder.as_ref().map(record::Recorder::mark),
         };
@@ -1114,15 +1138,20 @@ impl Session {
         d.undo.truncate(g.start);
         let changed = !Arc::ptr_eq(&d.wb, &g.wb);
         if changed && !outer {
-            push_entry(&mut d.undo, g.label, g.wb, &d.wb, g.selection);
+            push_entry(&mut d.undo, g.label, g.wb, &d.wb, g.selection, g.sheet_selections);
             d.redo.clear();
             d.revision += 1;
         }
         if !outer {
-            self.group_step =
-                Some(GroupStep { doc: g.doc, after: d.wb.clone(), selection: d.selection.clone(), len: d.undo.len(), stepped: changed });
+            self.group_step = Some(GroupStep {
+                doc: g.doc,
+                after: d.wb.clone(),
+                selection: d.selection.clone(),
+                sheet_selections: d.sheet_selections.clone(),
+                len: d.undo.len(),
+                stepped: changed,
+            });
         }
-        // Inside a command, the outermost command applies the history limit when it finishes.
         if self.depth == 0 {
             self.trim_history();
         }
@@ -1188,6 +1217,7 @@ impl Session {
             d.calc.rebuild(&d.wb);
         }
         d.selection = g.selection;
+        d.sheet_selections = g.sheet_selections;
         d.undo.truncate(g.start);
         d.redo = g.redo;
         d.revision += 1;
@@ -1200,7 +1230,14 @@ impl Session {
         // step left it (this group began there); otherwise the rollback is where the group ended.
         let kept = self.group_step.as_ref().is_some_and(|st| st.doc == g.doc && st.len == g.start && Arc::ptr_eq(&st.after, &d.wb));
         if !kept && !self.groups.iter().any(|o| o.doc == g.doc) {
-            self.group_step = Some(GroupStep { doc: g.doc, after: d.wb.clone(), selection: d.selection.clone(), len: g.start, stepped: false });
+            self.group_step = Some(GroupStep {
+                doc: g.doc,
+                after: d.wb.clone(),
+                selection: d.selection.clone(),
+                sheet_selections: d.sheet_selections.clone(),
+                len: g.start,
+                stepped: false,
+            });
         }
         Ok(())
     }

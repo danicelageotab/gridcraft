@@ -26,12 +26,12 @@ pub(super) fn insert_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                 *sc += 1;
             }
         }
+        cx.sheet_selections.insert(at.min(cx.sheet_selections.len()), crate::Selection::default());
         cx.wb.set_active_sheet(at);
         *cx.sel = crate::Selection::default();
         cx.structural = true;
         Ok(at)
     })?;
-    d.sheet_selections.insert(idx.min(d.sheet_selections.len()), crate::Selection::default());
     Ok(json!({"index": idx, "name": name}))
 }
 
@@ -105,6 +105,9 @@ pub(super) fn delete_sheet(s: &mut Session, p: &Json) -> Result<Json> {
             }
         }
         mark_changed_name_spans(cx, &order, &new_order);
+        if i < cx.sheet_selections.len() {
+            cx.sheet_selections.remove(i);
+        }
         if cx.wb.active_sheet() >= cx.wb.sheets.len() || cx.wb.active_sheet() > i {
             cx.wb.set_active_sheet(cx.wb.active_sheet().saturating_sub(1).min(cx.wb.sheets.len().saturating_sub(1)));
         }
@@ -112,9 +115,6 @@ pub(super) fn delete_sheet(s: &mut Session, p: &Json) -> Result<Json> {
         cx.structural = true;
         Ok(())
     })?;
-    if i < d.sheet_selections.len() {
-        d.sheet_selections.remove(i);
-    }
     ok()
 }
 

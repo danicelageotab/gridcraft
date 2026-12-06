@@ -162,6 +162,11 @@ pub(super) fn shows_subtotals(pt: &PivotTable, f: Option<&&PivotField>) -> bool 
     f.and_then(|f| f.subtotal).unwrap_or(pt.subtotals)
 }
 
+/// Whether an axis field shows subtotals at the top (its own setting, else the table's).
+pub(super) fn shows_subtotals_top(pt: &PivotTable, f: Option<&&PivotField>) -> bool {
+    f.and_then(|f| f.subtotal_top).unwrap_or(pt.subtotals_top)
+}
+
 impl Ctx<'_> {
     /// (shown value, number format, item label, shown label) of a row item.
     fn label_cell(&self, depth: usize, item: u32) -> (Value, Option<NumFmt>, String, String) {
@@ -263,7 +268,8 @@ impl Ctx<'_> {
                     self.value_subtotals(col, indent, &shown, prefix, out);
                 }
             } else {
-                let top = subtotals && self.pt.subtotals_top;
+                let subtotals_top = shows_subtotals_top(self.pt, field);
+                let top = subtotals && subtotals_top;
                 out.push(Line { kind: LineKind::Item(true), leaf: false, path: prefix.clone(), values: top, labels, vi });
                 if pushed {
                     repeat.push((col, v, indent, fmt));
@@ -272,7 +278,7 @@ impl Ctx<'_> {
                 if pushed {
                     repeat.pop();
                 }
-                if subtotals && !self.pt.subtotals_top {
+                if subtotals && !subtotals_top {
                     out.push(Line {
                         kind: LineKind::Subtotal,
                         leaf: false,

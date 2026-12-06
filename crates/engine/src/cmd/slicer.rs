@@ -493,6 +493,26 @@ pub(crate) fn drop_pivot(wb: &mut Workbook, sheet: &str, name: &str) {
     }
 }
 
+/// Retargets PivotTable slicers when a PivotTable is renamed or moved to another sheet.
+pub(crate) fn retarget_pivot(wb: &mut Workbook, old_sheet: &str, old_name: &str, new_sheet: &str, new_name: &str) {
+    let linked = |p: &SlicerPivot| p.sheet.eq_ignore_ascii_case(old_sheet) && p.name.eq_ignore_ascii_case(old_name);
+    let links = |sl: &Slicer| matches!(&sl.source, SlicerSource::Pivot { pivots, .. } if pivots.iter().any(linked));
+    for i in 0..wb.sheets.len() {
+        if !wb.sheet(i).is_some_and(|sh| sh.slicers.iter().any(links)) {
+            continue;
+        }
+        let Some(sh) = wb.sheet_mut(i) else { continue };
+        for sl in sh.slicers.iter_mut() {
+            if let SlicerSource::Pivot { pivots, .. } = &mut sl.source {
+                for p in pivots.iter_mut().filter(|p| linked(p)) {
+                    p.sheet = new_sheet.into();
+                    p.name = new_name.into();
+                }
+            }
+        }
+    }
+}
+
 /// Retarget only slicers that named the renamed report sheet. Also used for a copy's own links.
 pub(super) fn rename_report_sheet(slicers: &mut [Slicer], old: &str, name: &str) {
     for sl in slicers {

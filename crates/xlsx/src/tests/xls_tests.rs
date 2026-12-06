@@ -1449,3 +1449,209 @@ fn legacy_name_notice_checks_shared_and_array_callers_and_unanchored_consumers()
     assert!(first.contains("spelled like cells on the .xlsx grid") && first.contains("On2 (workbook)"), "{first}");
     assert!(!first.contains("These names from the Excel 97-2003 workbook"), "{first}");
 }
+
+// ---------------------------------------------------------------- GEOAPP-1899: BIFF8 PivotTable import
+
+fn xlstr_nocch(s: &str) -> Vec<u8> {
+    if s.is_empty() { vec![] } else { cat(&[&[0u8], s.as_bytes()]) }
+}
+
+fn boundsheet(pos: u32, name: &str) -> Vec<u8> {
+    rec(0x0085, &cat(&[&pos.to_le_bytes(), &[0, 0], &[name.len() as u8, 0], name.as_bytes()]))
+}
+
+fn sxfdb(grbit: u16, base: u16, catm: u16, name: &str) -> Vec<u8> {
+    rec(0x00C7, &cat(&[&u16s(&[grbit, 0xFFFF, base, catm, 0, 0, catm]), &xlstr(name)]))
+}
+
+fn build_xls_with_pivot(sxvs: u16, dcon: Option<Vec<u8>>, cache_stream: Option<Vec<u8>>) -> Vec<u8> {
+    // Build worksheet 0 ("Data") with real header + data rows so .xlsx round-trip resolves the source.
+    let label = |r: u16, c: u16, s: &str| rec(0x0204, &cat(&[&cell(r, c, 0), &xlstr(s)]));
+    let number = |r: u16, c: u16, v: f64| rec(0x0203, &cat(&[&cell(r, c, 0), &v.to_le_bytes()]));
+    let sheet0 = cat(&[
+        &bof(0x0010),
+        &label(0, 0, "Region"),
+        &label(0, 1, "Product"),
+        &label(0, 2, "Date"),
+        &label(0, 3, "Sales"),
+        &label(1, 0, "East"),
+        &label(1, 1, "Apples"),
+        &number(1, 2, 45292.0),
+        &number(1, 3, 100.0),
+        &eof(),
+    ]);
+    // Build worksheet 1 ("Report") containing SxView, 4 SxVd fields (Region, Product, Date, Sales),
+    // SxVi items, SxVdEx, SxIvd (rows=[0], cols=[-2, 1]), SxPi (page=[2]), SxDi (Sum+Count of Sales), SxEx.
+    let mut sxview_payload = u16s(&[
+        2, 8, 0, 4, // rwFirst..colLast (A3:E9)
+        2, 4, 1, // rwFirstHead, rwFirstData, colFirstData
+        0, 0, // iCache=0, reserved
+        2, 0, // sxaxis4Data=Col(2), ipos4Data=0
+        4, 1, 2, 1, 2, // cDim=4, cDimRw=1, cDimCol=2, cDimPg=1, cDimData=2
+        4, 4, // cRw, cCol
+        0x0003, 0, // grbit: fRwGrand | fColGrand
+        7, 0xFFFF, // cchName="SalesPT", cchData=absent
+    ]);
+    sxview_payload.extend_from_slice(&xlstr_nocch("SalesPT"));
+    let sxview = rec(0x00B0, &sxview_payload);
+
+    // Field 0 (Region): row axis, default subtotal on, Outline + subtotalTop=true, East collapsed, West hidden.
+    let vd0 = rec(0x00B1, &cat(&[&u16s(&[1, 1, 1, 2, 0xFFFF])]));
+    let vi0_0 = rec(0x00B2, &cat(&[&u16s(&[0, 0x0002, 0, 10]), &xlstr_nocch("East Coast")])); // collapsed + custom caption
+    let vi0_1 = rec(0x00B2, &u16s(&[0, 0x0001, 1, 0xFFFF])); // hidden
+    let vdex0 = rec(0x0100, &cat(&[&(0x0060_0600u32).to_le_bytes(), &0u32.to_le_bytes(), &u16s(&[0, 0])])); // asc autoSort by di 0 + outline + subtotalTop
+
+    // Field 1 (Product): col axis, default subtotal off, Tabular (outline=0), subtotalTop=false.
+    let vd1 = rec(0x00B1, &cat(&[&u16s(&[2, 0, 0, 1, 4]), &xlstr_nocch("Item")]));
+    let vi1_0 = rec(0x00B2, &u16s(&[0, 0, 0, 0xFFFF]));
+    let vdex1 = rec(0x0100, &cat(&[&0u32.to_le_bytes(), &0u32.to_le_bytes(), &u16s(&[0, 0xFFFF])]));
+
+    // Field 2 (Month grouped from Date): page axis, item 0 selected.
+    let vd2 = rec(0x00B1, &u16s(&[4, 1, 1, 1, 0xFFFF]));
+    let vi2_0 = rec(0x00B2, &u16s(&[0, 0, 0, 0xFFFF]));
+
+    // Field 3 (Sales): data axis.
+    let vd3 = rec(0x00B1, &u16s(&[8, 0, 0, 0, 0xFFFF]));
+
+    let ivd_row = rec(0x00B4, &u16s(&[0]));
+    let ivd_col = rec(0x00B4, &u16s(&[(-2i16) as u16, 1]));
+    let sxpi = rec(0x00B6, &u16s(&[2, 0, 0])); // field 2, item 0
+    let di0 = rec(0x00C5, &cat(&[&u16s(&[3, 0, 0, 0, 0, 0, 12]), &xlstr_nocch("Sum of Sales")]));
+    let di1 = rec(0x00C5, &cat(&[&u16s(&[3, 1, 7, 0, 0, 0, 14]), &xlstr_nocch("Count of Sales")])); // PctOfGrandTotal
+    let sxex = rec(0x00F1, &u16s(&[0, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0, 0x0000, 0xFFFF, 0xFFFF, 0xFFFF, 0])); // drilldown disabled
+
+    let sheet1 = cat(&[
+        &bof(0x0010),
+        &sxview,
+        &vd0,
+        &vi0_0,
+        &vi0_1,
+        &vdex0,
+        &vd1,
+        &vi1_0,
+        &vdex1,
+        &vd2,
+        &vi2_0,
+        &vd3,
+        &ivd_row,
+        &ivd_col,
+        &sxpi,
+        &di0,
+        &di1,
+        &sxex,
+        &eof(),
+    ]);
+
+    let sx_globals = match dcon {
+        Some(d) => cat(&[&rec(0x00D5, &u16s(&[1])), &rec(0x00E3, &u16s(&[sxvs])), &d]),
+        None => cat(&[&rec(0x00D5, &u16s(&[1])), &rec(0x00E3, &u16s(&[sxvs]))]),
+    };
+    let head = cat(&[&bof(0x0005), &rec(0x0042, &u16s(&[1252])), &sx_globals]);
+    let bs0_len = boundsheet(0, "Data").len();
+    let bs1_len = boundsheet(0, "Report").len();
+    let s0_off = (head.len() + bs0_len + bs1_len + eof().len()) as u32;
+    let s1_off = s0_off + sheet0.len() as u32;
+    let workbook = cat(&[&head, &boundsheet(s0_off, "Data"), &boundsheet(s1_off, "Report"), &eof(), &sheet0, &sheet1]);
+
+    let mut streams: Vec<(&str, &[u8])> = vec![("Workbook", &workbook)];
+    if let Some(c) = &cache_stream {
+        streams.push(("_SX_DB_CUR/0001", c));
+    }
+    craft_cfb::write_streams(craft_cfb::Version::V3, &streams).unwrap()
+}
+
+#[test]
+fn xls_pivottable_imports_full_structure_and_roundtrips_to_xlsx() {
+    let dconref = {
+        // Data!$A$1:$D$5: rwFirst=0, rwLast=4, colFirst=0, colLast=3, stFile="\x02Data"
+        let mut p = u16s(&[0, 4]);
+        p.push(0);
+        p.push(3);
+        p.extend_from_slice(&5u16.to_le_bytes());
+        p.push(0); // compressed
+        p.push(2); // internal sheet marker
+        p.extend_from_slice(b"Data");
+        rec(0x0051, &p)
+    };
+    let cache = cat(&[
+        &rec(0x00C6, &cat(&[&4u32.to_le_bytes(), &u16s(&[1, 0, 0, 0, 4, 4])])),
+        &sxfdb(0x0001, 0xFFFF, 2, "Region"),
+        &rec(0x00CD, &xlstr("East")),
+        &rec(0x00CD, &xlstr("West")),
+        &sxfdb(0x0001, 0xFFFF, 1, "Product"),
+        &rec(0x00CD, &xlstr("Apples")),
+        &sxfdb(0x0011, 2, 1, "Date"),
+        &rec(0x00D8, &u16s(&[5 << 2])), // Months
+        &rec(0x00CD, &xlstr("Jan")),
+        &sxfdb(0x0020, 0xFFFF, 0, "Sales"),
+        &eof(),
+    ]);
+    let bytes = build_xls_with_pivot(1, Some(dconref), Some(cache));
+    let (wb, report) = read_xls(&bytes).unwrap();
+    assert!(report.warnings.iter().all(|w| !w.contains("PivotTables in .xls files are not imported yet")), "{:?}", report.warnings);
+    let report_sheet = wb.sheet(1).unwrap();
+    assert_eq!(report_sheet.pivots.len(), 1);
+    let pt = &report_sheet.pivots[0];
+    assert_xls_pivot_table_and_axes(pt);
+    assert_xls_pivot_values_and_filters(pt);
+
+    // Export to .xlsx and re-read preserves the imported PivotTable.
+    let xlsx = write_xlsx(&wb).unwrap();
+    let (reopened, _) = read_xlsx(&xlsx).unwrap();
+    let pt2 = &reopened.sheet(1).unwrap().pivots[0];
+    assert_eq!(pt2.name, "SalesPT");
+    assert_eq!(pt2.source, "Data!$A$1:$D$5");
+    assert_eq!(pt2.values_position, Some(0));
+    assert_eq!(pt2.columns[0].layout, Some(gridcraft_model::PivotLayout::Tabular));
+}
+
+fn assert_xls_pivot_table_and_axes(pt: &gridcraft_model::PivotTable) {
+    assert_eq!(pt.name, "SalesPT");
+    assert_eq!(pt.source, "Data!$A$1:$D$5");
+    assert_eq!(pt.anchor, CellRef::new(2, 0));
+    assert_eq!(pt.last_range, Some(RangeRef::new(CellRef::new(2, 0), CellRef::new(8, 4))));
+    assert_eq!(pt.layout, gridcraft_model::PivotLayout::Outline);
+    assert!(pt.subtotals_top);
+    assert!(!pt.enable_show_details);
+    assert!(!pt.values_on_rows);
+    assert_eq!(pt.values_position, Some(0));
+    assert_eq!(pt.rows.len(), 1);
+    assert_eq!(pt.rows[0].source_col, "Region");
+    assert_eq!(pt.rows[0].sort, gridcraft_model::PivotSort::Asc);
+    assert_eq!(pt.rows[0].sort_by.as_deref(), Some("Sum of Sales"));
+    assert_eq!(pt.rows[0].collapsed_items, vec!["East"]);
+    assert_eq!(pt.rows[0].item_captions, vec![("East".into(), "East Coast".into())]);
+    assert_eq!(pt.columns.len(), 1);
+    assert_eq!(pt.columns[0].source_col, "Product");
+    assert_eq!(pt.columns[0].caption.as_deref(), Some("Item"));
+    assert_eq!(pt.columns[0].layout, Some(gridcraft_model::PivotLayout::Tabular));
+    assert_eq!(pt.columns[0].subtotal, Some(false));
+    assert_eq!(pt.columns[0].subtotal_top, Some(false));
+}
+
+fn assert_xls_pivot_values_and_filters(pt: &gridcraft_model::PivotTable) {
+    assert_eq!(pt.values.len(), 2);
+    assert_eq!(pt.values[0].func, gridcraft_model::PivotFunc::Sum);
+    assert_eq!(pt.values[1].func, gridcraft_model::PivotFunc::Count);
+    assert_eq!(pt.values[1].show_as, gridcraft_model::PivotShowAs::PercentOfGrandTotal);
+    assert_eq!(pt.filters.len(), 2);
+    assert_eq!(pt.filters[0].source_col, "Region");
+    assert_eq!(pt.filters[0].selected, Some(vec!["East".into()]));
+    assert_eq!(pt.filters[1].source_col, "Date");
+    assert_eq!(pt.filters[1].date_group, gridcraft_model::PivotDateGroup::Months);
+    assert_eq!(pt.filters[1].selected, Some(vec!["Jan".into()]));
+}
+
+#[test]
+fn xls_pivottable_external_source_warns_and_keeps_plain_cells() {
+    let cache = cat(&[
+        &rec(0x00C6, &cat(&[&1u32.to_le_bytes(), &u16s(&[1, 0, 0, 0, 1, 1])])),
+        &sxfdb(0x0001, 0xFFFF, 1, "Region"),
+        &rec(0x00CD, &xlstr("East")),
+        &eof(),
+    ]);
+    let bytes = build_xls_with_pivot(2, None, Some(cache));
+    let (wb, report) = read_xls(&bytes).unwrap();
+    assert!(wb.sheet(1).unwrap().pivots.is_empty());
+    assert!(report.warnings.iter().any(|w| w.contains("external data source")), "{:?}", report.warnings);
+}

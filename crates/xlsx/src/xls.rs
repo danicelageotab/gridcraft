@@ -91,7 +91,12 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
     let read = x::read_with(bytes, limits).map_err(error)?;
     let book = read.workbook;
     let mut report = ReadReport::default();
+    let mut had_pivot_warning = false;
     for w in &read.warnings {
+        if matches!(w, x::Warning::PivotTables) {
+            had_pivot_warning = true;
+            continue;
+        }
         report.warn(warning(w));
     }
 
@@ -157,6 +162,10 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
     if crate::import_rules::follow_sheet_renames(&mut wb, &stored, &sheet_names) {
         report.warn(crate::import_rules::REPAIRED_ONLY);
     }
+    let pivot_summary = crate::xls_pivot::import_xls_pivots(bytes, &mut wb, &stored, &sheet_names, &mut report);
+    if had_pivot_warning && pivot_summary.imported == 0 && pivot_summary.skipped == 0 {
+        report.warn(warning(&x::Warning::PivotTables));
+    }
     // Every .xls formula is a legacy (pre-dynamic-array) one: read with Excel's implicit `@`, like
     // an .xlsx formula without `cm`. Ctrl+Shift+Enter arrays are read as they are.
     let legacy = wb.sheets.iter().enumerate().map(|(si, s)| (si, legacy_cells(s))).collect();
@@ -168,7 +177,7 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
     // The overview comes first.
     report.warnings.insert(
         0,
-        "Imported from an Excel 97-2003 (.xls) workbook: values, formulas, cell formatting, merged cells, column widths, row heights, defined names and data validation were read. Charts, pictures, comments and other features are not imported yet. Save as .xlsx; saving .xls is not supported.".into(),
+        "Imported from an Excel 97-2003 (.xls) workbook: values, formulas, cell formatting, merged cells, column widths, row heights, defined names, PivotTables and data validation were read. Charts, pictures, comments and other features are not imported yet. Save as .xlsx; saving .xls is not supported.".into(),
     );
     if let Some(notice) = crate::export_names::import_notice(&wb, functions) {
         report.warnings.insert(0, notice);

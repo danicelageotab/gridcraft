@@ -248,13 +248,15 @@ fn undo(s: &mut Session, p: &Json) -> Result<Json> {
         let cur_wb = d.wb.clone();
         // Redo goes back to the undone edit's cells, not wherever the user clicked before undoing (#1855).
         let cur_selection = e.selection.clone();
+        let cur_sheet_selections = d.sheet_selections.clone();
         label = e.label.clone();
         d.wb = e.wb;
         d.selection = e.selection;
+        d.sheet_selections = e.sheet_selections;
         // Step by step: a rename and a new sheet undone together match up only one step apart.
         super::extra::keep_view_modes(d, &cur_wb);
         super::view::keep_zoom(d, &cur_wb);
-        crate::push_history(&mut d.redo, label.clone(), cur_wb, &d.wb, cur_selection);
+        crate::push_history(&mut d.redo, label.clone(), cur_wb, &d.wb, cur_selection, cur_sheet_selections);
     }
     super::extra::keep_watch_list(&now, &mut d.wb);
     super::extra::keep_page_breaks(d, &now);
@@ -272,12 +274,14 @@ fn redo(s: &mut Session, p: &Json) -> Result<Json> {
         let Some(e) = d.redo.pop() else { break };
         let cur_wb = d.wb.clone();
         let cur_selection = d.selection.clone();
+        let cur_sheet_selections = d.sheet_selections.clone();
         label = e.label.clone();
         d.wb = e.wb;
         d.selection = e.selection;
+        d.sheet_selections = e.sheet_selections;
         super::extra::keep_view_modes(d, &cur_wb);
         super::view::keep_zoom(d, &cur_wb);
-        crate::push_history(&mut d.undo, label.clone(), cur_wb, &d.wb, cur_selection);
+        crate::push_history(&mut d.undo, label.clone(), cur_wb, &d.wb, cur_selection, cur_sheet_selections);
     }
     super::extra::keep_watch_list(&now, &mut d.wb);
     super::extra::keep_page_breaks(d, &now);
