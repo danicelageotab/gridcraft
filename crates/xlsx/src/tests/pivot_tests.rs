@@ -1177,6 +1177,59 @@ fn pivot_slicer_round_trips() {
 }
 
 #[test]
+fn pivot_slicer_cache_uses_excel_extension_uri() {
+    const EXCEL_URI: &str = "{725AE2AE-9491-48be-B2B4-4EB974FC3084}";
+    const LEGACY_URI: &str = "{B32A0D14-FB34-4B6B-9E93-C2C0030C7C23}";
+
+    let assert_excel_ext = |bytes: &[u8]| {
+        let parts = unzip(bytes);
+        let slicer_cache = String::from_utf8(parts["xl/slicerCaches/slicerCache1.xml"].clone()).unwrap();
+        let id = slicer_cache.split("pivotCacheId=\"").nth(1).and_then(|r| r.split('"').next()).expect("slicer pivotCacheId");
+        let expected = format!(
+            r#"<ext uri="{EXCEL_URI}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:pivotCacheDefinition pivotCacheId="{id}"/></ext>"#
+        );
+        let caches: Vec<String> = parts
+            .iter()
+            .filter(|(k, _)| k.starts_with("xl/pivotCache/pivotCacheDefinition") && k.ends_with(".xml"))
+            .map(|(_, v)| String::from_utf8(v.clone()).unwrap())
+            .collect();
+        assert!(caches.iter().any(|c| c.contains(&expected)), "missing Excel extension URI {expected} in {caches:?}");
+        assert!(caches.iter().all(|c| !c.contains(LEGACY_URI)), "unexpected legacy URI in {caches:?}");
+    };
+
+    // Fresh save writes Excel's URI.
+    let saved = write_xlsx(&slicer_workbook()).unwrap();
+    assert_excel_ext(&saved);
+
+    // Re-saving a workbook that already uses Excel's URI preserves it.
+    let (reopened, report) = read_xlsx(&saved).unwrap();
+    assert!(report.warnings.iter().all(|w| !w.contains("slicer")), "{:?}", report.warnings);
+    let resaved = write_xlsx(&reopened).unwrap();
+    assert_excel_ext(&resaved);
+
+    // Files saved by older GridCraft builds with the non-Excel URI still bind their slicers and
+    // upgrade to Excel's URI on re-save.
+    let mut legacy_parts = unzip(&saved);
+    let mut replaced = 0usize;
+    for (k, v) in &mut legacy_parts {
+        if k.starts_with("xl/pivotCache/pivotCacheDefinition") && k.ends_with(".xml") {
+            let xml = String::from_utf8(v.clone()).unwrap();
+            if xml.contains(EXCEL_URI) {
+                *v = xml.replace(EXCEL_URI, LEGACY_URI).into_bytes();
+                replaced += 1;
+            }
+        }
+    }
+    assert_eq!(replaced, 1);
+    let refs: Vec<(&str, &[u8])> = legacy_parts.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let (from_legacy, report) = read_xlsx(&super::make_zip(&refs)).unwrap();
+    assert!(report.warnings.iter().all(|w| !w.contains("slicer")), "{:?}", report.warnings);
+    assert_eq!(from_legacy.sheet(1).unwrap().slicers.len(), 1);
+    let upgraded = write_xlsx(&from_legacy).unwrap();
+    assert_excel_ext(&upgraded);
+}
+
+#[test]
 fn pivot_slicer_cache_keeps_a_unicode_case_variant_selected() {
     let mut wb = slicer_workbook();
     wb.sheet_mut(0).unwrap().cells.set(at("B2"), Cell::value(Value::text("Éclair")));
