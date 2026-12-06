@@ -374,10 +374,17 @@ pub fn handle(app: &mut SheetApp, ctx: &egui::Context, method: &str, p: &Json) -
                         // The dialog's sheet can't be shown again (a text-box draft on the picked
                         // sheet could not be saved): the command stays unrun, the dialog open.
                         app.dialog = Some(d);
-                        return err(e);
+                        return err(&e);
+                    }
+                    if let Err(e) = crate::dialogs::validate_dialog(&d) {
+                        app.dialog = Some(d);
+                        return err(&e);
                     }
                     let params = crate::dialogs::build_params(&d);
                     let home = app.ui_window();
+                    if crate::dialogs::is_deferred_pivot_dialog(&d) && crate::pivot_pane::queue_deferred_command(app, cmd, params.clone()) {
+                        return ok(Json::Null);
+                    }
                     let r = app.run(cmd, params);
                     if r.is_err() {
                         app.return_dialog(home, d);

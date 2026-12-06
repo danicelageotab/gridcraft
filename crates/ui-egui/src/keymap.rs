@@ -266,6 +266,7 @@ fn lookup_control_alt_shortcuts(ctx: LookupContext) -> Option<Shortcut> {
         V if ctrl_alt || (mac && m.ctrl && m.command) => Shortcut::Dialog("pasteSpecial", json!({})),
         Equals | Plus if ctrl_alt => Shortcut::Zoom(10),
         Minus if ctrl_alt && !mac => Shortcut::Zoom(-10),
+        F5 if ctrl_alt && !s => run("data.refreshAll"),
         F9 if ctrl_alt => run("formulas.calculateNow"),
         // Python in cells (Cmd+Option on macOS too).
         P if ctrl_alt && s => Shortcut::PythonMode,
@@ -298,6 +299,7 @@ fn lookup_alt_shortcuts(ctx: LookupContext) -> Option<Shortcut> {
         ArrowLeft if alt && !s && mac => run("sheet.previous"),
         F1 if alt && s => run("home.insertSheet"),
         F1 if alt => run("insert.chart"),
+        F5 if alt && !s => run("pivot.refresh"),
         F10 if alt && s => Shortcut::Dialog("errorChecking", json!({})),
         _ => return None,
     })

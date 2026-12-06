@@ -519,7 +519,7 @@ impl CellText {
 
 fn filter_text_inset(q: &QuadrantPaint<'_>, cell: CellRef, rect: Rect) -> f32 {
     let z = q.geo.z;
-    if q.pivot_buttons.contains_key(&cell) {
+    if q.pivot_buttons.contains_filter(&cell) {
         pivot_buttons::rect(q.geo, q.sheet, cell).map_or(0.0, |button| rect.right() - button.left() + 2.0 * z)
     } else {
         q.sheet.filter_button_space(cell) * z
@@ -556,6 +556,11 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
         let r = Rect::from_min_size(pos2(rect.left() + 2.0, rect.center().y - 6.0 * z), vec2(12.0 * z, 12.0 * z));
         paint_cf_icon(p, r, set, *idx);
         text_left += 15.0 * z;
+    }
+    if q.pivot_buttons.toggle(&c).is_some()
+        && let Some(tr) = pivot_buttons::toggle_rect(geo, sh, wb, c)
+    {
+        text_left += tr.width() + 4.0 * z;
     }
     if cfl.as_ref().is_some_and(|l| l.hide_value) || v.is_empty() {
         return;
@@ -883,12 +888,31 @@ fn paint_filter_buttons(q: &QuadrantPaint<'_>, range: RangeRef) {
         }
         paint_filter_button(p, filter_button_rect(geo, sh, c), active);
     }
-    for (&c, button) in q.pivot_buttons {
+    for (&c, button) in &q.pivot_buttons.filters {
         if range.contains(c)
             && let Some(rect) = pivot_buttons::rect(geo, sh, c)
         {
             paint_filter_button(p, rect, button.active);
         }
+    }
+    for (&c, toggle) in q.pivot_buttons.toggles_iter() {
+        if range.contains(c)
+            && let Some(rect) = pivot_buttons::toggle_rect(geo, sh, q.workbook, c)
+        {
+            paint_pivot_toggle(p, rect, toggle.collapsed, q.tokens, geo.z);
+        }
+    }
+}
+
+fn paint_pivot_toggle(p: &Painter, rect: Rect, collapsed: bool, t: &Tokens, z: f32) {
+    p.rect(rect, (1.5 * z).min(2.0), t.grid_bg, Stroke::new(1.0, t.text_dim), StrokeKind::Inside);
+    let m = (rect.width() * 0.24).max(2.0);
+    let cy = rect.center().y;
+    let cx = rect.center().x;
+    let stroke = Stroke::new((1.2 * z).max(1.0), t.text);
+    p.line_segment([pos2(rect.left() + m, cy), pos2(rect.right() - m, cy)], stroke);
+    if collapsed {
+        p.line_segment([pos2(cx, rect.top() + m), pos2(cx, rect.bottom() - m)], stroke);
     }
 }
 

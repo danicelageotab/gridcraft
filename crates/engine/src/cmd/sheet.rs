@@ -851,8 +851,12 @@ fn insert_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let r = target_range(s, p)?;
     let sheet = target_sheet(s, p)?;
     match shift {
-        "row" | "entireRow" => return insert_lines(s, &json!({"rows": format!("{}:{}", r.start.row + 1, r.end.row + 1), "sheet": sheet}), Axis::Rows),
-        "column" | "entireColumn" => return insert_lines(s, &json!({"cols": RangeRef::cols(r.start.col, r.end.col).a1(), "sheet": sheet}), Axis::Cols),
+        "row" | "entireRow" => {
+            return insert_lines(s, &json!({"rows": format!("{}:{}", r.start.row + 1, r.end.row + 1), "sheet": sheet}), Axis::Rows);
+        }
+        "column" | "entireColumn" => {
+            return insert_lines(s, &json!({"cols": RangeRef::cols(r.start.col, r.end.col).a1(), "sheet": sheet}), Axis::Cols);
+        }
         _ => {}
     }
     let e = Edit::InsertCells { axis: if shift == "right" { Axis::Cols } else { Axis::Rows }, range: r };
@@ -892,8 +896,12 @@ fn delete_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let r = target_range(s, p)?;
     let sheet = target_sheet(s, p)?;
     match shift {
-        "row" | "entireRow" => return delete_lines(s, &json!({"rows": format!("{}:{}", r.start.row + 1, r.end.row + 1), "sheet": sheet}), Axis::Rows),
-        "column" | "entireColumn" => return delete_lines(s, &json!({"cols": RangeRef::cols(r.start.col, r.end.col).a1(), "sheet": sheet}), Axis::Cols),
+        "row" | "entireRow" => {
+            return delete_lines(s, &json!({"rows": format!("{}:{}", r.start.row + 1, r.end.row + 1), "sheet": sheet}), Axis::Rows);
+        }
+        "column" | "entireColumn" => {
+            return delete_lines(s, &json!({"cols": RangeRef::cols(r.start.col, r.end.col).a1(), "sheet": sheet}), Axis::Cols);
+        }
         _ => {}
     }
     let e = Edit::DeleteCells { axis: if shift == "left" { Axis::Cols } else { Axis::Rows }, range: r };

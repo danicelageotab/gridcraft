@@ -1,6 +1,6 @@
 use super::items::{
-    Acc, ByValue, CompiledGrouping, FieldItems, FilterSelection, build_tree, collect_siblings, date_flags, distinct_labels, item_label_grouped,
-    label_passes, selects,
+    Acc, ByValue, CompiledGrouping, FieldItems, FilterSelection, build_tree, collect_siblings, date_flags, distinct_labels, is_collapsed,
+    item_label_grouped, label_passes, selects,
 };
 use super::output::{
     AggMap, CellKind, ChartValueSeries, ColKind, ColSpec, Ctx, Grid, LabelScope, Line, LineKind, Output, RowKind, ValSrc, caption,
@@ -11,8 +11,8 @@ use gridcraft_model::PivotValueFilter;
 
 use super::{
     CalcItemSet, CalcSet, CellError, CellRef, HashMap, HashSet, MAX_AXIS_FIELDS, MAX_COLS, MAX_INDEXED_CELLS, MAX_VALUE_FIELDS, NumFmt,
-    PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotItemRef, PivotLayout, PivotShowAs, PivotTable, PivotValue, Source, Value,
-    Workbook, read_pivot_source, value_key,
+    PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotItemRef, PivotLayout, PivotShowAs, PivotTable, PivotToggle, PivotValue,
+    Source, Value, Workbook, read_pivot_source, value_key,
 };
 
 /// Why Show Details turns a cell down when it isn't a value cell of a PivotTable (the front end
@@ -342,7 +342,12 @@ fn row_label_key(
     }
 }
 
-fn write_headers(g: &mut Grid, input: HeaderInput<'_>, label_keys: &mut HashMap<(u32, u32), String>) -> Result<(), String> {
+fn write_headers(
+    g: &mut Grid,
+    input: HeaderInput<'_>,
+    toggles: &mut Vec<PivotToggle>,
+    label_keys: &mut HashMap<(u32, u32), String>,
+) -> Result<(), String> {
     let HeaderInput {
         vals,
         row_fields,
@@ -472,6 +477,19 @@ fn write_headers(g: &mut Grid, input: HeaderInput<'_>, label_keys: &mut HashMap<
                                     label_path_key("cl", v_name.as_deref(), col_fields, col_items, &spec.path[..=fi]),
                                 );
                                 g.set(first_level + lv, c, item.shown_value(), CellKind::ColLabel, 0, fmt);
+                                if fi + 1 < col_fields.len() {
+                                    let field = col_fields[fi];
+                                    let collapsed = is_collapsed(field, &item.label);
+                                    if collapsed || spec.path.len() > fi + 1 {
+                                        toggles.push(PivotToggle {
+                                            row: (first_level + lv) as u32,
+                                            col: c as u32,
+                                            field: field.source_col.clone(),
+                                            item: item.label.clone(),
+                                            collapsed,
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -1269,11 +1287,20 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
     let mut lines: Vec<Line> = Vec::new();
     if row_levels == 0 {
         if k > 0 {
-            lines.push(Line { kind: LineKind::Item(false), leaf: true, path: vec![], values: true, labels: vec![], vi: None, cat_col: None });
+            lines.push(Line {
+                kind: LineKind::Item(false),
+                leaf: true,
+                path: vec![],
+                values: true,
+                labels: vec![],
+                vi: None,
+                toggles: Vec::new(),
+                cat_col: None,
+            });
         }
     } else {
         if pt.layout == PivotLayout::Tabular {
-            ctx.flatten_tabular(&row_tree, 0, None, &mut Vec::new(), &[], &mut Vec::new(), &mut lines);
+            ctx.flatten_tabular(&row_tree, 0, None, &mut Vec::new(), &[], &[], &mut Vec::new(), &mut lines);
         } else {
             ctx.flatten(&row_tree, 0, None, &mut Vec::new(), &mut Vec::new(), &mut lines);
         }
@@ -1286,6 +1313,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
                 values: true,
                 labels: vec![(0, Value::text(text), 0, None, LabelScope::Grand)],
                 vi,
+                toggles: Vec::new(),
                 cat_col: None,
             };
             if on_rows {
@@ -1374,10 +1402,12 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
             row_label_cols: 1,
             col_roles: vec![],
             data: vec![],
+            toggles: vec![],
             label_keys,
         });
     }
 
+    let mut toggles: Vec<PivotToggle> = Vec::new();
     write_headers(
         &mut g,
         HeaderInput {
@@ -1403,6 +1433,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
             classic: pt.classic_layout,
             show_values_row: pt.show_values_row,
         },
+        &mut toggles,
         &mut label_keys,
     )?;
     let val_name = |vi: usize| vals.get(vi).map(|(_, value)| value.name.clone()).unwrap_or_default();
@@ -1501,6 +1532,13 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
             label_keys.insert((r as u32, *c as u32), row_label_key(*scope, line, vpos, &val_names, &row_fields, &row_items));
             g.set(r, *c, v.clone(), ck.0, *indent, fmt.clone());
         }
+        toggles.extend(line.toggles.iter().map(|(c, field, item, collapsed)| PivotToggle {
+            row: r as u32,
+            col: *c as u32,
+            field: field.clone(),
+            item: item.clone(),
+            collapsed: *collapsed,
+        }));
         if !line.values {
             continue;
         }
@@ -1521,6 +1559,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
         row_label_cols: l as u32,
         col_roles,
         data,
+        toggles,
         label_keys,
     })
 }

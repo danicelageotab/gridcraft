@@ -14,8 +14,8 @@ use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, nu
 use gridcraft_model::{
     Cell, Chart, Color, HAlign, NumFmt, PivotBaseField, PivotBaseItem, PivotColRole, PivotDataCell, PivotDateGroup, PivotField, PivotFilter,
     PivotFunc, PivotIndexError, PivotItemRef, PivotLayout, PivotLookup, PivotManualGroup, PivotNumericBucket, PivotNumericGroup, PivotRowRole,
-    PivotShowAs, PivotSort, PivotSource, PivotStyleGrid, PivotStyleLayout, PivotTable, PivotValue, Series, SlicerCrossFilter, Style, StyleId,
-    Workbook, pivot_item_key, pivot_key,
+    PivotShowAs, PivotSort, PivotSource, PivotStyleGrid, PivotStyleLayout, PivotTable, PivotToggle, PivotToggles, PivotValue, Series,
+    SlicerCrossFilter, Style, StyleId, Workbook, pivot_item_key, pivot_key,
 };
 
 use crate::pivot_calc::{CalcItemSet, CalcSet};
@@ -539,6 +539,7 @@ fn render_report_with(wb: &mut Workbook, sheet: usize, idx: usize, policy: Confl
         index.set_cells(out.data);
         index.set_label_keys(out.label_keys);
         p.data_index = index;
+        p.toggles = if out.toggles.is_empty() { PivotToggles::default() } else { PivotToggles(Some(std::sync::Arc::new(out.toggles))) };
     }
     Ok(area)
 }

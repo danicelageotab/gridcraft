@@ -29,6 +29,47 @@ pub(super) fn dispatch_layout(app: &mut SheetApp, base_info: &Json, command: &'s
     }
 }
 
+/// Returns the active deferred preview JSON for `pivot_id` when "Defer Layout Update"
+/// is enabled and targeting the active document and PivotTable.
+pub(crate) fn deferred_info(app: &SheetApp, pivot_id: u32) -> Option<&Json> {
+    let doc = app.session.active()?;
+    app.grid.pivot_defer.preview_for(doc.uid, pivot_id)
+}
+
+/// Stages a layout command into `DeferredLayout` when "Defer Layout Update" is enabled,
+/// returning `true` if queued (so the caller skips running it live).
+pub(crate) fn queue_deferred_command(app: &mut SheetApp, command: &'static str, params: Json) -> bool {
+    if !app.grid.pivot_defer.enabled {
+        return false;
+    }
+    let Some((doc_uid, revision, pivot_id, pivot_name)) = app.session.active().and_then(|doc| {
+        let sh = doc.wb.active()?;
+        let pt = params
+            .get("pivot")
+            .and_then(Json::as_u64)
+            .and_then(|id| sh.pivots.iter().find(|p| u64::from(p.id) == id))
+            .or_else(|| params.get("pivot").and_then(Json::as_str).and_then(|name| sh.pivots.iter().find(|p| p.name.eq_ignore_ascii_case(name))))
+            .or_else(|| crate::ribbon::selected_pivot(app))
+            .or_else(|| sh.pivots.last())?;
+        Some((doc.uid, doc.revision, pt.id, pt.name.clone()))
+    }) else {
+        return false;
+    };
+    let key = (doc_uid, revision, pivot_name.clone());
+    if app.grid.pivot_fields.as_ref().is_none_or(|(k, _)| *k != key) {
+        let Ok(info) = app.session.run("pivot.fields", json!({"pivot": pivot_name})) else {
+            return false;
+        };
+        app.grid.pivot_fields = Some((key, info));
+    }
+    let Some((_, base_info)) = app.grid.pivot_fields.clone() else {
+        return false;
+    };
+    app.grid.pivot_defer.sync(doc_uid, revision, pivot_id, &base_info);
+    app.grid.pivot_defer.queue(&base_info, command, params);
+    true
+}
+
 /// Draws the PivotTable Fields pane: add/remove fields, search, move them between areas, sort/group/value settings, refresh, calculated field, report layout, and deferred layout updates.
 pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     let Some(name) = active_pivot(app) else { return };

@@ -282,6 +282,11 @@ impl<'a> FieldLayout<'a> {
             }
         });
         ui.separator();
+        if ui.button(lang.tr("Value Field Settings…")).clicked() {
+            app.open_dialog("pivotValueSettings", json!({"pivot": self.pivot, "index": index, "deferred": app.grid.pivot_defer.enabled}));
+            ui.close();
+        }
+        ui.separator();
     }
 
     fn axis_menu(&self, app: &mut SheetApp, ui: &mut Ui, area: Area, index: usize, field: &str) {
@@ -299,17 +304,20 @@ impl<'a> FieldLayout<'a> {
                 ui.close();
             }
         }
-        for (by, label) in [("years", "Group by Years"), ("quarters", "Group by Quarters"), ("months", "Group by Months"), ("none", "Ungroup")] {
+        ui.separator();
+        for (by, label) in [
+            ("years", "Group by Years"),
+            ("quarters", "Group by Quarters"),
+            ("months", "Group by Months"),
+            ("days", "Group by Days"),
+            ("none", "Ungroup"),
+        ] {
             if ui.button(lang.tr(label)).clicked() {
                 self.dispatch(app, "pivot.group", json!({"pivot": self.pivot, "field": field, "by": by}));
                 ui.close();
             }
         }
         ui.menu_button(lang.tr("More Date Grouping"), |ui| {
-            if ui.button(lang.tr("Group by Days")).clicked() {
-                self.dispatch(app, "pivot.group", json!({"pivot": self.pivot, "field": field, "by": "days"}));
-                ui.close();
-            }
             for (levels, label) in [
                 (json!(["years", "quarters", "months"]), "Years + Quarters + Months"),
                 (json!(["years", "quarters"]), "Years + Quarters"),
@@ -321,6 +329,10 @@ impl<'a> FieldLayout<'a> {
                 }
             }
         });
+        if ui.button(lang.tr("Group…")).clicked() {
+            app.open_dialog("pivotGroup", json!({"pivot": self.pivot, "field": field, "deferred": app.grid.pivot_defer.enabled}));
+            ui.close();
+        }
         ui.separator();
     }
 

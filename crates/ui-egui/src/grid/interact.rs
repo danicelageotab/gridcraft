@@ -468,6 +468,20 @@ fn handle_press(app: &mut SheetApp, input: &InteractionInput<'_>) {
         return;
     }
     let c = geo.cell_at(sh, p);
+    // In-grid PivotTable `+/-` expand/collapse button.
+    if app.dialog.is_none()
+        && app.editor.is_none()
+        && let Some(toggle) = input.pivot_buttons.toggle(&c)
+        && pivot_buttons::toggle_rect(geo, sh, wb, c).is_some_and(|r| r.contains(p))
+    {
+        if primary_clicked {
+            app.run_or_alert(
+                "pivot.collapse",
+                json!({"pivot": toggle.pivot, "field": toggle.field, "items": [toggle.item], "collapse": !toggle.collapsed}),
+            );
+        }
+        return;
+    }
     // A dialog may be picking this cell as a reference, not opening a filter.
     if app.dialog.is_none()
         && app.editor.is_none()

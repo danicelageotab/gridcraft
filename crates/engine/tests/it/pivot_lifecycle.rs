@@ -68,7 +68,11 @@ fn h8_refresh_refuses_formatted_empty_cells_unless_replace_and_refuses_merged_ce
     assert!(s.doc().unwrap().wb.sheet(0).unwrap().pivots.is_empty());
 
     // Inserting with replace: true overwrites the formatted empty cell cleanly.
-    run(&mut s, "insert.pivotTable", json!({"source": "A1:D5", "destination": "Sheet1!H3", "rows": ["Region"], "values": ["Sales"], "replace": true}));
+    run(
+        &mut s,
+        "insert.pivotTable",
+        json!({"source": "A1:D5", "destination": "Sheet1!H3", "rows": ["Region"], "values": ["Sales"], "replace": true}),
+    );
     assert_eq!(cell_val(&s.doc().unwrap().wb, 0, "I6"), Value::number(100.0));
 
     // Growing into a newly formatted empty cell next to the report refuses without replace: true.
@@ -81,10 +85,7 @@ fn h8_refresh_refuses_formatted_empty_cells_unless_replace_and_refuses_merged_ce
     // Merged cells overlapping a PivotTable are refused even with replace: true, and stay intact.
     run(&mut s, "home.mergeCells", json!({"range": "K4:L5"}));
     run(&mut s, "cell.set", json!({"cell": "K4", "input": "Banner"}));
-    let err = s
-        .execute("pivot.addField", json!({"field": "Product", "area": "columns", "replace": true}))
-        .unwrap_err()
-        .to_string();
+    let err = s.execute("pivot.addField", json!({"field": "Product", "area": "columns", "replace": true})).unwrap_err().to_string();
     assert!(err.to_ascii_lowercase().contains("merged"), "expected merged-cell refusal, got: {err}");
     let sh = s.doc().unwrap().wb.sheet(0).unwrap();
     assert_eq!(sh.merges.len(), 1);
@@ -220,11 +221,8 @@ fn h9_multiple_report_filters_keep_origin_at_row_1_and_push_body_down() {
 
     // Creating directly with 2 report filters on a new sheet starts at A1 with anchor A4.
     let mut s2 = sales_session();
-    let res = run(
-        &mut s2,
-        "insert.pivotTable",
-        json!({"source": "A1:D5", "rows": ["Region"], "values": ["Sales"], "filters": ["Product", "Channel"]}),
-    );
+    let res =
+        run(&mut s2, "insert.pivotTable", json!({"source": "A1:D5", "rows": ["Region"], "values": ["Sales"], "filters": ["Product", "Channel"]}));
     assert_eq!(res["anchor"], "A4");
     assert!(res["range"].as_str().unwrap().starts_with("A1:"), "got {}", res["range"]);
 }
@@ -246,11 +244,7 @@ fn h10_sheet_scoped_defined_name_works_on_new_sheet_other_sheet_and_qualified() 
     // 2. Bare sheet-scoped name from active sheet targeting another existing sheet.
     run(&mut s, "home.insertSheet", json!({"name": "Summary"}));
     run(&mut s, "sheet.activate", json!({"sheet": "Q1 Data"}));
-    run(
-        &mut s,
-        "insert.pivotTable",
-        json!({"source": "LocalSales", "destination": "Summary!A3", "rows": ["Region"], "values": ["Sales"]}),
-    );
+    run(&mut s, "insert.pivotTable", json!({"source": "LocalSales", "destination": "Summary!A3", "rows": ["Region"], "values": ["Sales"]}));
     let sum_i = sheet_idx(&s.doc().unwrap().wb, "Summary");
     assert_eq!(cell_val(&s.doc().unwrap().wb, sum_i, "B6"), Value::number(100.0));
 
