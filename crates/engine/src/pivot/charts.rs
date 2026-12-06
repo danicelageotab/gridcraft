@@ -57,6 +57,30 @@ fn rows_ref(sheet: &str, origin: CellRef, col: u32, rows: &[u32]) -> Option<Stri
     }
 }
 
+/// An absolute reference to `(row, col)` cells (contiguous same-column runs joined into a union).
+fn cells_ref(sheet: &str, origin: CellRef, cells: &[(u32, u32)]) -> Option<String> {
+    let q = quote_sheet(sheet);
+    let mut parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while let Some(&(start_r, col)) = cells.get(i) {
+        let mut end_r = start_r;
+        while cells.get(i + 1).is_some_and(|&(nr, nc)| nc == col && Some(nr) == end_r.checked_add(1)) {
+            end_r += 1;
+            i += 1;
+        }
+        i += 1;
+        let c = origin.col.checked_add(col)?;
+        let letters = gridcraft_core::col_to_letters(c);
+        let (a, b) = (origin.row.checked_add(start_r)? + 1, origin.row.checked_add(end_r)? + 1);
+        parts.push(if a == b { format!("{q}!${letters}${a}") } else { format!("{q}!${letters}${a}:${letters}${b}") });
+    }
+    match parts.len() {
+        0 => None,
+        1 => parts.pop(),
+        _ => Some(format!("({})", parts.join(","))),
+    }
+}
+
 /// Most category rows a PivotChart plots.
 const MAX_CHART_ROWS: usize = 10_000;
 
@@ -70,33 +94,58 @@ pub fn chart_series(sheet: &str, origin: CellRef, out: &Output) -> Vec<Series> {
     chart_series_items(sheet, origin, out).into_iter().map(|(s, _)| s).collect()
 }
 
-fn chart_series_items<'a>(sheet: &str, origin: CellRef, out: &'a Output) -> Vec<(Series, &'a [String])> {
+fn chart_series_items(sheet: &str, origin: CellRef, out: &Output) -> Vec<(Series, Vec<String>)> {
+    let make_series = |name: String, categories: Option<String>, values: String| Series {
+        name: Some(format!("\"{}\"", name.replace('"', "\"\""))),
+        categories,
+        values,
+        bubble_sizes: None,
+        color: None,
+        secondary: false,
+        kind: None,
+        quartiles: Default::default(),
+        smooth: false,
+        trendlines: Vec::new(),
+        number_format: None,
+        innermost_categories: false,
+        label_number_format: None,
+        ..Default::default()
+    };
+    if !out.chart_value_rows.is_empty() {
+        let categories = out
+            .chart_value_rows
+            .first()
+            .filter(|s| !s.cats.is_empty())
+            .and_then(|s| cells_ref(sheet, origin, &s.cats[..s.cats.len().min(MAX_CHART_ROWS)]));
+        let mut out_series = Vec::new();
+        for (c, col_items) in &out.chart_cols {
+            let has_col_items = !(col_items.len() == 1 && col_items[0] == "Total");
+            for vs in &out.chart_value_rows {
+                if out_series.len() >= MAX_CHART_SERIES {
+                    return out_series;
+                }
+                let rows = &vs.rows[..vs.rows.len().min(MAX_CHART_ROWS)];
+                let Some(values) = rows_ref(sheet, origin, *c, rows) else { continue };
+                let mut items = if has_col_items { col_items.clone() } else { Vec::new() };
+                items.push(vs.name.clone());
+                let name = items.join(" - ");
+                out_series.push((make_series(name, categories.clone(), values), items));
+            }
+        }
+        return out_series;
+    }
     let rows: Vec<u32> = out.chart_rows.iter().copied().take(MAX_CHART_ROWS).collect();
-    let categories = out.label_col.and_then(|c| rows_ref(sheet, origin, c, &rows));
+    let categories = if !out.chart_row_cats.is_empty() {
+        cells_ref(sheet, origin, &out.chart_row_cats[..out.chart_row_cats.len().min(MAX_CHART_ROWS)])
+    } else {
+        out.label_col.and_then(|c| rows_ref(sheet, origin, c, &rows))
+    };
     out.chart_cols
         .iter()
         .take(MAX_CHART_SERIES)
         .filter_map(|(c, items)| {
-            let name = items.join(" - ");
-            Some((
-                Series {
-                    name: Some(format!("\"{}\"", name.replace('"', "\"\""))),
-                    categories: categories.clone(),
-                    values: rows_ref(sheet, origin, *c, &rows)?,
-                    bubble_sizes: None,
-                    color: None,
-                    secondary: false,
-                    kind: None,
-                    quartiles: Default::default(),
-                    smooth: false,
-                    trendlines: Vec::new(),
-                    number_format: None,
-                    innermost_categories: false,
-                    label_number_format: None,
-                    ..Default::default()
-                },
-                items.as_slice(),
-            ))
+            let values = rows_ref(sheet, origin, *c, &rows)?;
+            Some((make_series(items.join(" - "), categories.clone(), values), items.clone()))
         })
         .collect()
 }
@@ -306,7 +355,8 @@ pub(super) fn rebind_charts(
         return;
     }
     let value_item = out.chart_value_item;
-    let (series, items): (Vec<Series>, Vec<&[String]>) = chart_series_items(sheet, origin, out).into_iter().unzip();
+    let (series, owned_items): (Vec<Series>, Vec<Vec<String>>) = chart_series_items(sheet, origin, out).into_iter().unzip();
+    let items: Vec<&[String]> = owned_items.iter().map(Vec::as_slice).collect();
     let rebuilt_set = rebuilt_item_set(items.iter().copied());
     let rebuilt = |k: &[String]| rebuilt_set.contains(k);
     let mut joined_counts: HashMap<Vec<String>, usize> = HashMap::new();
@@ -396,10 +446,13 @@ mod tests {
             body_offset: 0,
             width: 1000,
             chart_rows: vec![1, 2, 3],
+            chart_row_cats: vec![],
+            chart_value_rows: vec![],
             chart_cols: (1..1000).map(|c| (c, vec![format!("S{c}")])).collect(),
             chart_value_item: false,
             label_col: Some(0),
             row_label_cols: 1,
+            col_roles: vec![],
             data: vec![],
         };
         assert_eq!(chart_series("Sheet1", CellRef::new(0, 0), &out).len(), MAX_CHART_SERIES);

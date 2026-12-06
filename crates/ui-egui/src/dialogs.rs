@@ -302,8 +302,21 @@ impl Dialog {
                 "pivotOptions",
                 "PivotTable Options",
                 "pivot.options",
-                vec![Field::Check { key: "enableShowDetails", label: "Enable show details" }],
-                json!({"pivot": pivot.id, "enableShowDetails": pivot.enable_show_details}),
+                vec![
+                    Field::Check { key: "enableShowDetails", label: "Enable show details" },
+                    Field::Check { key: "autofitOnUpdate", label: "Autofit column widths on update" },
+                    Field::Check { key: "preserveFormatting", label: "Preserve cell formatting on update" },
+                    Field::Text { key: "forEmptyCellsShow", label: "For empty cells show:" },
+                    Field::Text { key: "forErrorValuesShow", label: "For error values show:" },
+                ],
+                json!({
+                    "pivot": pivot.id,
+                    "enableShowDetails": pivot.enable_show_details,
+                    "autofitOnUpdate": pivot.autofit_on_update,
+                    "preserveFormatting": pivot.preserve_formatting,
+                    "forEmptyCellsShow": pivot.empty_caption,
+                    "forErrorValuesShow": pivot.error_caption,
+                }),
             )
         })
     }

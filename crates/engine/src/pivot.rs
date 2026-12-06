@@ -12,9 +12,9 @@ use gridcraft_core::date::datetime_from_serial;
 pub use gridcraft_core::quote_sheet;
 use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, number_to_text, split_sheet};
 use gridcraft_model::{
-    Cell, Chart, Color, HAlign, NumFmt, PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotIndexError, PivotItemRef,
-    PivotLayout, PivotLookup, PivotRowRole, PivotShowAs, PivotSort, PivotSource, PivotStyleGrid, PivotStyleLayout, PivotTable, PivotValue, Series,
-    SlicerCrossFilter, Style, StyleId, Workbook,
+    Cell, Chart, Color, HAlign, NumFmt, PivotColRole, PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotIndexError,
+    PivotItemRef, PivotLayout, PivotLookup, PivotRowRole, PivotShowAs, PivotSort, PivotSource, PivotStyleGrid, PivotStyleLayout, PivotTable,
+    PivotValue, Series, SlicerCrossFilter, Style, StyleId, Workbook,
 };
 
 use crate::pivot_calc::CalcSet;
@@ -133,6 +133,17 @@ impl Source {
 
 /// Absolute reference text for a range on a sheet: `Sheet1!$A$1:$E$20`.
 pub fn range_text(sheet_name: &str, r: RangeRef) -> String {
+    if r.is_full_cols() && !r.is_full_rows() {
+        return format!(
+            "{}!${}:${}",
+            quote_sheet(sheet_name),
+            gridcraft_core::col_to_letters(r.start.col),
+            gridcraft_core::col_to_letters(r.end.col),
+        );
+    }
+    if r.is_full_rows() && !r.is_full_cols() {
+        return format!("{}!${}:${}", quote_sheet(sheet_name), r.start.row as u64 + 1, r.end.row as u64 + 1);
+    }
     let abs = |c: CellRef| format!("${}${}", gridcraft_core::col_to_letters(c.col), c.row as u64 + 1);
     format!("{}!{}:{}", quote_sheet(sheet_name), abs(r.start), abs(r.end))
 }
@@ -384,6 +395,7 @@ pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace
             ));
         }
     }
+    let preserved = if pt.preserve_formatting { capture_preserved_styles(wb, sh, pt.last_range) } else { HashMap::new() };
     // Styles first (the style table is workbook-wide).
     let mut cache: HashMap<Style, StyleId> = HashMap::new();
     let mut cells: Vec<(CellRef, Cell)> = Vec::new();
@@ -393,13 +405,16 @@ pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace
             continue;
         }
         for (ci, oc) in row.iter().enumerate() {
-            if rk == RowKind::Filter && oc.value.is_empty() {
+            if matches!(rk, RowKind::Filter | RowKind::Placeholder) && oc.value.is_empty() {
                 continue;
             }
-            if rk == RowKind::Placeholder && oc.value.is_empty() {
-                continue;
+            let pos = CellRef::new(origin.row + ri as u32, origin.col + ci as u32);
+            let mut st = cell_style(rk, oc);
+            if rk != RowKind::Placeholder
+                && let Some(prev) = preserved.get(&pos)
+            {
+                apply_preserved_style(&mut st, prev);
             }
-            let st = cell_style(rk, oc);
             let id = match cache.get(&st) {
                 Some(id) => *id,
                 None => {
@@ -411,24 +426,11 @@ pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace
             if oc.value.is_empty() && id == StyleId::default() {
                 continue;
             }
-            cells.push((
-                CellRef::new(origin.row + ri as u32, origin.col + ci as u32),
-                Cell { value: oc.value.clone(), formula: None, style: id, rich: Default::default(), py: None },
-            ));
+            cells.push((pos, Cell { value: oc.value.clone(), formula: None, style: id, rich: Default::default(), py: None }));
         }
     }
-    // Column widths that fit the labels, unless the PivotTable keeps its widths on update.
-    let mut widths: HashMap<u32, f32> = HashMap::new();
-    for (c, cell) in cells.iter().filter(|_| pt.autofit_on_update) {
-        if cell.value.is_empty() {
-            continue;
-        }
-        let st = wb.styles.get(cell.style);
-        let text = crate::display::format(&cell.value, st.num_fmt.display_code(wb.region), wb).text;
-        let wpt = crate::cmd::format::approx_text_width(&text, st.font.size, st.font.bold) + st.align.indent as f32 * 9.0 + 14.0;
-        let e = widths.entry(c.col).or_insert(0.0);
-        *e = e.max(wpt.min(320.0));
-    }
+    // Column widths that fit the labels (both growing and shrinking), unless autofit is off.
+    let widths = if pt.autofit_on_update { compute_autofit_widths(wb, sheet, area, pt.last_range, &cells)? } else { HashMap::new() };
     // The charts' label formats by series items, read while their names still point at the old
     // report.
     let sheet_name = wb.sheet(sheet).ok_or("There's no such sheet.")?.name.clone();
@@ -442,10 +444,8 @@ pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace
     for (c, cell) in cells {
         shm.set_cell(c, cell);
     }
-    for (col, wpt) in widths {
-        if wpt > shm.col_width(col) && !shm.is_col_hidden(col) {
-            shm.cols.entry(col).or_default().size = Some(wpt);
-        }
+    if pt.autofit_on_update {
+        apply_autofit_widths(shm, pt.last_range, &widths);
     }
     let style_layout = style_layout_from_output(origin, area, k, &out);
     if let Some(p) = shm.pivots.get_mut(idx) {
@@ -465,6 +465,98 @@ pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace
         p.data_index = index;
     }
     Ok(area)
+}
+
+fn capture_preserved_styles(wb: &Workbook, sh: &gridcraft_model::Sheet, old: Option<RangeRef>) -> HashMap<CellRef, Style> {
+    let mut preserved = HashMap::new();
+    let Some(old) = old else { return preserved };
+    let default_st = Style::default();
+    for (c, cell) in sh.cells.iter_range(old) {
+        if cell.style == StyleId::DEFAULT {
+            continue;
+        }
+        let st = wb.styles.get(cell.style);
+        let is_placeholder_hint = st.font.italic
+            && st.font.color == Color::Theme(1, 500)
+            && st.fill == default_st.fill
+            && st.borders == default_st.borders
+            && !st.font.bold;
+        if !is_placeholder_hint && (st.fill != default_st.fill || st.borders != default_st.borders || st.font != default_st.font) {
+            preserved.insert(c, st.clone());
+        }
+    }
+    preserved
+}
+
+fn apply_preserved_style(st: &mut Style, prev: &Style) {
+    let def = Style::default();
+    if prev.fill != def.fill {
+        st.fill = prev.fill;
+    }
+    if prev.borders != def.borders {
+        st.borders = prev.borders;
+    }
+    if prev.font != def.font {
+        st.font = prev.font.clone();
+    }
+}
+
+fn compute_autofit_widths(
+    wb: &Workbook,
+    sheet: usize,
+    area: RangeRef,
+    old: Option<RangeRef>,
+    cells: &[(CellRef, Cell)],
+) -> Result<HashMap<u32, f32>, String> {
+    let mut widths: HashMap<u32, f32> = HashMap::new();
+    let mut measure = |col: u32, cell: &Cell| {
+        let st = wb.styles.get(cell.style);
+        let text = crate::display::format(&cell.value, st.num_fmt.display_code(wb.region), wb).text;
+        let wpt = crate::cmd::format::approx_text_width(&text, st.font.size, st.font.bold) + st.align.indent as f32 * 9.0 + 14.0;
+        let e = widths.entry(col).or_insert(0.0);
+        *e = e.max(wpt.min(320.0));
+    };
+    for (c, cell) in cells {
+        if !cell.value.is_empty() {
+            measure(c.col, cell);
+        }
+    }
+    let sh_cur = wb.sheet(sheet).ok_or("There's no such sheet.")?;
+    let span_cols = match old {
+        Some(old) => (old.start.col.min(area.start.col), old.end.col.max(area.end.col)),
+        None => (area.start.col, area.end.col),
+    };
+    if let Some(used) = sh_cur.used_range() {
+        let scan = RangeRef::new(CellRef::new(used.start.row, span_cols.0), CellRef::new(used.end.row, span_cols.1));
+        for (c, cell) in sh_cur.cells.iter_range(scan) {
+            if !cell.value.is_empty() && !area.contains(c) && !old.is_some_and(|r| r.contains(c)) {
+                measure(c.col, cell);
+            }
+        }
+    }
+    Ok(widths)
+}
+
+fn apply_autofit_widths(shm: &mut gridcraft_model::Sheet, old: Option<RangeRef>, widths: &HashMap<u32, f32>) {
+    let default_w = shm.default_col_width;
+    for (col, wpt) in widths {
+        if !shm.is_col_hidden(*col) {
+            let entry = shm.cols.entry(*col).or_default();
+            entry.size = Some(wpt.max(default_w));
+            entry.custom = false;
+        }
+    }
+    if let Some(old) = old {
+        for col in old.start.col..=old.end.col {
+            if !widths.contains_key(&col)
+                && !shm.is_col_hidden(col)
+                && let Some(entry) = shm.cols.get_mut(&col)
+                && !entry.custom
+            {
+                entry.size = None;
+            }
+        }
+    }
 }
 
 fn style_layout_from_output(origin: CellRef, area: RangeRef, body_offset: u32, out: &Output) -> PivotStyleLayout {
@@ -508,7 +600,7 @@ fn style_layout_from_output(origin: CellRef, area: RangeRef, body_offset: u32, o
         page_cols: 1,
         row_roles,
         row_subheading,
-        col_roles: vec![],
+        col_roles: out.col_roles.clone(),
         col_subheading: vec![],
     }
 }

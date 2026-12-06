@@ -1931,6 +1931,15 @@ fn table_xml(pt: &PivotTable, name: &str, cache_id: u32, c: &Cache, axis_map: &[
     if let Some(c) = &pt.empty_caption {
         let _ = write!(s, " missingCaption=\"{}\"", esc_attr(c));
     }
+    if let Some(c) = &pt.error_caption {
+        s.push_str(" showError=\"1\"");
+        if !c.is_empty() {
+            let _ = write!(s, " errorCaption=\"{}\"", esc_attr(c));
+        }
+    }
+    if !pt.preserve_formatting {
+        s.push_str(" preserveFormatting=\"0\"");
+    }
     s.push_str(" updatedVersion=\"6\" minRefreshableVersion=\"3\"");
     if pt.autofit_on_update {
         s.push_str(" useAutoFormatting=\"1\"");
@@ -1977,22 +1986,25 @@ fn table_xml(pt: &PivotTable, name: &str, cache_id: u32, c: &Cache, axis_map: &[
     let loc = RangeRef::new(a, CellRef::new(end.row.max(a.row), end.col.max(a.col)));
     let k = vals.len();
     // Σ Values (two or more value fields): its index among the written fields of its axis.
-    let (row_map, _) = axis_map.split_at(pt.rows.len().min(axis_map.len()));
+    let (row_map, col_map) = axis_map.split_at(pt.rows.len().min(axis_map.len()));
     let values_at = |map: &[Option<usize>], n: usize| pt.values_position.map_or(n, |p| map.iter().take(p).filter(|x| x.is_some()).count());
     let row_values = (k > 1 && pt.values_on_rows).then(|| values_at(row_map, row_idx.len()));
-    // In Columns Σ Values comes after the last field: the column layout doesn't place it elsewhere.
-    let col_values = (k > 1 && !pt.values_on_rows).then_some(col_idx.len());
+    let col_values = (k > 1 && !pt.values_on_rows).then(|| values_at(col_map, col_idx.len()));
     // The engine shows the Values row and the classic caption row only with field headers on.
     let values_row =
         col_idx.is_empty() && !compact && pt.show_headers && ((col_values.is_some() && pt.show_values_row) || (k == 1 && pt.classic_layout));
-    let first_data_row = if col_idx.is_empty() { 1 + usize::from(values_row) } else { 1 + col_idx.len() + usize::from(col_values.is_some()) };
+    let first_data_row = if col_idx.is_empty() {
+        usize::from(pt.show_headers || k > 0) + usize::from(values_row)
+    } else {
+        usize::from(pt.show_headers) + col_idx.len() + usize::from(col_values.is_some())
+    };
     let row_levels = row_idx.len() + usize::from(row_values.is_some());
-    let first_data_col = if row_levels == 0 && col_idx.is_empty() {
+    let first_data_col = if row_levels == 0 {
         0
     } else if compact {
         1
     } else {
-        row_levels.max(1)
+        row_levels
     };
     // Two or more value fields in Columns alone: Excel 365 adds a `Values` caption row
     // when field headers are shown. Page-filter layouts retain their classic header row
@@ -2319,6 +2331,9 @@ fn write_pivot_fields(
         }
         if !pt.subtotals_top {
             s.push_str(" subtotalTop=\"0\"");
+        }
+        if pt.blank_rows && row_idx.len() > 1 && row_idx[..row_idx.len() - 1].contains(&i) {
+            s.push_str(" insertBlankRow=\"1\"");
         }
         if axis.is_some() || ((f.itemized || f.group.is_some()) && (hidden.contains_key(&i) || c.slicer_fields.contains(&i))) {
             s.push('>');

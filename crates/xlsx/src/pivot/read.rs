@@ -1168,6 +1168,8 @@ fn read_table_options(x: &El, first_axis: Option<&El>, pt: &mut PivotTable) {
     pt.data_caption = caption("dataCaption").filter(|c| c != "Values");
     pt.grand_total_caption = caption("grandTotalCaption");
     pt.empty_caption = caption("missingCaption").filter(|_| x.flag("showMissing", true));
+    pt.error_caption = x.flag("showError", false).then(|| x.attr("errorCaption").unwrap_or("").to_string());
+    pt.preserve_formatting = x.flag("preserveFormatting", true);
     pt.show_values_row = !x14_ext(x, EXT_X14_TABLE).is_some_and(|e| e.flag("hideValuesRow", false));
     pt.classic_layout = x.flag("gridDropZones", false);
 }
@@ -1295,13 +1297,17 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
     let mut axis_filters = Vec::new();
     let (rows, rows_values) = axis(cx, &row_x, &mut axis_filters);
     let (columns, cols_values) = axis(cx, &col_x, &mut axis_filters);
+    pt.blank_rows = row_x.iter().filter(|&&i| i >= 0).filter_map(|&i| pf(i as usize)).any(|e| e.flag("insertBlankRow", false));
     pt.rows = rows;
     pt.columns = columns;
     // Σ Values: where its `-2` entry is, else `dataOnRows` and `dataPosition`; after the last
-    // field by default. In Columns it always comes last, as the column layout puts it there.
+    // field by default.
     pt.values_on_rows = rows_values.is_some() || (cols_values.is_none() && x.flag("dataOnRows", false));
-    pt.values_position =
-        if pt.values_on_rows { rows_values.or_else(|| x.attr_u32("dataPosition").map(|p| p as usize)).filter(|p| *p < pt.rows.len()) } else { None };
+    pt.values_position = if pt.values_on_rows {
+        rows_values.or_else(|| x.attr_u32("dataPosition").map(|p| p as usize)).filter(|p| *p < pt.rows.len())
+    } else {
+        cols_values.or_else(|| x.attr_u32("dataPosition").map(|p| p as usize)).filter(|p| *p < pt.columns.len())
+    };
     filters.extend(page_filters);
     filters.extend(axis_filters);
     // Hidden items of a field in no area: a slicer's selection on a field the table doesn't show.

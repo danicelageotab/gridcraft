@@ -284,8 +284,10 @@ pub struct PivotTable {
     /// Value and Top 10 filters on Rows and Columns fields, applied after the label filters.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub value_filters: Vec<PivotValueFilter>,
-    /// A refresh widens the report's columns to fit its labels (Autofit column widths on update).
+    /// A refresh resizes the report's columns to fit its labels (Autofit column widths on update).
     pub autofit_on_update: bool,
+    /// Keep explicit cell formatting applied to PivotTable cells across refreshes.
+    pub preserve_formatting: bool,
     /// PivotTable Options › Data › Enable show details: Show Details lists a value cell's
     /// source records only while this is on.
     pub enable_show_details: bool,
@@ -296,6 +298,8 @@ pub struct PivotTable {
     pub subtotals: bool,
     /// Subtotals at the top of each group (Compact/Outline); otherwise below it.
     pub subtotals_top: bool,
+    /// Insert a blank separator row after each outer row item group (Design › Blank Rows).
+    pub blank_rows: bool,
     pub style: String,
     /// Style display flags from `<pivotTableStyleInfo>` (ECMA-376 §18.10.1.74).
     #[serde(default)]
@@ -320,6 +324,8 @@ pub struct PivotTable {
     pub grand_total_caption: Option<String>,
     /// Shown in value cells that summarize no records (For empty cells show); `None` = blank.
     pub empty_caption: Option<String>,
+    /// Shown in value cells that evaluate to an error (For error values show); `None` = show the error.
+    pub error_caption: Option<String>,
     /// Show the Values row: a header row with `data_caption` above the value captions
     /// (Outline/Tabular, several values and no column field). Excel's default is on.
     pub show_values_row: bool,
@@ -336,8 +342,7 @@ pub struct PivotTable {
     /// The Σ Values pseudo-field (it exists with two or more value fields) sits in Rows rather
     /// than Columns (Excel's "values on rows").
     pub values_on_rows: bool,
-    /// Position of Σ Values among the row fields (`None` = after the last). Only used with
-    /// `values_on_rows`: in Columns Σ Values always comes after the last column field.
+    /// Position of Σ Values among the fields on its axis (`None` = after the last).
     pub values_position: Option<usize>,
     /// Imported pivot-cache group id, so PivotTables that intentionally used separate caches for
     /// the same source keep separate caches on save.
@@ -1000,12 +1005,14 @@ impl Default for PivotTable {
             label_filters: vec![],
             value_filters: vec![],
             autofit_on_update: true,
+            preserve_formatting: true,
             layout: PivotLayout::Compact,
             enable_show_details: true,
             grand_totals_rows: true,
             grand_totals_cols: true,
             subtotals: true,
             subtotals_top: true,
+            blank_rows: false,
             style: "PivotStyleLight16".into(),
             style_options: PivotStyleOptions::default(),
             custom_style: PivotCustomStyle::default(),
@@ -1017,6 +1024,7 @@ impl Default for PivotTable {
             data_caption: None,
             grand_total_caption: None,
             empty_caption: None,
+            error_caption: None,
             show_values_row: true,
             classic_layout: false,
             calculated_fields: vec![],

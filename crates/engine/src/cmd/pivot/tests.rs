@@ -484,19 +484,19 @@ fn unicode_case_variants_collapse_and_expand_the_same_item() {
 }
 
 #[test]
-fn values_stay_last_in_columns() {
+fn values_can_be_positioned_in_columns() {
     let mut s = sales();
     s.execute("insert.pivotTable", json!({"rows": ["Product"], "columns": ["Region"], "values": ["Sales", "Units"]})).unwrap();
     s.execute("pivot.moveField", json!({"field": "Σ Values", "from": "columns", "to": "columns", "position": 0})).unwrap();
     let p = pt(&s);
     assert!(!p.values_on_rows);
-    assert_eq!(p.values_position, None);
-    // Σ Values to Rows and back with a position: still last in Columns.
+    assert_eq!(p.values_position, Some(0));
+    // Σ Values to Rows and back to position 0 in Columns keeps position 0.
     s.execute("pivot.moveField", json!({"field": "Σ Values", "from": "columns", "to": "rows"})).unwrap();
     s.execute("pivot.moveField", json!({"field": "Σ Values", "from": "rows", "to": "columns", "position": 0})).unwrap();
-    assert_eq!(pt(&s).values_position, None);
-    assert_eq!(text(&s, "B5"), "Sum of Sales");
-    assert_eq!(text(&s, "C5"), "Sum of Units");
+    assert_eq!(pt(&s).values_position, Some(0));
+    assert_eq!(text(&s, "B4"), "Sum of Sales");
+    assert_eq!(text(&s, "B5"), "East");
 }
 
 #[test]
@@ -1808,7 +1808,7 @@ fn fields_move_remove_sort() {
     s.execute("pivot.sort", json!({"field": "Region", "order": "desc"})).unwrap();
     assert_eq!(text(&s, "A4"), "West");
     s.execute("pivot.moveField", json!({"field": "Region", "from": "rows", "to": "columns"})).unwrap();
-    assert_eq!(text(&s, "B4"), "West");
+    assert_eq!(text(&s, "A4"), "West");
     s.execute("pivot.removeField", json!({"field": "Sum of Sales", "area": "values"})).unwrap();
     s.execute("pivot.addField", json!({"field": "Region", "area": "values"})).unwrap();
     assert_eq!(pt(&s).values[0].name, "Count of Region");
@@ -3496,4 +3496,319 @@ fn getpivotdata_ooxml_missing_and_literal_blank_before_and_after_refresh() {
     // After pivot.refresh (engine index): identical separation.
     reopened.execute("pivot.refresh", json!({})).unwrap();
     check_all(&mut reopened, "H");
+}
+
+// ---------------------------------------------------------------- GEOAPP-1898 (M4, M8, M9, M10, M11)
+
+#[test]
+fn recommended_charts_on_pivot_range_creates_linked_pivot_chart() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region", "Product"], "values": ["Sales"]})).unwrap();
+    let report_range = pt(&s).last_range.unwrap().a1();
+    // Passing the PivotTable's report range explicitly to recommendedCharts still creates a linked PivotChart
+    // without plotting Subtotals or Grand Total as data points.
+    s.execute("insert.recommendedCharts", json!({"range": report_range})).unwrap();
+    let ch = pivot_chart(&s);
+    assert_eq!(ch.pivot.as_deref(), Some("Sheet2!PivotTable1"));
+    let wb = &s.doc().unwrap().wb;
+    let data = gridcraft_chart::resolve(wb, wb.active_sheet(), &ch);
+    assert!(!data.categories.iter().any(|c| c.contains("Total")), "categories must exclude totals: {:?}", data.categories);
+}
+
+#[test]
+fn pivot_chart_collapsed_parents_in_outline_and_tabular_emit_non_blank_categories() {
+    for layout in ["outline", "tabular"] {
+        let mut s = sales();
+        s.execute("insert.pivotTable", json!({"rows": ["Region", "Product"], "values": ["Sales"]})).unwrap();
+        s.execute("pivot.layout", json!({"layout": layout})).unwrap();
+        s.execute("pivot.collapse", json!({"field": "Region", "items": ["East"], "collapse": true})).unwrap();
+        s.execute("insert.pivotChart", json!({})).unwrap();
+        let ch = pivot_chart(&s);
+        let wb = &s.doc().unwrap().wb;
+        let data = gridcraft_chart::resolve(wb, wb.active_sheet(), &ch);
+        assert!(data.categories.iter().all(|c| !c.is_empty()), "{layout}: collapsed parent must not emit blank category: {:?}", data.categories);
+        assert_eq!(data.categories.first().map(String::as_str), Some("East"), "{layout}: {:?}", data.categories);
+        assert_eq!(data.series.len(), 1);
+        assert_eq!(data.series[0].values.len(), data.categories.len());
+        assert_eq!(data.series[0].values[0], Some(415.0));
+    }
+}
+
+#[test]
+fn pivot_chart_with_values_on_rows_splits_heterogeneous_value_fields_into_series() {
+    for layout in ["compact", "tabular"] {
+        let mut s = sales();
+        s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales", "Units"]})).unwrap();
+        s.execute("pivot.moveField", json!({"field": "Σ Values", "from": "columns", "to": "rows"})).unwrap();
+        s.execute("pivot.layout", json!({"layout": layout})).unwrap();
+        s.execute("insert.pivotChart", json!({})).unwrap();
+        let ch = pivot_chart(&s);
+        let wb = &s.doc().unwrap().wb;
+        let data = gridcraft_chart::resolve(wb, wb.active_sheet(), &ch);
+        assert_eq!(data.series.len(), 2, "{layout}: each value field must be its own series");
+        assert_eq!(data.series[0].name, "Sum of Sales");
+        assert_eq!(data.series[1].name, "Sum of Units");
+        assert_eq!(data.categories, vec!["East", "North", "West"], "{layout}");
+        assert_eq!(data.series[0].values, vec![Some(415.0), Some(135.0), Some(285.0)], "{layout}");
+        assert_eq!(data.series[1].values, vec![Some(33.0), Some(12.0), Some(27.0)], "{layout}");
+    }
+}
+
+#[test]
+fn values_on_rows_does_not_false_overflow_column_budget() {
+    // 100 column items × 200 value fields = 20,000 > MAX_COLS (16,384) when values are on columns,
+    // but only 101 data columns when values are on rows.
+    let mut s = Session::new();
+    s.new_workbook();
+    let mut rows_data: Vec<Vec<Json>> = vec![vec![json!("Col"), json!("Val")]];
+    for i in 0..100 {
+        rows_data.push(vec![json!(format!("C{i:03}")), json!(i + 1)]);
+    }
+    s.execute("range.setValues", json!({"range": "A1", "values": rows_data})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A1:B101", "columns": ["Col"], "values": ["Val"]})).unwrap();
+    {
+        let d = s.doc_mut().unwrap();
+        let si = d.wb.active_sheet();
+        let pt = &mut std::sync::Arc::make_mut(&mut d.wb).sheet_mut(si).unwrap().pivots[0];
+        pt.values_on_rows = true;
+        for i in 2..=200 {
+            pt.values.push(gridcraft_model::PivotValue { source_col: "Val".into(), name: format!("Sum of Val {i}"), ..Default::default() });
+        }
+    }
+    s.execute("pivot.refresh", json!({"replace": true})).unwrap();
+    let r = pt(&s).last_range.unwrap();
+    // 1 row-label col + 100 col items + 1 grand total = 102 cols, well within sheet width.
+    assert_eq!(r.width(), 102);
+}
+
+#[test]
+fn show_headers_false_zero_value_and_zero_row_pivots_render_cleanly() {
+    // 1. showHeaders=false with column fields must not leave an empty shaded header bar.
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Product"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.layout", json!({"showHeaders": false})).unwrap();
+    assert_eq!(text(&s, "B3"), "Apples", "first row is the column item row, no blank Column Labels bar");
+    assert_eq!(text(&s, "A4"), "East");
+
+    // 2. Zero-value pivots must not render phantom Grand Totals.
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Product"]})).unwrap();
+    let r = pt(&s).last_range.unwrap();
+    for c in r.iter() {
+        let t = text(&s, &c.a1());
+        assert!(!t.contains("Grand Total"), "phantom grand total at {}: {t}", c.a1());
+    }
+    // With showHeaders=false and zero values + no columns, no empty header bar is emitted.
+    s.execute("pivot.removeField", json!({"field": "Product", "area": "columns"})).unwrap();
+    s.execute("pivot.layout", json!({"showHeaders": false})).unwrap();
+    assert_eq!(text(&s, "A3"), "East");
+
+    // 3. Zero-row pivot with column fields must not have a ghost column 0.
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"columns": ["Region"], "values": ["Sales"]})).unwrap();
+    assert_eq!(text(&s, "A3"), "Column Labels");
+    assert_eq!(text(&s, "A4"), "East");
+    assert_eq!(val(&s, "A5"), Value::Number(415.0));
+    let p0 = pt(&s);
+    let sl = p0.style_grid.0.as_ref().unwrap();
+    assert_eq!(sl.first_data_col, 0);
+}
+
+#[test]
+fn refreshed_pivot_styles_grand_total_and_subtotal_columns_bold() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Date"], "columns": ["Region", "Product"], "values": ["Sales"]})).unwrap();
+    let d = s.doc().unwrap();
+    let sh = d.wb.active().unwrap();
+    let p = &sh.pivots[0];
+    let sl = p.style_grid.0.as_ref().unwrap();
+    assert!(!sl.col_roles.is_empty(), "col_roles must be populated on refresh");
+    assert!(sl.col_roles.contains(&gridcraft_model::PivotColRole::GrandTotal));
+    assert!(sl.col_roles.iter().any(|r| matches!(r, gridcraft_model::PivotColRole::Subtotal(_))));
+
+    // Find the data row for East and check bold on a normal data cell vs subtotal col vs grand total col.
+    let body_r = p.anchor.row + 3; // cap + 2 col levels = 3 header rows
+    let first_data_c = p.anchor.col + sl.first_data_col;
+    let data_idx = sl.col_roles.iter().position(|r| *r == gridcraft_model::PivotColRole::Data).unwrap() as u32;
+    let sub_idx = sl.col_roles.iter().position(|r| matches!(r, gridcraft_model::PivotColRole::Subtotal(_))).unwrap() as u32;
+    let grand_idx = sl.col_roles.iter().position(|r| *r == gridcraft_model::PivotColRole::GrandTotal).unwrap() as u32;
+
+    assert!(!crate::pivot::pivot_cell_style(&d.wb, sh, p, CellRef::new(body_r, first_data_c + data_idx)).font.bold);
+    assert!(crate::pivot::pivot_cell_style(&d.wb, sh, p, CellRef::new(body_r, first_data_c + sub_idx)).font.bold);
+    assert!(crate::pivot::pivot_cell_style(&d.wb, sh, p, CellRef::new(body_r, first_data_c + grand_idx)).font.bold);
+}
+
+#[test]
+fn tabular_layout_rejects_top_subtotals_mismatch_and_supports_all_layout_options() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region", "Product"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.layout", json!({"layout": "tabular"})).unwrap();
+    let res = s.execute("pivot.layout", json!({"subtotals": "top"})).unwrap();
+    assert_eq!(res["subtotals"], json!("bottom"), "tabular form cannot store top subtotals");
+    assert!(!pt(&s).subtotals_top);
+    let res2 = s.execute("pivot.subtotals", json!({"mode": "top"})).unwrap();
+    assert_eq!(res2["subtotals"], json!("bottom"));
+    assert!(!pt(&s).subtotals_top);
+
+    // Repeat All Item Labels via command.
+    s.execute("pivot.reportLayout", json!({"repeatLabels": true})).unwrap();
+    assert!(pt(&s).rows.iter().all(|f| f.repeat_labels));
+    assert_eq!(text(&s, "A4"), "East");
+    assert_eq!(text(&s, "A5"), "East");
+
+    // Blank Rows inserts a blank separator row between outer items.
+    s.execute("pivot.blankRows", json!({"blankRows": true})).unwrap();
+    assert!(pt(&s).blank_rows);
+    // East has 3 products (rows 4, 5, 6) + 1 subtotal (row 7), then blank row at row 8, then North at row 9.
+    assert_eq!(text(&s, "A7"), "East Total");
+    assert_eq!(text(&s, "A8"), "");
+    assert_eq!(text(&s, "B8"), "");
+    assert_eq!(text(&s, "A9"), "North");
+
+    // Per-field subtotals disables Region subtotal without turning off table subtotals.
+    s.execute("pivot.subtotals", json!({"field": "Region", "subtotal": false})).unwrap();
+    assert_eq!(pt(&s).rows[0].subtotal, Some(false));
+    assert!(pt(&s).subtotals);
+    assert_eq!(text(&s, "A7"), "", "East Total removed, blank row follows East items");
+    assert_eq!(text(&s, "A8"), "North");
+
+    // Banded Rows / Banded Columns / Row Headers / Column Headers.
+    s.execute("pivot.layout", json!({"bandedRows": true, "bandedCols": true, "rowHeaders": false, "colHeaders": false})).unwrap();
+    let o = pt(&s).style_options;
+    assert!(o.show_row_stripes && o.show_col_stripes && !o.show_row_headers && !o.show_col_headers);
+}
+
+#[test]
+fn pivot_options_empty_error_captions_and_preserve_formatting() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({"range": "A1", "values": [
+            ["Region", "Product", "Sales", "Units"],
+            ["East", "Apples", 100, 10],
+            ["West", "Oranges", 50, 0]
+        ]}),
+    )
+    .unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A1:D3", "rows": ["Region"], "columns": ["Product"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.calculatedField", json!({"name": "Price", "formula": "Sales / Units"})).unwrap();
+
+    // East×Oranges is empty, West×Oranges Price is #DIV/0!.
+    s.execute("pivot.options", json!({"forEmptyCellsShow": "0", "forErrorValuesShow": "N/A"})).unwrap();
+    assert_eq!(pt(&s).empty_caption.as_deref(), Some("0"));
+    assert_eq!(pt(&s).error_caption.as_deref(), Some("N/A"));
+    let r = pt(&s).last_range.unwrap();
+    let mut saw_zero_empty = false;
+    let mut saw_na_error = false;
+    for c in r.iter() {
+        match val(&s, &c.a1()) {
+            Value::Number(0.0) => saw_zero_empty = true,
+            Value::Text(t) if t.as_ref() == "N/A" => saw_na_error = true,
+            Value::Error(_) => panic!("error at {} should have been replaced by N/A", c.a1()),
+            _ => {}
+        }
+    }
+    assert!(saw_zero_empty && saw_na_error);
+
+    // Apply explicit fill to a cell inside the PivotTable, then verify preserveFormatting=true keeps it and false clears it.
+    let target = CellRef::new(r.start.row + 3, r.start.col + 1);
+    s.execute("home.fillColor", json!({"range": target.a1(), "color": "#FFFF00"})).unwrap();
+    let yellow_before = s.doc().unwrap().wb.styles.get(s.doc().unwrap().wb.active().unwrap().style_id(target)).fill;
+    assert_ne!(yellow_before, gridcraft_model::Fill::default());
+
+    s.execute("pivot.refresh", json!({})).unwrap();
+    let after_keep = s.doc().unwrap().wb.styles.get(s.doc().unwrap().wb.active().unwrap().style_id(target)).fill;
+    assert_eq!(after_keep, yellow_before, "preserveFormatting=true keeps explicit fill");
+
+    s.execute("pivot.options", json!({"preserveFormatting": false})).unwrap();
+    let after_clear = s.doc().unwrap().wb.styles.get(s.doc().unwrap().wb.active().unwrap().style_id(target)).fill;
+    assert_eq!(after_clear, gridcraft_model::Fill::default(), "preserveFormatting=false clears explicit fill on refresh");
+}
+
+#[test]
+fn autofit_grows_and_shrinks_column_widths_on_update() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({"range": "A1", "values": [
+            ["Region", "Sales"],
+            ["Short", 10],
+            ["A Very Very Very Very Very Long Region Label Indeed", 20]
+        ]}),
+    )
+    .unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A1:B3", "rows": ["Region"], "values": ["Sales"]})).unwrap();
+    let wide = s.doc().unwrap().wb.active().unwrap().col_width(0);
+    assert!(wide > 150.0, "expected wide column for long label, got {wide}");
+
+    // Filter out the long label; autofit must shrink column A back down.
+    s.execute("pivot.filter", json!({"field": "Region", "selected": ["Short"]})).unwrap();
+    let shrunk = s.doc().unwrap().wb.active().unwrap().col_width(0);
+    assert!(shrunk < wide - 50.0, "expected column A to shrink from {wide}, got {shrunk}");
+
+    // With autofitOnUpdate=false, re-including the long label leaves width unchanged.
+    s.execute("pivot.options", json!({"autofitOnUpdate": false})).unwrap();
+    s.execute("pivot.filter", json!({"field": "Region", "selected": null})).unwrap();
+    let kept = s.doc().unwrap().wb.active().unwrap().col_width(0);
+    assert_eq!(kept, shrunk);
+}
+
+#[test]
+fn multi_cell_and_full_column_selections_do_not_truncate_source() {
+    // 1. Multi-cell selection A1:B10 with data only in A1:B3 must keep A1:B10 so appended rows refresh.
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Sales"], ["East", 10], ["North", 20]]})).unwrap();
+    s.execute("selection.set", json!({"range": "A1:B10"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    assert_eq!(pt(&s).source, "Sheet1!$A$1:$B$10");
+    assert_eq!(shown(&s, "Grand Total"), Value::Number(30.0));
+
+    s.execute("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
+    s.execute("range.setValues", json!({"range": "A4", "values": [["West", 70]]})).unwrap();
+    s.execute("sheet.activate", json!({"sheet": "Sheet2"})).unwrap();
+    s.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(shown(&s, "Grand Total"), Value::Number(100.0));
+
+    // 2. Full-column selection A:B must stay Sheet1!$A:$B so appended rows refresh.
+    let mut s2 = Session::new();
+    s2.new_workbook();
+    s2.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Sales"], ["East", 10], ["North", 20]]})).unwrap();
+    s2.execute("selection.set", json!({"range": "A:B"})).unwrap();
+    s2.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    assert_eq!(pt(&s2).source, "Sheet1!$A:$B");
+    assert_eq!(shown(&s2, "Grand Total"), Value::Number(30.0));
+
+    s2.execute("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
+    s2.execute("range.setValues", json!({"range": "A4", "values": [["West", 70]]})).unwrap();
+    s2.execute("sheet.activate", json!({"sheet": "Sheet2"})).unwrap();
+    s2.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(shown(&s2, "Grand Total"), Value::Number(100.0));
+}
+
+#[test]
+fn values_position_before_and_between_column_fields() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Date"], "columns": ["Region", "Product"], "values": ["Sales", "Units"]})).unwrap();
+    // Move Σ Values before all column fields (position 0): [Σ Values, Region, Product].
+    s.execute("pivot.moveField", json!({"field": "Σ Values", "from": "columns", "to": "columns", "position": 0})).unwrap();
+    assert!(!pt(&s).values_on_rows);
+    assert_eq!(pt(&s).values_position, Some(0));
+    // Level 0 header row (row 4) starts with Sum of Sales, then later Sum of Units.
+    assert_eq!(text(&s, "B4"), "Sum of Sales");
+    assert_eq!(text(&s, "B5"), "East");
+    assert_eq!(text(&s, "B6"), "Apples");
+    // Verify GETPIVOTDATA resolves accurately under Σ Values before column fields.
+    s.execute("cell.set", json!({"cell": "A25", "input": r#"=GETPIVOTDATA("Sales",$A$3,"Region","East","Product","Apples")"#})).unwrap();
+    assert_eq!(val(&s, "A25"), Value::Number(160.0));
+
+    // Move Σ Values between Region and Product (position 1): [Region, Σ Values, Product].
+    s.execute("pivot.moveField", json!({"field": "Σ Values", "from": "columns", "to": "columns", "position": 1})).unwrap();
+    assert_eq!(pt(&s).values_position, Some(1));
+    assert_eq!(text(&s, "B4"), "East");
+    assert_eq!(text(&s, "B5"), "Sum of Sales");
+    assert_eq!(text(&s, "B6"), "Apples");
+    assert_eq!(val(&s, "A25"), Value::Number(160.0));
 }

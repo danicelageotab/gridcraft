@@ -314,6 +314,7 @@ pub const CATALOG: &[(&str, &str, &str, &str)] = &[
     ("pivot.grandTotals", "PivotTable Design", "Layout", "Grand Totals"),
     ("pivot.subtotals", "PivotTable Design", "Layout", "Subtotals"),
     ("pivot.reportLayout", "PivotTable Design", "Layout", "Report Layout"),
+    ("pivot.blankRows", "PivotTable Design", "Layout", "Blank Rows"),
     ("pivot.style", "PivotTable Design", "PivotTable Styles", "PivotTable Styles"),
     ("pivot.addField", "PivotTable Analyze", "Fields", "Add Field"),
     ("pivot.removeField", "PivotTable Analyze", "Fields", "Remove Field"),

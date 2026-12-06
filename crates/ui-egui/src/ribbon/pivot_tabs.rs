@@ -204,7 +204,7 @@ const REPORT_LAYOUT: LayoutMenu = LayoutMenu {
 };
 
 impl LayoutMenu {
-    fn show(&self, app: &mut SheetApp, ui: &mut Ui, id: u32, current: &str) {
+    fn show(&self, app: &mut SheetApp, ui: &mut Ui, id: u32, current: &str, disabled: Option<&str>) {
         let button = big_button(ui, self.icon, self.label, self.label, true);
         control_keytip(app, ui, &button, self.command);
         let keyed = invoke(app, self.command);
@@ -213,7 +213,8 @@ impl LayoutMenu {
             .open_memory(popup_command(keyed, button.clicked()))
             .show(|ui| {
                 for &(value, label) in self.options {
-                    let response = ui.selectable_label(value == current, lang.tr(label));
+                    let enabled = disabled != Some(value);
+                    let response = ui.add_enabled(enabled, egui::Button::selectable(value == current, lang.tr(label)));
                     if keyed && value == current {
                         response.request_focus();
                     }
@@ -230,6 +231,71 @@ impl LayoutMenu {
             params[self.param] = Value::from(value);
             act(app, self.command, params);
         }
+    }
+}
+
+fn report_layout_menu(app: &mut SheetApp, ui: &mut Ui, id: u32, current: &str, repeat_labels: bool) {
+    let button = big_button(ui, REPORT_LAYOUT.icon, REPORT_LAYOUT.label, REPORT_LAYOUT.label, true);
+    control_keytip(app, ui, &button, REPORT_LAYOUT.command);
+    let keyed = invoke(app, REPORT_LAYOUT.command);
+    let lang = app.ui.language;
+    enum Pick {
+        Layout(&'static str),
+        Repeat(bool),
+    }
+    let picked = Popup::menu(&button)
+        .open_memory(popup_command(keyed, button.clicked()))
+        .show(|ui| {
+            for &(value, label) in REPORT_LAYOUT.options {
+                let response = ui.selectable_label(value == current, lang.tr(label));
+                if keyed && value == current {
+                    response.request_focus();
+                }
+                if response.clicked() {
+                    close_menu(ui, &button);
+                    return Some(Pick::Layout(value));
+                }
+            }
+            ui.separator();
+            for (value, label) in [(true, "Repeat All Item Labels"), (false, "Do Not Repeat Item Labels")] {
+                if ui.selectable_label(repeat_labels == value, lang.tr(label)).clicked() {
+                    close_menu(ui, &button);
+                    return Some(Pick::Repeat(value));
+                }
+            }
+            None
+        })
+        .and_then(|popup| popup.inner);
+    match picked {
+        Some(Pick::Layout(v)) => act(app, "pivot.reportLayout", json!({"pivot": id, "layout": v})),
+        Some(Pick::Repeat(v)) => act(app, "pivot.reportLayout", json!({"pivot": id, "repeatLabels": v})),
+        None => {}
+    }
+}
+
+fn blank_rows_menu(app: &mut SheetApp, ui: &mut Ui, id: u32, blank_rows: bool) {
+    let button = big_button(ui, Icon::Insert, "Blank Rows", "Blank Rows", true);
+    control_keytip(app, ui, &button, "pivot.blankRows");
+    let keyed = invoke(app, "pivot.blankRows");
+    let lang = app.ui.language;
+    let picked = Popup::menu(&button)
+        .open_memory(popup_command(keyed, button.clicked()))
+        .show(|ui| {
+            for (value, label) in [(true, "Insert Blank Line After Each Item"), (false, "Remove Blank Line After Each Item")] {
+                let response = ui.selectable_label(blank_rows == value, lang.tr(label));
+                if keyed && blank_rows == value {
+                    response.request_focus();
+                }
+                if response.clicked() {
+                    close_menu(ui, &button);
+                    return Some(value);
+                }
+            }
+            None
+        })
+        .and_then(|popup| popup.inner);
+    if let Some(value) = picked {
+        act(app, "pivot.blankRows", json!({"pivot": id, "blankRows": value}));
     }
 }
 
@@ -257,14 +323,40 @@ pub(super) fn design(app: &mut SheetApp, ui: &mut Ui) {
         },
     );
     let headers = pivot.show_headers;
-    SUBTOTALS.show(app, ui, id, subtotals);
-    GRAND_TOTALS.show(app, ui, id, totals);
-    REPORT_LAYOUT.show(app, ui, id, layout);
+    let repeat_labels = !pivot.rows.is_empty() && pivot.rows.iter().all(|f| f.repeat_labels);
+    let blank_rows = pivot.blank_rows;
+    let mut row_headers = pivot.style_options.show_row_headers;
+    let mut col_headers = pivot.style_options.show_col_headers;
+    let mut banded_rows = pivot.style_options.show_row_stripes;
+    let mut banded_cols = pivot.style_options.show_col_stripes;
+    let lang = app.ui.language;
+    SUBTOTALS.show(app, ui, id, subtotals, (layout == "tabular").then_some("top"));
+    GRAND_TOTALS.show(app, ui, id, totals, None);
+    report_layout_menu(app, ui, id, layout, repeat_labels);
+    blank_rows_menu(app, ui, id, blank_rows);
     sep(ui);
-    let header_button = small_toggle_button(ui, Icon::Header, "Show Headers", "Show or hide row and column headers", headers);
-    if activated(app, ui, &header_button, "pivot.layout") {
-        act(app, "pivot.layout", json!({"pivot": id, "showHeaders": !headers}));
-    }
+    ui.vertical(|ui| {
+        let header_button = small_toggle_button(ui, Icon::Header, "Show Headers", "Show or hide row and column headers", headers);
+        if activated(app, ui, &header_button, "pivot.layout") {
+            act(app, "pivot.layout", json!({"pivot": id, "showHeaders": !headers}));
+        }
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut row_headers, lang.tr("Row Headers")).changed() {
+                act(app, "pivot.layout", json!({"pivot": id, "rowHeaders": row_headers}));
+            }
+            if ui.checkbox(&mut banded_rows, lang.tr("Banded Rows")).changed() {
+                act(app, "pivot.layout", json!({"pivot": id, "bandedRows": banded_rows}));
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut col_headers, lang.tr("Column Headers")).changed() {
+                act(app, "pivot.layout", json!({"pivot": id, "colHeaders": col_headers}));
+            }
+            if ui.checkbox(&mut banded_cols, lang.tr("Banded Columns")).changed() {
+                act(app, "pivot.layout", json!({"pivot": id, "bandedCols": banded_cols}));
+            }
+        });
+    });
     sep(ui);
     style_gallery(app, ui, id);
 }

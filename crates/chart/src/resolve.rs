@@ -423,6 +423,13 @@ fn category_table(wb: &Workbook, sheet: usize, formula: &str, values: &str, limi
     });
     let kept =
         |i: usize| layout.is_none_or(|(l, w, h)| if l.by_columns { i % w + 1 + l.outer as usize >= w } else { i / w + 1 + l.outer as usize >= h });
+    let union_srcs: Option<Vec<(usize, RangeRef)>> = (src.is_none())
+        .then(|| {
+            let parts = union_parts(formula)?;
+            let parsed: Vec<(usize, RangeRef)> = parts.into_iter().filter_map(|p| parse_ref(wb, sheet, p)).collect();
+            (!parsed.is_empty()).then_some(parsed)
+        })
+        .flatten();
     let mut room = MAX_CATEGORY_BYTES;
     let texts: Vec<String> = vals
         .iter()
@@ -431,9 +438,24 @@ fn category_table(wb: &Workbook, sheet: usize, formula: &str, values: &str, limi
             if !kept(i) {
                 return String::new();
             }
-            let label = category_label(wb, src, i, v, room);
-            room = room.saturating_sub(label.len());
-            label
+            let s = if let Some(parts) = &union_srcs {
+                let mut idx = i;
+                let mut matched = None;
+                for &(sh, r) in parts {
+                    let count = (r.width() as usize).saturating_mul(r.height() as usize);
+                    if idx < count {
+                        let part_src = wb.sheet(sh).map(|s| (s, r));
+                        matched = Some(category_label(wb, part_src, idx, v, room));
+                        break;
+                    }
+                    idx -= count;
+                }
+                matched.unwrap_or_else(|| category_label(wb, src, i, v, room))
+            } else {
+                category_label(wb, src, i, v, room)
+            };
+            room = room.saturating_sub(s.len());
+            s
         })
         .collect();
     let Some((levels, w, h)) = layout else { return (texts, vec![]) };

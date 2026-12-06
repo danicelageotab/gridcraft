@@ -159,12 +159,16 @@ pub(super) fn layout(s: &mut Session, p: &Json) -> Result<Json> {
     let gr = bool_param(p, "grandTotalsRows");
     let gc = bool_param(p, "grandTotalsCols");
     let hd = bool_param(p, "showHeaders");
+    let repeat = bool_param(p, "repeatLabels");
+    let blank = bool_param(p, "blankRows");
+    let row_hdrs = bool_param(p, "rowHeaders");
+    let col_hdrs = bool_param(p, "colHeaders");
+    let banded_r = bool_param(p, "bandedRows");
+    let banded_c = bool_param(p, "bandedCols");
+    let target_field = str_param(p, "field").map(str::to_string);
     update(s, p, |pt, _, _| {
         if let Some(l) = lay {
             pt.layout = l;
-            if l == PivotLayout::Tabular {
-                pt.subtotals_top = false;
-            }
         }
         if let Some((on, top)) = subtotals {
             // Design › Subtotals applies to every field, replacing per-field settings.
@@ -176,11 +180,45 @@ pub(super) fn layout(s: &mut Session, p: &Json) -> Result<Json> {
                 pt.subtotals_top = t;
             }
         }
+        // Tabular form always renders subtotals at the bottom of each group (matching Excel).
+        if pt.layout == PivotLayout::Tabular {
+            pt.subtotals_top = false;
+        }
+        if let Some(v) = repeat {
+            if let Some(name) = &target_field {
+                let f = pt
+                    .rows
+                    .iter_mut()
+                    .chain(pt.columns.iter_mut())
+                    .find(|f| f.source_col.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| bad(C, format!("`{name}` is not in Rows or Columns")))?;
+                f.repeat_labels = v;
+            } else {
+                for f in &mut pt.rows {
+                    f.repeat_labels = v;
+                }
+            }
+        }
+        if let Some(v) = blank {
+            pt.blank_rows = v;
+        }
         if let Some(st) = &style
             && *st != pt.style
         {
             pt.style = st.clone();
             pt.custom_style = gridcraft_model::PivotCustomStyle(None);
+        }
+        if let Some(v) = row_hdrs {
+            pt.style_options.show_row_headers = v;
+        }
+        if let Some(v) = col_hdrs {
+            pt.style_options.show_col_headers = v;
+        }
+        if let Some(v) = banded_r {
+            pt.style_options.show_row_stripes = v;
+        }
+        if let Some(v) = banded_c {
+            pt.style_options.show_col_stripes = v;
         }
         if let Some(v) = gr {
             pt.grand_totals_rows = v;
@@ -191,8 +229,44 @@ pub(super) fn layout(s: &mut Session, p: &Json) -> Result<Json> {
         if let Some(v) = hd {
             pt.show_headers = v;
         }
-        Ok(json!({"layout": layout_name(pt.layout)}))
+        let sub_mode = if !pt.subtotals {
+            "none"
+        } else if pt.subtotals_top {
+            "top"
+        } else {
+            "bottom"
+        };
+        Ok(json!({"layout": layout_name(pt.layout), "subtotals": sub_mode}))
     })
+}
+
+pub(super) fn subtotals(s: &mut Session, p: &Json) -> Result<Json> {
+    const C: &str = "pivot.subtotals";
+    if let Some(field) = str_param(p, "field").map(str::to_string) {
+        let setting: Option<bool> = match p.get("subtotal") {
+            Some(Json::Bool(b)) => Some(*b),
+            Some(Json::Null) => None,
+            Some(_) => return Err(bad(C, "`subtotal` must be true, false, or null")),
+            None => match str_param(p, "mode").map(|m| m.to_ascii_lowercase()).as_deref() {
+                Some("none" | "off") => Some(false),
+                Some("auto" | "on" | "top" | "bottom") => Some(true),
+                Some("default") | None => None,
+                Some(o) => return Err(bad(C, format!("unknown mode `{o}` (none|auto|default)"))),
+            },
+        };
+        return update(s, p, |pt, _, _| {
+            let f = pt
+                .rows
+                .iter_mut()
+                .chain(pt.columns.iter_mut())
+                .find(|f| f.source_col.eq_ignore_ascii_case(&field))
+                .ok_or_else(|| bad(C, format!("`{field}` is not in Rows or Columns")))?;
+            f.subtotal = setting;
+            Ok(json!({"field": f.source_col, "subtotal": f.subtotal}))
+        });
+    }
+    let mode = str_param(p, "mode").unwrap_or("top");
+    layout(s, &super::with(p, "subtotals", json!(mode)))
 }
 
 pub(super) fn grand_totals(s: &mut Session, p: &Json) -> Result<Json> {

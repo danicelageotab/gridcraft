@@ -1,5 +1,8 @@
 use super::items::{Acc, FieldItems, Node, is_collapsed};
-use super::{Color, HAlign, HashMap, MAX_COLS, MAX_OUTPUT_CELLS, MAX_ROWS, NumFmt, PivotDataCell, PivotField, PivotLayout, PivotTable, Style, Value};
+use super::{
+    Color, HAlign, HashMap, MAX_COLS, MAX_OUTPUT_CELLS, MAX_ROWS, NumFmt, PivotColRole, PivotDataCell, PivotField, PivotLayout, PivotTable, Style,
+    Value,
+};
 
 // ---------------------------------------------------------------- output
 
@@ -44,6 +47,14 @@ impl OutCell {
     }
 }
 
+/// Per-value-field chart rows and category cells when Σ Values sits on rows.
+#[derive(Clone, Debug)]
+pub struct ChartValueSeries {
+    pub name: String,
+    pub rows: Vec<u32>,
+    pub cats: Vec<(u32, u32)>,
+}
+
 /// A computed report: a dense grid relative to its top-left, with row kinds.
 #[derive(Clone, Debug)]
 pub struct Output {
@@ -54,6 +65,10 @@ pub struct Output {
     pub width: u32,
     /// Grid rows of the innermost (or collapsed) items: a PivotChart's categories.
     pub chart_rows: Vec<u32>,
+    /// `(row, col)` of each PivotChart category cell when values are not on rows.
+    pub chart_row_cats: Vec<(u32, u32)>,
+    /// Per-value-field series rows when Σ Values sits on rows (`values_on_rows && k > 1`).
+    pub chart_value_rows: Vec<ChartValueSeries>,
     /// Grid columns of item (not total) values with their items (column items, then the value
     /// field when there are several): a PivotChart's series.
     pub chart_cols: Vec<(u32, Vec<String>)>,
@@ -64,6 +79,8 @@ pub struct Output {
     pub label_col: Option<u32>,
     /// Number of leading row-label columns before the first data column (`firstDataCol`).
     pub row_label_cols: u32,
+    /// Style role of each data column (after `row_label_cols`), for bolding Subtotals and Grand Totals.
+    pub col_roles: Vec<PivotColRole>,
     /// Every value cell with the items that locate it (for GETPIVOTDATA).
     pub data: Vec<PivotDataCell>,
 }
@@ -105,6 +122,7 @@ pub(super) enum LineKind {
     Item(bool),
     Subtotal,
     Grand,
+    Blank,
 }
 
 pub(super) struct Line {
@@ -117,6 +135,8 @@ pub(super) struct Line {
     pub(super) labels: Vec<Label>,
     /// The value field of the line when Σ Values sits in Rows (`None`: one per data column).
     pub(super) vi: Option<usize>,
+    /// Grid column holding this line's row-field label (for PivotChart category references).
+    pub(super) cat_col: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -141,6 +161,8 @@ pub(super) fn caption(label: &str, suffix: &str) -> String {
 pub(super) struct ColSpec {
     pub(super) kind: ColKind,
     pub(super) path: Vec<u32>,
+    /// The value field of this column when Σ Values sits in Columns (`None` when `on_rows` or `k == 0`).
+    pub(super) vi: Option<usize>,
 }
 
 pub(super) struct Ctx<'a> {
@@ -192,6 +214,7 @@ impl Ctx<'_> {
                 values: true,
                 labels: vec![(col, Value::text(caption(label, name)), indent, None)],
                 vi: Some(vi),
+                cat_col: None,
             });
         }
     }
@@ -204,7 +227,7 @@ impl Ctx<'_> {
             let mut labels = repeat.clone();
             labels.push((col, Value::text(name.as_str()), indent, None));
             let leaf = nodes.is_empty();
-            out.push(Line { kind: LineKind::Item(!leaf), leaf, path: prefix.clone(), values: leaf, labels, vi: Some(vi) });
+            out.push(Line { kind: LineKind::Item(!leaf), leaf, path: prefix.clone(), values: leaf, labels, vi: Some(vi), cat_col: None });
             if !leaf {
                 self.flatten(nodes, depth, Some(vi), prefix, repeat, out);
             }
@@ -233,7 +256,7 @@ impl Ctx<'_> {
         // Σ Values still to come below this level: totals need one line per value field.
         let values_below = vi.is_none() && self.vpos.is_some();
         let (col, indent) = self.level_cell(depth + usize::from(vi.is_some() && self.vpos.is_some()));
-        for node in nodes {
+        for (idx, node) in nodes.iter().enumerate() {
             prefix.push(node.item);
             let (v, fmt, label, shown) = self.label_cell(depth, node.item);
             let collapsed = depth + 1 < n && field.is_some_and(|f| is_collapsed(f, &label));
@@ -242,16 +265,40 @@ impl Ctx<'_> {
             labels.push((col, v.clone(), indent, fmt.clone()));
             let pushed = !leaf && outline && field.is_some_and(|f| f.repeat_labels);
             if leaf && !values_below {
-                out.push(Line { kind: LineKind::Item(depth + 1 < n), leaf: true, path: prefix.clone(), values: true, labels, vi });
+                out.push(Line {
+                    kind: LineKind::Item(depth + 1 < n),
+                    leaf: true,
+                    path: prefix.clone(),
+                    values: true,
+                    labels,
+                    vi,
+                    cat_col: Some(col as u32),
+                });
             } else if leaf {
-                out.push(Line { kind: LineKind::Item(true), leaf: false, path: prefix.clone(), values: false, labels, vi });
+                out.push(Line {
+                    kind: LineKind::Item(true),
+                    leaf: false,
+                    path: prefix.clone(),
+                    values: false,
+                    labels,
+                    vi,
+                    cat_col: Some(col as u32),
+                });
                 // Outline gives each level its own column, so the captions go in the Values
                 // column even when the levels between are collapsed away.
                 let level = if outline { self.vpos.unwrap_or(depth + 1) } else { depth + 1 };
                 self.flatten_values(&[], level, prefix, repeat, out);
             } else if values_below {
                 // Subtotals per value field, below the group (one line can't hold them all).
-                out.push(Line { kind: LineKind::Item(true), leaf: false, path: prefix.clone(), values: false, labels, vi });
+                out.push(Line {
+                    kind: LineKind::Item(true),
+                    leaf: false,
+                    path: prefix.clone(),
+                    values: false,
+                    labels,
+                    vi,
+                    cat_col: Some(col as u32),
+                });
                 if pushed {
                     repeat.push((col, v, indent, fmt));
                 }
@@ -264,7 +311,7 @@ impl Ctx<'_> {
                 }
             } else {
                 let top = subtotals && self.pt.subtotals_top;
-                out.push(Line { kind: LineKind::Item(true), leaf: false, path: prefix.clone(), values: top, labels, vi });
+                out.push(Line { kind: LineKind::Item(true), leaf: false, path: prefix.clone(), values: top, labels, vi, cat_col: Some(col as u32) });
                 if pushed {
                     repeat.push((col, v, indent, fmt));
                 }
@@ -280,8 +327,12 @@ impl Ctx<'_> {
                         values: true,
                         labels: vec![(col, Value::text(caption(&shown, "Total")), indent, None)],
                         vi,
+                        cat_col: None,
                     });
                 }
+            }
+            if self.pt.blank_rows && depth + 1 < n && idx + 1 < nodes.len() {
+                out.push(Line { kind: LineKind::Blank, leaf: false, path: vec![], values: false, labels: vec![], vi: None, cat_col: None });
             }
             prefix.pop();
         }
@@ -301,7 +352,8 @@ impl Ctx<'_> {
             let mut labels: Vec<Label> = if vi == 0 { pending.to_vec() } else { repeat.clone() };
             labels.push((depth, Value::text(name.as_str()), 0, None));
             if nodes.is_empty() {
-                out.push(Line { kind: LineKind::Item(false), leaf: true, path: prefix.clone(), values: true, labels, vi: Some(vi) });
+                let cat_col = if vi == 0 { pending.last().map(|(c, _, _, _)| *c as u32) } else { None };
+                out.push(Line { kind: LineKind::Item(false), leaf: true, path: prefix.clone(), values: true, labels, vi: Some(vi), cat_col });
             } else {
                 self.flatten_tabular(nodes, depth, Some(vi), prefix, &labels, repeat, out);
             }
@@ -339,7 +391,15 @@ impl Ctx<'_> {
                 if values_below {
                     self.flatten_tabular_values(&[], self.vpos.unwrap_or(depth + 1), prefix, &labels, repeat, out);
                 } else {
-                    out.push(Line { kind: LineKind::Item(false), leaf: true, path: prefix.clone(), values: true, labels, vi });
+                    out.push(Line {
+                        kind: LineKind::Item(false),
+                        leaf: true,
+                        path: prefix.clone(),
+                        values: true,
+                        labels,
+                        vi,
+                        cat_col: Some(col as u32),
+                    });
                 }
             } else {
                 let pushed = field.is_some_and(|f| f.repeat_labels);
@@ -361,35 +421,66 @@ impl Ctx<'_> {
                         values: true,
                         labels: vec![(col, Value::text(caption(&shown, "Total")), 0, None)],
                         vi,
+                        cat_col: None,
                     });
                 }
+            }
+            if self.pt.blank_rows && depth + 1 < n && i + 1 < nodes.len() {
+                out.push(Line { kind: LineKind::Blank, leaf: false, path: vec![], values: false, labels: vec![], vi: None, cat_col: None });
             }
             prefix.pop();
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn flatten_cols(
     nodes: &[Node],
     depth: usize,
+    vi: Option<usize>,
+    cvpos: Option<usize>,
+    k: usize,
     fields: &[&PivotField],
     items: &[FieldItems],
     pt: &PivotTable,
     prefix: &mut Vec<u32>,
     out: &mut Vec<ColSpec>,
 ) {
+    if vi.is_none() && cvpos == Some(depth) {
+        for v_idx in 0..k {
+            if nodes.is_empty() {
+                out.push(ColSpec { kind: ColKind::Leaf, path: prefix.clone(), vi: Some(v_idx) });
+            } else {
+                flatten_cols(nodes, depth, Some(v_idx), cvpos, k, fields, items, pt, prefix, out);
+            }
+        }
+        return;
+    }
     let n = fields.len();
     let field = fields.get(depth);
+    let values_below = vi.is_none() && cvpos.is_some();
     for node in nodes {
         prefix.push(node.item);
         let label = items.get(depth).map(|fi| fi.label(node.item)).unwrap_or_default();
         let collapsed = depth + 1 < n && field.is_some_and(|f| is_collapsed(f, &label));
         if depth + 1 >= n || collapsed || node.children.is_empty() {
-            out.push(ColSpec { kind: ColKind::Leaf, path: prefix.clone() });
+            if values_below {
+                for v_idx in 0..k {
+                    out.push(ColSpec { kind: ColKind::Leaf, path: prefix.clone(), vi: Some(v_idx) });
+                }
+            } else {
+                out.push(ColSpec { kind: ColKind::Leaf, path: prefix.clone(), vi });
+            }
         } else {
-            flatten_cols(&node.children, depth + 1, fields, items, pt, prefix, out);
+            flatten_cols(&node.children, depth + 1, vi, cvpos, k, fields, items, pt, prefix, out);
             if shows_subtotals(pt, field) {
-                out.push(ColSpec { kind: ColKind::Subtotal, path: prefix.clone() });
+                if values_below {
+                    for v_idx in 0..k {
+                        out.push(ColSpec { kind: ColKind::Subtotal, path: prefix.clone(), vi: Some(v_idx) });
+                    }
+                } else {
+                    out.push(ColSpec { kind: ColKind::Subtotal, path: prefix.clone(), vi });
+                }
             }
         }
         prefix.pop();

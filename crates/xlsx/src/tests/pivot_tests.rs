@@ -413,7 +413,7 @@ fn pivot_xml_details() {
     let parts = unzip(&write_xlsx(&workbook()).unwrap());
     let t1 = String::from_utf8(parts.get("xl/pivotTables/pivotTable1.xml").unwrap().clone()).unwrap();
     assert!(
-        t1.contains("<location ref=\"A4:H12\" firstHeaderRow=\"1\" firstDataRow=\"3\" firstDataCol=\"1\" rowPageCount=\"1\" colPageCount=\"1\"/>"),
+        t1.contains("<location ref=\"A4:H12\" firstHeaderRow=\"1\" firstDataRow=\"2\" firstDataCol=\"1\" rowPageCount=\"1\" colPageCount=\"1\"/>"),
         "{t1}"
     );
     assert!(t1.contains("<field x=\"-2\"/>"));
@@ -1032,7 +1032,7 @@ fn values_on_rows_round_trip() {
     let (back, _) = read_xlsx(&bytes).unwrap();
     assert_eq!(back.sheet(1).unwrap().pivots, wb.sheet(1).unwrap().pivots);
 
-    // Σ Values in Columns is written after the last column field, its only place in the layout.
+    // Σ Values in Columns preserves its position before or between column fields.
     {
         let p = wb.sheet_mut(1).unwrap().pivots.get_mut(1).unwrap();
         p.values_on_rows = false;
@@ -1041,19 +1041,19 @@ fn values_on_rows_round_trip() {
     let bytes = write_xlsx(&wb).unwrap();
     let t2 = String::from_utf8(unzip(&bytes).get("xl/pivotTables/pivotTable2.xml").unwrap().clone()).unwrap();
     assert!(!t2.contains("dataOnRows"), "{t2}");
-    assert_eq!(axis_xs(&t2, "colFields").last(), Some(&-2), "{t2}");
+    assert_eq!(axis_xs(&t2, "colFields").first(), Some(&-2), "{t2}");
     let (back, _) = read_xlsx(&bytes).unwrap();
-    assert_eq!(back.sheet(1).unwrap().pivots[1].values_position, None);
+    assert_eq!(back.sheet(1).unwrap().pivots[1].values_position, Some(0));
 }
 
 #[test]
-fn values_ahead_of_column_fields_read_last() {
+fn values_ahead_of_column_fields_preserve_position() {
     let table = r#"<pivotTableDefinition name="ValuesFirst" cacheId="1"><location ref="C1:F4"/><pivotFields><pivotField axis="axisCol"><items><item x="0"/><item x="1"/><item t="default"/></items></pivotField><pivotField dataField="1"/></pivotFields><colFields count="2"><field x="-2"/><field x="0"/></colFields><dataFields><dataField name="Sum of V" fld="1"/><dataField name="Count of V" fld="1" subtotal="count"/></dataFields></pivotTableDefinition>"#;
     let (wb, _) = read_xlsx(&with_pivot(table, Some(GOOD_CACHE))).unwrap();
     let pt = &wb.sheet(0).unwrap().pivots[0];
     assert_eq!((pt.columns.len(), pt.values.len()), (1, 2));
     assert!(!pt.values_on_rows);
-    assert_eq!(pt.values_position, None);
+    assert_eq!(pt.values_position, Some(0));
 }
 
 // As Excel saves them: `rowGrandTotals="0"` drops the Grand Total row under the report (leaving
@@ -4240,4 +4240,33 @@ fn calculated_items_are_kept_on_save() {
 fn an_empty_calculated_items_list_leaves_the_pivot_refreshable() {
     let (wb, report) = read_xlsx(&pivot_with("", false, r#"<calculatedItems count="0"/>"#)).unwrap();
     assert_eq!(wb.sheet(0).unwrap().pivots[0].import.unrefreshable, None, "{:?}", report.warnings);
+}
+
+#[test]
+fn round_trip_error_caption_preserve_formatting_blank_rows_and_col_values_position() {
+    let mut wb = workbook();
+    {
+        let p = &mut wb.sheet_mut(1).unwrap().pivots[0];
+        p.rows.push(PivotField { source_col: "Date".into(), ..PivotField::default() });
+        p.values_on_rows = false;
+        p.values_position = Some(0);
+        p.error_caption = Some("N/A".into());
+        p.preserve_formatting = false;
+        p.blank_rows = true;
+    }
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let xml = String::from_utf8(parts["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+    assert!(xml.contains("showError=\"1\""), "{xml}");
+    assert!(xml.contains("errorCaption=\"N/A\""), "{xml}");
+    assert!(xml.contains("preserveFormatting=\"0\""), "{xml}");
+    assert!(xml.contains("insertBlankRow=\"1\""), "{xml}");
+    assert!(xml.contains("<colFields count=\"2\"><field x=\"-2\"/><field x="), "{xml}");
+    let (again, _) = read_xlsx(&bytes).unwrap();
+    let p2 = &again.sheet(1).unwrap().pivots[0];
+    assert_eq!(p2.error_caption.as_deref(), Some("N/A"));
+    assert!(!p2.preserve_formatting);
+    assert!(p2.blank_rows);
+    assert!(!p2.values_on_rows);
+    assert_eq!(p2.values_position, Some(0));
 }

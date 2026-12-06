@@ -195,3 +195,15 @@ fn repeated_values_and_row_placements_have_independent_chip_actions() {
     assert_eq!(pivot(&h).values[0].source_col, "Units");
     assert_eq!(pivot(&h).values.len(), 1);
 }
+
+#[test]
+fn values_axis_can_be_positioned_before_and_between_column_fields() {
+    let mut h = fixture();
+    drag(&mut h, "Σ Values ▾", "Quarter ▾", false);
+    assert!(!pivot(&h).values_on_rows);
+    assert_eq!(pivot(&h).values_position, Some(0));
+    click(&mut h, "Σ Values ▾");
+    click(&mut h, "Move Down");
+    assert!(!pivot(&h).values_on_rows);
+    assert_eq!(pivot(&h).values_position, Some(1));
+}
