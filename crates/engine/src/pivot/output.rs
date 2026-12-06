@@ -44,6 +44,20 @@ impl OutCell {
     }
 }
 
+/// An expandable/collapsible parent item cell in a computed PivotTable report (offsets relative
+/// to `pt.last_range.start`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PivotToggle {
+    pub row: u32,
+    pub col: u32,
+    pub field: String,
+    pub item: String,
+    pub collapsed: bool,
+}
+
+/// `(col, source_col, item_label, collapsed)` attached to a [`Line`].
+pub(super) type LineToggle = (usize, String, String, bool);
+
 /// A computed report: a dense grid relative to its top-left, with row kinds.
 #[derive(Clone, Debug)]
 pub struct Output {
@@ -66,6 +80,8 @@ pub struct Output {
     pub row_label_cols: u32,
     /// Every value cell with the items that locate it (for GETPIVOTDATA).
     pub data: Vec<PivotDataCell>,
+    /// Expandable/collapsible parent item cells in the report (relative to top-left).
+    pub toggles: Vec<PivotToggle>,
 }
 
 impl Output {
@@ -117,6 +133,8 @@ pub(super) struct Line {
     pub(super) labels: Vec<Label>,
     /// The value field of the line when Σ Values sits in Rows (`None`: one per data column).
     pub(super) vi: Option<usize>,
+    /// Parent-item expand/collapse toggles anchored to cells on this line.
+    pub(super) toggles: Vec<LineToggle>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -192,6 +210,7 @@ impl Ctx<'_> {
                 values: true,
                 labels: vec![(col, Value::text(caption(label, name)), indent, None)],
                 vi: Some(vi),
+                toggles: Vec::new(),
             });
         }
     }
@@ -204,7 +223,7 @@ impl Ctx<'_> {
             let mut labels = repeat.clone();
             labels.push((col, Value::text(name.as_str()), indent, None));
             let leaf = nodes.is_empty();
-            out.push(Line { kind: LineKind::Item(!leaf), leaf, path: prefix.clone(), values: leaf, labels, vi: Some(vi) });
+            out.push(Line { kind: LineKind::Item(!leaf), leaf, path: prefix.clone(), values: leaf, labels, vi: Some(vi), toggles: Vec::new() });
             if !leaf {
                 self.flatten(nodes, depth, Some(vi), prefix, repeat, out);
             }
@@ -240,18 +259,25 @@ impl Ctx<'_> {
             let leaf = depth + 1 >= n || collapsed || node.children.is_empty();
             let mut labels = repeat.clone();
             labels.push((col, v.clone(), indent, fmt.clone()));
+            let mut toggles = Vec::new();
+            if depth + 1 < n
+                && !node.children.is_empty()
+                && let Some(field) = field
+            {
+                toggles.push((col, field.source_col.clone(), label.clone(), collapsed));
+            }
             let pushed = !leaf && outline && field.is_some_and(|f| f.repeat_labels);
             if leaf && !values_below {
-                out.push(Line { kind: LineKind::Item(depth + 1 < n), leaf: true, path: prefix.clone(), values: true, labels, vi });
+                out.push(Line { kind: LineKind::Item(depth + 1 < n), leaf: true, path: prefix.clone(), values: true, labels, vi, toggles });
             } else if leaf {
-                out.push(Line { kind: LineKind::Item(true), leaf: false, path: prefix.clone(), values: false, labels, vi });
+                out.push(Line { kind: LineKind::Item(true), leaf: false, path: prefix.clone(), values: false, labels, vi, toggles });
                 // Outline gives each level its own column, so the captions go in the Values
                 // column even when the levels between are collapsed away.
                 let level = if outline { self.vpos.unwrap_or(depth + 1) } else { depth + 1 };
                 self.flatten_values(&[], level, prefix, repeat, out);
             } else if values_below {
                 // Subtotals per value field, below the group (one line can't hold them all).
-                out.push(Line { kind: LineKind::Item(true), leaf: false, path: prefix.clone(), values: false, labels, vi });
+                out.push(Line { kind: LineKind::Item(true), leaf: false, path: prefix.clone(), values: false, labels, vi, toggles });
                 if pushed {
                     repeat.push((col, v, indent, fmt));
                 }
@@ -264,7 +290,7 @@ impl Ctx<'_> {
                 }
             } else {
                 let top = subtotals && self.pt.subtotals_top;
-                out.push(Line { kind: LineKind::Item(true), leaf: false, path: prefix.clone(), values: top, labels, vi });
+                out.push(Line { kind: LineKind::Item(true), leaf: false, path: prefix.clone(), values: top, labels, vi, toggles });
                 if pushed {
                     repeat.push((col, v, indent, fmt));
                 }
@@ -280,6 +306,7 @@ impl Ctx<'_> {
                         values: true,
                         labels: vec![(col, Value::text(caption(&shown, "Total")), indent, None)],
                         vi,
+                        toggles: Vec::new(),
                     });
                 }
             }
@@ -288,22 +315,25 @@ impl Ctx<'_> {
     }
 
     /// Tabular form of [`Self::flatten_values`]: the first line also carries the parents' labels.
+    #[allow(clippy::too_many_arguments)]
     fn flatten_tabular_values(
         &self,
         nodes: &[Node],
         depth: usize,
         prefix: &mut Vec<u32>,
         pending: &[Label],
+        pending_toggles: &[LineToggle],
         repeat: &mut Vec<Label>,
         out: &mut Vec<Line>,
     ) {
         for (vi, name) in self.val_names.iter().enumerate() {
             let mut labels: Vec<Label> = if vi == 0 { pending.to_vec() } else { repeat.clone() };
             labels.push((depth, Value::text(name.as_str()), 0, None));
+            let toggles: Vec<LineToggle> = if vi == 0 { pending_toggles.to_vec() } else { Vec::new() };
             if nodes.is_empty() {
-                out.push(Line { kind: LineKind::Item(false), leaf: true, path: prefix.clone(), values: true, labels, vi: Some(vi) });
+                out.push(Line { kind: LineKind::Item(false), leaf: true, path: prefix.clone(), values: true, labels, vi: Some(vi), toggles });
             } else {
-                self.flatten_tabular(nodes, depth, Some(vi), prefix, &labels, repeat, out);
+                self.flatten_tabular(nodes, depth, Some(vi), prefix, &labels, &toggles, repeat, out);
             }
         }
     }
@@ -318,11 +348,12 @@ impl Ctx<'_> {
         vi: Option<usize>,
         prefix: &mut Vec<u32>,
         pending: &[Label],
+        pending_toggles: &[LineToggle],
         repeat: &mut Vec<Label>,
         out: &mut Vec<Line>,
     ) {
         if self.values_here(depth, vi) {
-            self.flatten_tabular_values(nodes, depth, prefix, pending, repeat, out);
+            self.flatten_tabular_values(nodes, depth, prefix, pending, pending_toggles, repeat, out);
             return;
         }
         let n = self.rows.len();
@@ -335,18 +366,25 @@ impl Ctx<'_> {
             let mut labels: Vec<Label> = if i == 0 { pending.to_vec() } else { repeat.clone() };
             labels.push((col, v.clone(), 0, fmt.clone()));
             let collapsed = depth + 1 < n && field.is_some_and(|f| is_collapsed(f, &label));
+            let mut toggles: Vec<LineToggle> = if i == 0 { pending_toggles.to_vec() } else { Vec::new() };
+            if depth + 1 < n
+                && !node.children.is_empty()
+                && let Some(field) = field
+            {
+                toggles.push((col, field.source_col.clone(), label.clone(), collapsed));
+            }
             if depth + 1 >= n || collapsed || node.children.is_empty() {
                 if values_below {
-                    self.flatten_tabular_values(&[], self.vpos.unwrap_or(depth + 1), prefix, &labels, repeat, out);
+                    self.flatten_tabular_values(&[], self.vpos.unwrap_or(depth + 1), prefix, &labels, &toggles, repeat, out);
                 } else {
-                    out.push(Line { kind: LineKind::Item(false), leaf: true, path: prefix.clone(), values: true, labels, vi });
+                    out.push(Line { kind: LineKind::Item(false), leaf: true, path: prefix.clone(), values: true, labels, vi, toggles });
                 }
             } else {
                 let pushed = field.is_some_and(|f| f.repeat_labels);
                 if pushed {
                     repeat.push((col, v, 0, fmt));
                 }
-                self.flatten_tabular(&node.children, depth + 1, vi, prefix, &labels, repeat, out);
+                self.flatten_tabular(&node.children, depth + 1, vi, prefix, &labels, &toggles, repeat, out);
                 if pushed {
                     repeat.pop();
                 }
@@ -361,6 +399,7 @@ impl Ctx<'_> {
                         values: true,
                         labels: vec![(col, Value::text(caption(&shown, "Total")), 0, None)],
                         vi,
+                        toggles: Vec::new(),
                     });
                 }
             }

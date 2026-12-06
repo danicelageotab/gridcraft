@@ -10,6 +10,10 @@ use super::function_arguments::function_arguments;
 use super::insert_function::insert_function;
 use super::names::{name_manager, paste_name};
 use super::paste::{paste_special, paste_special_shortcuts};
+use super::pivot::{
+    build_create_pivot_params, build_group_params, build_recommended_pivots_params, build_value_settings_params, create_pivot, group as pivot_group,
+    recommended_pivots, value_settings as pivot_value_settings,
+};
 use super::ref_edit::{RefLabel, SHEET_DELETED, end_pick, home_sheet_deleted, place_window, ref_edit, window_shown};
 use super::spelling::spelling;
 use super::zoom::zoom;
@@ -33,6 +37,13 @@ fn from_clipboard_params(d: &Dialog) -> Json {
 pub(crate) fn build_params(d: &Dialog) -> Json {
     if d.name == "fromClipboard" {
         return from_clipboard_params(d);
+    }
+    match d.name.as_str() {
+        "createPivotTable" => return build_create_pivot_params(d),
+        "recommendedPivotTables" => return build_recommended_pivots_params(d),
+        "pivotValueSettings" => return build_value_settings_params(d),
+        "pivotGroup" => return build_group_params(d),
+        _ => {}
     }
     let mut v = Json::Object(d.values.clone());
     match d.name.as_str() {
@@ -192,6 +203,8 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
         | "equation" => 520.0,
         "macros" => 480.0,
         "recommendedCharts" => 600.0,
+        "recommendedPivotTables" => 520.0,
+        "createPivotTable" | "pivotValueSettings" => 420.0,
         "analysisToolPak" => 420.0,
         "solver" => 460.0,
         "assignAction" => 440.0,
@@ -238,6 +251,10 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                 "manageRules" => manage_rules(app, ui),
                 "newFormattingRule" => super::cond_format_rules::new_formatting_rule(ui, &mut d, &mut confirm, &mut open),
                 "recommendedCharts" => recommended_charts(app, ui, &mut d, &mut confirm, &mut open),
+                "createPivotTable" => create_pivot(app, ui, &mut d, &mut confirm, &mut open),
+                "recommendedPivotTables" => recommended_pivots(app, ui, &mut d, &mut confirm, &mut open),
+                "pivotValueSettings" => pivot_value_settings(ui, &mut d, &mut confirm, &mut open),
+                "pivotGroup" => pivot_group(ui, &mut d, &mut confirm, &mut open),
                 "selectData" => select_data(app, ui, &mut d, &mut confirm, &mut open),
                 "commandSearch" => command_search(app, ui, &mut d, &mut confirm),
                 "goalSeek" => goal_seek(app, ui, &mut d, &mut confirm, &mut open),

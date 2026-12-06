@@ -153,6 +153,24 @@ impl SheetApp {
         if id == "insert.recommendedCharts" && params.get("type").is_none() {
             return self.open_dialog("recommendedCharts", json!({}));
         }
+        // Menu-style Insert › PivotTable / Recommended PivotTables / Value Field Settings / Group
+        // open their Excel dialogs; programmatic callers of `run` still execute directly.
+        if id == "insert.pivotTable"
+            && ["source", "range", "destination", "location", "rows", "columns", "values", "filters"]
+                .iter()
+                .all(|k| params.get(*k).is_none_or(Json::is_null))
+        {
+            return self.open_dialog("createPivotTable", json!({}));
+        }
+        if id == "insert.recommendedPivotTables" && params.get("apply").is_none_or(Json::is_null) {
+            return self.open_dialog("recommendedPivotTables", params);
+        }
+        if id == "pivot.valueSettings" && ["func", "showAs", "name", "numberFormat"].iter().all(|k| params.get(*k).is_none_or(Json::is_null)) {
+            return self.open_dialog("pivotValueSettings", params);
+        }
+        if id == "pivot.group" && params.get("by").is_none_or(Json::is_null) {
+            return self.open_dialog("pivotGroup", params);
+        }
         // Switch Windows with no window named (key tip, command search) opens the View tab's
         // list to choose from; programmatic callers of `run` get the list back.
         if id == "view.switchWindows" && ["window", "doc"].iter().all(|k| params.get(*k).is_none_or(Json::is_null)) {

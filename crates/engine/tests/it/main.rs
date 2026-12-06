@@ -27,6 +27,7 @@ mod merged_selection_keys;
 mod offset_overflow;
 mod percent_entry;
 mod pivot_refresh_on_open;
+mod pivot_toggles;
 mod pivot_unknown_func;
 mod pivot_value_filters;
 mod pivotchart_link;

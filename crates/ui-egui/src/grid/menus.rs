@@ -159,9 +159,14 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
     }
 }
 
-/// Draws and dispatches the cell context menu, including Show Details when offered, clipboard and insert/format actions; closes on Esc or an outside press.
+/// Draws and dispatches the cell context menu (dedicated PivotTable menu inside a PivotTable
+/// report, else standard worksheet menu); closes on Esc or an outside press.
 pub(super) fn context_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
     let Some(at) = app.grid.context_menu else { return };
+    if let Some(pv) = pivot_menu_context(app, ui.ctx()) {
+        pivot_context_menu(app, ui, at, pv);
+        return;
+    }
     let mut close = false;
     let resp = egui::Area::new(egui::Id::unique("cell_context")).fixed_pos(at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
@@ -205,12 +210,6 @@ pub(super) fn context_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
                     i..=i,
                     [("Edit Hyperlink…", "ui:insertLink"), ("Open Hyperlink", "ui:openLink"), ("Remove Hyperlink", "edit.clearHyperlinks")],
                 );
-            }
-            if show_details_offered(app)
-                && let Some(i) = items.iter().position(|(_, id)| *id == "data.sortDescending")
-            {
-                items.insert(i + 1, ("-", ""));
-                items.insert(i + 2, ("Show Details", "pivot.showDetails"));
             }
             let lang = crate::i18n::current(ui.ctx());
             for (label, id) in items {
@@ -258,11 +257,6 @@ pub(super) fn context_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
                                 } else if sh.autofilter.is_some() {
                                     app.run_or_alert("data.filterBy", params.clone());
                                 } else {
-                                    // Keep the legacy target and setup, but undo them together with the criterion, under
-                                    // the criterion's own undo label as in the branches above. If the criterion fails, the
-                                    // group rolls the setup back too: the alert leaves the sheet as it was. In a table
-                                    // the setup turns its filter buttons on, and the criterion goes to the table's own
-                                    // filter, as in the first branch.
                                     let table = sh.table_at(a).filter(|t| t.header_row).map(|t| for_table(&t.name));
                                     let step = gridcraft_engine::find_command("data.filterBy").map_or(label, |c| c.label);
                                     let result = app.session.grouped(step, |s| {
@@ -286,6 +280,10 @@ pub(super) fn context_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
             }
         });
     });
+    dismiss_context_menu(app, ui, &resp.response, close, false);
+}
+
+fn dismiss_context_menu(app: &mut SheetApp, ui: &egui::Ui, menu_resp: &egui::Response, close: bool, submenu_open: bool) {
     // A quick right-click presses and releases in one frame, and the menu's corner snaps to the
     // nearest physical pixel, which can put the pointer just outside it: that press opened the
     // menu, so it doesn't count as a click elsewhere.
@@ -293,13 +291,297 @@ pub(super) fn context_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
     if close
         || crate::framework::escape_pressed(ui.ctx())
         || (!opened_now
+            && !submenu_open
             && ui.input(|i| i.pointer.any_pressed())
-            && !resp.response.contains_pointer()
-            && !resp.response.hovered()
-            && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| !resp.response.rect.contains(p)))
+            && !menu_resp.contains_pointer()
+            && !menu_resp.hovered()
+            && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| !menu_resp.rect.contains(p)))
     {
         app.grid.context_menu = None;
     }
+}
+
+struct PivotMenuCtx {
+    pivot_id: u32,
+    axis_field: Option<String>,
+    axis_grouped: bool,
+    can_expand_field: bool,
+    toggle: Option<(String, String, bool)>,
+    value_index: Option<usize>,
+    value_calculated: bool,
+    remove_target: Option<(String, &'static str, Option<usize>)>,
+    show_details: bool,
+    field_list_shown: bool,
+}
+
+fn pivot_menu_context(app: &mut SheetApp, ctx: &egui::Context) -> Option<PivotMenuCtx> {
+    let toggles = super::pivot_buttons::toggles_for_sheet(app);
+    let show_details = show_details_offered(app);
+    let field_list_shown = crate::ribbon::field_list_enabled(app, ctx);
+    let d = app.session.active()?;
+    let sh = d.wb.active()?;
+    let at = d.selection.active;
+    let pt = sh.pivots.iter().find(|pt| pt.last_range.is_some_and(|r| r.contains(at)))?;
+    let area = pt.last_range?;
+    let toggle = toggles.as_deref().and_then(|m| m.get(&at)).filter(|t| t.pivot == pt.id).map(|t| (t.field.clone(), t.item.clone(), t.collapsed));
+
+    // Locate report body & row header rows using the same rules as `pivot_buttons`.
+    let axes = |field: &str| pt.rows.iter().chain(&pt.columns).any(|axis| axis.source_col.eq_ignore_ascii_case(field));
+    let filter_rows = pt.filters.iter().filter(|f| !f.hidden && !axes(&f.source_col)).count() as u32;
+    let body = area.start.row + filter_rows + u32::from(filter_rows > 0);
+    let compact = pt.layout == gridcraft_engine::model::PivotLayout::Compact;
+    let on_rows = pt.values_on_rows && pt.values.len() > 1;
+    let row_levels = pt.rows.len() as u32 + u32::from(on_rows);
+    let mut row_header = body;
+    if !pt.columns.is_empty() {
+        row_header += pt.columns.len() as u32 + u32::from(pt.values.len() > 1 && !on_rows);
+    } else if !compact && (pt.values.len() == 1 && pt.classic_layout || pt.values.len() > 1 && !on_rows && pt.show_values_row) {
+        row_header += 1;
+    }
+
+    // Determine the axis field targeted by the right-clicked cell.
+    let mut axis_field = toggle.as_ref().map(|(f, _, _)| f.clone());
+    let mut axis_area: Option<&'static str> = toggle.as_ref().and_then(|(f, _, _)| {
+        if pt.rows.iter().any(|r| r.source_col.eq_ignore_ascii_case(f)) {
+            Some("rows")
+        } else if pt.columns.iter().any(|c| c.source_col.eq_ignore_ascii_case(f)) {
+            Some("columns")
+        } else {
+            None
+        }
+    });
+    if axis_field.is_none() && at.row >= row_header {
+        if compact {
+            if at.col == area.start.col && !pt.rows.is_empty() {
+                let indent = d.wb.styles.get(sh.style_id(at)).align.indent as usize;
+                let f = pt.rows.get(indent).unwrap_or(&pt.rows[0]);
+                axis_field = Some(f.source_col.clone());
+                axis_area = Some("rows");
+            }
+        } else {
+            let values_at = pt.values_position.unwrap_or(pt.rows.len());
+            for (i, f) in pt.rows.iter().enumerate() {
+                let col = area.start.col + i as u32 + u32::from(on_rows && i >= values_at);
+                if at.col == col {
+                    axis_field = Some(f.source_col.clone());
+                    axis_area = Some("rows");
+                    break;
+                }
+            }
+        }
+    }
+    if axis_field.is_none() && at.row >= body && at.row < row_header && !pt.columns.is_empty() {
+        let label_cols = if compact { 1 } else { row_levels.max(1) };
+        if at.col >= area.start.col + label_cols {
+            let raw_lvl = (at.row - body) as usize;
+            let lvl = if compact && pt.show_headers { raw_lvl.saturating_sub(1) } else { raw_lvl };
+            let f = pt.columns.get(lvl).unwrap_or(&pt.columns[0]);
+            axis_field = Some(f.source_col.clone());
+            axis_area = Some("columns");
+        }
+    }
+
+    // Determine the value field targeted by the right-clicked cell.
+    let cell_text = match sh.value_ref(at) {
+        Some(super::Value::Text(s)) => Some(&**s),
+        _ => None,
+    };
+    let value_index = if pt.values.is_empty() || at.row < body {
+        None
+    } else if pt.values.len() == 1 {
+        Some(0)
+    } else {
+        let by_cell = cell_text.and_then(|txt| pt.values.iter().position(|v| v.name.eq_ignore_ascii_case(txt)));
+        let by_col_hdr = (!on_rows)
+            .then(|| match sh.value_ref(CellRef::new(row_header, at.col)) {
+                Some(super::Value::Text(txt)) => pt.values.iter().position(|v| v.name.eq_ignore_ascii_case(txt)),
+                _ => None,
+            })
+            .flatten();
+        let by_row_hdr = on_rows
+            .then(|| {
+                let values_at = pt.values_position.unwrap_or(pt.rows.len());
+                let col = area.start.col + if compact { 0 } else { values_at as u32 };
+                match sh.value_ref(CellRef::new(at.row, col)) {
+                    Some(super::Value::Text(txt)) => pt.values.iter().position(|v| v.name.eq_ignore_ascii_case(txt)),
+                    _ => None,
+                }
+            })
+            .flatten();
+        by_cell.or(by_col_hdr).or(by_row_hdr).or(show_details.then_some(0))
+    };
+
+    // On a value/data cell with no direct axis column/row click, still allow sorting the primary axis field
+    // regardless of whether Show Details is enabled.
+    let direct_axis = axis_field.is_some();
+    if axis_field.is_none() && at.row >= body {
+        if let Some(f) = pt.rows.first() {
+            axis_field = Some(f.source_col.clone());
+            axis_area = Some("rows");
+        } else if let Some(f) = pt.columns.first() {
+            axis_field = Some(f.source_col.clone());
+            axis_area = Some("columns");
+        }
+    }
+
+    let axis_grouped = axis_field.as_deref().is_some_and(|name| {
+        pt.rows
+            .iter()
+            .chain(&pt.columns)
+            .any(|f| f.source_col.eq_ignore_ascii_case(name) && f.date_group != gridcraft_engine::model::PivotDateGroup::None)
+    });
+    let can_expand_field = axis_field.as_deref().is_some_and(|name| {
+        pt.rows.iter().position(|f| f.source_col.eq_ignore_ascii_case(name)).is_some_and(|i| i + 1 < pt.rows.len())
+            || pt.columns.iter().position(|f| f.source_col.eq_ignore_ascii_case(name)).is_some_and(|i| i + 1 < pt.columns.len())
+    });
+    let value_calculated = value_index.is_some_and(|vi| {
+        let src = &pt.values[vi].source_col;
+        pt.calculated_fields.iter().any(|c| c.name.eq_ignore_ascii_case(src))
+    });
+    let remove_target = if direct_axis && let (Some(f), Some(area)) = (&axis_field, axis_area) {
+        Some((f.clone(), area, None))
+    } else {
+        value_index.map(|vi| (pt.values[vi].name.clone(), "values", Some(vi)))
+    };
+
+    Some(PivotMenuCtx {
+        pivot_id: pt.id,
+        axis_field,
+        axis_grouped,
+        can_expand_field,
+        toggle,
+        value_index,
+        value_calculated,
+        remove_target,
+        show_details,
+        field_list_shown,
+    })
+}
+
+fn pivot_context_menu(app: &mut SheetApp, ui: &mut egui::Ui, at: Pos2, pv: PivotMenuCtx) {
+    let mut close = false;
+    let mut submenu_open = false;
+    let lang = crate::i18n::current(ui.ctx());
+    let btn = |ui: &mut egui::Ui, text: &str| ui.add(egui::Button::new(text).frame_when_inactive(false).min_size(vec2(190.0, 20.0))).clicked();
+    let resp = egui::Area::new(egui::Id::unique("cell_context")).fixed_pos(at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_min_width(210.0);
+            if btn(ui, lang.tr("Copy")) {
+                app.copy_to_clipboard(ui.ctx(), "edit.copy");
+                close = true;
+            }
+            if btn(ui, lang.tr("Format Cells…")) {
+                app.open_dialog("formatCells", json!({}));
+                close = true;
+            }
+            ui.separator();
+            if btn(ui, lang.tr("Refresh")) {
+                app.run_or_alert("pivot.refresh", json!({"pivot": pv.pivot_id}));
+                close = true;
+            }
+            if let Some(field) = &pv.axis_field {
+                if btn(ui, lang.tr("Sort A to Z")) {
+                    app.run_or_alert("pivot.sort", json!({"pivot": pv.pivot_id, "field": field, "order": "asc"}));
+                    close = true;
+                }
+                if btn(ui, lang.tr("Sort Z to A")) {
+                    app.run_or_alert("pivot.sort", json!({"pivot": pv.pivot_id, "field": field, "order": "desc"}));
+                    close = true;
+                }
+            }
+            if let Some(vi) = pv.value_index {
+                ui.separator();
+                let sub = ui.menu_button(lang.tr("Summarize Values By"), |ui| {
+                    for (func, label, _) in crate::dialogs::VALUE_FUNCS {
+                        if pv.value_calculated && func == "distinctCount" {
+                            continue;
+                        }
+                        if ui.button(lang.tr(label)).clicked() {
+                            app.run_or_alert("pivot.valueSettings", json!({"pivot": pv.pivot_id, "index": vi, "func": func}));
+                            ui.close();
+                            close = true;
+                        }
+                    }
+                });
+                submenu_open |= sub.inner.is_some();
+                let sub = ui.menu_button(lang.tr("Show Values As"), |ui| {
+                    for (show, label) in crate::dialogs::SHOW_AS_MODES {
+                        if ui.button(lang.tr(label)).clicked() {
+                            app.run_or_alert("pivot.valueSettings", json!({"pivot": pv.pivot_id, "index": vi, "showAs": show}));
+                            ui.close();
+                            close = true;
+                        }
+                    }
+                });
+                submenu_open |= sub.inner.is_some();
+                if btn(ui, lang.tr("Value Field Settings…")) {
+                    app.open_dialog("pivotValueSettings", json!({"pivot": pv.pivot_id, "index": vi}));
+                    close = true;
+                }
+            }
+            if pv.toggle.is_some() || pv.axis_field.is_some() {
+                ui.separator();
+                if let Some((field, item, collapsed)) = &pv.toggle {
+                    let label = if *collapsed { "Expand" } else { "Collapse" };
+                    if btn(ui, lang.tr(label)) {
+                        app.run_or_alert("pivot.collapse", json!({"pivot": pv.pivot_id, "field": field, "items": [item], "collapse": !*collapsed}));
+                        close = true;
+                    }
+                }
+                if pv.can_expand_field
+                    && let Some(field) = &pv.axis_field
+                {
+                    if btn(ui, lang.tr("Expand Entire Field")) {
+                        app.run_or_alert("pivot.collapse", json!({"pivot": pv.pivot_id, "field": field, "collapse": false}));
+                        close = true;
+                    }
+                    if btn(ui, lang.tr("Collapse Entire Field")) {
+                        app.run_or_alert("pivot.collapse", json!({"pivot": pv.pivot_id, "field": field, "collapse": true}));
+                        close = true;
+                    }
+                }
+                if let Some(field) = &pv.axis_field {
+                    if btn(ui, lang.tr("Group…")) {
+                        app.open_dialog("pivotGroup", json!({"pivot": pv.pivot_id, "field": field}));
+                        close = true;
+                    }
+                    if pv.axis_grouped && btn(ui, lang.tr("Ungroup")) {
+                        app.run_or_alert("pivot.group", json!({"pivot": pv.pivot_id, "field": field, "by": "none"}));
+                        close = true;
+                    }
+                }
+            }
+            if pv.show_details {
+                ui.separator();
+                if btn(ui, lang.tr("Show Details")) {
+                    app.run_or_alert("pivot.showDetails", json!({}));
+                    close = true;
+                }
+            }
+            ui.separator();
+            if let Some((label, area, idx)) = &pv.remove_target {
+                let text = format!("Remove \"{label}\"");
+                if btn(ui, &text) {
+                    let params = match idx {
+                        Some(i) => json!({"pivot": pv.pivot_id, "area": area, "index": i}),
+                        None => json!({"pivot": pv.pivot_id, "area": area, "field": label}),
+                    };
+                    app.run_or_alert("pivot.removeField", params);
+                    close = true;
+                }
+            }
+            if btn(ui, lang.tr("PivotTable Options…")) {
+                app.open_dialog("pivotOptions", json!({}));
+                close = true;
+            }
+            let fl_label = if pv.field_list_shown { "Hide Field List" } else { "Show Field List" };
+            if btn(ui, lang.tr(fl_label)) {
+                crate::ribbon::set_field_list_enabled(app, ui.ctx(), !pv.field_list_shown);
+                close = true;
+            }
+        });
+    });
+    dismiss_context_menu(app, ui, &resp.response, close, submenu_open);
 }
 
 /// Whether the cell menu offers Show Details (Excel's right-click › Show Details): the active cell

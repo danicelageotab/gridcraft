@@ -179,7 +179,8 @@ pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
     // not every frame.
     let cf_sheet = wb.sheets.get(si).map(Arc::downgrade);
     let mut cf = kept_cf(app, &wb, si);
-    let pivot_buttons = pivot_buttons::on_sheet(sh);
+    let pivot_toggles = pivot_buttons::toggles_for_sheet(app);
+    let pivot_buttons = pivot_buttons::on_sheet(sh, pivot_toggles);
     let quads = if geo.paper.is_some() {
         crate::paper_view::paint_pages(
             crate::paper_view::PagePaintInput {

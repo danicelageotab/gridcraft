@@ -1371,11 +1371,14 @@ fn keytip_nsl_() {
 #[test]
 fn keytip_nsp_() {
     let mut h = harness(blank());
+    // The dialog previews chart types for the selected data, so the sheet needs some.
+    h.state_mut()
+        .session
+        .execute("range.setValues", serde_json::json!({"range": "A1", "values": [["Fruit", "Sales"], ["Apples", 5], ["Pears", 3]]}))
+        .unwrap();
+    h.state_mut().session.execute("selection.set", serde_json::json!({"range": "A1:B3"})).unwrap();
     sequence(&mut h, "NSP", false);
-    assert!(
-        h.state().message.is_some() || h.state().toast.is_some(),
-        "NSP must invoke insert.recommendedPivotTables and surface its missing-params error"
-    );
+    assert_eq!(h.state().dialog.as_ref().map(|d| d.name.as_str()), Some("recommendedPivotTables"), "NSP must open the recommendedPivotTables dialog");
 }
 
 #[test]
@@ -1419,8 +1422,14 @@ fn keytip_nzs_() {
 #[test]
 fn keytip_nv_() {
     let mut h = harness(blank());
+    // The dialog previews chart types for the selected data, so the sheet needs some.
+    h.state_mut()
+        .session
+        .execute("range.setValues", serde_json::json!({"range": "A1", "values": [["Fruit", "Sales"], ["Apples", 5], ["Pears", 3]]}))
+        .unwrap();
+    h.state_mut().session.execute("selection.set", serde_json::json!({"range": "A1:B3"})).unwrap();
     sequence(&mut h, "NV", false);
-    assert!(h.state().message.is_some() || h.state().toast.is_some(), "NV must invoke insert.pivotTable and surface its missing-params error");
+    assert_eq!(h.state().dialog.as_ref().map(|d| d.name.as_str()), Some("createPivotTable"), "NV must open the createPivotTable dialog");
 }
 
 #[test]

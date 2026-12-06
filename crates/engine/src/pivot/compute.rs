@@ -1,6 +1,7 @@
-use super::items::{Acc, ByValue, FieldItems, build_tree, collect_siblings, date_flags, label_passes, selects};
+use super::items::{Acc, ByValue, FieldItems, build_tree, collect_siblings, date_flags, is_collapsed, label_passes, selects};
 use super::output::{
-    AggMap, CellKind, ColKind, ColSpec, Ctx, Grid, Line, LineKind, Output, RowKind, ValSrc, caption, data_cols_exceed_sheet, flatten_cols,
+    AggMap, CellKind, ColKind, ColSpec, Ctx, Grid, Line, LineKind, Output, PivotToggle, RowKind, ValSrc, caption, data_cols_exceed_sheet,
+    flatten_cols,
 };
 use gridcraft_model::PivotValueFilter;
 
@@ -39,6 +40,19 @@ pub fn detail_cells(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Resul
     let out = compute_from(wb, pt, &src, Some(&mut probe))?;
     check_current(wb, pt, pivot_sheet, &out)?;
     Ok(probe.cells.unwrap_or_default().into_iter().map(|(r, c)| (r as u32, c as u32)).collect())
+}
+
+/// Expandable/collapsible parent item cells of a PivotTable report (offsets relative to
+/// `pt.last_range.start`). Empty when the report has no multi-level row or column fields, or
+/// when the sheet report's dimensions no longer match the computed report.
+pub fn report_toggles(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Result<Vec<PivotToggle>, String> {
+    if pt.rows.len() <= 1 && pt.columns.len() <= 1 {
+        return Ok(Vec::new());
+    }
+    let src = read_pivot_source(wb, pt, pivot_sheet)?;
+    let out = compute_from(wb, pt, &src, None)?;
+    let same_size = pt.last_range.is_some_and(|r| r.height() == out.height().max(1) && r.width() == out.width.max(1));
+    Ok(if same_size { out.toggles } else { Vec::new() })
 }
 
 /// An error when the report on the sheet is not what `out` computes. Excel reads its PivotTable
@@ -248,7 +262,7 @@ struct HeaderInput<'a> {
     show_values_row: bool,
 }
 
-fn write_headers(g: &mut Grid, input: HeaderInput<'_>) -> Result<(), String> {
+fn write_headers(g: &mut Grid, input: HeaderInput<'_>, toggles: &mut Vec<PivotToggle>) -> Result<(), String> {
     let HeaderInput {
         vals,
         row_fields,
@@ -343,6 +357,19 @@ fn write_headers(g: &mut Grid, input: HeaderInput<'_>) -> Result<(), String> {
                             let Some(item) = col_items.get(lv).and_then(|fi| fi.get(it)) else { continue };
                             let fmt = if item.formatted && item.caption.is_none() { col_fmts.get(lv).cloned() } else { None };
                             g.set(first_level + lv, c, item.shown_value(), CellKind::ColLabel, 0, fmt);
+                            if lv + 1 < col_fields.len() {
+                                let field = col_fields[lv];
+                                let collapsed = is_collapsed(field, &item.label);
+                                if collapsed || spec.path.len() > lv + 1 {
+                                    toggles.push(PivotToggle {
+                                        row: (first_level + lv) as u32,
+                                        col: c as u32,
+                                        field: field.source_col.clone(),
+                                        item: item.label.clone(),
+                                        collapsed,
+                                    });
+                                }
+                            }
                         }
                     }
                     if k > 1
@@ -848,10 +875,10 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
     let ctx = Ctx { pt, rows: row_fields.clone(), row_items, row_fmts: row_fmts.clone(), vpos, val_names: val_names.clone() };
     let mut lines: Vec<Line> = Vec::new();
     if row_levels == 0 {
-        lines.push(Line { kind: LineKind::Item(false), leaf: true, path: vec![], values: true, labels: vec![], vi: None });
+        lines.push(Line { kind: LineKind::Item(false), leaf: true, path: vec![], values: true, labels: vec![], vi: None, toggles: Vec::new() });
     } else {
         if pt.layout == PivotLayout::Tabular {
-            ctx.flatten_tabular(&row_tree, 0, None, &mut Vec::new(), &[], &mut Vec::new(), &mut lines);
+            ctx.flatten_tabular(&row_tree, 0, None, &mut Vec::new(), &[], &[], &mut Vec::new(), &mut lines);
         } else {
             ctx.flatten(&row_tree, 0, None, &mut Vec::new(), &mut Vec::new(), &mut lines);
         }
@@ -864,6 +891,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
                 values: true,
                 labels: vec![(0, Value::text(text), 0, None)],
                 vi,
+                toggles: Vec::new(),
             };
             if on_rows {
                 lines.extend(val_names.iter().enumerate().map(|(vi, name)| grand(format!("Total {name}"), Some(vi))));
@@ -932,9 +960,11 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
             label_col: None,
             row_label_cols: 1,
             data: vec![],
+            toggles: vec![],
         });
     }
 
+    let mut toggles: Vec<PivotToggle> = Vec::new();
     write_headers(
         &mut g,
         HeaderInput {
@@ -959,6 +989,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
             classic: pt.classic_layout,
             show_values_row: pt.show_values_row,
         },
+        &mut toggles,
     )?;
     let val_name = |vi: usize| vals.get(vi).map(|(_, value)| value.name.clone()).unwrap_or_default();
 
@@ -1032,6 +1063,9 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
         for (c, v, indent, fmt) in &line.labels {
             g.set(r, *c, v.clone(), ck.0, *indent, fmt.clone());
         }
+        for (c, field, item, collapsed) in &line.toggles {
+            toggles.push(PivotToggle { row: r as u32, col: *c as u32, field: field.clone(), item: item.clone(), collapsed: *collapsed });
+        }
         if !line.values {
             continue;
         }
@@ -1069,6 +1103,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
         label_col,
         row_label_cols: l as u32,
         data,
+        toggles,
     })
 }
 

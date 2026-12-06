@@ -45,6 +45,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                 let Some(fname) = f["name"].as_str() else { continue };
                 let mut on = f["areas"].as_array().is_some_and(|a| !a.is_empty());
                 let numeric = f["numeric"].as_bool().unwrap_or(false);
+                let date = f["date"].as_bool().unwrap_or(false);
                 let calculated = f["calculated"].as_bool() == Some(true);
                 let r = ui
                     .horizontal(|ui| {
@@ -58,7 +59,8 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                 layout.drag_list_field(ui, &r, fname, calculated);
                 if r.changed() {
                     let res = if on {
-                        app.run("pivot.addField", json!({"pivot": name, "field": fname, "area": if numeric { "values" } else { "rows" }}))
+                        let area = if numeric && !date { "values" } else { "rows" };
+                        app.run("pivot.addField", json!({"pivot": name, "field": fname, "area": area}))
                     } else {
                         app.run("pivot.removeField", json!({"pivot": name, "field": fname}))
                     };

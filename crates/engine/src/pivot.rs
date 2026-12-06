@@ -32,12 +32,12 @@ mod style;
 pub use cached::SCENARIO_REFRESH;
 pub use charts::{chart_link, chart_series, clear_output, links_to, parse_chart_link};
 use compute::compute_from;
-pub use compute::{NOT_A_VALUE_CELL, detail_cells, detail_records};
+pub use compute::{NOT_A_VALUE_CELL, detail_cells, detail_records, report_toggles};
 pub use items::{SlicerTile, distinct_labels, func_caption, item_label, slicer_tiles};
 use output::cell_style;
 #[cfg(test)]
 use output::data_cols_exceed_sheet;
-pub use output::{CellKind, OutCell, Output, RowKind};
+pub use output::{CellKind, OutCell, Output, PivotToggle, RowKind};
 pub use style::{BuiltinPivotLook, builtin_look, parse_pivot_style_name, pivot_cell_style};
 /// Largest source block read (cells).
 pub const MAX_SOURCE_CELLS: u64 = 10_000_000;

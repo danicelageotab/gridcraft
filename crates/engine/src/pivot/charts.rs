@@ -401,6 +401,7 @@ mod tests {
             label_col: Some(0),
             row_label_cols: 1,
             data: vec![],
+            toggles: vec![],
         };
         assert_eq!(chart_series("Sheet1", CellRef::new(0, 0), &out).len(), MAX_CHART_SERIES);
     }

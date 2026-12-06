@@ -111,6 +111,16 @@ fn hover_cursor(app: &SheetApp, ctx: &egui::Context, resp: &egui::Response, poin
         }
     } else if in_cells && app.editor.is_none() && on_cur_border {
         ctx.set_cursor_icon(CursorIcon::Move);
+    } else if in_cells
+        && idle
+        && app.dialog.is_none()
+        && let Some(wb) = app.session.active().map(|d| &d.wb)
+        && let Some((_, toggles)) = &app.grid.pivot_toggles
+        && let c = geo.cell_at(sh, p)
+        && toggles.contains_key(&c)
+        && super::pivot_buttons::toggle_rect(geo, sh, wb, c).is_some_and(|r| r.contains(p))
+    {
+        ctx.set_cursor_icon(CursorIcon::PointingHand);
     } else if in_cells {
         ctx.set_cursor_icon(CursorIcon::Cell);
     } else if in_col_header {

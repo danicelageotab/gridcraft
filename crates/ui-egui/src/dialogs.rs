@@ -25,6 +25,7 @@ mod function_arguments;
 mod insert_function;
 mod names;
 mod paste;
+mod pivot;
 mod ref_edit;
 mod show;
 mod sort_dialog;
@@ -37,6 +38,7 @@ use data::{abs, data_validation_fields, from_clipboard_form, remove_duplicates_r
 use find::go_to_entries;
 pub(crate) use names::insert_name;
 use names::pasteable_names;
+pub(crate) use pivot::{SHOW_AS_MODES, VALUE_FUNCS};
 pub(crate) use ref_edit::SHEET_DELETED;
 pub(crate) use show::build_params;
 pub use show::show;
@@ -287,7 +289,7 @@ impl Dialog {
         }
     }
 
-    fn pivot_form(app: &SheetApp, change_source: bool) -> Option<Self> {
+    pub(super) fn pivot_form(app: &SheetApp, change_source: bool) -> Option<Self> {
         let pivot = crate::ribbon::selected_pivot(app)?;
         Some(if change_source {
             Self::form(
@@ -1041,7 +1043,9 @@ impl Dialog {
                 vec![Text { key: "name", label: "Name:" }, Text { key: "formula", label: "Formula:" }],
                 json!({"pivot": p("pivot"), "name": p("name"), "formula": p("formula")}),
             ),
-            "pivotOptions" | "pivotChangeSource" => Self::pivot_form(app, name == "pivotChangeSource")?,
+            "pivotOptions" | "pivotChangeSource" | "createPivotTable" | "recommendedPivotTables" | "pivotValueSettings" | "pivotGroup" => {
+                pivot::open(app, name, &params)?
+            }
             "goToSpecial" => Dialog::form(
                 "goToSpecial",
                 "Go To Special",
