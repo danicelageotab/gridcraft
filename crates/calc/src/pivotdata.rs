@@ -134,6 +134,61 @@ fn pair_tier(item: &PivotItemRef, v: &Value) -> Option<PairMatch> {
     None
 }
 
+/// Matches a `GETPIVOTDATA` query value against a single-item report filter backed by a typed
+/// `selected_keys` entry (and optional display label from `selected`).
+///
+/// Keeps blank identity strict (`""` / `Value::Empty` matches only `"\0b"`, and literal `"(blank)"`
+/// never matches `"\0b"`), checks direct typed-key and date-group caption equality, and falls back
+/// to `pair_tier`-equivalent numeric/label/number-text matching for cross-type queries (such as
+/// `"2024"` against numeric `2024`, formatted dates like `"2024-01-01"`, or `"TRUE"` against
+/// boolean `TRUE`).
+fn report_filter_key_matches(
+    date_system: gridcraft_core::DateSystem,
+    group: gridcraft_model::PivotDateGroup,
+    one_key: &str,
+    one_label: Option<&str>,
+    item: &Value,
+) -> bool {
+    if is_blank_query(item) {
+        return one_key == "\0b";
+    }
+    if one_key == "\0b" {
+        return false;
+    }
+    if gridcraft_model::pivot_item_key(date_system, item, group) == one_key {
+        return true;
+    }
+    if group != gridcraft_model::PivotDateGroup::None {
+        let grouped = match item {
+            Value::Text(s) => gridcraft_model::pivot_date_group_key(group, s).as_deref() == Some(one_key),
+            Value::Number(n) if group == gridcraft_model::PivotDateGroup::Years && n.fract() == 0.0 => {
+                gridcraft_model::pivot_date_group_key(group, &number_to_text(*n)).as_deref() == Some(one_key)
+            }
+            _ => false,
+        };
+        if grouped {
+            return true;
+        }
+    }
+    let synthetic = if let Some(bits) = one_key.strip_prefix("\0n:").and_then(|s| s.parse::<u64>().ok()) {
+        let x = f64::from_bits(bits);
+        let label = one_label.map(str::to_string).unwrap_or_else(|| number_to_text(x));
+        Some(PivotItemRef { field: String::new(), value: Value::Number(x), label })
+    } else if one_key == "\0l:TRUE" {
+        Some(PivotItemRef { field: String::new(), value: Value::Bool(true), label: one_label.unwrap_or("TRUE").to_string() })
+    } else if one_key == "\0l:FALSE" {
+        Some(PivotItemRef { field: String::new(), value: Value::Bool(false), label: one_label.unwrap_or("FALSE").to_string() })
+    } else if let Some(t) = one_key.strip_prefix("\0t:") {
+        Some(PivotItemRef { field: String::new(), value: Value::text(t), label: t.to_string() })
+    } else if let Some(err) = one_key.strip_prefix("\0e:") {
+        let label = one_label.unwrap_or(err).to_string();
+        Some(PivotItemRef { field: String::new(), value: Value::text(label.as_str()), label })
+    } else {
+        one_label.map(|l| PivotItemRef { field: String::new(), value: Value::text(l), label: l.to_string() })
+    };
+    synthetic.is_some_and(|it| pair_tier(&it, item).is_some())
+}
+
 /// Scores `cell` against `(data_field, pairs)`. Returns `None` if the data field does not match,
 /// item counts differ, or any query pair fails to match.
 fn score_cell(cell: &PivotDataCell, data_field: &str, pairs: &[(String, Value)]) -> Option<MatchScore> {
@@ -315,8 +370,16 @@ impl Evaluator<'_> {
                 continue;
             }
             if let Some(filter) = pt.filters.iter().find(|f| same_text(&f.source_col, &field)) {
-                let shown = match filter.selected.as_deref() {
-                    Some([one]) => {
+                let group = pt.filter_group(filter);
+                let shown = match (filter.selected_keys.as_deref(), filter.selected.as_deref()) {
+                    (Some([one_key]), selected) => {
+                        let one_label = match selected {
+                            Some([lbl]) => Some(lbl.as_str()),
+                            _ => None,
+                        };
+                        report_filter_key_matches(wb.date_system, group, one_key, one_label, &item)
+                    }
+                    (None, Some([one])) => {
                         if is_blank_query(&item) {
                             same_text(one, "(blank)")
                         } else {

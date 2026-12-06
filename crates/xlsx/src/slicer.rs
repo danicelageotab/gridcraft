@@ -401,11 +401,20 @@ pub fn resolve(
         // takes the cache's selection; with everything selected it still keeps the field's
         // grouping (the cache field's, ECMA-376 §18.10.1.33) when no Rows/Columns field has it.
         let field = caches.slicer_labels(cache_id, &def.source);
-        let group = field.map(|(_, g)| g).unwrap_or_default();
-        let selected: Option<Vec<String>> = field.and_then(|(labels, _)| {
-            let sel: Vec<String> = tab.items.iter().filter(|(_, s)| *s).filter_map(|(x, _)| labels.get(*x as usize).cloned()).collect();
-            (tab.items.iter().any(|(_, s)| !s) && !sel.is_empty()).then_some(sel)
-        });
+        let group = field.as_ref().map(|(_, _, g, _)| *g).unwrap_or_default();
+        let (selected, selected_keys): (Option<Vec<String>>, Option<Vec<String>>) = match &field {
+            Some((labels, keys, _, needs_keys)) => {
+                let sel: Vec<String> = tab.items.iter().filter(|(_, s)| *s).filter_map(|(x, _)| labels.get(*x as usize).cloned()).collect();
+                if tab.items.iter().any(|(_, s)| !s) && !sel.is_empty() {
+                    let sel_keys =
+                        needs_keys.then(|| tab.items.iter().filter(|(_, s)| *s).filter_map(|(x, _)| keys.get(*x as usize).cloned()).collect());
+                    (Some(sel), sel_keys)
+                } else {
+                    (None, None)
+                }
+            }
+            None => (None, None),
+        };
         for &(psi, pi) in &targets {
             let Some(sh) = wb.sheet_mut(psi) else { continue };
             let Some(pt) = sh.pivots.get_mut(pi) else { continue };
@@ -420,9 +429,15 @@ pub fn resolve(
             // with the filter it gets here.
             let kept_at = sh.preserved.as_ref().and_then(|p| p.pivots.iter().position(|pp| pp.table == *pt));
             match &selected {
-                Some(sel) => pt.set_filter(&def.source, Some(sel.clone()), group),
+                Some(sel) => pt.set_filter_with_keys(&def.source, Some(sel.clone()), selected_keys.clone(), group),
                 None => {
-                    pt.filters.push(PivotFilter { source_col: def.source.clone(), selected: None, hidden: true, date_group: group });
+                    pt.filters.push(PivotFilter {
+                        source_col: def.source.clone(),
+                        selected: None,
+                        selected_keys: None,
+                        hidden: true,
+                        date_group: group,
+                    });
                     pt.normalize_filter_groups();
                 }
             }
@@ -937,15 +952,21 @@ fn pivot_cache_xml(
     let &(_, pt, info) = written.first()?;
     let field = info.fields.iter().find(|f| f.name.eq_ignore_ascii_case(&p.field));
     let labels: &[String] = field.map(|f| f.labels.as_slice()).unwrap_or(&[]);
+    let keys: &[String] = field.map(|f| f.keys.as_slice()).unwrap_or(&[]);
     // The selection at the base cache field's level (the items written below).
     let level = pt.field_group(&p.field);
-    let sel = pt
-        .filters
-        .iter()
-        .find(|f| f.source_col.eq_ignore_ascii_case(&p.field) && pt.filter_group(f) == level)
-        .and_then(|f| f.selected.as_ref())
-        .map(|items| items.iter().map(|item| item.to_lowercase()).collect::<HashSet<_>>());
-    let mut on: Vec<bool> = labels.iter().map(|l| sel.as_ref().is_none_or(|s| s.contains(&l.to_lowercase()))).collect();
+    let filter = pt.filters.iter().find(|f| f.source_col.eq_ignore_ascii_case(&p.field) && pt.filter_group(f) == level);
+    let mut on: Vec<bool> = match filter {
+        Some(f) if f.selected_keys.is_some() => {
+            let ks: HashSet<&str> = f.selected_keys.as_deref().unwrap_or(&[]).iter().map(String::as_str).collect();
+            keys.iter().map(|k| ks.contains(k.as_str())).collect()
+        }
+        Some(f) if f.selected.is_some() => {
+            let sel: HashSet<String> = f.selected.as_deref().unwrap_or(&[]).iter().map(|item| item.to_lowercase()).collect();
+            labels.iter().map(|l| sel.contains(&l.to_lowercase())).collect()
+        }
+        _ => vec![true; labels.len()],
+    };
     if !on.contains(&true) {
         on.iter_mut().for_each(|o| *o = true);
     }

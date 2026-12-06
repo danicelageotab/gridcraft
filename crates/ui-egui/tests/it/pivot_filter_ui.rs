@@ -138,3 +138,36 @@ fn pane_filter_search_cancel_select_all_and_clear() {
     click(&mut h, "Clear Filter");
     assert_eq!(total(&h), Value::number(100.0));
 }
+
+#[test]
+fn checklist_keeps_colliding_display_labels_distinct() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["Code", "Sales"],
+                [100, 10],
+                ["100", 20],
+                ["Other", 5]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute("cell.set", json!({"cell": "A3", "input": "'100"})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "Sheet1!A1:B4", "destination": "Sheet1!E4", "rows": ["Code"], "values": ["Sales"]})).unwrap();
+    s.execute("selection.set", json!({"cell": "E4"})).unwrap();
+
+    let mut h = common::os_harness(s, egui::os::OperatingSystem::Windows);
+    click(&mut h, "Filter: Code");
+    let matches: Vec<_> = h.query_all(By::new().label("100").role(Role::CheckBox)).collect();
+    assert_eq!(matches.len(), 2, "number 100 and text \"100\" must both appear in checklist");
+    // Uncheck the first "100" item (number 100, sorted before text "100") and apply.
+    matches[0].click();
+    h.run_steps(3);
+    click(&mut h, "OK");
+    // Remaining rows: text "100" (20) + "Other" (5) = 25 (NOT 5!).
+    assert_eq!(total(&h), Value::number(25.0));
+}

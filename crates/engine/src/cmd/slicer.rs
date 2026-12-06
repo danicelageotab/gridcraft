@@ -5,7 +5,7 @@
 //! slicer sets each connected PivotTable's [`PivotFilter`] and refreshes the PivotTables.
 //! Creating a slicer (`insert.slicer` / `table.insertSlicer`) selects everything.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gridcraft_core::{CellRef, RangeRef};
 use gridcraft_model::{Anchor, AnchorMode, FilterCriterion, PivotSort, PivotTable, Slicer, SlicerPivot, SlicerSource, Workbook};
@@ -100,7 +100,7 @@ pub fn slicer_items(wb: &Workbook, sheet: usize, sl: &Slicer) -> Vec<SlicerTile>
                     None => true,
                     Some(set) => set.iter().any(|x| same_tile(x, &key)),
                 };
-                SlicerTile { key, label, selected: on, has_data: true }
+                SlicerTile { identity: key.clone(), key, label, selected: on, has_data: true }
             })
             .collect(),
         SlicerSource::Pivot { pivots, field, sort, cross_filter, .. } => {
@@ -397,16 +397,27 @@ fn slicer_toggle(s: &mut Session, p: &Json) -> Result<Json> {
     let Some(tile) = (if table {
         table_tile(&tiles, value)?
     } else {
-        tiles.iter().find(|t| same(&t.key, value)).or_else(|| tiles.iter().find(|t| same(&t.label, value)))
+        tiles
+            .iter()
+            .find(|t| t.identity == value)
+            .or_else(|| tiles.iter().find(|t| same(&t.key, value)))
+            .or_else(|| tiles.iter().find(|t| same(&t.label, value)))
     }) else {
         return Err(bad("slicer.toggle", "value is not one of the slicer's items"));
     };
+    if let SlicerSource::Pivot { pivots, field, .. } = &sl.source {
+        let all: Vec<String> = tiles.iter().map(|t| t.identity.clone()).collect();
+        let current = slicer_is_filtered(&d.wb, sl).then(|| tiles.iter().filter(|t| t.selected).map(|t| t.identity.clone()).collect());
+        let selected_keys = next_selection(current, &all, &tile.identity, multi, |a, b| a == b);
+        let selected = selected_keys.as_ref().map(|ids| {
+            let key_by_id: HashMap<&str, &str> = tiles.iter().map(|t| (t.identity.as_str(), t.key.as_str())).collect();
+            ids.iter().map(|id| key_by_id.get(id.as_str()).map(|&k| k.to_owned()).unwrap_or_else(|| id.clone())).collect()
+        });
+        return update_pivot_slicer(s, pivots.clone(), field.clone(), selected, selected_keys, bool_param(p, "replace").unwrap_or(false));
+    }
     let all: Vec<String> = tiles.iter().map(|t| t.key.clone()).collect();
     let current = slicer_is_filtered(&d.wb, sl).then(|| tiles.iter().filter(|t| t.selected).map(|t| t.key.clone()).collect());
     let selected = next_selection(current, &all, &tile.key, multi, same);
-    if let SlicerSource::Pivot { pivots, field, .. } = &sl.source {
-        return update_pivot_slicer(s, pivots.clone(), field.clone(), selected, bool_param(p, "replace").unwrap_or(false));
-    }
     update_table_slicer(s, sheet, idx, id, selected)
 }
 
@@ -421,7 +432,14 @@ fn update_table_slicer(s: &mut Session, sheet: usize, idx: usize, id: u32, selec
     })
 }
 
-fn update_pivot_slicer(s: &mut Session, pivots: Vec<SlicerPivot>, field: String, selected: Option<Vec<String>>, replace: bool) -> Result<Json> {
+fn update_pivot_slicer(
+    s: &mut Session,
+    pivots: Vec<SlicerPivot>,
+    field: String,
+    selected: Option<Vec<String>>,
+    selected_keys: Option<Vec<String>>,
+    replace: bool,
+) -> Result<Json> {
     edit(s, |cx| {
         let targets: Vec<_> = slicer_pivots(&cx.wb, &pivots).collect();
         if targets.is_empty() {
@@ -430,11 +448,14 @@ fn update_pivot_slicer(s: &mut Session, pivots: Vec<SlicerPivot>, field: String,
         let mut seen = HashSet::new();
         for (si, pi) in targets.into_iter().filter(|&target| seen.insert(target)) {
             let pt = &mut cx.sheet_mut(si)?.pivots[pi];
-            if pivot_selection(pt, &field) == selected.as_deref() {
+            let group = pt.field_group(&field);
+            let cur = pt.filters.iter().find(|f| f.source_col.eq_ignore_ascii_case(&field) && pt.filter_group(f) == group);
+            if cur.and_then(|f| f.selected.as_deref()) == selected.as_deref()
+                && cur.and_then(|f| f.selected_keys.as_deref()) == selected_keys.as_deref()
+            {
                 continue;
             }
-            let group = pt.field_group(&field);
-            pt.set_filter(&field, selected.clone(), group);
+            pt.set_filter_with_keys(&field, selected.clone(), selected_keys.clone(), group);
             cx.refresh_pivot_report(si, pi, replace).map_err(EngineError::Other)?;
         }
         Ok(Json::Null)
@@ -447,7 +468,7 @@ fn slicer_select_all(s: &mut Session, p: &Json) -> Result<Json> {
     let sheet = d.wb.active_sheet();
     let sl = &d.wb.active().ok_or(EngineError::NoDocument)?.slicers[idx];
     if let SlicerSource::Pivot { pivots, field, .. } = &sl.source {
-        return update_pivot_slicer(s, pivots.clone(), field.clone(), None, bool_param(p, "replace").unwrap_or(false));
+        return update_pivot_slicer(s, pivots.clone(), field.clone(), None, None, bool_param(p, "replace").unwrap_or(false));
     }
     update_table_slicer(s, sheet, idx, id, None)
 }
@@ -574,7 +595,7 @@ mod parity_tests {
 
     #[test]
     fn table_slicer_rejects_ambiguous_keys_and_labels() {
-        let tile = |key: &str, label: &str| SlicerTile { key: key.into(), label: label.into(), selected: true, has_data: true };
+        let tile = |key: &str, label: &str| SlicerTile { identity: key.into(), key: key.into(), label: label.into(), selected: true, has_data: true };
         let mut tiles = [tile("first", "shared"), tile("second", "shared")];
         assert!(table_tile(&tiles, "shared").unwrap_err().to_string().contains("ambiguous table slicer label"));
         tiles[1].key = "FIRST".into();

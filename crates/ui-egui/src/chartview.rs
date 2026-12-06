@@ -596,7 +596,7 @@ pub fn slicer_click(app: &mut SheetApp, geo: &Geo, sh: &Sheet, wb: &Workbook, si
         }
         for (tile, tr) in items.iter().zip(&lay.tiles) {
             if r.contains(tr.left_top()) && tr.contains(p) {
-                return Some((sl.id, SlicerAction::Toggle(tile.key.clone())));
+                return Some((sl.id, SlicerAction::Toggle(tile.identity.clone())));
             }
         }
         return None; // inside this (topmost) slicer, but on its header/background → select/drag
