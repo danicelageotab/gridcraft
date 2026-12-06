@@ -183,29 +183,37 @@ fn workbook() -> Workbook {
                 func: PivotFunc::Sum,
                 name: "Share".into(),
                 show_as: PivotShowAs::PercentOfGrandTotal,
-                number_format: None,
+                ..PivotValue::default()
             },
-            PivotValue { source_col: "Sales".into(), func: PivotFunc::Max, name: "Rank".into(), show_as: PivotShowAs::Rank, number_format: None },
+            PivotValue {
+                source_col: "Sales".into(),
+                func: PivotFunc::Max,
+                name: "Rank".into(),
+                show_as: PivotShowAs::Rank,
+                base_field: Some("Date".into()),
+                ..PivotValue::default()
+            },
             PivotValue {
                 source_col: "Sales".into(),
                 func: PivotFunc::Average,
                 name: "Running".into(),
                 show_as: PivotShowAs::RunningTotal,
-                number_format: None,
+                base_field: Some("Date".into()),
+                ..PivotValue::default()
             },
             PivotValue {
                 source_col: "Units".into(),
                 func: PivotFunc::StdDevP,
                 name: "Spread".into(),
                 show_as: PivotShowAs::PercentOfColumnTotal,
-                number_format: None,
+                ..PivotValue::default()
             },
             PivotValue {
                 source_col: "Units".into(),
                 func: PivotFunc::VarP,
                 name: "RowPct".into(),
                 show_as: PivotShowAs::PercentOfRowTotal,
-                number_format: None,
+                ..PivotValue::default()
             },
         ],
         filters: vec![
@@ -829,7 +837,7 @@ fn with_pivot(table: &str, cache: Option<&str>) -> Vec<u8> {
     minimal("<sheetData/>", &extra, "", "")
 }
 
-const GOOD_CACHE: &str = r#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cacheSource type="worksheet"><worksheetSource ref="A1:B3"/></cacheSource><cacheFields count="2"><cacheField name="K"><sharedItems><s v="x"/><n v="2"/><m/><b v="1"/><d v="2024-01-01T00:00:00"/></sharedItems></cacheField><cacheField name="V"><sharedItems/><fieldGroup base="0"><rangePr startNum="0" endNum="10" groupInterval="5"/><groupItems><s v="0-4"/></groupItems></fieldGroup></cacheField></cacheFields></pivotCacheDefinition>"#;
+const GOOD_CACHE: &str = r#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cacheSource type="worksheet"><worksheetSource ref="A1:B3"/></cacheSource><cacheFields count="2"><cacheField name="K"><sharedItems count="2"><s v="x"/><n v="2"/><m/><b v="1"/><d v="2024-01-01T00:00:00"/></sharedItems></cacheField><cacheField name="V"><sharedItems/><fieldGroup base="0"><rangePr groupBy="seconds" startNum="0" endNum="10" groupInterval="5"/><groupItems><s v="0-4"/></groupItems></fieldGroup></cacheField></cacheFields></pivotCacheDefinition>"#;
 
 #[test]
 fn hostile_pivot_parts_warn_not_panic() {
@@ -838,7 +846,7 @@ fn hostile_pivot_parts_warn_not_panic() {
         r#"<notAPivot/>"#,
         r#"<pivotTableDefinition name="P" cacheId="1"/>"#,
         r#"<pivotTableDefinition name="P" cacheId="1"><location ref="nonsense"/></pivotTableDefinition>"#,
-        r#"<pivotTableDefinition name="" cacheId="9"><location ref="$D$3:$F$9"/><pivotFields count="1"><pivotField axis="axisRow" sortType="descending"><items><item x="99" h="1" sd="0"/><item x="-4"/><item t="default"/></items></pivotField></pivotFields><rowFields><field x="0"/><field x="4294967295"/><field x="-2"/><field x="77"/></rowFields><colFields><field x="1"/></colFields><pageFields><pageField fld="0" item="9999"/><pageField fld="-1"/><pageField fld="55"/></pageFields><dataFields><dataField fld="1" subtotal="bogus" showDataAs="index" numFmtId="99999"/><dataField fld="12"/><dataField name="E" fld="0"><extLst><ext><dataField pivotShowAs="percentOfParent"/></ext></extLst></dataField></dataFields></pivotTableDefinition>"#,
+        r#"<pivotTableDefinition name="" cacheId="9"><location ref="$D$3:$F$9"/><pivotFields count="1"><pivotField axis="axisRow" sortType="descending"><items><item x="99" h="1" sd="0"/><item x="-4"/><item t="default"/></items></pivotField></pivotFields><rowFields><field x="0"/><field x="4294967295"/><field x="-2"/><field x="77"/></rowFields><colFields><field x="1"/></colFields><pageFields><pageField fld="0" item="9999"/><pageField fld="-1"/><pageField fld="55"/></pageFields><dataFields><dataField fld="1" subtotal="bogus" showDataAs="bogusShowAs" numFmtId="9999"/><dataField fld="12"/><dataField name="E" fld="0"><extLst><ext><dataField pivotShowAs="bogusExtShowAs"/></ext></extLst></dataField></dataFields></pivotTableDefinition>"#,
     ];
     let caches = [
         None,
@@ -869,7 +877,7 @@ fn hostile_pivot_parts_warn_not_panic() {
     assert!(pt.values.iter().any(|v| v.func == PivotFunc::Sum && v.source_col == "V"));
     assert!(report.warnings.iter().any(|w| w.contains("bogus")), "{:?}", report.warnings);
     assert!(report.warnings.iter().any(|w| w.contains("grouping")), "{:?}", report.warnings);
-    assert!(report.warnings.iter().any(|w| w.contains("index")), "{:?}", report.warnings);
+    assert!(report.warnings.iter().any(|w| w.contains("bogusShowAs")), "{:?}", report.warnings);
 }
 
 /// #2159: a field repeated on the axes or as a page field is used once (each use walks the
@@ -4240,4 +4248,91 @@ fn calculated_items_are_kept_on_save() {
 fn an_empty_calculated_items_list_leaves_the_pivot_refreshable() {
     let (wb, report) = read_xlsx(&pivot_with("", false, r#"<calculatedItems count="0"/>"#)).unwrap();
     assert_eq!(wb.sheet(0).unwrap().pivots[0].import.unrefreshable, None, "{:?}", report.warnings);
+}
+
+/// GEOAPP-1893: all 15 Show Values As modes, baseField/baseItem, numeric range grouping, and manual
+/// item grouping round-trip cleanly through OOXML without warnings.
+#[test]
+fn geoapp_1893_show_as_modes_and_numeric_manual_grouping_round_trip() {
+    use gridcraft_model::{PivotBaseItem, PivotManualGroup, PivotNumericGroup};
+
+    let mut wb = workbook();
+    let all_modes = [
+        (PivotShowAs::Normal, None, None),
+        (PivotShowAs::PercentOfGrandTotal, None, None),
+        (PivotShowAs::PercentOfColumnTotal, None, None),
+        (PivotShowAs::PercentOfRowTotal, None, None),
+        (PivotShowAs::PercentOfParentRowTotal, None, None),
+        (PivotShowAs::PercentOfParentColumnTotal, None, None),
+        (PivotShowAs::PercentOfParentTotal, Some("Region".to_string()), None),
+        (PivotShowAs::DifferenceFrom, Some("Region".to_string()), Some(PivotBaseItem::Item("East".into()))),
+        (PivotShowAs::PercentDifferenceFrom, Some("Region".to_string()), Some(PivotBaseItem::Previous)),
+        (PivotShowAs::PercentOf, Some("Region".to_string()), Some(PivotBaseItem::Next)),
+        (PivotShowAs::RunningTotal, Some("Region".to_string()), None),
+        (PivotShowAs::PercentRunningTotal, Some("Region".to_string()), None),
+        (PivotShowAs::RankSmallestToLargest, Some("Region".to_string()), None),
+        (PivotShowAs::Rank, Some("Region".to_string()), None),
+        (PivotShowAs::Index, None, None),
+    ];
+    let values: Vec<PivotValue> = all_modes
+        .iter()
+        .enumerate()
+        .map(|(i, (show_as, base_field, base_item))| PivotValue {
+            source_col: "Sales".into(),
+            func: PivotFunc::Sum,
+            name: format!("Mode{i}"),
+            show_as: *show_as,
+            base_field: base_field.clone(),
+            base_item: base_item.clone(),
+            number_format: None,
+        })
+        .collect();
+    let report = wb.sheet_mut(1).unwrap();
+    report.pivots.clear();
+    report.pivots.push(PivotTable {
+        id: 1,
+        name: "AllShowAs".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![PivotField { source_col: "Region".into(), ..PivotField::default() }],
+        columns: vec![PivotField { source_col: "Product".into(), ..PivotField::default() }],
+        values,
+        ..PivotTable::default()
+    });
+    report.pivots.push(PivotTable {
+        id: 2,
+        name: "NumManual".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A20"),
+        rows: vec![
+            PivotField {
+                source_col: "Units".into(),
+                numeric_group: Some(PivotNumericGroup { start: 0.0, end: 20.0, step: 5.0 }),
+                ..PivotField::default()
+            },
+            PivotField {
+                source_col: "Region".into(),
+                caption: Some("Region2".into()),
+                manual_groups: vec![PivotManualGroup { name: "Coastal".into(), items: vec!["East".into(), "North".into()] }],
+                ..PivotField::default()
+            },
+        ],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        ..PivotTable::default()
+    });
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let (back, rep) = read_xlsx(&bytes).unwrap();
+    assert!(rep.warnings.iter().all(|w| !w.to_lowercase().contains("pivot")), "{:?}", rep.warnings);
+    let pivots = &back.sheet(1).unwrap().pivots;
+    assert_eq!(pivots.len(), 2);
+    for (i, (expected_mode, expected_bf, expected_bi)) in all_modes.iter().enumerate() {
+        let v = &pivots[0].values[i];
+        assert_eq!(v.show_as, *expected_mode, "mode {i}");
+        assert_eq!(v.base_field, *expected_bf, "base_field {i}");
+        assert_eq!(v.base_item, *expected_bi, "base_item {i}");
+    }
+    assert_eq!(pivots[1].rows[0].numeric_group, Some(PivotNumericGroup { start: 0.0, end: 20.0, step: 5.0 }));
+    assert_eq!(pivots[1].rows[1].caption.as_deref(), Some("Region2"));
+    assert_eq!(pivots[1].rows[1].manual_groups, vec![PivotManualGroup { name: "Coastal".into(), items: vec!["East".into(), "North".into()] }]);
 }

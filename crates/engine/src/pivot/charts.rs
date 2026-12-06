@@ -1,8 +1,5 @@
 use super::output::Output;
-use super::{
-    CellRef, Chart, HashMap, HashSet, PivotLookup, PivotTable, RangeRef, Series, Workbook, distinct_labels, quote_sheet, read_pivot_source,
-    resolve_source,
-};
+use super::{CellRef, Chart, HashMap, HashSet, PivotLookup, PivotTable, RangeRef, Series, Workbook, quote_sheet, read_pivot_source, resolve_source};
 
 // ---------------------------------------------------------------- PivotCharts
 
@@ -223,7 +220,7 @@ fn pivot_items(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> HashSet<St
     if let Ok(src) = read_pivot_source(wb, pt, pivot_sheet) {
         for f in pt.rows.iter().chain(&pt.columns) {
             if let Some(c) = src.col(&f.source_col) {
-                labels.extend(distinct_labels(wb, &src, c, f.date_group, usize::MAX));
+                labels.extend(super::distinct_labels_for_field(wb, &src, c, f, usize::MAX));
             }
         }
     }

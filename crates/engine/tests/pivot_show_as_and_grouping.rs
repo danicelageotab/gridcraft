@@ -1,0 +1,377 @@
+use gridcraft_core::{CellError, CellRef, Value};
+use gridcraft_engine::Session;
+use gridcraft_model::{PivotDateGroup, PivotTable};
+use serde_json::json;
+
+/// Region, Product, Date, Units, Sales — 12 records over 2026.
+fn sales() -> Session {
+    let mut s = Session::new();
+    s.new_workbook();
+    let rows = json!([
+        ["Region", "Product", "Date", "Units", "Sales"],
+        ["East", "Apples", "1/15/2026", 10, 100],
+        ["West", "Apples", "2/10/2026", 5, 50],
+        ["East", "Pears", "3/3/2026", 8, 120],
+        ["North", "Pears", "4/20/2026", 2, 30],
+        ["West", "Plums", "5/5/2026", 7, 70],
+        ["East", "Plums", "6/30/2026", 4, 60],
+        ["North", "Apples", "7/4/2026", 9, 90],
+        ["West", "Pears", "8/8/2026", 3, 45],
+        ["East", "Apples", "9/9/2026", 6, 60],
+        ["North", "Plums", "10/10/2026", 1, 15],
+        ["West", "Apples", "11/11/2026", 12, 120],
+        ["East", "Pears", "12/12/2026", 5, 75]
+    ]);
+    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s
+}
+
+const TOTAL: f64 = 835.0;
+
+fn val(s: &Session, a: &str) -> Value {
+    s.active().unwrap().wb.active().unwrap().value(CellRef::parse(a).unwrap())
+}
+
+fn text(s: &Session, a: &str) -> String {
+    val(s, a).display()
+}
+
+fn pt(s: &Session) -> PivotTable {
+    s.active().unwrap().wb.active().unwrap().pivots.last().unwrap().clone()
+}
+
+fn find_row(s: &Session, label: &str) -> Option<u32> {
+    let p = pt(s);
+    let r = p.last_range.unwrap();
+    (r.start.row..=r.end.row).find(|row| val(s, &CellRef::new(*row, r.start.col).a1()).display() == label)
+}
+
+fn assert_close(actual: &Value, expected: f64, label: &str) {
+    match actual {
+        Value::Number(n) => assert!((n - expected).abs() < 1e-9, "{label}: expected {expected}, got {n}"),
+        other => panic!("{label}: expected Number({expected}), got {other:?}"),
+    }
+}
+
+#[test]
+fn show_as_existing_modes_regression_check() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+
+    // % of Grand Total: East=415/835, Grand=1.0
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "percentOfGrandTotal"})).unwrap();
+    assert_close(&val(&s, "B4"), 415.0 / TOTAL, "East % of grand total");
+    assert_close(&val(&s, "B7"), 1.0, "Grand Total % of grand total");
+
+    // Running Total: East=415, North=550, West=835, Grand=blank
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "runningTotal"})).unwrap();
+    assert_close(&val(&s, "B4"), 415.0, "East running total");
+    assert_close(&val(&s, "B5"), 550.0, "North running total");
+    assert_close(&val(&s, "B6"), TOTAL, "West running total");
+    assert_eq!(val(&s, "B7"), Value::Empty);
+
+    // Rank Largest to Smallest: East=1 (415), North=3 (135), West=2 (285)
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "rank"})).unwrap();
+    assert_eq!(val(&s, "B4"), Value::Number(1.0));
+    assert_eq!(val(&s, "B5"), Value::Number(3.0));
+    assert_eq!(val(&s, "B6"), Value::Number(2.0));
+}
+
+#[test]
+fn show_as_percent_of_parent_row_column_and_base_field() {
+    // 1. % of Parent Row Total: Region (outer) -> Product (inner) on rows.
+    // East: Apples=160, Pears=195, Plums=60, Total=415; North=135; West=285; Grand=835.
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region", "Product"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.layout", json!({"layout": "tabular", "subtotals": "bottom"})).unwrap();
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "percentOfParentRowTotal"})).unwrap();
+    // Tabular layout: col A = Region, col B = Product, col C = Sum of Sales.
+    // Tabular layout anchored at A3 (no col fields): Row 3 = headers (Region | Product | Sum of Sales).
+    // Row 4 = East/Apples (160/415), Row 5 = East/Pears (195/415), Row 6 = East/Plums (60/415), Row 7 = East Total (415/835).
+    assert_close(&val(&s, "C4"), 160.0 / 415.0, "East/Apples % of parent row");
+    assert_close(&val(&s, "C5"), 195.0 / 415.0, "East/Pears % of parent row");
+    assert_close(&val(&s, "C6"), 60.0 / 415.0, "East/Plums % of parent row");
+    assert_close(&val(&s, "C7"), 415.0 / TOTAL, "East Total % of grand total");
+    let gt_row = find_row(&s, "Grand Total").unwrap();
+    assert_close(&val(&s, &CellRef::new(gt_row, 2).a1()), 1.0, "Grand Total % of parent row");
+
+    // 2. % of Parent Column Total: Region -> Product on columns.
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"columns": ["Region", "Product"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "percentOfParentColumnTotal"})).unwrap();
+    let p = pt(&s);
+    let r = p.last_range.unwrap();
+    let data_row = r.end.row;
+    assert_close(&val(&s, &CellRef::new(data_row, 1).a1()), 160.0 / 415.0, "East/Apples % of parent col");
+    assert_close(&val(&s, &CellRef::new(data_row, 4).a1()), 415.0 / TOTAL, "East Total % of parent col");
+    assert_close(&val(&s, &CellRef::new(data_row, r.end.col).a1()), 1.0, "Grand Total % of parent col");
+
+    // 3. % of Parent Total with explicit baseField: Region -> Product on rows.
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region", "Product"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.layout", json!({"layout": "tabular", "subtotals": "bottom"})).unwrap();
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "percentOfParentTotal", "baseField": "Region"})).unwrap();
+    assert_close(&val(&s, "C4"), 160.0 / TOTAL, "East/Apples % of parent(Region)");
+    assert_close(&val(&s, "C7"), 415.0 / TOTAL, "East Total % of parent(Region)");
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "percentOfParentTotal", "baseField": "Product"})).unwrap();
+    assert_close(&val(&s, "C4"), 160.0 / 415.0, "East/Apples % of parent(Product)");
+    assert_close(&val(&s, "C7"), 1.0, "East Total at/above baseField Product = 100%");
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "percentOfParentTotal", "baseField": "DoesNotExist"})).unwrap();
+    assert_eq!(val(&s, "C4"), Value::Error(CellError::NA));
+}
+
+#[test]
+fn show_as_difference_percent_difference_and_percent_of() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+
+    // 1. Difference From named baseItem "East": East=blank, North=135-415=-280, West=285-415=-130.
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "differenceFrom", "baseField": "Region", "baseItem": "East"})).unwrap();
+    assert_eq!(val(&s, "B4"), Value::Empty);
+    assert_close(&val(&s, "B5"), -280.0, "North diff from East");
+    assert_close(&val(&s, "B6"), -130.0, "West diff from East");
+    assert_eq!(val(&s, "B7"), Value::Empty, "Grand Total blank for Difference From");
+
+    // 2. Difference From "(previous)": East=blank, North=135-415=-280, West=285-135=+150.
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "differenceFrom", "baseField": "Region", "baseItem": "(previous)"})).unwrap();
+    assert_eq!(val(&s, "B4"), Value::Empty);
+    assert_close(&val(&s, "B5"), -280.0, "North diff from (previous)");
+    assert_close(&val(&s, "B6"), 150.0, "West diff from (previous)");
+
+    // 3. Difference From "(next)": East=415-135=+280, North=135-285=-150, West=blank.
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "differenceFrom", "baseField": "Region", "baseItem": "(next)"})).unwrap();
+    assert_close(&val(&s, "B4"), 280.0, "East diff from (next)");
+    assert_close(&val(&s, "B5"), -150.0, "North diff from (next)");
+    assert_eq!(val(&s, "B6"), Value::Empty);
+
+    // 4. % Difference From "East": East=blank, North=(135-415)/415, West=(285-415)/415.
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "percentDifferenceFrom", "baseField": "Region", "baseItem": "East"})).unwrap();
+    assert_eq!(val(&s, "B4"), Value::Empty);
+    assert_close(&val(&s, "B5"), -280.0 / 415.0, "North % diff from East");
+    assert_close(&val(&s, "B6"), -130.0 / 415.0, "West % diff from East");
+    let sh = s.active().unwrap().wb.active().unwrap();
+    assert_eq!(s.active().unwrap().wb.styles.get(sh.style_id(CellRef::parse("B5").unwrap())).num_fmt.as_str(), "0.00%");
+
+    // 5. % Of "East": East=1.0 (100%), North=135/415, West=285/415.
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "percentOf", "baseField": "Region", "baseItem": "East"})).unwrap();
+    assert_close(&val(&s, "B4"), 1.0, "East % of East = 100%");
+    assert_close(&val(&s, "B5"), 135.0 / 415.0, "North % of East");
+    assert_close(&val(&s, "B6"), 285.0 / 415.0, "West % of East");
+
+    // 6. Missing base item -> #N/A.
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "percentOf", "baseField": "Region", "baseItem": "Antarctica"})).unwrap();
+    assert_eq!(val(&s, "B4"), Value::Error(CellError::NA));
+}
+
+#[test]
+fn show_as_percent_running_total_rank_ascending_and_index() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "percentRunningTotal", "baseField": "Region"})).unwrap();
+    assert_close(&val(&s, "B4"), 415.0 / TOTAL, "East % running total");
+    assert_close(&val(&s, "B5"), 550.0 / TOTAL, "North % running total");
+    assert_close(&val(&s, "B6"), 1.0, "West % running total = 100%");
+    assert_eq!(val(&s, "B7"), Value::Empty, "Grand Total blank for % running total");
+
+    // Rank Smallest to Largest (North=135 -> 1, West=285 -> 2, East=415 -> 3).
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "rankSmallestToLargest", "baseField": "Region"})).unwrap();
+    assert_eq!(val(&s, "B4"), Value::Number(3.0));
+    assert_eq!(val(&s, "B5"), Value::Number(1.0));
+    assert_eq!(val(&s, "B6"), Value::Number(2.0));
+    assert_eq!(val(&s, "B7"), Value::Empty);
+
+    // Rank Smallest to Largest across columns (baseField = "Product").
+    // For East: Plums=60 (1), Apples=160 (2), Pears=195 (3).
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Product"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "rankSmallestToLargest", "baseField": "Product"})).unwrap();
+    // % Running Total In across columns (baseField = "Product"):
+    // For East (total 415): Apples=160/415, Pears=355/415, Plums=415/415=1.0.
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Product"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "percentRunningTotal", "baseField": "Product"})).unwrap();
+    assert_close(&val(&s, "B5"), 160.0 / 415.0, "East/Apples % running col");
+    assert_close(&val(&s, "C5"), 355.0 / 415.0, "East/Pears % running col");
+    assert_close(&val(&s, "D5"), 1.0, "East/Plums % running col = 100%");
+
+    // Rank Smallest to Largest across columns (baseField = "Product").
+    // For East: Plums=60 (1), Apples=160 (2), Pears=195 (3).
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "rankSmallestToLargest", "baseField": "Product"})).unwrap();
+    assert_eq!(val(&s, "B5"), Value::Number(2.0));
+    assert_eq!(val(&s, "C5"), Value::Number(3.0));
+    assert_eq!(val(&s, "D5"), Value::Number(1.0));
+
+    // Index: (cell * GrandTotal) / (RowTotal * ColTotal).
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "index"})).unwrap();
+    assert_close(&val(&s, "B5"), (160.0 * TOTAL) / (415.0 * 420.0), "East/Apples Index");
+    assert_close(&val(&s, "C5"), (195.0 * TOTAL) / (415.0 * 270.0), "East/Pears Index");
+    assert_close(&val(&s, "E5"), 1.0, "East Row Total Index = 1");
+    assert_close(&val(&s, "B8"), 1.0, "Apples Col Total Index = 1");
+    assert_close(&val(&s, "E8"), 1.0, "Grand Total Index = 1");
+}
+
+#[test]
+fn show_as_div0_when_base_is_zero() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Cat", "Val"], ["A", 0], ["B", 50]]})).unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Cat"], "values": ["Val"]})).unwrap();
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "percentDifferenceFrom", "baseField": "Cat", "baseItem": "A"})).unwrap();
+    assert_eq!(val(&s, "B4"), Value::Empty);
+    assert_eq!(val(&s, "B5"), Value::Error(CellError::Div0));
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "percentOf", "baseField": "Cat", "baseItem": "A"})).unwrap();
+    assert_eq!(val(&s, "B5"), Value::Error(CellError::Div0));
+}
+
+#[test]
+fn multi_level_date_grouping_keeps_years_separate_and_ungroups() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["Date", "Sales"],
+                ["1/15/2025", 100],
+                ["2/10/2025", 50],
+                ["4/20/2025", 80],
+                ["1/10/2026", 200],
+                ["2/12/2026", 70],
+                ["7/04/2026", 300]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Date"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.layout", json!({"layout": "tabular", "subtotals": "bottom"})).unwrap();
+
+    // Group into Years + Quarters + Months (order in input normalized to coarsest -> finest).
+    s.execute("pivot.group", json!({"field": "Date", "by": ["months", "years", "quarters"]})).unwrap();
+    let p = pt(&s);
+    assert_eq!(p.rows.len(), 3);
+    assert_eq!(
+        p.rows.iter().map(|f| (f.header(), f.date_group)).collect::<Vec<_>>(),
+        vec![("Years", PivotDateGroup::Years), ("Quarters", PivotDateGroup::Quarters), ("Date", PivotDateGroup::Months)]
+    );
+    // Tabular layout anchored at A3: Row 3 = headers (Years | Quarters | Date | Sum of Sales).
+    // Row 4 = 2025 | Qtr1 | Jan | 100; 2025 Qtr1 (150) and 2026 Qtr1 (270) stay separate!
+    assert_eq!(text(&s, "A4"), "2025");
+    assert_eq!(text(&s, "B4"), "Qtr1");
+    assert_eq!(text(&s, "C4"), "Jan");
+    assert_eq!(val(&s, "D4"), Value::Number(100.0));
+    let y2025_tot = find_row(&s, "2025 Total").unwrap();
+    assert_eq!(val(&s, &CellRef::new(y2025_tot, 3).a1()), Value::Number(230.0));
+    let y2026_tot = find_row(&s, "2026 Total").unwrap();
+    assert_eq!(val(&s, &CellRef::new(y2026_tot, 3).a1()), Value::Number(570.0));
+
+    // Sorting by caption targets only that level ("Years" descending puts 2026 first).
+    s.execute("pivot.sort", json!({"field": "Years", "order": "desc"})).unwrap();
+    assert_eq!(text(&s, "A4"), "2026");
+
+    // Ungroup collapses all 3 levels back to 1 ungrouped Date field.
+    s.execute("pivot.group", json!({"field": "Date", "by": "none"})).unwrap();
+    let p = pt(&s);
+    assert_eq!(p.rows.len(), 1);
+    assert_eq!(p.rows[0].date_group, PivotDateGroup::None);
+
+    // Multi-level date grouping directly at insert.pivotTable time.
+    let mut s2 = Session::new();
+    s2.new_workbook();
+    s2.execute("range.setValues", json!({"range": "A1", "values": [["Date", "Sales"], ["1/15/2025", 10], ["1/15/2026", 20]]})).unwrap();
+    s2.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s2.execute("insert.pivotTable", json!({"rows": [{"field": "Date", "group": ["years", "quarters"]}], "values": ["Sales"]})).unwrap();
+    let p2 = pt(&s2);
+    assert_eq!(p2.rows.len(), 2);
+    assert_eq!(p2.rows[0].date_group, PivotDateGroup::Years);
+    assert_eq!(p2.rows[1].date_group, PivotDateGroup::Quarters);
+}
+#[test]
+fn numeric_range_bucketing_with_below_above_and_validation() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["Age", "Sales"],
+                [15, 10],
+                [20, 20],
+                [25, 30],
+                [30, 40],
+                [39, 50],
+                [55, 60]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Age"], "values": ["Sales"]})).unwrap();
+
+    // Group Age: start=20, end=49, step=10 -> <20 (10), 20-29 (50), 30-39 (90), >49 (60).
+    s.execute("pivot.group", json!({"field": "Age", "start": 20, "end": 49, "step": 10})).unwrap();
+    assert_eq!(text(&s, "A4"), "<20");
+    assert_eq!(val(&s, "B4"), Value::Number(10.0));
+    assert_eq!(text(&s, "A5"), "20-29");
+    assert_eq!(val(&s, "B5"), Value::Number(50.0));
+    assert_eq!(text(&s, "A6"), "30-39");
+    assert_eq!(val(&s, "B6"), Value::Number(90.0));
+    assert_eq!(text(&s, "A7"), ">49");
+    assert_eq!(val(&s, "B7"), Value::Number(60.0));
+    assert_eq!(val(&s, "B8"), Value::Number(210.0));
+
+    // Invalid step/range rejected cleanly.
+    assert!(s.execute("pivot.group", json!({"field": "Age", "start": 0, "end": 100, "step": 0})).is_err());
+    assert!(s.execute("pivot.group", json!({"field": "Age", "start": 100, "end": 10, "step": 5})).is_err());
+
+    // Ungroup restores individual numeric ages.
+    // Auto-bounds shorthand (`by: 20`).
+    s.execute("pivot.group", json!({"field": "Age", "by": 20})).unwrap();
+    assert_eq!(text(&s, "A4"), "15-34");
+    assert_eq!(val(&s, "B4"), Value::Number(100.0));
+
+    // Ungroup restores individual numeric ages.
+    s.execute("pivot.group", json!({"field": "Age", "by": "none"})).unwrap();
+    assert_eq!(pt(&s).rows[0].numeric_group, None);
+    assert_eq!(val(&s, "A4"), Value::Number(15.0));
+}
+#[test]
+fn manual_item_grouping_flat_and_with_detail_hierarchy() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+
+    // 1. Flat manual group: Coastal = East (415) + West (285) = 700; North stays 135.
+    s.execute("pivot.group", json!({"field": "Region", "groups": [{"name": "Coastal", "items": ["East", "West"]}]})).unwrap();
+    assert_eq!(text(&s, "A4"), "Coastal");
+    assert_eq!(val(&s, "B4"), Value::Number(700.0));
+    assert_eq!(text(&s, "A5"), "North");
+    assert_eq!(val(&s, "B5"), Value::Number(135.0));
+    assert_eq!(val(&s, "B6"), Value::Number(TOTAL));
+
+    // 2. Manual group with keepDetail: true -> creates parent Region2 over detail Region.
+    s.execute("pivot.group", json!({"field": "Region", "by": "none"})).unwrap();
+    s.execute("pivot.layout", json!({"layout": "tabular", "subtotals": "bottom"})).unwrap();
+    s.execute("pivot.group", json!({"field": "Region", "items": ["East", "West"], "name": "Coastal", "keepDetail": true})).unwrap();
+    let p = pt(&s);
+    assert_eq!(p.rows.len(), 2);
+    assert_eq!(p.rows[0].header(), "Region2");
+    assert_eq!(text(&s, "A4"), "Coastal");
+    assert_eq!(text(&s, "B4"), "East");
+    assert_eq!(val(&s, "C4"), Value::Number(415.0));
+    let coastal_tot = find_row(&s, "Coastal Total").unwrap();
+    assert_eq!(val(&s, &CellRef::new(coastal_tot, 2).a1()), Value::Number(700.0));
+
+    // Ungroup collapses Region2 + Region back to ungrouped Region.
+    s.execute("pivot.group", json!({"field": "Region2", "by": "none"})).unwrap();
+    assert_eq!(pt(&s).rows.len(), 1);
+    assert!(pt(&s).rows[0].manual_groups.is_empty());
+
+    // Auto-named shorthand (`items` without `name`) creates "Group1".
+    s.execute("pivot.group", json!({"field": "Region", "items": ["East", "North"]})).unwrap();
+    assert_eq!(text(&s, "A4"), "Group1");
+    assert_eq!(val(&s, "B4"), Value::Number(550.0));
+}

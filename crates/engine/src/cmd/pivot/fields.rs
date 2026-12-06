@@ -1,5 +1,5 @@
 use super::create::pivot_json;
-use super::params::{area_param, func_param, position_param, show_as_param};
+use super::params::{area_param, base_item_param, func_param, position_param, show_as_param};
 use super::{
     Json, PivotCalcField, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotShowAs, PivotTable, PivotValue, Result, Session, SlicerSource,
     Workbook, bad, bool_param, edit, find_pivot, json, ok, other, pv, str_param, u32_param,
@@ -211,7 +211,15 @@ fn place_in_area(pt: &mut PivotTable, src: &pv::Source, placement: AreaPlacement
                 _ => auto_name(f, &field),
             };
             let nm = unique_value_name(pt, &base, None);
-            let v = PivotValue { source_col: field, func: f, name: nm, show_as: PivotShowAs::Normal, number_format: None };
+            let v = PivotValue {
+                source_col: field,
+                func: f,
+                name: nm,
+                show_as: PivotShowAs::Normal,
+                base_field: None,
+                base_item: None,
+                number_format: None,
+            };
             let at = position.clamped(pt.values.len());
             pt.values.insert(at, v);
         }
@@ -613,6 +621,8 @@ pub(super) fn value_settings(s: &mut Session, p: &Json) -> Result<Json> {
         None => None,
     };
     let name = str_param(p, "name").map(str::to_string);
+    let base_field = p.get("baseField").cloned();
+    let base_item = p.get("baseItem").cloned();
     let fmt = p.get("numberFormat").cloned();
     update(s, p, |pt, src, _| {
         let i = match (index, &field) {
@@ -658,6 +668,18 @@ pub(super) fn value_settings(s: &mut Session, p: &Json) -> Result<Json> {
         }
         if let Some(sa) = show {
             v.show_as = sa;
+        }
+        match &base_field {
+            Some(Json::String(s)) if !s.trim().is_empty() => v.base_field = Some(s.trim().to_string()),
+            Some(Json::Null) | Some(Json::String(_)) => v.base_field = None,
+            Some(_) => return Err(bad(C, "`baseField` is a field name or null")),
+            None => {}
+        }
+        match &base_item {
+            Some(Json::String(s)) if !s.trim().is_empty() => v.base_item = Some(base_item_param(s)),
+            Some(Json::Null) | Some(Json::String(_)) => v.base_item = None,
+            Some(_) => return Err(bad(C, "`baseItem` is an item label, \"(previous)\", \"(next)\", or null")),
+            None => {}
         }
         match &fmt {
             Some(Json::String(f)) if !f.is_empty() && f.len() <= 255 => v.number_format = Some(gridcraft_model::NumFmt::new(f)),

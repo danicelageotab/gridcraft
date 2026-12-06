@@ -1,5 +1,8 @@
 use super::fields::{AreaPlacement, add_to_area, in_axes};
-use super::params::{func_name, func_param, group_name, group_param, layout_name, show_as_name, sort_name};
+use super::params::{
+    base_item_name, base_item_param, date_group_caption, date_groups_param, func_name, func_param, group_name, layout_name, show_as_name,
+    show_as_param, sort_name,
+};
 use super::{
     Arc, Cell, CellRef, Ctx, EngineError, Json, NumFmt, PivotDateGroup, PivotField, PivotTable, RangeRef, Result, Session, Sheet, StyleId, Workbook,
     bad, bool_param, cell_param, current_region, edit, find_pivot, json, other, pv, str_param, with,
@@ -135,13 +138,45 @@ pub(super) fn insert_pivot(s: &mut Session, p: &Json) -> Result<Json> {
                             &src,
                             AreaPlacement { cmd: "insert.pivotTable", field: n, area, func, name: str_param(f, "name"), position: None },
                         )?;
-                        let by = group_param(str_param(f, "group"));
-                        if let Some(by) = by.filter(|b| *b != PivotDateGroup::None)
-                            && matches!(area, "rows" | "columns")
+                        if matches!(area, "rows" | "columns")
+                            && let Some(raw_group) = f.get("group")
+                            && let Some(levels) = date_groups_param(raw_group)
+                            && levels.iter().all(|g| *g != PivotDateGroup::None)
                             && src.col(n).and_then(|c| src.numeric.get(c).copied()).unwrap_or(false)
-                            && let Some(af) = pt.rows.iter_mut().chain(pt.columns.iter_mut()).find(|x| x.source_col.eq_ignore_ascii_case(n))
                         {
-                            af.date_group = by;
+                            let axis = if area == "rows" { &mut pt.rows } else { &mut pt.columns };
+                            if let Some(pos) = axis.iter().position(|x| x.source_col.eq_ignore_ascii_case(n)) {
+                                let multi = levels.len() > 1;
+                                let total = levels.len();
+                                axis[pos].date_group = levels[0];
+                                if multi {
+                                    axis[pos].caption = Some(date_group_caption(levels[0]).into());
+                                    for (i, level) in levels.into_iter().enumerate().skip(1) {
+                                        axis.insert(
+                                            pos + i,
+                                            PivotField {
+                                                source_col: axis[pos].source_col.clone(),
+                                                caption: if i + 1 < total { Some(date_group_caption(level).into()) } else { None },
+                                                date_group: level,
+                                                ..PivotField::default()
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if area == "values"
+                            && let Some(v) = pt.values.last_mut()
+                        {
+                            if let Some(sa) = str_param(f, "showAs").and_then(show_as_param) {
+                                v.show_as = sa;
+                            }
+                            if let Some(bf) = str_param(f, "baseField").map(str::trim).filter(|s| !s.is_empty()) {
+                                v.base_field = Some(bf.to_string());
+                            }
+                            if let Some(bi) = str_param(f, "baseItem").map(str::trim).filter(|s| !s.is_empty()) {
+                                v.base_item = Some(base_item_param(bi));
+                            }
                         }
                     }
                     _ => return Err(bad("insert.pivotTable", "fields are names or {field, func?, name?}")),
@@ -345,6 +380,8 @@ fn field_json(f: &PivotField) -> Json {
         "sort": sort_name(f.sort),
         "sortBy": f.sort_by,
         "group": group_name(f.date_group),
+        "numericGroup": f.numeric_group.map(|g| json!({"start": g.start, "end": g.end, "step": g.step})),
+        "manualGroups": f.manual_groups.iter().map(|g| json!({"name": g.name, "items": g.items})).collect::<Vec<_>>(),
         "numberFormat": f.number_format.as_ref().map(NumFmt::as_str),
         "collapsed": f.collapsed_items,
     })
@@ -360,7 +397,15 @@ pub(super) fn pivot_json(wb: &Workbook, si: usize, pt: &PivotTable) -> Json {
         "source": pt.source,
         "rows": pt.rows.iter().map(field_json).collect::<Vec<_>>(),
         "columns": pt.columns.iter().map(field_json).collect::<Vec<_>>(),
-        "values": pt.values.iter().map(|v| json!({"field": v.source_col, "func": func_name(v.func), "name": v.name, "showAs": show_as_name(v.show_as), "numberFormat": v.number_format.as_ref().map(NumFmt::as_str)})).collect::<Vec<_>>(),
+        "values": pt.values.iter().map(|v| json!({
+            "field": v.source_col,
+            "func": func_name(v.func),
+            "name": v.name,
+            "showAs": show_as_name(v.show_as),
+            "baseField": v.base_field,
+            "baseItem": v.base_item.as_ref().map(base_item_name),
+            "numberFormat": v.number_format.as_ref().map(NumFmt::as_str),
+        })).collect::<Vec<_>>(),
         "filters": pt.filters.iter().map(|f| json!({"field": f.source_col, "selected": f.selected, "report": !f.hidden && !in_axes(pt, &f.source_col)})).collect::<Vec<_>>(),
         "layout": layout_name(pt.layout),
         "grandTotalsRows": pt.grand_totals_rows,

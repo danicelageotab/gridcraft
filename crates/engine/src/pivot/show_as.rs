@@ -1,0 +1,382 @@
+//! PivotTable "Show Values As" transforms (all 15 Excel modes).
+
+use std::cell::RefCell;
+
+use super::compute::ValueLookup;
+use super::items::FieldItems;
+use super::{CellError, HashMap, PivotBaseItem, PivotField, PivotShowAs, PivotValue, Value};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum BaseAxis {
+    Row(usize),
+    Col(usize),
+}
+
+impl BaseAxis {
+    fn key(self) -> (bool, usize) {
+        match self {
+            Self::Row(d) => (true, d),
+            Self::Col(d) => (false, d),
+        }
+    }
+}
+
+pub(super) struct ShowContext<'a> {
+    pub(super) row_path: &'a [u32],
+    pub(super) col_path: &'a [u32],
+    pub(super) value_index: usize,
+    pub(super) row_fields: &'a [&'a PivotField],
+    pub(super) col_fields: &'a [&'a PivotField],
+    pub(super) row_items: &'a [FieldItems],
+    pub(super) col_items: &'a [FieldItems],
+    pub(super) row_siblings: &'a HashMap<Vec<u32>, Vec<u32>>,
+    pub(super) col_siblings: &'a HashMap<Vec<u32>, Vec<u32>>,
+    pub(super) cache: &'a ShowCache,
+}
+
+/// Key for a sibling slice along an axis field: (is_row, depth, prefix, suffix, other_path, value_index).
+type SliceKey = (bool, usize, Vec<u32>, Vec<u32>, Vec<u32>, usize);
+/// Key inside a per-(is_row, depth) item index: (prefix, suffix, other_path).
+type AxisSlice = (Vec<u32>, Vec<u32>, Vec<u32>);
+type ItemsBySlice = HashMap<AxisSlice, Vec<u32>>;
+type RunningTotals = (HashMap<u32, Result<f64, CellError>>, Result<f64, CellError>);
+
+#[derive(Default)]
+pub(super) struct ShowCache {
+    /// Sorted unique sibling numbers for rank calculations.
+    ranks: RefCell<HashMap<SliceKey, Vec<f64>>>,
+    /// Cumulative running totals and final total for each sibling slice.
+    running: RefCell<HashMap<SliceKey, RunningTotals>>,
+    /// Per-(is_row, depth) index of present items for each (prefix, suffix, other_path),
+    /// ordered by sibling display order.
+    items_by_slice: RefCell<HashMap<(bool, usize), ItemsBySlice>>,
+}
+
+fn number(value: &Option<Value>) -> Option<f64> {
+    value.as_ref().and_then(Value::as_f64)
+}
+
+fn ratio(a: Value, b: Option<Value>) -> Value {
+    match (a, b) {
+        (Value::Error(error), _) | (_, Some(Value::Error(error))) => Value::Error(error),
+        (Value::Number(_), Some(Value::Number(0.0))) => Value::Error(CellError::Div0),
+        (Value::Number(x), Some(Value::Number(y))) => Value::number(x / y),
+        (value, _) => value,
+    }
+}
+
+fn resolve_base_field(base_field: Option<&str>, ctx: &ShowContext<'_>) -> Option<BaseAxis> {
+    if let Some(name) = base_field.map(str::trim).filter(|n| !n.is_empty()) {
+        if let Some(d) = ctx.row_fields.iter().position(|f| f.header().eq_ignore_ascii_case(name)) {
+            return Some(BaseAxis::Row(d));
+        }
+        if let Some(d) = ctx.col_fields.iter().position(|f| f.header().eq_ignore_ascii_case(name)) {
+            return Some(BaseAxis::Col(d));
+        }
+        if let Some(d) = ctx.row_fields.iter().position(|f| f.source_col.eq_ignore_ascii_case(name)) {
+            return Some(BaseAxis::Row(d));
+        }
+        if let Some(d) = ctx.col_fields.iter().position(|f| f.source_col.eq_ignore_ascii_case(name)) {
+            return Some(BaseAxis::Col(d));
+        }
+        return None;
+    }
+    if !ctx.row_fields.is_empty() {
+        Some(BaseAxis::Row(0))
+    } else if !ctx.col_fields.is_empty() {
+        Some(BaseAxis::Col(0))
+    } else {
+        None
+    }
+}
+
+struct AxisParts<'a> {
+    prefix: &'a [u32],
+    cur: u32,
+    suffix: &'a [u32],
+    other: &'a [u32],
+}
+
+fn axis_parts<'a>(axis: BaseAxis, ctx: &'a ShowContext<'a>) -> Option<AxisParts<'a>> {
+    let (path, other, d) = match axis {
+        BaseAxis::Row(d) => (ctx.row_path, ctx.col_path, d),
+        BaseAxis::Col(d) => (ctx.col_path, ctx.row_path, d),
+    };
+    let &cur = path.get(d)?;
+    Some(AxisParts { prefix: &path[..d], cur, suffix: &path[d + 1..], other })
+}
+
+fn axis_lookup(lookup: &ValueLookup<'_>, axis: BaseAxis, prefix: &[u32], item: u32, suffix: &[u32], other: &[u32], vi: usize) -> Option<Value> {
+    let mut path = Vec::with_capacity(prefix.len() + 1 + suffix.len());
+    path.extend_from_slice(prefix);
+    path.push(item);
+    path.extend_from_slice(suffix);
+    match axis {
+        BaseAxis::Row(_) => lookup.get(&path, other, vi),
+        BaseAxis::Col(_) => lookup.get(other, &path, vi),
+    }
+}
+
+fn ensure_items_by_slice(lookup: &ValueLookup<'_>, axis: BaseAxis, ctx: &ShowContext<'_>) {
+    let key = axis.key();
+    let mut cache = ctx.cache.items_by_slice.borrow_mut();
+    if cache.contains_key(&key) {
+        return;
+    }
+    let (is_row, d) = key;
+    let siblings = if is_row { ctx.row_siblings } else { ctx.col_siblings };
+    let mut positions: HashMap<&[u32], HashMap<u32, usize>> = HashMap::new();
+    for (parent, items) in siblings {
+        if parent.len() == d {
+            let map = items.iter().enumerate().rev().map(|(at, item)| (*item, at)).collect();
+            positions.insert(parent.as_slice(), map);
+        }
+    }
+    let mut map: ItemsBySlice = HashMap::new();
+    for (row, col) in lookup.keys() {
+        let (path, other) = if is_row { (row, col) } else { (col, row) };
+        let Some(&item) = path.get(d) else { continue };
+        let prefix = &path[..d];
+        if positions.get(prefix).is_some_and(|p| p.contains_key(&item)) {
+            map.entry((prefix.to_vec(), path[d + 1..].to_vec(), other.to_vec())).or_default().push(item);
+        }
+    }
+    for ((prefix, _, _), items) in &mut map {
+        if let Some(pos) = positions.get(prefix.as_slice()) {
+            items.sort_by_key(|item| pos.get(item).copied().unwrap_or(usize::MAX));
+            items.dedup();
+        }
+    }
+    cache.insert(key, map);
+}
+
+fn percent_of_parent_total(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, ctx: &ShowContext<'_>) -> Value {
+    let Some(axis) = resolve_base_field(def.base_field.as_deref(), ctx) else {
+        return Value::Error(CellError::NA);
+    };
+    let parent = match axis {
+        BaseAxis::Row(d) if ctx.row_path.len() > d => lookup.get(&ctx.row_path[..d], ctx.col_path, ctx.value_index),
+        BaseAxis::Col(d) if ctx.col_path.len() > d => lookup.get(ctx.row_path, &ctx.col_path[..d], ctx.value_index),
+        _ => Some(raw.clone()),
+    };
+    ratio(raw, parent)
+}
+
+fn index_value(raw: Value, lookup: &ValueLookup<'_>, ctx: &ShowContext<'_>) -> Value {
+    let grand = lookup.get(&[], &[], ctx.value_index);
+    let row_total = lookup.get(ctx.row_path, &[], ctx.value_index);
+    let col_total = lookup.get(&[], ctx.col_path, ctx.value_index);
+    for v in [&raw].into_iter().chain([&grand, &row_total, &col_total].into_iter().flatten()) {
+        if let Value::Error(e) = v {
+            return Value::Error(*e);
+        }
+    }
+    match (raw, grand, row_total, col_total) {
+        (Value::Number(c), Some(Value::Number(g)), Some(Value::Number(r)), Some(Value::Number(k))) => {
+            let denom = r * k;
+            if denom == 0.0 { Value::Error(CellError::Div0) } else { Value::number((c * g) / denom) }
+        }
+        (v, _, _, _) => v,
+    }
+}
+
+enum BaseLookup {
+    Blank,
+    NotFound,
+    SameItem(Value),
+    Base(Option<Value>),
+}
+
+fn resolve_relative_base(def: &PivotValue, raw: &Value, lookup: &ValueLookup<'_>, ctx: &ShowContext<'_>) -> BaseLookup {
+    let Some(axis) = resolve_base_field(def.base_field.as_deref(), ctx) else {
+        return BaseLookup::NotFound;
+    };
+    let Some(AxisParts { prefix, cur, suffix, other }) = axis_parts(axis, ctx) else {
+        return BaseLookup::Blank;
+    };
+    let (siblings, items_list, d) = match axis {
+        BaseAxis::Row(d) => (ctx.row_siblings, ctx.row_items, d),
+        BaseAxis::Col(d) => (ctx.col_siblings, ctx.col_items, d),
+    };
+    let base_item = def.base_item.as_ref().unwrap_or(&PivotBaseItem::Previous);
+    let target = match base_item {
+        PivotBaseItem::Previous => {
+            let Some(sibs) = siblings.get(prefix) else { return BaseLookup::Blank };
+            let Some(pos) = sibs.iter().position(|&x| x == cur) else { return BaseLookup::Blank };
+            let Some(prev) = pos.checked_sub(1).and_then(|p| sibs.get(p)).copied() else { return BaseLookup::Blank };
+            prev
+        }
+        PivotBaseItem::Next => {
+            let Some(sibs) = siblings.get(prefix) else { return BaseLookup::Blank };
+            let Some(pos) = sibs.iter().position(|&x| x == cur) else { return BaseLookup::Blank };
+            let Some(next) = sibs.get(pos + 1).copied() else { return BaseLookup::Blank };
+            next
+        }
+        PivotBaseItem::Item(label) => {
+            let Some(item_id) = items_list.get(d).and_then(|fi| fi.find(label)) else { return BaseLookup::NotFound };
+            if item_id == cur {
+                return BaseLookup::SameItem(raw.clone());
+            }
+            item_id
+        }
+    };
+    BaseLookup::Base(axis_lookup(lookup, axis, prefix, target, suffix, other, ctx.value_index))
+}
+
+fn difference_from(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, ctx: &ShowContext<'_>, as_percent: bool) -> Value {
+    match resolve_relative_base(def, &raw, lookup, ctx) {
+        BaseLookup::Blank | BaseLookup::SameItem(_) => Value::Empty,
+        BaseLookup::NotFound => Value::Error(CellError::NA),
+        BaseLookup::Base(base) => match (raw, base) {
+            (Value::Error(e), _) | (_, Some(Value::Error(e))) => Value::Error(e),
+            (Value::Number(x), Some(Value::Number(y))) => {
+                if as_percent {
+                    if y == 0.0 { Value::Error(CellError::Div0) } else { Value::number((x - y) / y) }
+                } else {
+                    Value::number(x - y)
+                }
+            }
+            (Value::Number(x), None) => {
+                if as_percent {
+                    Value::Error(CellError::Div0)
+                } else {
+                    Value::number(x)
+                }
+            }
+            (v, _) => v,
+        },
+    }
+}
+
+fn percent_of_item(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, ctx: &ShowContext<'_>) -> Value {
+    match resolve_relative_base(def, &raw, lookup, ctx) {
+        BaseLookup::Blank => Value::Empty,
+        BaseLookup::NotFound => Value::Error(CellError::NA),
+        BaseLookup::SameItem(v) => ratio(v.clone(), Some(v)),
+        BaseLookup::Base(base) => match (raw, base) {
+            (Value::Error(e), _) | (_, Some(Value::Error(e))) => Value::Error(e),
+            (Value::Number(_), None | Some(Value::Number(0.0))) => Value::Error(CellError::Div0),
+            (Value::Number(x), Some(Value::Number(y))) => Value::number(x / y),
+            (v, _) => v,
+        },
+    }
+}
+
+fn running_total(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, ctx: &ShowContext<'_>, as_percent: bool) -> Value {
+    let Some(axis) = resolve_base_field(def.base_field.as_deref(), ctx) else {
+        return Value::Error(CellError::NA);
+    };
+    let Some(AxisParts { prefix, cur, suffix, other }) = axis_parts(axis, ctx) else {
+        return Value::Empty;
+    };
+    if !matches!(raw, Value::Number(_)) {
+        return raw;
+    }
+    ensure_items_by_slice(lookup, axis, ctx);
+    let (is_row, d) = axis.key();
+    let slice_key = (is_row, d, prefix.to_vec(), suffix.to_vec(), other.to_vec(), ctx.value_index);
+    let mut cache = ctx.cache.running.borrow_mut();
+    let (by_item, all) = cache.entry(slice_key).or_insert_with(|| {
+        let index = ctx.cache.items_by_slice.borrow();
+        let items =
+            index.get(&(is_row, d)).and_then(|m| m.get(&(prefix.to_vec(), suffix.to_vec(), other.to_vec()))).map(Vec::as_slice).unwrap_or(&[]);
+        let mut total = 0.0;
+        let mut err: Option<CellError> = None;
+        let mut by_item = HashMap::new();
+        for &item in items {
+            match axis_lookup(lookup, axis, prefix, item, suffix, other, ctx.value_index) {
+                Some(Value::Error(e)) => {
+                    if err.is_none() {
+                        err = Some(e);
+                    }
+                    by_item.entry(item).or_insert(Err(err.unwrap_or(e)));
+                }
+                Some(Value::Number(v)) => {
+                    if let Some(e) = err {
+                        by_item.entry(item).or_insert(Err(e));
+                    } else {
+                        total += v;
+                        by_item.entry(item).or_insert(Ok(total));
+                    }
+                }
+                _ => {}
+            }
+        }
+        (by_item, err.map_or(Ok(total), Err))
+    });
+    let cum = match by_item.get(&cur).copied().unwrap_or(*all) {
+        Ok(t) => Value::number(t),
+        Err(e) => Value::Error(e),
+    };
+    if !as_percent {
+        return cum;
+    }
+    let denom = match *all {
+        Ok(t) => Some(Value::number(t)),
+        Err(e) => Some(Value::Error(e)),
+    };
+    ratio(cum, denom)
+}
+
+fn ranked_value(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, ctx: &ShowContext<'_>, ascending: bool) -> Value {
+    let axis = if def.base_field.as_deref().is_some_and(|n| !n.trim().is_empty()) {
+        let Some(axis) = resolve_base_field(def.base_field.as_deref(), ctx) else {
+            return Value::Error(CellError::NA);
+        };
+        axis
+    } else if !ctx.row_path.is_empty() {
+        BaseAxis::Row(ctx.row_path.len() - 1)
+    } else if ctx.row_fields.is_empty() && !ctx.col_path.is_empty() {
+        BaseAxis::Col(ctx.col_path.len() - 1)
+    } else {
+        return Value::Empty;
+    };
+    let Some(AxisParts { prefix, suffix, other, .. }) = axis_parts(axis, ctx) else {
+        return Value::Empty;
+    };
+    let Some(me) = raw.as_f64() else { return raw };
+    ensure_items_by_slice(lookup, axis, ctx);
+    let (is_row, d) = axis.key();
+    let slice_key = (is_row, d, prefix.to_vec(), suffix.to_vec(), other.to_vec(), ctx.value_index);
+    let mut cache = ctx.cache.ranks.borrow_mut();
+    let sorted = cache.entry(slice_key).or_insert_with(|| {
+        let index = ctx.cache.items_by_slice.borrow();
+        let items =
+            index.get(&(is_row, d)).and_then(|m| m.get(&(prefix.to_vec(), suffix.to_vec(), other.to_vec()))).map(Vec::as_slice).unwrap_or(&[]);
+        let mut all: Vec<f64> =
+            items.iter().filter_map(|&item| number(&axis_lookup(lookup, axis, prefix, item, suffix, other, ctx.value_index))).collect();
+        all.sort_by(f64::total_cmp);
+        all.dedup();
+        all
+    });
+    // Excel PivotTable ranks are dense: ties share a rank and the next distinct value takes the
+    // next integer (e.g. 5, 4, 3, 3, 4 rank 1, 2, 3, 3, 2 descending; 3, 2, 1, 1, 2 ascending).
+    let rank = if ascending { sorted.partition_point(|v| *v < me) + 1 } else { sorted.len() - sorted.partition_point(|v| *v <= me) + 1 };
+    Value::number(rank as f64)
+}
+
+pub(super) fn show_value(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, ctx: &ShowContext<'_>) -> Value {
+    match def.show_as {
+        PivotShowAs::Normal => raw,
+        PivotShowAs::PercentOfGrandTotal => ratio(raw, lookup.get(&[], &[], ctx.value_index)),
+        PivotShowAs::PercentOfColumnTotal => ratio(raw, lookup.get(&[], ctx.col_path, ctx.value_index)),
+        PivotShowAs::PercentOfRowTotal => ratio(raw, lookup.get(ctx.row_path, &[], ctx.value_index)),
+        PivotShowAs::PercentOfParentRowTotal => {
+            let parent = &ctx.row_path[..ctx.row_path.len().saturating_sub(1)];
+            ratio(raw, lookup.get(parent, ctx.col_path, ctx.value_index))
+        }
+        PivotShowAs::PercentOfParentColumnTotal => {
+            let parent = &ctx.col_path[..ctx.col_path.len().saturating_sub(1)];
+            ratio(raw, lookup.get(ctx.row_path, parent, ctx.value_index))
+        }
+        PivotShowAs::PercentOfParentTotal => percent_of_parent_total(def, raw, lookup, ctx),
+        PivotShowAs::DifferenceFrom => difference_from(def, raw, lookup, ctx, false),
+        PivotShowAs::PercentDifferenceFrom => difference_from(def, raw, lookup, ctx, true),
+        PivotShowAs::PercentOf => percent_of_item(def, raw, lookup, ctx),
+        PivotShowAs::RunningTotal => running_total(def, raw, lookup, ctx, false),
+        PivotShowAs::PercentRunningTotal => running_total(def, raw, lookup, ctx, true),
+        PivotShowAs::RankSmallestToLargest => ranked_value(def, raw, lookup, ctx, true),
+        PivotShowAs::Rank => ranked_value(def, raw, lookup, ctx, false),
+        PivotShowAs::Index => index_value(raw, lookup, ctx),
+    }
+}
