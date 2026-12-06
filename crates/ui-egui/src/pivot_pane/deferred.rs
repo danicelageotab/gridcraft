@@ -252,7 +252,7 @@ fn insert_axis_field(info: &mut Json, rows: bool, entry: Json, position: Placeme
     let marker = info["valuesPosition"].as_u64().map_or(len, |p| (p as usize).min(len));
     let values_on_rows = info["valuesOnRows"].as_bool().unwrap_or(false);
     let values_len = info["values"].as_array().map_or(0, Vec::len);
-    let after_values = rows && values_on_rows && values_len > 1 && matches!(position, PlacementPosition::Pane(i) if i > marker);
+    let after_values = values_on_rows == rows && values_len > 1 && matches!(position, PlacementPosition::Pane(i) if i > marker);
     let at = if after_values { position.clamped(len + 1).saturating_sub(1) } else { position.clamped(len) };
     if let Some(arr) = info[key].as_array_mut() {
         arr.insert(at, entry);
@@ -425,10 +425,10 @@ fn preview_move_field(info: &mut Json, params: &Json) {
         if from != current || !matches!(to, "rows" | "columns") {
             return;
         }
-        let rows_len = info["rows"].as_array().map_or(0, Vec::len);
-        let at = pos.clamped(rows_len);
+        let target_len = info[to].as_array().map_or(0, Vec::len);
+        let at = pos.clamped(target_len);
         info["valuesOnRows"] = json!(to == "rows");
-        info["valuesPosition"] = if to == "rows" && at < rows_len { json!(at) } else { Json::Null };
+        info["valuesPosition"] = if at < target_len { json!(at) } else { Json::Null };
         return;
     }
     let Some(i) = resolve_area_index(info, from, params) else { return };
@@ -524,6 +524,52 @@ fn preview_axis_prop(info: &mut Json, params: &Json, prop: &str, param_key: &str
     }
 }
 
+fn preview_subtotals(info: &mut Json, params: &Json) {
+    if let Some(field) = params["field"].as_str() {
+        let setting = match params.get("subtotal") {
+            Some(Json::Bool(b)) => Json::Bool(*b),
+            Some(Json::Null) => Json::Null,
+            Some(_) => return,
+            None => match params["mode"].as_str().map(str::to_ascii_lowercase).as_deref() {
+                Some("none" | "off") => Json::Bool(false),
+                Some("auto" | "on" | "top" | "bottom") => Json::Bool(true),
+                Some("default") | None => Json::Null,
+                Some(_) => return,
+            },
+        };
+        for area in ["rows", "columns"] {
+            if let Some(arr) = info[area].as_array_mut() {
+                for entry in arr.iter_mut() {
+                    if entry["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(field)) {
+                        entry["subtotal"] = setting.clone();
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let sub_mode = match params["mode"].as_str().map(str::to_ascii_lowercase).as_deref() {
+        Some("none" | "off") => "none",
+        Some("bottom") => "bottom",
+        Some("top") | None => {
+            if info["layout"].as_str() == Some("tabular") {
+                "bottom"
+            } else {
+                "top"
+            }
+        }
+        Some(_) => return,
+    };
+    info["subtotals"] = json!(sub_mode);
+    for area in ["rows", "columns"] {
+        if let Some(arr) = info[area].as_array_mut() {
+            for entry in arr.iter_mut() {
+                entry["subtotal"] = Json::Null;
+            }
+        }
+    }
+}
+
 fn recompute_field_areas(info: &mut Json) {
     let in_axis = |name: &str| {
         ["rows", "columns"].iter().any(|area| {
@@ -568,6 +614,7 @@ fn apply_preview(info: &mut Json, cmd: &str, params: &Json) {
         "pivot.valueSettings" => preview_value_settings(info, params),
         "pivot.sort" => preview_axis_prop(info, params, "sort", "order"),
         "pivot.group" => preview_axis_prop(info, params, "group", "by"),
+        "pivot.subtotals" => preview_subtotals(info, params),
         _ => return,
     }
     recompute_field_areas(info);
@@ -688,5 +735,55 @@ mod tests {
         base["rows"] = json!([]);
         assert!(defer.sync(1, 7, 1, &base), "external layout change must report discard");
         assert!(!defer.has_pending());
+    }
+
+    #[test]
+    fn preview_matches_engine_for_columns_values_position_and_per_field_subtotals() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute(
+            "range.setValues",
+            json!({"range": "A1", "values": [
+                ["Region", "Quarter", "Store", "Sales", "Units"],
+                ["East", "Q1", "A", 100, 10],
+                ["West", "Q2", "B", 200, 20],
+            ]}),
+        )
+        .unwrap();
+        s.execute(
+            "insert.pivotTable",
+            json!({"source": "Sheet1!A1:E3", "destination": "Sheet1!G3", "rows": ["Store"], "columns": ["Region"], "values": ["Sales", "Units"]}),
+        )
+        .unwrap();
+
+        let base = s.run("pivot.fields", json!({})).unwrap();
+        let mut defer = DeferredLayout { enabled: true, ..Default::default() };
+        assert!(!defer.sync(1, 1, 1, &base));
+
+        let ops: Vec<(&'static str, serde_json::Value)> = vec![
+            // Move Σ Values to position 0 in Columns ([Σ Values, Region]).
+            ("pivot.moveField", json!({"field": "Σ Values", "from": "columns", "to": "columns", "panePosition": 0})),
+            // Insert Quarter after Σ Values in Columns (marker=0, panePosition=2 -> storage index 1, marker stays 0).
+            ("pivot.addField", json!({"field": "Quarter", "area": "columns", "panePosition": 2})),
+            // Move Σ Values between Region and Quarter (panePosition=1 -> [Region, Σ Values, Quarter]).
+            ("pivot.moveField", json!({"field": "Σ Values", "from": "columns", "to": "columns", "panePosition": 1})),
+            // Toggle per-field subtotal on Region.
+            ("pivot.subtotals", json!({"field": "Region", "subtotal": false})),
+        ];
+        for (cmd, params) in &ops {
+            defer.queue(&base, cmd, params.clone());
+            s.execute(cmd, params.clone()).unwrap();
+        }
+
+        let expected = s.run("pivot.fields", json!({})).unwrap();
+        let preview = defer.active_info(&base);
+        let field_names = |v: &serde_json::Value, key: &str| -> Vec<String> {
+            v[key].as_array().unwrap().iter().map(|e| e["field"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(field_names(preview, "columns"), field_names(&expected, "columns"));
+        assert_eq!(preview["valuesOnRows"], expected["valuesOnRows"]);
+        assert_eq!(preview["valuesPosition"], expected["valuesPosition"]);
+        assert_eq!(preview["columns"][0]["subtotal"], expected["columns"][0]["subtotal"]);
+        assert_eq!(preview["columns"][0]["subtotal"], json!(false));
     }
 }

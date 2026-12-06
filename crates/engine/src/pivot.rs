@@ -12,10 +12,10 @@ use gridcraft_core::date::datetime_from_serial;
 pub use gridcraft_core::quote_sheet;
 use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, number_to_text, split_sheet};
 use gridcraft_model::{
-    Cell, Chart, Color, HAlign, NumFmt, PivotBaseField, PivotBaseItem, PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc,
-    PivotIndexError, PivotItemRef, PivotLayout, PivotLookup, PivotManualGroup, PivotNumericBucket, PivotNumericGroup, PivotRowRole, PivotShowAs,
-    PivotSort, PivotSource, PivotStyleGrid, PivotStyleLayout, PivotTable, PivotValue, Series, SlicerCrossFilter, Style, StyleId, Workbook,
-    pivot_item_key,
+    Cell, Chart, Color, HAlign, NumFmt, PivotBaseField, PivotBaseItem, PivotColRole, PivotDataCell, PivotDateGroup, PivotField, PivotFilter,
+    PivotFunc, PivotIndexError, PivotItemRef, PivotLayout, PivotLookup, PivotManualGroup, PivotNumericBucket, PivotNumericGroup, PivotRowRole,
+    PivotShowAs, PivotSort, PivotSource, PivotStyleGrid, PivotStyleLayout, PivotTable, PivotValue, Series, SlicerCrossFilter, Style, StyleId,
+    Workbook, pivot_item_key, pivot_key,
 };
 
 use crate::pivot_calc::{CalcItemSet, CalcSet};
@@ -137,6 +137,17 @@ impl Source {
 
 /// Absolute reference text for a range on a sheet: `Sheet1!$A$1:$E$20`.
 pub fn range_text(sheet_name: &str, r: RangeRef) -> String {
+    if r.is_full_cols() && !r.is_full_rows() {
+        return format!(
+            "{}!${}:${}",
+            quote_sheet(sheet_name),
+            gridcraft_core::col_to_letters(r.start.col),
+            gridcraft_core::col_to_letters(r.end.col),
+        );
+    }
+    if r.is_full_rows() && !r.is_full_cols() {
+        return format!("{}!${}:${}", quote_sheet(sheet_name), r.start.row as u64 + 1, r.end.row as u64 + 1);
+    }
     let abs = |c: CellRef| format!("${}${}", gridcraft_core::col_to_letters(c.col), c.row as u64 + 1);
     format!("{}!{}:{}", quote_sheet(sheet_name), abs(r.start), abs(r.end))
 }
@@ -442,6 +453,10 @@ fn render_report_with(wb: &mut Workbook, sheet: usize, idx: usize, policy: Confl
             ));
         }
     }
+    let preserved =
+        if pt.preserve_formatting && !pt.import.baked_styles { capture_preserved_styles(wb, sh, &pt) } else { PreservedStyles::default() };
+    let new_data_keys: HashMap<(u32, u32), String> =
+        if preserved.data.is_empty() { HashMap::new() } else { out.data.iter().map(|dc| ((dc.row, dc.col), data_cell_key(dc))).collect() };
     // Styles first (the style table is workbook-wide).
     let mut cache: HashMap<Style, StyleId> = HashMap::new();
     let mut cells: Vec<(CellRef, Cell)> = Vec::new();
@@ -451,13 +466,26 @@ fn render_report_with(wb: &mut Workbook, sheet: usize, idx: usize, policy: Confl
             continue;
         }
         for (ci, oc) in row.iter().enumerate() {
-            if rk == RowKind::Filter && oc.value.is_empty() {
+            if matches!(rk, RowKind::Filter | RowKind::Placeholder) && oc.value.is_empty() {
                 continue;
             }
-            if rk == RowKind::Placeholder && oc.value.is_empty() {
+            if oc.kind == CellKind::Empty && oc.value.is_empty() {
                 continue;
             }
-            let st = cell_style(rk, oc);
+            let pos = CellRef::new(origin.row + ri as u32, origin.col + ci as u32);
+            let mut st = cell_style(rk, oc);
+            if rk != RowKind::Placeholder && !oc.value.is_empty() {
+                let prev = if let Some(k) = new_data_keys.get(&(ri as u32, ci as u32)) {
+                    preserved.data.get(k)
+                } else if let Some(k) = out.label_keys.get(&(ri as u32, ci as u32)) {
+                    preserved.labels.get(k)
+                } else {
+                    None
+                };
+                if let Some(prev) = prev {
+                    apply_preserved_style(&mut st, prev);
+                }
+            }
             let id = match cache.get(&st) {
                 Some(id) => *id,
                 None => {
@@ -469,24 +497,11 @@ fn render_report_with(wb: &mut Workbook, sheet: usize, idx: usize, policy: Confl
             if oc.value.is_empty() && id == StyleId::default() {
                 continue;
             }
-            cells.push((
-                CellRef::new(origin.row + ri as u32, origin.col + ci as u32),
-                Cell { value: oc.value.clone(), formula: None, style: id, rich: Default::default(), py: None },
-            ));
+            cells.push((pos, Cell { value: oc.value.clone(), formula: None, style: id, rich: Default::default(), py: None }));
         }
     }
-    // Column widths that fit the labels, unless the PivotTable keeps its widths on update.
-    let mut widths: HashMap<u32, f32> = HashMap::new();
-    for (c, cell) in cells.iter().filter(|_| pt.autofit_on_update) {
-        if cell.value.is_empty() {
-            continue;
-        }
-        let st = wb.styles.get(cell.style);
-        let text = crate::display::format(&cell.value, st.num_fmt.display_code(wb.region), wb).text;
-        let wpt = crate::cmd::format::approx_text_width(&text, st.font.size, st.font.bold) + st.align.indent as f32 * 9.0 + 14.0;
-        let e = widths.entry(c.col).or_insert(0.0);
-        *e = e.max(wpt.min(320.0));
-    }
+    // Column widths that fit the report's labels (growing and shrinking), unless autofit is off.
+    let widths = if pt.autofit_on_update { compute_autofit_widths(wb, &cells) } else { HashMap::new() };
     // The charts' label formats by series items, read while their names still point at the old
     // report.
     let sheet_name = wb.sheet(sheet).ok_or("There's no such sheet.")?.name.clone();
@@ -501,16 +516,15 @@ fn render_report_with(wb: &mut Workbook, sheet: usize, idx: usize, policy: Confl
     for (c, cell) in cells {
         shm.set_cell(c, cell);
     }
-    for (col, wpt) in widths {
-        if wpt > shm.col_width(col) && !shm.is_col_hidden(col) {
-            shm.cols.entry(col).or_default().size = Some(wpt);
-        }
+    if pt.autofit_on_update {
+        apply_autofit_widths(shm, pt.last_range, &widths);
     }
     let style_layout = style_layout_from_output(origin, area, k, &out);
     if let Some(p) = shm.pivots.get_mut(idx) {
         p.anchor.row = body_row;
         p.last_range = Some(area);
         p.style_grid = PivotStyleGrid(Some(std::sync::Arc::new(style_layout)));
+        p.import.baked_styles = false;
         if src.at == SourceAt::Ranges
             && let Some(c) = p.cached.as_mut()
         {
@@ -522,9 +536,115 @@ fn render_report_with(wb: &mut Workbook, sheet: usize, idx: usize, policy: Confl
     if let Some(p) = wb.sheet_mut(sheet).and_then(|s| s.pivots.get_mut(idx)) {
         let index = PivotLookup::default();
         index.set_cells(out.data);
+        index.set_label_keys(out.label_keys);
         p.data_index = index;
     }
     Ok(area)
+}
+
+#[derive(Default)]
+struct PreservedStyles {
+    data: HashMap<String, Style>,
+    labels: HashMap<String, Style>,
+}
+
+fn data_cell_key(c: &PivotDataCell) -> String {
+    let items: Vec<(&str, &str, bool)> =
+        c.items.iter().map(|it| (it.field.as_str(), it.label.as_str(), matches!(it.value, Value::Bool(_)))).collect();
+    pivot_key(&c.data_field, &items)
+}
+
+pub(super) fn value_key(v: &Value) -> Option<String> {
+    match v {
+        Value::Empty | Value::Array(_) => None,
+        Value::Number(n) => Some(format!("n:{}", n.to_bits())),
+        Value::Text(s) => Some(format!("t:{}", s.trim().to_lowercase())),
+        Value::Bool(b) => Some(format!("b:{b}")),
+        Value::Error(e) => Some(format!("e:{e:?}")),
+    }
+}
+
+fn capture_preserved_styles(wb: &Workbook, sh: &gridcraft_model::Sheet, pt: &PivotTable) -> PreservedStyles {
+    let mut preserved = PreservedStyles::default();
+    let Some(old) = pt.last_range else { return preserved };
+    let default_st = Style::default();
+    let mut old_data_pos: HashMap<CellRef, String> = HashMap::new();
+    if let Some(indexed) = pt.data_index.cells() {
+        for dc in indexed {
+            let pos = CellRef::new(old.start.row.saturating_add(dc.row), old.start.col.saturating_add(dc.col));
+            old_data_pos.insert(pos, data_cell_key(dc));
+        }
+    }
+    let old_label_keys = pt.data_index.label_keys();
+    for (c, cell) in sh.cells.iter_range(old) {
+        if cell.style == StyleId::DEFAULT || cell.value.is_empty() {
+            continue;
+        }
+        let st = wb.styles.get(cell.style);
+        let is_placeholder_hint = st.font.italic
+            && st.font.color == Color::Theme(1, 500)
+            && st.fill == default_st.fill
+            && st.borders == default_st.borders
+            && !st.font.bold;
+        if !is_placeholder_hint && (st.fill != default_st.fill || st.borders != default_st.borders || st.font != default_st.font) {
+            if let Some(key) = old_data_pos.get(&c) {
+                preserved.data.insert(key.clone(), st.clone());
+            } else if let Some(key) = old_label_keys.and_then(|m| m.get(&(c.row - old.start.row, c.col - old.start.col))) {
+                preserved.labels.insert(key.clone(), st.clone());
+            }
+        }
+    }
+    preserved
+}
+
+fn apply_preserved_style(st: &mut Style, prev: &Style) {
+    let def = Style::default();
+    if prev.fill != def.fill {
+        st.fill = prev.fill;
+    }
+    if prev.borders != def.borders {
+        st.borders = prev.borders;
+    }
+    if prev.font != def.font {
+        st.font = prev.font.clone();
+    }
+}
+
+fn compute_autofit_widths(wb: &Workbook, cells: &[(CellRef, Cell)]) -> HashMap<u32, f32> {
+    let mut widths: HashMap<u32, f32> = HashMap::new();
+    for (c, cell) in cells {
+        if cell.value.is_empty() {
+            continue;
+        }
+        let st = wb.styles.get(cell.style);
+        let text = crate::display::format(&cell.value, st.num_fmt.display_code(wb.region), wb).text;
+        let wpt = crate::cmd::format::approx_text_width(&text, st.font.size, st.font.bold) + st.align.indent as f32 * 9.0 + 14.0;
+        let e = widths.entry(c.col).or_insert(0.0);
+        *e = e.max(wpt.min(320.0));
+    }
+    widths
+}
+
+fn apply_autofit_widths(shm: &mut gridcraft_model::Sheet, old: Option<RangeRef>, widths: &HashMap<u32, f32>) {
+    let default_w = shm.default_col_width;
+    for (col, wpt) in widths {
+        if !shm.is_col_hidden(*col) {
+            let entry = shm.cols.entry(*col).or_default();
+            entry.size = Some(wpt.max(default_w));
+            entry.custom = false;
+        }
+    }
+    if let Some(old) = old {
+        for col in old.start.col..=old.end.col {
+            if !widths.contains_key(&col)
+                && !shm.is_col_hidden(col)
+                && let Some(entry) = shm.cols.get_mut(&col)
+                && !entry.custom
+            {
+                entry.size = None;
+            }
+        }
+    }
 }
 
 fn style_layout_from_output(origin: CellRef, area: RangeRef, body_offset: u32, out: &Output) -> PivotStyleLayout {
@@ -568,7 +688,7 @@ fn style_layout_from_output(origin: CellRef, area: RangeRef, body_offset: u32, o
         page_cols: 1,
         row_roles,
         row_subheading,
-        col_roles: vec![],
+        col_roles: out.col_roles.clone(),
         col_subheading: vec![],
     }
 }

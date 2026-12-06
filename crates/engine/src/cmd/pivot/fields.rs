@@ -79,10 +79,11 @@ fn take_from_axes(pt: &mut PivotTable, field: &str) -> Option<PivotField> {
 fn insert_axis_field(pt: &mut PivotTable, rows: bool, f: PivotField, position: PlacementPosition) {
     let list = if rows { &mut pt.rows } else { &mut pt.columns };
     let len = list.len();
-    // The pane counts Σ Values as a row chip; insertion immediately after it shares the
+    // The pane counts Σ Values as a chip on its axis; insertion immediately after it shares the
     // same storage index as insertion before it, but must not shift the marker down.
     let marker = pt.values_position.unwrap_or(len).min(len);
-    let after_values = rows && pt.values_on_rows && pt.values.len() > 1 && matches!(position, PlacementPosition::Pane(i) if i > marker);
+    let on_this_axis = pt.values_on_rows == rows && pt.values.len() > 1;
+    let after_values = on_this_axis && matches!(position, PlacementPosition::Pane(i) if i > marker);
     let at = if after_values { position.clamped(len + 1) - 1 } else { position.clamped(len) };
     list.insert(at, f);
     shift_values(pt, rows, at, true);
@@ -103,9 +104,7 @@ fn insert_report_filter(pt: &mut PivotTable, f: PivotFilter, position: Placement
     pt.filters.insert(at, f);
 }
 
-/// Moves Σ Values between Rows and Columns, or within Rows, to `position` (default: the end).
-/// In Columns it always comes after the last column field: the column layout doesn't place it
-/// anywhere else yet.
+/// Moves Σ Values between Rows and Columns, or within either axis, to `position` (default: the end).
 fn move_values_field(cmd: &str, pt: &mut PivotTable, from: &str, to: &str, position: PlacementPosition) -> Result<Json> {
     let current = if pt.values_on_rows { "rows" } else { "columns" };
     if from != current {
@@ -115,8 +114,9 @@ fn move_values_field(cmd: &str, pt: &mut PivotTable, from: &str, to: &str, posit
         return Err(other("The field you are moving cannot be placed in that PivotTable area."));
     }
     pt.values_on_rows = to == "rows";
-    let at = position.clamped(pt.rows.len());
-    pt.values_position = (pt.values_on_rows && at < pt.rows.len()).then_some(at);
+    let len = if pt.values_on_rows { pt.rows.len() } else { pt.columns.len() };
+    let at = position.clamped(len);
+    pt.values_position = (at < len).then_some(at);
     Ok(json!({"field": VALUES_FIELD, "to": to}))
 }
 

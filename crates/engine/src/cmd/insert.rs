@@ -95,7 +95,11 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{range?, type?, subtype?} (no type: the first of insert.chartRecommendations; the ribbon button opens the dialog)",
             has_doc,
-            |s, p| insert_chart(s, &if p.get("type").is_some() { p.clone() } else { with(p, "type", json!("auto")) })
+            |s, p| {
+                let q = with(p, "_pivotFromRange", json!(true));
+                let q = if q.get("type").is_some() { q } else { with(&q, "type", json!("auto")) };
+                insert_chart(s, &q)
+            }
         ),
         cmd!(
             query "insert.chartRecommendations",
@@ -104,7 +108,10 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{range?} → [{type, subtype, label}] chart types that suit the data's shape, best first",
             has_doc,
-            |s, p| Ok(Json::Array(recommend_charts(s, p)?.into_iter().map(|(t, sub, label)| json!({"type": t, "subtype": sub, "label": label})).collect()))
+            |s, p| {
+                let q = with(p, "_pivotFromRange", json!(true));
+                Ok(Json::Array(recommend_charts(s, &q)?.into_iter().map(|(t, sub, label)| json!({"type": t, "subtype": sub, "label": label})).collect()))
+            }
         ),
         cmd!(
             "chart.set",
@@ -195,14 +202,60 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             open_link
         ),
-        cmd!("review.newNote", "New Note", ["Review", "Notes"], Some("Shift+F2"), "{cell?, text, author?}", has_doc, |s, p| comment(s, p, false)),
-        cmd!("review.newComment", "New Comment", ["Review", "Comments"], Some("Cmd+Shift+F2"), "{cell?, text, author?}", has_doc, |s, p| comment(
-            s, p, true
-        )),
-        cmd!("review.replyComment", "Reply", [], None, "{cell?, text, author?}", has_doc, reply_comment),
-        cmd!("review.resolveComment", "Resolve Thread", [], None, "{cell?, resolved?: true}", has_doc, resolve_comment),
-        cmd!("review.deleteComment", "Delete Comment", ["Review", "Comments"], None, "{cell?}", has_doc, delete_comment),
-        cmd!("review.showNote", "Show/Hide Note", ["Review", "Notes"], None, "{cell?}", has_doc, show_note),
+        cmd!(
+            "review.newNote",
+            "New Note",
+            ["Review", "Notes"],
+            Some("Shift+F2"),
+            "{cell?, text, author?, thread?} (thread: zero-based entry index in this cell; required if it has siblings)",
+            has_doc,
+            |s, p| comment(s, p, false)
+        ),
+        cmd!(
+            "review.newComment",
+            "New Comment",
+            ["Review", "Comments"],
+            Some("Cmd+Shift+F2"),
+            "{cell?, text, author?, thread?} (thread: zero-based thread index in this cell; required if it has siblings)",
+            has_doc,
+            |s, p| comment(s, p, true)
+        ),
+        cmd!(
+            "review.replyComment",
+            "Reply",
+            [],
+            None,
+            "{cell?, text, author?, thread?} (thread: zero-based thread index in this cell; required if it has siblings)",
+            has_doc,
+            reply_comment
+        ),
+        cmd!(
+            "review.resolveComment",
+            "Resolve Thread",
+            [],
+            None,
+            "{cell?, resolved?: true, thread?} (thread: zero-based thread index in this cell; required if it has siblings)",
+            has_doc,
+            resolve_comment
+        ),
+        cmd!(
+            "review.deleteComment",
+            "Delete Comment",
+            ["Review", "Comments"],
+            None,
+            "{cell?, range?, thread?} (thread: zero-based thread index in a single cell; required if it has siblings; use edit.clearComments to remove every thread in a range)",
+            has_doc,
+            delete_comment
+        ),
+        cmd!(
+            "review.showNote",
+            "Show/Hide Note",
+            ["Review", "Notes"],
+            None,
+            "{cell?, thread?} (thread: zero-based entry index in this cell; defaults to its only note)",
+            has_doc,
+            show_note
+        ),
         cmd!(
             "insert.symbol",
             "Symbol",

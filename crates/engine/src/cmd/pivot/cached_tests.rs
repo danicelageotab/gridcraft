@@ -288,3 +288,59 @@ fn refresh_clears_an_imported_invalid_cache_flag() {
     let si = back.sheet_index("Report").unwrap();
     assert_eq!(back.sheet(si).unwrap().pivots[0].cached.as_ref().unwrap().options.invalid, None);
 }
+
+#[test]
+fn pivot_options_rerenders_scenario_and_consolidation_without_reloading() {
+    // 1. Scenario PivotTable: pivot.options must re-render from cached records, not fail with SCENARIO_REFRESH.
+    let records = vec![
+        vec![Value::text("Original"), Value::text("Alice"), Value::number(30.25)],
+        vec![Value::text("Expensive"), Value::text("Bob"), Value::number(151.25)],
+    ];
+    let mut cached = PivotCachedSource {
+        kind: PivotCacheKind::Scenario,
+        fields: fields(&["$B$2:$B$3", "$B$2:$B$3 by", "res $B$5"]),
+        records: None,
+        options: Default::default(),
+        record_dates: Default::default(),
+    };
+    cached.set_records(records.clone());
+    let mut s = with_pivot(cached);
+    {
+        let d = s.doc_mut().unwrap();
+        let wb = std::sync::Arc::make_mut(&mut d.wb);
+        let si = wb.active_sheet();
+        let p = &mut wb.sheet_mut(si).unwrap().pivots[0];
+        p.rows[0].source_col = "$B$2:$B$3".into();
+        p.columns[0].source_col = "$B$2:$B$3 by".into();
+        p.values[0].source_col = "res $B$5".into();
+        p.filters.clear();
+    }
+    let res = s
+        .execute(
+            "pivot.options",
+            json!({"forEmptyCellsShow": "0", "forErrorValuesShow": "ERR", "autofitOnUpdate": false, "preserveFormatting": false}),
+        )
+        .unwrap();
+    assert_eq!(res["forEmptyCellsShow"], json!("0"));
+    assert_eq!(res["forErrorValuesShow"], json!("ERR"));
+    assert_eq!(res["autofitOnUpdate"], json!(false));
+    assert_eq!(res["preserveFormatting"], json!(false));
+    assert!(close(grand_total(&s), 181.5), "{}", grand_total(&s));
+    assert_eq!(pt(&s).cached.unwrap().records.as_deref(), Some(&records));
+    // Empty intersection cells (Original×Bob, Expensive×Alice) now display 0.
+    let r = pt(&s).last_range.unwrap();
+    let sh = s.doc().unwrap().wb.sheet(sheet_index(&s, "Report")).unwrap();
+    assert!(r.iter().any(|c| sh.value(c) == Value::number(0.0)), "empty caption must render on scenario pivot");
+
+    // 2. Consolidation PivotTable: pivot.options must re-render from cached snapshot without reloading changed ranges.
+    let mut s2 = with_pivot(consolidation(false));
+    s2.execute("pivot.refresh", json!({})).unwrap();
+    assert!(close(grand_total(&s2), 43.21));
+    // Change source range Data!B2 (25 -> 100) without refreshing.
+    s2.execute("range.setValues", json!({"range": "Data!B2", "values": [[100]]})).unwrap();
+    s2.execute("pivot.options", json!({"forEmptyCellsShow": "-"})).unwrap();
+    assert!(close(grand_total(&s2), 43.21), "pivot.options must not reload consolidation ranges, got {}", grand_total(&s2));
+    let r2 = pt(&s2).last_range.unwrap();
+    let sh2 = s2.doc().unwrap().wb.sheet(sheet_index(&s2, "Report")).unwrap();
+    assert!(r2.iter().any(|c| sh2.value(c) == Value::text("-")), "empty caption must render on consolidation pivot");
+}

@@ -413,7 +413,7 @@ fn pivot_xml_details() {
     let parts = unzip(&write_xlsx(&workbook()).unwrap());
     let t1 = String::from_utf8(parts.get("xl/pivotTables/pivotTable1.xml").unwrap().clone()).unwrap();
     assert!(
-        t1.contains("<location ref=\"A4:H12\" firstHeaderRow=\"1\" firstDataRow=\"3\" firstDataCol=\"1\" rowPageCount=\"1\" colPageCount=\"1\"/>"),
+        t1.contains("<location ref=\"A4:H12\" firstHeaderRow=\"0\" firstDataRow=\"2\" firstDataCol=\"1\" rowPageCount=\"1\" colPageCount=\"1\"/>"),
         "{t1}"
     );
     assert!(t1.contains("<field x=\"-2\"/>"));
@@ -4592,6 +4592,497 @@ fn geoapp_1893_can_share_rejects_mismatched_numeric_and_manual_groupings() {
     assert_eq!(pivots[2].rows[0].manual_groups.len(), 1);
 }
 
+/// GEOAPP-1895 (H18): hidden-item filters on multiple date-grouped levels of the same source
+/// column (e.g. Years + Months on `Date`) must not collide during XLSX import.
+#[test]
+fn multi_level_date_grouped_filters_round_trip_without_collision() {
+    let mut wb = workbook();
+    let pt = &mut wb.sheet_mut(1).unwrap().pivots[0];
+    pt.rows = vec![
+        PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Years, ..PivotField::default() },
+        PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Quarters, ..PivotField::default() },
+        PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Months, ..PivotField::default() },
+    ];
+    pt.columns = vec![field("Region")];
+    pt.filters = vec![
+        PivotFilter {
+            source_col: "Date".into(),
+            selected: Some(vec!["2024".into()]),
+            selected_keys: None,
+            hidden: true,
+            date_group: PivotDateGroup::Years,
+            ..PivotFilter::default()
+        },
+        PivotFilter {
+            source_col: "Date".into(),
+            selected: Some(vec!["Jan".into(), "Feb".into()]),
+            selected_keys: None,
+            hidden: true,
+            date_group: PivotDateGroup::Months,
+            ..PivotFilter::default()
+        },
+        PivotFilter {
+            source_col: "Channel".into(),
+            selected: Some(vec!["Online".into()]),
+            selected_keys: None,
+            hidden: false,
+            date_group: PivotDateGroup::None,
+            ..PivotFilter::default()
+        },
+    ];
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let (back, report) = read_xlsx(&bytes).unwrap();
+    assert!(!report.warnings.iter().any(|w| w.to_lowercase().contains("pivot")), "{:?}", report.warnings);
+    let got = &back.sheet(1).unwrap().pivots[0];
+    let orig = &wb.sheet(1).unwrap().pivots[0];
+    assert_eq!(got.rows, orig.rows);
+    // Both Year and Month hidden-item filters on "Date" survive import alongside the page filter.
+    let yr = got.filters.iter().find(|f| f.source_col == "Date" && got.filter_group(f) == PivotDateGroup::Years);
+    let mo = got.filters.iter().find(|f| f.source_col == "Date" && got.filter_group(f) == PivotDateGroup::Months);
+    let qtr = got.filters.iter().find(|f| f.source_col == "Date" && got.filter_group(f) == PivotDateGroup::Quarters);
+    let ch = got.filters.iter().find(|f| f.source_col == "Channel" && got.filter_group(f) == PivotDateGroup::None);
+    assert_eq!(yr.and_then(|f| f.selected.as_deref()), Some(["2024".to_string()].as_slice()), "filters: {:?}", got.filters);
+    assert_eq!(mo.and_then(|f| f.selected.as_deref()), Some(["Jan".to_string(), "Feb".to_string()].as_slice()), "filters: {:?}", got.filters);
+    assert!(qtr.is_none(), "unfiltered Quarter level must not acquire a filter: {:?}", got.filters);
+    assert_eq!(ch.and_then(|f| f.selected.as_deref()), Some(["Online".to_string()].as_slice()));
+
+    // Second round-trip is identical.
+    let bytes2 = write_xlsx(&back).unwrap();
+    let (back2, _) = read_xlsx(&bytes2).unwrap();
+    assert_eq!(back2.sheet(1).unwrap().pivots[0].filters, got.filters);
+}
+
+/// GEOAPP-1895 (H19): `<dataField baseField="..." baseItem="..."/>` round-trips across regular
+/// fields, multi-level date-grouped fields, and both sentinel (`1048828`/`1048829`) and concrete
+/// item `baseItem` values, while omitted/default values continue emitting `baseField="-1" baseItem="0"`.
+#[test]
+fn show_as_base_field_and_base_item_round_trip() {
+    let mut wb = workbook();
+    let pt = &mut wb.sheet_mut(1).unwrap().pivots[0];
+    pt.rows = vec![
+        field("Region"),
+        PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Years, ..PivotField::default() },
+        PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Months, ..PivotField::default() },
+    ];
+    pt.columns = vec![field("Product")];
+    pt.values = vec![
+        // Default: no base_field / base_item -> writes baseField="-1" baseItem="0"
+        PivotValue {
+            source_col: "Sales".into(),
+            func: PivotFunc::Sum,
+            name: "Plain Sales".into(),
+            show_as: PivotShowAs::Normal,
+            ..PivotValue::default()
+        },
+        // RunningTotal on the Month level of Date (distinct from Year level of Date!)
+        PivotValue {
+            source_col: "Sales".into(),
+            func: PivotFunc::Sum,
+            name: "Running By Month".into(),
+            show_as: PivotShowAs::RunningTotal,
+            base_field: Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Months }),
+            base_item: None,
+            ..PivotValue::default()
+        },
+        // Rank on a non-first field ("Product") with explicit Previous sentinel (1048828)
+        PivotValue {
+            source_col: "Units".into(),
+            func: PivotFunc::Sum,
+            name: "Rank By Product".into(),
+            show_as: PivotShowAs::Rank,
+            base_field: Some(PivotBaseField { source_col: "Product".into(), date_group: PivotDateGroup::None }),
+            base_item: Some(PivotBaseItem::Previous),
+            ..PivotValue::default()
+        },
+        // Explicit Next sentinel (1048829) on Year level
+        PivotValue {
+            source_col: "Sales".into(),
+            func: PivotFunc::Average,
+            name: "Next Year".into(),
+            show_as: PivotShowAs::PercentOfRowTotal,
+            base_field: Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Years }),
+            base_item: Some(PivotBaseItem::Next),
+            ..PivotValue::default()
+        },
+        // Concrete baseItem ("North") on Region (item index 1) and ("A") on Product (field index 1, item index 0)
+        PivotValue {
+            source_col: "Sales".into(),
+            func: PivotFunc::Sum,
+            name: "Vs North".into(),
+            show_as: PivotShowAs::PercentOfColumnTotal,
+            base_field: Some(PivotBaseField { source_col: "Region".into(), date_group: PivotDateGroup::None }),
+            base_item: Some(PivotBaseItem::Item("North".into())),
+            ..PivotValue::default()
+        },
+        PivotValue {
+            source_col: "Sales".into(),
+            func: PivotFunc::Sum,
+            name: "Vs Product A".into(),
+            show_as: PivotShowAs::PercentOfColumnTotal,
+            base_field: Some(PivotBaseField { source_col: "Product".into(), date_group: PivotDateGroup::None }),
+            base_item: Some(PivotBaseItem::Item("A".into())),
+            ..PivotValue::default()
+        },
+    ];
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let table_xml = String::from_utf8(parts["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+    assert!(table_xml.contains(r#"name="Plain Sales""#) && table_xml.contains(r#"baseField="-1" baseItem="0""#), "{table_xml}");
+    assert!(table_xml.contains(r#"baseItem="1048828""#), "Previous sentinel missing: {table_xml}");
+    assert!(table_xml.contains(r#"baseItem="1048829""#), "Next sentinel missing: {table_xml}");
+
+    let (back, report) = read_xlsx(&bytes).unwrap();
+    assert!(!report.warnings.iter().any(|w| w.to_lowercase().contains("pivot")), "{:?}", report.warnings);
+    let got_vals = &back.sheet(1).unwrap().pivots[0].values;
+    let orig_vals = &wb.sheet(1).unwrap().pivots[0].values;
+    assert_eq!(got_vals.len(), orig_vals.len());
+    for (a, b) in orig_vals.iter().zip(got_vals.iter()) {
+        assert_eq!(a.base_field, b.base_field, "base_field mismatch on {}", a.name);
+        assert_eq!(a.base_item, b.base_item, "base_item mismatch on {}", a.name);
+        assert_eq!(a.show_as, b.show_as, "show_as mismatch on {}", a.name);
+    }
+
+    // Second round-trip is identical.
+    let bytes2 = write_xlsx(&back).unwrap();
+    let (back2, _) = read_xlsx(&bytes2).unwrap();
+    assert_eq!(back2.sheet(1).unwrap().pivots[0].values, *got_vals);
+}
+
+/// GEOAPP-1895 (H19): raw Excel `<dataField>` with `showDataAs="percentOf"` / `"runTotal"` and
+/// concrete item index `baseItem` imports `base_field` and `base_item` via `<pivotField><items>`.
+#[test]
+fn show_as_base_field_and_item_resolve_through_pivot_field_items() {
+    // In this fixture, cache field 0 ("K") has sharedItems ["alpha", "alpine", "beta"],
+    // while pivotField 0's <items> reorders them as [2 ("beta"), 0 ("alpha"), 1 ("alpine")].
+    // baseItem="0" refers to pivotField 0's item 0 -> cache item 2 ("beta") per ECMA-376 / MS-OE376.
+    let cache = r#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" recordCount="3"><cacheSource type="worksheet"><worksheetSource ref="A1:B4" sheet="Data"/></cacheSource><cacheFields count="2"><cacheField name="K"><sharedItems><s v="alpha"/><s v="alpine"/><s v="beta"/></sharedItems></cacheField><cacheField name="V"><sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" containsInteger="1" minValue="1" maxValue="3"/></sharedItems></cacheField></cacheFields></pivotCacheDefinition>"#;
+    let table = r#"<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="P" cacheId="1" dataCaption="Values"><location ref="D1:E5" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/><pivotFields count="2"><pivotField axis="axisRow" showAll="0"><items count="4"><item x="2"/><item x="0"/><item x="1"/><item t="default"/></items></pivotField><pivotField dataField="1" showAll="0"/></pivotFields><rowFields count="1"><field x="0"/></rowFields><dataFields count="3"><dataField name="Run K" fld="1" showDataAs="runTotal" baseField="0" baseItem="1048828"/><dataField name="Pct Beta" fld="1" showDataAs="percent" baseField="0" baseItem="0"/><dataField name="Pct Alpha" fld="1" showDataAs="percentOfRow" baseField="0" baseItem="1"/></dataFields><pivotTableStyleInfo name="PivotStyleLight16" showRowHeaders="1" showColHeaders="1"/></pivotTableDefinition>"#;
+    let sheet = r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>K</t></is></c><c r="B1" t="inlineStr"><is><t>V</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>alpha</t></is></c><c r="B2"><v>1</v></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>alpine</t></is></c><c r="B3"><v>2</v></c></row><row r="4"><c r="A4" t="inlineStr"><is><t>beta</t></is></c><c r="B4"><v>3</v></c></row></sheetData>"#;
+    let raw = minimal(
+        sheet,
+        &[
+            ("xl/worksheets/_rels/sheet1.xml.rels", PT_RELS),
+            ("xl/pivotTables/pivotTable1.xml", table),
+            ("xl/pivotTables/_rels/pivotTable1.xml.rels", PT_CACHE_RELS),
+            ("xl/pivotCache/pivotCacheDefinition1.xml", cache),
+        ],
+        "",
+        "",
+    );
+    let (wb, report) = read_xlsx(&raw).unwrap();
+    assert!(report.warnings.iter().all(|w| !w.contains("show-values-as")), "{:?}", report.warnings);
+    let vals = &wb.sheet(0).unwrap().pivots[0].values;
+    assert_eq!(vals[0].base_field, Some(PivotBaseField { source_col: "K".into(), date_group: PivotDateGroup::None }));
+    assert_eq!(vals[0].base_item, Some(PivotBaseItem::Previous));
+    assert_eq!(vals[1].show_as, PivotShowAs::PercentOf);
+    assert_eq!(vals[1].base_field, Some(PivotBaseField { source_col: "K".into(), date_group: PivotDateGroup::None }));
+    assert_eq!(vals[1].base_item, Some(PivotBaseItem::Item("beta".into())));
+    assert_eq!(vals[2].base_field, Some(PivotBaseField { source_col: "K".into(), date_group: PivotDateGroup::None }));
+    assert_eq!(vals[2].base_item, Some(PivotBaseItem::Item("alpha".into())));
+
+    let saved = write_xlsx(&wb).unwrap();
+    let (back, _) = read_xlsx(&saved).unwrap();
+    let back_vals = &back.sheet(0).unwrap().pivots[0].values;
+    assert_eq!(back_vals[0], vals[0]);
+    assert_eq!(back_vals[2], vals[2]);
+}
+
+/// GEOAPP-1895 (H19): PivotTable Timelines (`xl/timelines/timeline*.xml`,
+/// `xl/timelineCaches/timelineCache*.xml`, drawing `timeslicer` `graphicFrame`, and
+/// worksheet/workbook `x15:timelineRefs` / `x15:timelineCacheRefs` / `x15:timelineCachePivotCaches`)
+/// survive XLSX round-trip, remap `tabId`, PivotTable `name`, and `cacheId` across edits, and
+/// prune cleanly when the sheet holding the timeline is deleted.
+#[test]
+fn pivot_timeline_round_trip_preserves_parts_remaps_ids_and_prunes_on_delete() {
+    let ct = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>
+  <Override PartName="/xl/pivotTables/pivotTable1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml"/>
+  <Override PartName="/xl/pivotCache/pivotCacheDefinition1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml"/>
+  <Override PartName="/xl/timelines/timeline1.xml" ContentType="application/vnd.ms-excel.timeline+xml"/>
+  <Override PartName="/xl/timelineCaches/timelineCache1.xml" ContentType="application/vnd.ms-excel.timelineCache+xml"/>
+</Types>"#;
+    let styles_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+  <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+  <borders count="1"><border/></borders>
+  <cellXfs count="1"><xf fontId="0" fillId="0" borderId="0"/></cellXfs>
+</styleSheet>"#;
+    let wb_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets>
+  <pivotCaches><pivotCache cacheId="1" r:id="rId2"/></pivotCaches>
+  <extLst>
+    <ext uri="{D0CA8CA8-9F24-4464-BF8E-62219DCF47F9}" xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main">
+      <x15:timelineCacheRefs><x15:timelineCacheRef r:id="rId3"/></x15:timelineCacheRefs>
+    </ext>
+    <ext uri="{A2CB5862-8E78-49c6-8D9D-AF26E26ADB89}" xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main">
+      <x15:timelineCachePivotCaches><x15:pivotCache cacheId="1" r:id="rId2"/></x15:timelineCachePivotCaches>
+    </ext>
+  </extLst>
+</workbook>"#;
+    let wb_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="pivotCache/pivotCacheDefinition1.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.microsoft.com/office/2011/relationships/timelineCache" Target="timelineCaches/timelineCache1.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>"#;
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Date</t></is></c><c r="B1" t="inlineStr"><is><t>Sales</t></is></c></row>
+    <row r="2"><c r="A2"><v>45292</v></c><c r="B2"><v>100</v></c></row>
+    <row r="3"><c r="A3"><v>45323</v></c><c r="B3"><v>250</v></c></row>
+  </sheetData>
+  <drawing r:id="rId2"/>
+  <extLst>
+    <ext uri="{7E03D99C-DC04-49d9-9315-930204A7B6E9}" xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main">
+      <x15:timelineRefs><x15:timelineRef r:id="rId3"/></x15:timelineRefs>
+    </ext>
+  </extLst>
+</worksheet>"#;
+    let sheet_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable" Target="../pivotTables/pivotTable1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.microsoft.com/office/2011/relationships/timeline" Target="../timelines/timeline1.xml"/>
+</Relationships>"#;
+    let drawing_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+    <mc:Choice xmlns:sle15="http://schemas.microsoft.com/office/drawing/2012/timeslicer" Requires="sle15">
+      <xdr:twoCellAnchor>
+        <xdr:from><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+        <xdr:to><xdr:col>9</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>7</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+        <xdr:graphicFrame macro="">
+          <xdr:nvGraphicFramePr><xdr:cNvPr id="5" name="Date"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>
+          <xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm>
+          <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2012/timeslicer"><sle15:timeslicer name="Date"/></a:graphicData></a:graphic>
+        </xdr:graphicFrame>
+        <xdr:clientData/>
+      </xdr:twoCellAnchor>
+    </mc:Choice>
+    <mc:Fallback>
+      <xdr:twoCellAnchor>
+        <xdr:from><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+        <xdr:to><xdr:col>9</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>7</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+        <xdr:sp><xdr:nvSpPr><xdr:cNvPr id="6" name="Fallback"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr/></xdr:sp>
+        <xdr:clientData/>
+      </xdr:twoCellAnchor>
+    </mc:Fallback>
+  </mc:AlternateContent>
+</xdr:wsDr>"#;
+    let cache_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" recordCount="2">
+  <cacheSource type="worksheet"><worksheetSource ref="A1:B3" sheet="Data"/></cacheSource>
+  <cacheFields count="2">
+    <cacheField name="Date"><sharedItems containsDate="1" containsString="0"><d v="2024-01-01T00:00:00"/><d v="2024-02-01T00:00:00"/></sharedItems></cacheField>
+    <cacheField name="Sales"><sharedItems containsString="0" containsNumber="1" minValue="100" maxValue="250"/></cacheField>
+  </cacheFields>
+  <extLst><ext uri="{725AE2AE-9491-48be-B2B4-4EB974FC3084}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:pivotCacheDefinition pivotCacheId="1"/></ext></extLst>
+</pivotCacheDefinition>"#;
+    let table_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="PivotSales" cacheId="1" dataCaption="Values">
+  <location ref="D1:E5" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/>
+  <pivotFields count="2">
+    <pivotField axis="axisRow" showAll="0"><items count="3"><item x="0"/><item x="1"/><item t="default"/></items></pivotField>
+    <pivotField dataField="1" showAll="0"/>
+  </pivotFields>
+  <rowFields count="1"><field x="0"/></rowFields>
+  <dataFields count="1"><dataField name="Sum of Sales" fld="1"/></dataFields>
+  <pivotTableStyleInfo name="PivotStyleLight16" showRowHeaders="1" showColHeaders="1"/>
+</pivotTableDefinition>"#;
+    let timeline_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<timelines xmlns="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main">
+  <timeline name="Date" cache="NativeTimeline_Date" caption="Date" level="2" selectionLabelLevel="2" showHeader="1" showSelectionLabel="1" showTimeLevel="1" showHorizontalScrollbar="1" style="TimeSlicerStyleLight1"/>
+</timelines>"#;
+    let timeline_cache_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<timelineCacheDefinition xmlns="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main" name="NativeTimeline_Date" sourceName="Date">
+  <pivotTables>
+    <pivotTable tabId="1" name="PivotSales"/>
+  </pivotTables>
+  <state dataVersion="1" minimalRefreshVersion="1" lastRefreshVersion="1" pivotCacheId="1">
+    <selection startDate="2024-01-01" endDate="2024-02-01"/>
+  </state>
+</timelineCacheDefinition>"#;
+
+    let raw = super::make_zip(&[
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", super::ROOT_RELS.as_bytes()),
+        ("xl/workbook.xml", wb_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+        ("xl/styles.xml", styles_xml.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+        ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()),
+        ("xl/drawings/drawing1.xml", drawing_xml.as_bytes()),
+        ("xl/pivotTables/pivotTable1.xml", table_xml.as_bytes()),
+        ("xl/pivotTables/_rels/pivotTable1.xml.rels", PT_CACHE_RELS.as_bytes()),
+        ("xl/pivotCache/pivotCacheDefinition1.xml", cache_xml.as_bytes()),
+        ("xl/timelines/timeline1.xml", timeline_xml.as_bytes()),
+        ("xl/timelineCaches/timelineCache1.xml", timeline_cache_xml.as_bytes()),
+    ]);
+
+    // 1. Clean import + round-trip without warnings.
+    let (wb, report) = read_xlsx(&raw).unwrap();
+    assert!(report.warnings.is_empty(), "unexpected warnings: {:?}", report.warnings);
+    let out1 = write_xlsx(&wb).unwrap();
+    let parts1 = unzip(&out1);
+    let tl_part = parts1.keys().find(|k| k.starts_with("xl/timelines/")).cloned().expect("timeline part missing");
+    let tlc_part = parts1.keys().find(|k| k.starts_with("xl/timelineCaches/")).cloned().expect("timelineCache part missing");
+    assert!(String::from_utf8_lossy(&parts1[&tl_part]).contains("NativeTimeline_Date"));
+    assert!(String::from_utf8_lossy(&parts1[&tlc_part]).contains("NativeTimeline_Date"));
+    let out_sheet1 = String::from_utf8_lossy(&parts1["xl/worksheets/sheet1.xml"]);
+    assert!(out_sheet1.contains("7E03D99C-DC04-49d9-9315-930204A7B6E9"), "{out_sheet1}");
+    assert!(out_sheet1.contains("<x15:timelineRef "), "{out_sheet1}");
+    let out_sheet1_rels = String::from_utf8_lossy(&parts1["xl/worksheets/_rels/sheet1.xml.rels"]);
+    assert!(out_sheet1_rels.contains("relationships/timeline"), "{out_sheet1_rels}");
+    let out_wb1 = String::from_utf8_lossy(&parts1["xl/workbook.xml"]);
+    assert!(out_wb1.contains("D0CA8CA8-9F24-4464-BF8E-62219DCF47F9"), "{out_wb1}");
+    assert!(out_wb1.contains("<x15:timelineCacheRef "), "{out_wb1}");
+    assert!(out_wb1.contains("A2CB5862-8E78-49c6-8D9D-AF26E26ADB89"), "{out_wb1}");
+    assert!(out_wb1.contains("<x15:timelineCachePivotCaches>"), "{out_wb1}");
+    let out_drawing1 = String::from_utf8_lossy(&parts1["xl/drawings/drawing1.xml"]);
+    assert!(out_drawing1.contains("http://schemas.microsoft.com/office/drawing/2012/timeslicer"), "{out_drawing1}");
+    assert!(out_drawing1.contains("sle15:timeslicer"), "{out_drawing1}");
+
+    // 2. Second round-trip is stable with zero warnings.
+    let (mut wb2, report2) = read_xlsx(&out1).unwrap();
+    assert!(report2.warnings.is_empty(), "second read warnings: {:?}", report2.warnings);
+
+    // 3. Insert a new sheet that claims sheetId=1 (forcing Data to be reallocated sheetId=2) and
+    //    rename the PivotTable; timelineCache1.xml must remap both tabId="2" and name="SalesByDate".
+    let mut cover = Sheet::new("Cover");
+    cover.file_id = 1;
+    wb2.sheets.insert(0, Arc::new(cover));
+    wb2.sheet_mut(1).unwrap().pivots[0].name = "SalesByDate".into();
+    let out2 = write_xlsx(&wb2).unwrap();
+    let parts2 = unzip(&out2);
+    let tlc_part2 = parts2.keys().find(|k| k.starts_with("xl/timelineCaches/")).cloned().expect("timelineCache part missing after edit");
+    let tlc_xml2 = String::from_utf8_lossy(&parts2[&tlc_part2]);
+    assert!(tlc_xml2.contains(r#"tabId="2""#), "tabId was not remapped: {tlc_xml2}");
+    assert!(tlc_xml2.contains(r#"name="SalesByDate""#), "pivotTable name was not remapped: {tlc_xml2}");
+    // 4. Deleting the sheet holding the timeline prunes its timeline cache and workbook extensions.
+    wb2.sheets.remove(1);
+    let out3 = write_xlsx(&wb2).unwrap();
+    let parts3 = unzip(&out3);
+    assert!(!parts3.keys().any(|k| k.starts_with("xl/timelines/")), "timelines should be pruned: {:?}", parts3.keys());
+    assert!(!parts3.keys().any(|k| k.starts_with("xl/timelineCaches/")), "timelineCaches should be pruned: {:?}", parts3.keys());
+    let out_wb3 = String::from_utf8_lossy(&parts3["xl/workbook.xml"]);
+    assert!(!out_wb3.contains("timelineCacheRefs"), "workbook timelineCacheRefs should be pruned: {out_wb3}");
+}
+
+#[test]
+fn round_trip_error_caption_preserve_formatting_blank_rows_and_col_values_position() {
+    let mut wb = workbook();
+    {
+        let p = &mut wb.sheet_mut(1).unwrap().pivots[0];
+        p.rows.push(PivotField { source_col: "Date".into(), ..PivotField::default() });
+        p.rows[0].insert_blank_row = true;
+        p.values_on_rows = false;
+        p.values_position = Some(0);
+        p.error_caption = Some("N/A".into());
+        p.preserve_formatting = false;
+    }
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let xml = String::from_utf8(parts["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+    assert!(xml.contains("showError=\"1\""), "{xml}");
+    assert!(xml.contains("errorCaption=\"N/A\""), "{xml}");
+    assert!(xml.contains("preserveFormatting=\"0\""), "{xml}");
+    assert_eq!(xml.matches("insertBlankRow=\"1\"").count(), 1, "only the field with insert_blank_row gets insertBlankRow: {xml}");
+    assert!(xml.contains("<colFields count=\"2\"><field x=\"-2\"/><field x="), "{xml}");
+    let (again, _) = read_xlsx(&bytes).unwrap();
+    let p2 = &again.sheet(1).unwrap().pivots[0];
+    assert_eq!(p2.error_caption.as_deref(), Some("N/A"));
+    assert!(!p2.preserve_formatting);
+    assert!(p2.rows[0].insert_blank_row);
+    assert!(!p2.rows[1].insert_blank_row);
+    assert!(!p2.values_on_rows);
+    assert_eq!(p2.values_position, Some(0));
+}
+
+#[test]
+fn insert_blank_row_stays_per_field_across_three_row_fields_on_round_trip() {
+    let cols = [
+        ("Region", vec![Value::text("East"), Value::text("West")]),
+        ("Category", vec![Value::text("Food"), Value::text("Drink")]),
+        ("Product", vec![Value::text("Apples"), Value::text("Water")]),
+        ("Sales", vec![Value::number(10.0), Value::number(20.0)]),
+    ];
+    let mut wb = Workbook::new();
+    let data = wb.sheet_mut(0).unwrap();
+    data.name = "Data".into();
+    for (c, (h, vals)) in cols.iter().enumerate() {
+        data.cells.set(CellRef::new(0, c as u32), Cell::value(Value::text(*h)));
+        for (r, v) in vals.iter().enumerate() {
+            data.cells.set(CellRef::new(r as u32 + 1, c as u32), Cell::value(v.clone()));
+        }
+    }
+    let mut table = PivotTable {
+        id: 1,
+        name: "PT".into(),
+        source: "Data!$A$1:D3".into(),
+        anchor: at("A3"),
+        rows: vec![
+            PivotField { source_col: "Region".into(), insert_blank_row: true, ..PivotField::default() },
+            PivotField { source_col: "Category".into(), insert_blank_row: false, ..PivotField::default() },
+            PivotField { source_col: "Product".into(), insert_blank_row: false, ..PivotField::default() },
+        ],
+        values: vec![PivotValue { source_col: "Sales".into(), name: "Sum of Sales".into(), ..PivotValue::default() }],
+        ..PivotTable::default()
+    };
+    table.last_range = Some(RangeRef::new(at("A3"), at("D8")));
+    let mut report = Sheet::new("Report");
+    report.pivots = vec![table];
+    wb.sheets.push(Arc::new(report));
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let xml = String::from_utf8(parts["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+    assert_eq!(xml.matches("insertBlankRow=\"1\"").count(), 1, "must not widen insertBlankRow to other fields: {xml}");
+    let (back, _) = read_xlsx(&bytes).unwrap();
+    let p2 = &back.sheet(1).unwrap().pivots[0];
+    assert!(p2.rows[0].insert_blank_row);
+    assert!(!p2.rows[1].insert_blank_row);
+    assert!(!p2.rows[2].insert_blank_row);
+}
+
+#[test]
+fn location_first_header_row_never_exceeds_first_data_row_when_headers_hidden() {
+    let cols = [
+        ("Region", vec![Value::text("East"), Value::text("West")]),
+        ("Quarter", vec![Value::text("Q1"), Value::text("Q2")]),
+        ("Sales", vec![Value::number(10.0), Value::number(20.0)]),
+    ];
+    // 1. Zero values, zero columns, show_headers=false => firstDataRow="0", firstHeaderRow="0".
+    let zero_val = small_pivot(&cols, |p| {
+        p.rows = vec![field("Region")];
+        p.values.clear();
+        p.show_headers = false;
+    });
+    let t1 = &zero_val["xl/pivotTables/pivotTable1.xml"];
+    assert!(t1.contains("firstHeaderRow=\"0\" firstDataRow=\"0\""), "{t1}");
+
+    // 2. Column field with show_headers=false => caption row omitted, column header starts at row 0, data at row 1.
+    let with_col = small_pivot(&cols, |p| {
+        p.rows = vec![field("Region")];
+        p.columns = vec![field("Quarter")];
+        p.values = vec![PivotValue { source_col: "Sales".into(), name: "Sum of Sales".into(), ..PivotValue::default() }];
+        p.show_headers = false;
+    });
+    let t2 = &with_col["xl/pivotTables/pivotTable1.xml"];
+    assert!(t2.contains("firstHeaderRow=\"0\" firstDataRow=\"1\""), "{t2}");
+}
+
 #[test]
 fn typed_filter_identity_round_trips_number_vs_text_and_blank_vs_literal() {
     let mut wb = Workbook::new();
@@ -4842,6 +5333,781 @@ fn pivot_slicer_lists_warn_only_for_unmodelled_extensions() {
             );
         }
     }
+}
+
+/// Builds a minimal valid XLSX package with one sheet (`Data`), a PivotTable named `pivot_name`
+/// (unescaped XML attribute text escaped by caller when passed in `pivot_attr_xml`), and a
+/// PivotTable Timeline referencing it.
+fn timeline_package(pivot_attr_xml: &str, extra_pt_attr: &str, source_name_xml: &str) -> Vec<u8> {
+    let ct = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>
+  <Override PartName="/xl/pivotTables/pivotTable1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml"/>
+  <Override PartName="/xl/pivotCache/pivotCacheDefinition1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml"/>
+  <Override PartName="/xl/timelines/timeline1.xml" ContentType="application/vnd.ms-excel.timeline+xml"/>
+  <Override PartName="/xl/timelineCaches/timelineCache1.xml" ContentType="application/vnd.ms-excel.timelineCache+xml"/>
+</Types>"#;
+    let styles_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+  <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+  <borders count="1"><border/></borders>
+  <cellXfs count="1"><xf fontId="0" fillId="0" borderId="0"/></cellXfs>
+</styleSheet>"#;
+    let wb_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets>
+  <pivotCaches><pivotCache cacheId="1" r:id="rId2"/></pivotCaches>
+  <extLst>
+    <ext uri="{D0CA8CA8-9F24-4464-BF8E-62219DCF47F9}" xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main">
+      <x15:timelineCacheRefs><x15:timelineCacheRef r:id="rId3"/></x15:timelineCacheRefs>
+    </ext>
+    <ext uri="{A2CB5862-8E78-49c6-8D9D-AF26E26ADB89}" xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main">
+      <x15:timelineCachePivotCaches><x15:pivotCache cacheId="1" r:id="rId2"/></x15:timelineCachePivotCaches>
+    </ext>
+  </extLst>
+</workbook>"#;
+    let wb_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="pivotCache/pivotCacheDefinition1.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.microsoft.com/office/2011/relationships/timelineCache" Target="timelineCaches/timelineCache1.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>"#;
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Date</t></is></c><c r="B1" t="inlineStr"><is><t>Sales</t></is></c></row>
+    <row r="2"><c r="A2"><v>45292</v></c><c r="B2"><v>100</v></c></row>
+    <row r="3"><c r="A3"><v>45323</v></c><c r="B3"><v>250</v></c></row>
+  </sheetData>
+  <drawing r:id="rId2"/>
+  <extLst>
+    <ext uri="{7E03D99C-DC04-49d9-9315-930204A7B6E9}" xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main">
+      <x15:timelineRefs><x15:timelineRef r:id="rId3"/></x15:timelineRefs>
+    </ext>
+  </extLst>
+</worksheet>"#;
+    let sheet_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable" Target="../pivotTables/pivotTable1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.microsoft.com/office/2011/relationships/timeline" Target="../timelines/timeline1.xml"/>
+</Relationships>"#;
+    let drawing_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+    <mc:Choice xmlns:sle15="http://schemas.microsoft.com/office/drawing/2012/timeslicer" Requires="sle15">
+      <xdr:twoCellAnchor>
+        <xdr:from><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+        <xdr:to><xdr:col>9</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>7</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+        <xdr:graphicFrame macro="">
+          <xdr:nvGraphicFramePr><xdr:cNvPr id="5" name="Date"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>
+          <xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm>
+          <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2012/timeslicer"><sle15:timeslicer name="Date"/></a:graphicData></a:graphic>
+        </xdr:graphicFrame>
+        <xdr:clientData/>
+      </xdr:twoCellAnchor>
+    </mc:Choice>
+    <mc:Fallback>
+      <xdr:twoCellAnchor>
+        <xdr:from><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+        <xdr:to><xdr:col>9</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>7</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+        <xdr:sp><xdr:nvSpPr><xdr:cNvPr id="6" name="Fallback"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr/></xdr:sp>
+        <xdr:clientData/>
+      </xdr:twoCellAnchor>
+    </mc:Fallback>
+  </mc:AlternateContent>
+</xdr:wsDr>"#;
+    let cache_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" recordCount="2">
+  <cacheSource type="worksheet"><worksheetSource ref="A1:B3" sheet="Data"/></cacheSource>
+  <cacheFields count="2">
+    <cacheField name="Date"><sharedItems containsDate="1" containsString="0"><d v="2024-01-01T00:00:00"/><d v="2024-02-01T00:00:00"/></sharedItems></cacheField>
+    <cacheField name="Sales"><sharedItems containsString="0" containsNumber="1" minValue="100" maxValue="250"/></cacheField>
+  </cacheFields>
+  <extLst><ext uri="{725AE2AE-9491-48be-B2B4-4EB974FC3084}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:pivotCacheDefinition pivotCacheId="1"/></ext></extLst>
+</pivotCacheDefinition>"#;
+    let table_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="{pivot_attr_xml}" cacheId="1" dataCaption="Values">
+  <location ref="D1:E5" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/>
+  <pivotFields count="2">
+    <pivotField axis="axisRow" showAll="0"><items count="3"><item x="0"/><item x="1"/><item t="default"/></items></pivotField>
+    <pivotField dataField="1" showAll="0"/>
+  </pivotFields>
+  <rowFields count="1"><field x="0"/></rowFields>
+  <dataFields count="1"><dataField name="Sum of Sales" fld="1"/></dataFields>
+  <pivotTableStyleInfo name="PivotStyleLight16" showRowHeaders="1" showColHeaders="1"/>
+</pivotTableDefinition>"#
+    );
+    let timeline_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<timelines xmlns="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main">
+  <timeline name="Date" cache="NativeTimeline_Date" caption="Date" level="2" selectionLabelLevel="2" showHeader="1" showSelectionLabel="1" showTimeLevel="1" showHorizontalScrollbar="1" style="TimeSlicerStyleLight1"/>
+</timelines>"#;
+    let timeline_cache_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<timelineCacheDefinition xmlns="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main" name="NativeTimeline_Date" sourceName="{source_name_xml}">
+  <pivotTables>
+    <pivotTable tabId="1" name="{pivot_attr_xml}"{extra_pt_attr}/>
+  </pivotTables>
+  <state dataVersion="1" minimalRefreshVersion="1" lastRefreshVersion="1" pivotCacheId="1">
+    <selection startDate="2024-01-01" endDate="2024-02-01"/>
+  </state>
+</timelineCacheDefinition>"#
+    );
+    super::make_zip(&[
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", super::ROOT_RELS.as_bytes()),
+        ("xl/workbook.xml", wb_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+        ("xl/styles.xml", styles_xml.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+        ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()),
+        ("xl/drawings/drawing1.xml", drawing_xml.as_bytes()),
+        ("xl/pivotTables/pivotTable1.xml", table_xml.as_bytes()),
+        ("xl/pivotTables/_rels/pivotTable1.xml.rels", PT_CACHE_RELS.as_bytes()),
+        ("xl/pivotCache/pivotCacheDefinition1.xml", cache_xml.as_bytes()),
+        ("xl/timelines/timeline1.xml", timeline_xml.as_bytes()),
+        ("xl/timelineCaches/timelineCache1.xml", timeline_cache_xml.as_bytes()),
+    ])
+}
+
+/// GEOAPP-1895 review #1 & #3: copying a sheet with a PivotTable and Timeline must not rebind
+/// `timelineCache*.xml` to the copied sheet and must not emit a dangling `<timeslicer>` frame on
+/// the copy (even if a caller left timeline `opaque_drawings` on a sheet without `SLOT_TIMELINE_REF`).
+#[test]
+fn pivot_timeline_sheet_copy_keeps_original_binding_and_skips_copy_timeslicer() {
+    let raw = timeline_package("PivotSales", "", "Date");
+    let (mut wb, report) = read_xlsx(&raw).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+    // 1. Copy sheet after original (simulating manual clone with `preserved = None` and stale
+    //    `opaque_drawings` still present on the copy).
+    let mut copy = (*wb.sheets[0]).clone();
+    copy.name = "Data (2)".into();
+    copy.preserved = None;
+    wb.sheets.push(Arc::new(copy));
+
+    let saved = write_xlsx(&wb).unwrap();
+    let parts = unzip(&saved);
+    let tlc_part = parts.keys().find(|k| k.starts_with("xl/timelineCaches/")).cloned().expect("timelineCache missing");
+    let tlc_xml = String::from_utf8_lossy(&parts[&tlc_part]);
+    assert!(tlc_xml.contains(r#"tabId="1""#), "copy overwrote original tabId: {tlc_xml}");
+    assert!(tlc_xml.contains(r#"name="PivotSales""#), "copy overwrote original PivotTable name: {tlc_xml}");
+    // Original sheet keeps its drawing with `<timeslicer>`; copied sheet has no timelineRef and no drawing.
+    assert!(parts.contains_key("xl/drawings/drawing1.xml"));
+    assert!(String::from_utf8_lossy(&parts["xl/drawings/drawing1.xml"]).contains("timeslicer"));
+    assert!(!parts.contains_key("xl/drawings/drawing2.xml"), "copied sheet emitted dangling drawing: {:?}", parts.keys());
+    let sheet2_xml = String::from_utf8_lossy(&parts["xl/worksheets/sheet2.xml"]);
+    assert!(!sheet2_xml.contains("timelineRef") && !sheet2_xml.contains("<drawing "), "{sheet2_xml}");
+
+    // 2. Copy sheet BEFORE original (`copied_in_session = true`, taking sheetId=1 and shifting
+    //    original to sheetId=2): timelineCache must remap to tabId="2" (the original), not "1".
+    let (mut wb2, _) = read_xlsx(&raw).unwrap();
+    let mut copy_before = (*wb2.sheets[0]).clone();
+    copy_before.name = "Data (2)".into();
+    copy_before.copied_in_session = true;
+    copy_before.preserved = None;
+    copy_before.pivots[0].name = "CopiedPivot".into();
+    wb2.sheets.insert(0, Arc::new(copy_before));
+
+    let saved2 = write_xlsx(&wb2).unwrap();
+    let parts2 = unzip(&saved2);
+    let tlc_part2 = parts2.keys().find(|k| k.starts_with("xl/timelineCaches/")).cloned().expect("timelineCache missing");
+    let tlc_xml2 = String::from_utf8_lossy(&parts2[&tlc_part2]);
+    assert!(tlc_xml2.contains(r#"tabId="2""#), "timelineCache did not follow original shifted to tabId=2: {tlc_xml2}");
+    assert!(tlc_xml2.contains(r#"name="PivotSales""#), "timelineCache bound to copied pivot: {tlc_xml2}");
+    assert!(!String::from_utf8_lossy(&parts2["xl/worksheets/sheet1.xml"]).contains("<drawing "));
+    assert!(String::from_utf8_lossy(&parts2["xl/worksheets/sheet2.xml"]).contains("timelineRef"));
+}
+
+/// GEOAPP-1895 review #2: XML-escaped PivotTable names (`P&L`) match unescaped model names when
+/// remapping `timelineCache*.xml` and untouched XML entities are never double-escaped.
+#[test]
+fn pivot_timeline_xml_escaped_names_remap_without_double_escaping() {
+    let raw = timeline_package("P&amp;L", r#" custom="A &amp; B""#, "Date &amp; Time");
+    let (mut wb, report) = read_xlsx(&raw).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(wb.sheet(0).unwrap().pivots[0].name, "P&L");
+
+    // Shift sheetId to 2 while keeping name "P&L": tabId remaps, name & untouched attrs stay single-escaped.
+    let mut cover = Sheet::new("Cover");
+    cover.file_id = 1;
+    wb.sheets.insert(0, Arc::new(cover));
+    let out1 = write_xlsx(&wb).unwrap();
+    let parts1 = unzip(&out1);
+    let tlc1 = String::from_utf8_lossy(&parts1[parts1.keys().find(|k| k.starts_with("xl/timelineCaches/")).unwrap()]);
+    assert!(tlc1.contains(r#"tabId="2""#), "P&L did not match for tabId remap: {tlc1}");
+    assert!(tlc1.contains(r#"name="P&amp;L""#), "name was mangled: {tlc1}");
+    assert!(tlc1.contains(r#"custom="A &amp; B""#), "untouched attr was mangled: {tlc1}");
+    assert!(tlc1.contains(r#"sourceName="Date &amp; Time""#), "root attr was mangled: {tlc1}");
+    assert!(!tlc1.contains("&amp;amp;"), "double-escaped entity in {tlc1}");
+
+    // Rename PivotTable to "Q1 & Q2": new name is escaped once, untouched attrs remain single-escaped.
+    wb.sheet_mut(1).unwrap().pivots[0].name = "Q1 & Q2".into();
+    let out2 = write_xlsx(&wb).unwrap();
+    let parts2 = unzip(&out2);
+    let tlc2 = String::from_utf8_lossy(&parts2[parts2.keys().find(|k| k.starts_with("xl/timelineCaches/")).unwrap()]);
+    assert!(tlc2.contains(r#"tabId="2""#), "{tlc2}");
+    assert!(tlc2.contains(r#"name="Q1 &amp; Q2""#), "renamed attr not escaped once: {tlc2}");
+    assert!(tlc2.contains(r#"custom="A &amp; B""#), "{tlc2}");
+    assert!(!tlc2.contains("&amp;amp;"), "double-escaped entity in {tlc2}");
+    let (_, report2) = read_xlsx(&out2).unwrap();
+    assert!(report2.warnings.is_empty(), "{:?}", report2.warnings);
+}
+
+/// GEOAPP-1895 review #4: timeline caches, timeline parts, `timelineRefs`, and `<timeslicer>`
+/// drawing frames are pruned when the PivotTable is deleted or its data sheet is deleted.
+#[test]
+fn pivot_timeline_pruned_when_pivot_or_data_sheet_deleted() {
+    // 1. Delete PivotTable while leaving the sheet that hosted the timeline.
+    let raw = timeline_package("PivotSales", "", "Date");
+    let (mut wb, report) = read_xlsx(&raw).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    wb.sheet_mut(0).unwrap().pivots.clear();
+
+    let saved = write_xlsx(&wb).unwrap();
+    let parts = unzip(&saved);
+    assert!(!parts.keys().any(|k| k.starts_with("xl/timelineCaches/")), "timelineCache survived deleted pivot: {:?}", parts.keys());
+    assert!(!parts.keys().any(|k| k.starts_with("xl/timelines/")), "timeline part survived deleted pivot: {:?}", parts.keys());
+    assert!(!parts.keys().any(|k| k.starts_with("xl/drawings/")), "timeslicer drawing survived deleted pivot: {:?}", parts.keys());
+    let wb_xml = String::from_utf8_lossy(&parts["xl/workbook.xml"]);
+    assert!(!wb_xml.contains("timelineCacheRefs") && !wb_xml.contains("timelineCachePivotCaches"), "{wb_xml}");
+    let sh_xml = String::from_utf8_lossy(&parts["xl/worksheets/sheet1.xml"]);
+    assert!(!sh_xml.contains("timelineRef") && !sh_xml.contains("<drawing "), "{sh_xml}");
+
+    // 2. Delete the separate data sheet so the PivotTable on Report cannot resolve and is skipped.
+    let (mut wb2, _) = read_xlsx(&raw).unwrap();
+    let mut data_sheet = Sheet::new("SourceData");
+    data_sheet.set_value(gridcraft_core::CellRef::new(0, 0), Value::from("Date"));
+    data_sheet.set_value(gridcraft_core::CellRef::new(0, 1), Value::from("Sales"));
+    data_sheet.set_value(gridcraft_core::CellRef::new(1, 0), Value::Number(45292.0));
+    data_sheet.set_value(gridcraft_core::CellRef::new(1, 1), Value::Number(100.0));
+    wb2.sheets.insert(0, Arc::new(data_sheet));
+    wb2.sheet_mut(1).unwrap().pivots[0].source = "SourceData!A1:B2".into();
+    // Sanity: while SourceData exists, timeline survives.
+    let saved_live = write_xlsx(&wb2).unwrap();
+    let live_parts = unzip(&saved_live);
+    assert!(live_parts.keys().any(|k| k.starts_with("xl/timelineCaches/")));
+    assert!(live_parts.keys().any(|k| k.starts_with("xl/timelines/")));
+    // Now delete SourceData: PivotTable cannot be written, so all timeline artifacts must prune.
+    wb2.sheets.remove(0);
+    let saved_dead = write_xlsx(&wb2).unwrap();
+    let dead_parts = unzip(&saved_dead);
+    assert!(!dead_parts.keys().any(|k| k.starts_with("xl/timelineCaches/")), "timelineCache survived deleted data sheet: {:?}", dead_parts.keys());
+    assert!(!dead_parts.keys().any(|k| k.starts_with("xl/timelines/")), "timeline part survived deleted data sheet: {:?}", dead_parts.keys());
+    assert!(!dead_parts.keys().any(|k| k.starts_with("xl/drawings/")), "timeslicer drawing survived deleted data sheet: {:?}", dead_parts.keys());
+    let wb_xml2 = String::from_utf8_lossy(&dead_parts["xl/workbook.xml"]);
+    assert!(!wb_xml2.contains("timelineCacheRefs") && !wb_xml2.contains("timelineCachePivotCaches"), "{wb_xml2}");
+    let sh_xml2 = String::from_utf8_lossy(&dead_parts["xl/worksheets/sheet1.xml"]);
+    assert!(!sh_xml2.contains("timelineRef") && !sh_xml2.contains("<drawing "), "{sh_xml2}");
+
+    // 3. When a timeline cache binds two PivotTables and one is deleted, the cache survives and
+    //    prunes only the deleted `<pivotTable>` entry.
+    let (mut wb3, _) = read_xlsx(&raw).unwrap();
+    {
+        let p = Arc::make_mut(wb3.preserved.as_mut().unwrap());
+        let part = p.parts.iter_mut().find(|q| q.name.contains("timelineCache")).unwrap();
+        let xml = String::from_utf8(part.data.to_vec()).unwrap();
+        let patched = xml.replace(
+            r#"<pivotTable tabId="1" name="PivotSales"/>"#,
+            r#"<pivotTable tabId="1" name="PivotSales"/><pivotTable tabId="1" name="DeletedPivot"/>"#,
+        );
+        part.data = Arc::from(patched.into_bytes());
+    }
+    let saved_partial = write_xlsx(&wb3).unwrap();
+    let partial_parts = unzip(&saved_partial);
+    let tlc_partial = String::from_utf8_lossy(&partial_parts[partial_parts.keys().find(|k| k.starts_with("xl/timelineCaches/")).unwrap()]);
+    assert!(tlc_partial.contains(r#"name="PivotSales""#), "{tlc_partial}");
+    assert!(!tlc_partial.contains("DeletedPivot"), "dead pivotTable entry was not pruned: {tlc_partial}");
+}
+
+/// GEOAPP-1895 R2 #1: copying a plain range-sourced PivotTable sheet (where `preserved.is_none()`)
+/// BEFORE itself (Move or Copy to position 0) must keep timelines on other sheets (`Dash`) alive
+/// and remap `tabId` to the shifted original sheet rather than dropping them.
+#[test]
+fn pivot_timeline_copy_plain_pivot_sheet_before_self_preserves_dash_timeline() {
+    let ct = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>
+  <Override PartName="/xl/pivotTables/pivotTable1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml"/>
+  <Override PartName="/xl/pivotCache/pivotCacheDefinition1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml"/>
+  <Override PartName="/xl/timelines/timeline1.xml" ContentType="application/vnd.ms-excel.timeline+xml"/>
+  <Override PartName="/xl/timelineCaches/timelineCache1.xml" ContentType="application/vnd.ms-excel.timelineCache+xml"/>
+</Types>"#;
+    let styles_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+  <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+  <borders count="1"><border/></borders>
+  <cellXfs count="1"><xf fontId="0" fillId="0" borderId="0"/></cellXfs>
+</styleSheet>"#;
+    let wb_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Data" sheetId="1" r:id="rId1"/>
+    <sheet name="Dash" sheetId="2" r:id="rId5"/>
+  </sheets>
+  <pivotCaches><pivotCache cacheId="1" r:id="rId2"/></pivotCaches>
+  <extLst>
+    <ext uri="{D0CA8CA8-9F24-4464-BF8E-62219DCF47F9}" xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main">
+      <x15:timelineCacheRefs><x15:timelineCacheRef r:id="rId3"/></x15:timelineCacheRefs>
+    </ext>
+  </extLst>
+</workbook>"#;
+    let wb_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="pivotCache/pivotCacheDefinition1.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.microsoft.com/office/2011/relationships/timelineCache" Target="timelineCaches/timelineCache1.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>"#;
+    // Plain range-sourced PivotTable sheet with NO sheet-level preserved content (`preserved == None`).
+    let sheet1_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Date</t></is></c><c r="B1" t="inlineStr"><is><t>Sales</t></is></c></row>
+    <row r="2"><c r="A2"><v>45292</v></c><c r="B2"><v>100</v></c></row>
+    <row r="3"><c r="A3"><v>45323</v></c><c r="B3"><v>250</v></c></row>
+  </sheetData>
+</worksheet>"#;
+    let sheet1_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable" Target="../pivotTables/pivotTable1.xml"/>
+</Relationships>"#;
+    // Separate Dash sheet holding the timeline.
+    let sheet2_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheetData/>
+  <drawing r:id="rId1"/>
+  <extLst>
+    <ext uri="{7E03D99C-DC04-49d9-9315-930204A7B6E9}" xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main">
+      <x15:timelineRefs><x15:timelineRef r:id="rId2"/></x15:timelineRefs>
+    </ext>
+  </extLst>
+</worksheet>"#;
+    let sheet2_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.microsoft.com/office/2011/relationships/timeline" Target="../timelines/timeline1.xml"/>
+</Relationships>"#;
+    let drawing_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+    <mc:Choice xmlns:sle15="http://schemas.microsoft.com/office/drawing/2012/timeslicer" Requires="sle15">
+      <xdr:twoCellAnchor>
+        <xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+        <xdr:to><xdr:col>6</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>6</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+        <xdr:graphicFrame macro="">
+          <xdr:nvGraphicFramePr><xdr:cNvPr id="5" name="Date"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>
+          <xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm>
+          <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2012/timeslicer"><sle15:timeslicer name="Date"/></a:graphicData></a:graphic>
+        </xdr:graphicFrame>
+        <xdr:clientData/>
+      </xdr:twoCellAnchor>
+    </mc:Choice>
+  </mc:AlternateContent>
+</xdr:wsDr>"#;
+    let cache_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" recordCount="2">
+  <cacheSource type="worksheet"><worksheetSource ref="A1:B3" sheet="Data"/></cacheSource>
+  <cacheFields count="2">
+    <cacheField name="Date"><sharedItems containsDate="1" containsString="0"><d v="2024-01-01T00:00:00"/><d v="2024-02-01T00:00:00"/></sharedItems></cacheField>
+    <cacheField name="Sales"><sharedItems containsString="0" containsNumber="1" minValue="100" maxValue="250"/></cacheField>
+  </cacheFields>
+  <extLst><ext uri="{725AE2AE-9491-48be-B2B4-4EB974FC3084}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:pivotCacheDefinition pivotCacheId="1"/></ext></extLst>
+</pivotCacheDefinition>"#;
+    let table_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="PivotSales" cacheId="1" dataCaption="Values">
+  <location ref="D1:E5" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/>
+  <pivotFields count="2">
+    <pivotField axis="axisRow" showAll="0"><items count="3"><item x="0"/><item x="1"/><item t="default"/></items></pivotField>
+    <pivotField dataField="1" showAll="0"/>
+  </pivotFields>
+  <rowFields count="1"><field x="0"/></rowFields>
+  <dataFields count="1"><dataField name="Sum of Sales" fld="1"/></dataFields>
+  <pivotTableStyleInfo name="PivotStyleLight16" showRowHeaders="1" showColHeaders="1"/>
+</pivotTableDefinition>"#;
+    let timeline_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<timelines xmlns="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main">
+  <timeline name="Date" cache="NativeTimeline_Date" caption="Date" level="2" selectionLabelLevel="2" showHeader="1" showSelectionLabel="1" showTimeLevel="1" showHorizontalScrollbar="1" style="TimeSlicerStyleLight1"/>
+</timelines>"#;
+    let timeline_cache_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<timelineCacheDefinition xmlns="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main" name="NativeTimeline_Date" sourceName="Date">
+  <pivotTables><pivotTable tabId="1" name="PivotSales"/></pivotTables>
+  <state dataVersion="1" minimalRefreshVersion="1" lastRefreshVersion="1" pivotCacheId="1">
+    <selection startDate="2024-01-01" endDate="2024-02-01"/>
+  </state>
+</timelineCacheDefinition>"#;
+    let raw = super::make_zip(&[
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", super::ROOT_RELS.as_bytes()),
+        ("xl/workbook.xml", wb_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+        ("xl/styles.xml", styles_xml.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet1_xml.as_bytes()),
+        ("xl/worksheets/_rels/sheet1.xml.rels", sheet1_rels.as_bytes()),
+        ("xl/worksheets/sheet2.xml", sheet2_xml.as_bytes()),
+        ("xl/worksheets/_rels/sheet2.xml.rels", sheet2_rels.as_bytes()),
+        ("xl/drawings/drawing1.xml", drawing_xml.as_bytes()),
+        ("xl/pivotTables/pivotTable1.xml", table_xml.as_bytes()),
+        ("xl/pivotTables/_rels/pivotTable1.xml.rels", PT_CACHE_RELS.as_bytes()),
+        ("xl/pivotCache/pivotCacheDefinition1.xml", cache_xml.as_bytes()),
+        ("xl/timelines/timeline1.xml", timeline_xml.as_bytes()),
+        ("xl/timelineCaches/timelineCache1.xml", timeline_cache_xml.as_bytes()),
+    ]);
+
+    let (mut wb, report) = read_xlsx(&raw).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert!(wb.sheets[0].preserved.is_none(), "expected plain range-sourced PivotTable sheet to have preserved=None");
+
+    // Copy plain Data sheet to position 0 (Move or Copy default): copy takes sheetId=1 via
+    // SheetIds::take, shifting original Data to sheetId=3 (Dash keeps sheetId=2).
+    let mut copy = (*wb.sheets[0]).clone();
+    copy.name = "Data (2)".into();
+    copy.copied_in_session = true;
+    copy.preserved = None;
+    copy.pivots[0].id = 99;
+    copy.pivots[0].name = "PivotTable2".into();
+    wb.sheets.insert(0, Arc::new(copy));
+
+    let saved = write_xlsx(&wb).unwrap();
+    let parts = unzip(&saved);
+    let tlc_part = parts.keys().find(|k| k.starts_with("xl/timelineCaches/")).cloned().expect("Dash timelineCache was dropped!");
+    assert!(parts.keys().any(|k| k.starts_with("xl/timelines/")), "Dash timeline part was dropped!");
+    let tlc_xml = String::from_utf8_lossy(&parts[&tlc_part]);
+    assert!(tlc_xml.contains(r#"tabId="3""#), "timelineCache did not remap to shifted original sheet (sheetId=3): {tlc_xml}");
+    assert!(tlc_xml.contains(r#"name="PivotSales""#), "timelineCache rebound to copy: {tlc_xml}");
+    assert!(String::from_utf8_lossy(&parts["xl/worksheets/sheet3.xml"]).contains("timelineRef"));
+}
+
+/// GEOAPP-1895 R2 #2: `<state pivotCacheId>` tracks `x14:pivotCacheDefinition/@pivotCacheId`
+/// separately from workbook `<pivotCache cacheId>` for dedicated `timelineCachePivotCaches`,
+/// rebuilt shared caches, raw `write_preserved` caches, and `add_cached` caches without x14 exts.
+#[test]
+fn pivot_timeline_state_pivot_cache_id_tracks_x14_id_separately_from_workbook_cache_id() {
+    // Subcase A: dedicated timelineCachePivotCaches with workbook cacheId="10" != x14 pivotCacheId="77".
+    let ct = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>
+  <Override PartName="/xl/pivotTables/pivotTable1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml"/>
+  <Override PartName="/xl/pivotCache/pivotCacheDefinition1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml"/>
+  <Override PartName="/xl/pivotCache/pivotCacheDefinition2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml"/>
+  <Override PartName="/xl/timelines/timeline1.xml" ContentType="application/vnd.ms-excel.timeline+xml"/>
+  <Override PartName="/xl/timelineCaches/timelineCache1.xml" ContentType="application/vnd.ms-excel.timelineCache+xml"/>
+</Types>"#;
+    let styles_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+  <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+  <borders count="1"><border/></borders>
+  <cellXfs count="1"><xf fontId="0" fillId="0" borderId="0"/></cellXfs>
+</styleSheet>"#;
+    let wb_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets>
+  <pivotCaches><pivotCache cacheId="1" r:id="rId2"/></pivotCaches>
+  <extLst>
+    <ext uri="{D0CA8CA8-9F24-4464-BF8E-62219DCF47F9}" xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main">
+      <x15:timelineCacheRefs><x15:timelineCacheRef r:id="rId3"/></x15:timelineCacheRefs>
+    </ext>
+    <ext uri="{A2CB5862-8E78-49c6-8D9D-AF26E26ADB89}" xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main">
+      <x15:timelineCachePivotCaches><x15:pivotCache cacheId="10" r:id="rId5"/></x15:timelineCachePivotCaches>
+    </ext>
+  </extLst>
+</workbook>"#;
+    let wb_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="pivotCache/pivotCacheDefinition1.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.microsoft.com/office/2011/relationships/timelineCache" Target="timelineCaches/timelineCache1.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="pivotCache/pivotCacheDefinition2.xml"/>
+</Relationships>"#;
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Date</t></is></c><c r="B1" t="inlineStr"><is><t>Sales</t></is></c></row>
+    <row r="2"><c r="A2"><v>45292</v></c><c r="B2"><v>100</v></c></row>
+    <row r="3"><c r="A3"><v>45323</v></c><c r="B3"><v>250</v></c></row>
+  </sheetData>
+  <drawing r:id="rId2"/>
+  <extLst>
+    <ext uri="{7E03D99C-DC04-49d9-9315-930204A7B6E9}" xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main">
+      <x15:timelineRefs><x15:timelineRef r:id="rId3"/></x15:timelineRefs>
+    </ext>
+  </extLst>
+</worksheet>"#;
+    let sheet_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable" Target="../pivotTables/pivotTable1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.microsoft.com/office/2011/relationships/timeline" Target="../timelines/timeline1.xml"/>
+</Relationships>"#;
+    let drawing_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+    <mc:Choice xmlns:sle15="http://schemas.microsoft.com/office/drawing/2012/timeslicer" Requires="sle15">
+      <xdr:twoCellAnchor>
+        <xdr:from><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+        <xdr:to><xdr:col>9</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>7</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+        <xdr:graphicFrame macro="">
+          <xdr:nvGraphicFramePr><xdr:cNvPr id="5" name="Date"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>
+          <xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm>
+          <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2012/timeslicer"><sle15:timeslicer name="Date"/></a:graphicData></a:graphic>
+        </xdr:graphicFrame>
+        <xdr:clientData/>
+      </xdr:twoCellAnchor>
+    </mc:Choice>
+  </mc:AlternateContent>
+</xdr:wsDr>"#;
+    let cache1_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" recordCount="2">
+  <cacheSource type="worksheet"><worksheetSource ref="A1:B3" sheet="Data"/></cacheSource>
+  <cacheFields count="2">
+    <cacheField name="Date"><sharedItems containsDate="1" containsString="0"><d v="2024-01-01T00:00:00"/><d v="2024-02-01T00:00:00"/></sharedItems></cacheField>
+    <cacheField name="Sales"><sharedItems containsString="0" containsNumber="1" minValue="100" maxValue="250"/></cacheField>
+  </cacheFields>
+  <extLst><ext uri="{725AE2AE-9491-48be-B2B4-4EB974FC3084}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:pivotCacheDefinition pivotCacheId="55"/></ext></extLst>
+</pivotCacheDefinition>"#;
+    let dedicated_cache_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" recordCount="2">
+  <cacheSource type="worksheet"><worksheetSource ref="A1:B3" sheet="Data"/></cacheSource>
+  <cacheFields count="2">
+    <cacheField name="Date"><sharedItems containsDate="1" containsString="0"><d v="2024-01-01T00:00:00"/><d v="2024-02-01T00:00:00"/></sharedItems></cacheField>
+    <cacheField name="Sales"><sharedItems containsString="0" containsNumber="1" minValue="100" maxValue="250"/></cacheField>
+  </cacheFields>
+  <extLst><ext uri="{725AE2AE-9491-48be-B2B4-4EB974FC3084}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:pivotCacheDefinition pivotCacheId="77"/></ext></extLst>
+</pivotCacheDefinition>"#;
+    let table_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="PivotSales" cacheId="1" dataCaption="Values">
+  <location ref="D1:E5" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/>
+  <pivotFields count="2">
+    <pivotField axis="axisRow" showAll="0"><items count="3"><item x="0"/><item x="1"/><item t="default"/></items></pivotField>
+    <pivotField dataField="1" showAll="0"/>
+  </pivotFields>
+  <rowFields count="1"><field x="0"/></rowFields>
+  <dataFields count="1"><dataField name="Sum of Sales" fld="1"/></dataFields>
+  <pivotTableStyleInfo name="PivotStyleLight16" showRowHeaders="1" showColHeaders="1"/>
+</pivotTableDefinition>"#;
+    let timeline_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<timelines xmlns="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main">
+  <timeline name="Date" cache="NativeTimeline_Date" caption="Date" level="2" selectionLabelLevel="2" showHeader="1" showSelectionLabel="1" showTimeLevel="1" showHorizontalScrollbar="1" style="TimeSlicerStyleLight1"/>
+</timelines>"#;
+    let timeline_cache_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<timelineCacheDefinition xmlns="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main" name="NativeTimeline_Date" sourceName="Date">
+  <pivotTables><pivotTable tabId="1" name="PivotSales"/></pivotTables>
+  <state dataVersion="1" minimalRefreshVersion="1" lastRefreshVersion="1" pivotCacheId="77">
+    <selection startDate="2024-01-01" endDate="2024-02-01"/>
+  </state>
+</timelineCacheDefinition>"#;
+    let raw_dedicated = super::make_zip(&[
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", super::ROOT_RELS.as_bytes()),
+        ("xl/workbook.xml", wb_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+        ("xl/styles.xml", styles_xml.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+        ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()),
+        ("xl/drawings/drawing1.xml", drawing_xml.as_bytes()),
+        ("xl/pivotTables/pivotTable1.xml", table_xml.as_bytes()),
+        ("xl/pivotTables/_rels/pivotTable1.xml.rels", PT_CACHE_RELS.as_bytes()),
+        ("xl/pivotCache/pivotCacheDefinition1.xml", cache1_xml.as_bytes()),
+        ("xl/pivotCache/pivotCacheDefinition2.xml", dedicated_cache_xml.as_bytes()),
+        ("xl/timelines/timeline1.xml", timeline_xml.as_bytes()),
+        ("xl/timelineCaches/timelineCache1.xml", timeline_cache_xml.as_bytes()),
+    ]);
+    let (wb_ded, report_ded) = read_xlsx(&raw_dedicated).unwrap();
+    assert!(report_ded.warnings.is_empty(), "{:?}", report_ded.warnings);
+    let saved_ded = write_xlsx(&wb_ded).unwrap();
+    let parts_ded = unzip(&saved_ded);
+    let wb_out_ded = String::from_utf8_lossy(&parts_ded["xl/workbook.xml"]);
+    assert!(wb_out_ded.contains(r#"<x15:timelineCachePivotCaches><pivotCache cacheId="10""#), "dedicated cache pruned: {wb_out_ded}");
+    let tlc_ded = String::from_utf8_lossy(&parts_ded[parts_ded.keys().find(|k| k.starts_with("xl/timelineCaches/")).unwrap()]);
+    assert!(tlc_ded.contains(r#"pivotCacheId="77""#), "dedicated x14 pivotCacheId rewritten: {tlc_ded}");
+
+    // Subcase B: shared rebuilt cache (no dedicated timelineCachePivotCaches) whose workbook
+    // cacheId="10" != x14 pivotCacheId="77": state/@pivotCacheId remaps to the new x14 id ("1").
+    let wb_shared_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets>
+  <pivotCaches><pivotCache cacheId="10" r:id="rId2"/></pivotCaches>
+  <extLst>
+    <ext uri="{D0CA8CA8-9F24-4464-BF8E-62219DCF47F9}" xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main">
+      <x15:timelineCacheRefs><x15:timelineCacheRef r:id="rId3"/></x15:timelineCacheRefs>
+    </ext>
+  </extLst>
+</workbook>"#;
+    let table_shared_xml = table_xml.replace(r#"cacheId="1""#, r#"cacheId="10""#);
+    let raw_shared = super::make_zip(&[
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", super::ROOT_RELS.as_bytes()),
+        ("xl/workbook.xml", wb_shared_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+        ("xl/styles.xml", styles_xml.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+        ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()),
+        ("xl/drawings/drawing1.xml", drawing_xml.as_bytes()),
+        ("xl/pivotTables/pivotTable1.xml", table_shared_xml.as_bytes()),
+        ("xl/pivotTables/_rels/pivotTable1.xml.rels", PT_CACHE_RELS.as_bytes()),
+        ("xl/pivotCache/pivotCacheDefinition1.xml", dedicated_cache_xml.as_bytes()),
+        ("xl/timelines/timeline1.xml", timeline_xml.as_bytes()),
+        ("xl/timelineCaches/timelineCache1.xml", timeline_cache_xml.as_bytes()),
+    ]);
+    let (mut wb_sh, _) = read_xlsx(&raw_shared).unwrap();
+    let saved_sh = write_xlsx(&wb_sh).unwrap();
+    let parts_sh = unzip(&saved_sh);
+    let cache_sh = String::from_utf8_lossy(&parts_sh["xl/pivotCache/pivotCacheDefinition1.xml"]);
+    let tlc_sh = String::from_utf8_lossy(&parts_sh[parts_sh.keys().find(|k| k.starts_with("xl/timelineCaches/")).unwrap()]);
+    assert!(cache_sh.contains(r#"pivotCacheId="1""#), "rebuilt cache missing x14 pivotCacheId=1: {cache_sh}");
+    assert!(tlc_sh.contains(r#"pivotCacheId="1""#), "shared state/@pivotCacheId not remapped to new x14 id: {tlc_sh}");
+
+    // Subcase C: `add_cached` (consolidation/scenario cache with no x14 ext) must NOT rewrite
+    // `<state pivotCacheId>` to a dangling workbook `cacheId`.
+    wb_sh.sheet_mut(0).unwrap().pivots[0].cached = Some(gridcraft_model::PivotCachedSource {
+        kind: gridcraft_model::PivotCacheKind::Scenario,
+        fields: vec![
+            gridcraft_model::PivotCacheField { name: "Date".into(), items: vec![Value::Number(45292.0)], ..Default::default() },
+            gridcraft_model::PivotCacheField { name: "Sales".into(), items: vec![Value::Number(100.0)], ..Default::default() },
+        ],
+        records: None,
+        record_dates: Default::default(),
+        options: Default::default(),
+    });
+    let saved_cached = write_xlsx(&wb_sh).unwrap();
+    let parts_cached = unzip(&saved_cached);
+    let cache_cached = String::from_utf8_lossy(&parts_cached["xl/pivotCache/pivotCacheDefinition1.xml"]);
+    let tlc_cached = String::from_utf8_lossy(&parts_cached[parts_cached.keys().find(|k| k.starts_with("xl/timelineCaches/")).unwrap()]);
+    assert!(!cache_cached.contains("x14:pivotCacheDefinition"), "{cache_cached}");
+    assert!(tlc_cached.contains(r#"pivotCacheId="77""#), "add_cached rewrote state/@pivotCacheId to dangling workbook cacheId: {tlc_cached}");
+
+    // Subcase D: `write_preserved` raw cache (unresolvable worksheet range on a missing sheet)
+    // keeps its old x14 pivotCacheId="77" even when allocated workbook cacheId="1":
+    // `<state pivotCacheId="77">` must NOT be rewritten to "1".
+    let preserved_cache_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" recordCount="2">
+  <cacheSource type="worksheet"><worksheetSource ref="A1:B3" sheet="MissingSheet"/></cacheSource>
+  <cacheFields count="2">
+    <cacheField name="Date"><sharedItems containsDate="1" containsString="0"><d v="2024-01-01T00:00:00"/><d v="2024-02-01T00:00:00"/></sharedItems></cacheField>
+    <cacheField name="Sales"><sharedItems containsString="0" containsNumber="1" minValue="100" maxValue="250"/></cacheField>
+  </cacheFields>
+  <extLst><ext uri="{725AE2AE-9491-48be-B2B4-4EB974FC3084}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:pivotCacheDefinition pivotCacheId="77"/></ext></extLst>
+</pivotCacheDefinition>"#;
+    let raw_pres = super::make_zip(&[
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", super::ROOT_RELS.as_bytes()),
+        ("xl/workbook.xml", wb_shared_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+        ("xl/styles.xml", styles_xml.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+        ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()),
+        ("xl/drawings/drawing1.xml", drawing_xml.as_bytes()),
+        ("xl/pivotTables/pivotTable1.xml", table_shared_xml.as_bytes()),
+        ("xl/pivotTables/_rels/pivotTable1.xml.rels", PT_CACHE_RELS.as_bytes()),
+        ("xl/pivotCache/pivotCacheDefinition1.xml", preserved_cache_xml.as_bytes()),
+        ("xl/timelines/timeline1.xml", timeline_xml.as_bytes()),
+        ("xl/timelineCaches/timelineCache1.xml", timeline_cache_xml.as_bytes()),
+    ]);
+    let (wb_pres, _) = read_xlsx(&raw_pres).unwrap();
+    assert_eq!(wb_pres.sheet(0).unwrap().pivots.len(), 1, "unresolvable range pivot should load for write_preserved");
+    let saved_pres = write_xlsx(&wb_pres).unwrap();
+    let parts_pres = unzip(&saved_pres);
+    let cache_pres = String::from_utf8_lossy(&parts_pres["xl/pivotCache/pivotCacheDefinition1.xml"]);
+    let tlc_pres = String::from_utf8_lossy(&parts_pres[parts_pres.keys().find(|k| k.starts_with("xl/timelineCaches/")).unwrap()]);
+    assert!(cache_pres.contains(r#"pivotCacheId="77""#), "{cache_pres}");
+    assert!(tlc_pres.contains(r#"pivotCacheId="77""#), "write_preserved rewrote state/@pivotCacheId to workbook cacheId: {tlc_pres}");
+
+    // Subcase E: unmodelled `ExternalPivot` (external workbook source kept in WorkbookKept)
+    // preserves its raw x14 pivotCacheId="77" and keeps `<state pivotCacheId="77">` untouched.
+    let ext_cache_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" recordCount="2">
+  <cacheSource type="worksheet"><worksheetSource ref="A1:B3" sheet="Ext" r:id="rId2"/></cacheSource>
+  <cacheFields count="2">
+    <cacheField name="Date"><sharedItems containsDate="1" containsString="0"><d v="2024-01-01T00:00:00"/><d v="2024-02-01T00:00:00"/></sharedItems></cacheField>
+    <cacheField name="Sales"><sharedItems containsString="0" containsNumber="1" minValue="100" maxValue="250"/></cacheField>
+  </cacheFields>
+  <extLst><ext uri="{725AE2AE-9491-48be-B2B4-4EB974FC3084}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:pivotCacheDefinition pivotCacheId="77"/></ext></extLst>
+</pivotCacheDefinition>"#;
+    let ext_cache_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath" Target="file:///C:/ext/BookExt.xlsx" TargetMode="External"/>
+</Relationships>"#;
+    let raw_ext = super::make_zip(&[
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", super::ROOT_RELS.as_bytes()),
+        ("xl/workbook.xml", wb_shared_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+        ("xl/styles.xml", styles_xml.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+        ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()),
+        ("xl/drawings/drawing1.xml", drawing_xml.as_bytes()),
+        ("xl/pivotTables/pivotTable1.xml", table_shared_xml.as_bytes()),
+        ("xl/pivotTables/_rels/pivotTable1.xml.rels", PT_CACHE_RELS.as_bytes()),
+        ("xl/pivotCache/pivotCacheDefinition1.xml", ext_cache_xml.as_bytes()),
+        ("xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels", ext_cache_rels.as_bytes()),
+        ("xl/timelines/timeline1.xml", timeline_xml.as_bytes()),
+        ("xl/timelineCaches/timelineCache1.xml", timeline_cache_xml.as_bytes()),
+    ]);
+    let (wb_ext, _) = read_xlsx(&raw_ext).unwrap();
+    assert!(wb_ext.sheet(0).unwrap().pivots.is_empty(), "external workbook pivot should stay unmodelled");
+    let saved_ext = write_xlsx(&wb_ext).unwrap();
+    let parts_ext = unzip(&saved_ext);
+    let cache_ext_key =
+        parts_ext.keys().find(|k| k.starts_with("xl/pivotCache/") && k.ends_with(".xml") && !k.contains("_rels")).expect("kept pivot cache missing");
+    let cache_ext = String::from_utf8_lossy(&parts_ext[cache_ext_key]);
+    let tlc_ext = String::from_utf8_lossy(&parts_ext[parts_ext.keys().find(|k| k.starts_with("xl/timelineCaches/")).unwrap()]);
+    assert!(cache_ext.contains(r#"pivotCacheId="77""#), "{cache_ext}");
+    assert!(tlc_ext.contains(r#"pivotCacheId="77""#), "ExternalPivot rewrote state/@pivotCacheId: {tlc_ext}");
+}
+
+/// GEOAPP-1895 R2 #3: deleting a PivotTable and creating an unrelated new PivotTable with the
+/// same default name (`PivotTable1`) on the same sheet must prune the dead timeline instead of
+/// rebinding it to the new PivotTable.
+#[test]
+fn pivot_timeline_pruned_when_deleted_pivot_replaced_by_new_pivot_with_same_name() {
+    let raw = timeline_package("PivotTable1", "", "Date");
+    let (mut wb, report) = read_xlsx(&raw).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+    // Delete original PivotTable1 and create a brand-new PivotTable1 (fresh id) on the same sheet.
+    wb.sheet_mut(0).unwrap().pivots.clear();
+    wb.sheet_mut(0).unwrap().pivots.push(PivotTable {
+        id: 999,
+        name: "PivotTable1".into(),
+        source: "Data!$A$1:$B$3".into(),
+        anchor: CellRef::new(0, 3),
+        rows: vec![PivotField { source_col: "Date".into(), ..PivotField::default() }],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        ..PivotTable::default()
+    });
+
+    let saved = write_xlsx(&wb).unwrap();
+    let parts = unzip(&saved);
+    assert!(!parts.keys().any(|k| k.starts_with("xl/timelineCaches/")), "dead timelineCache rebound to new PivotTable1: {:?}", parts.keys());
+    assert!(!parts.keys().any(|k| k.starts_with("xl/timelines/")), "dead timeline part survived: {:?}", parts.keys());
+    assert!(!parts.keys().any(|k| k.starts_with("xl/drawings/")), "dead timeslicer drawing survived: {:?}", parts.keys());
+    let wb_xml = String::from_utf8_lossy(&parts["xl/workbook.xml"]);
+    assert!(!wb_xml.contains("timelineCacheRefs") && !wb_xml.contains("timelineCachePivotCaches"), "{wb_xml}");
+    let sh_xml = String::from_utf8_lossy(&parts["xl/worksheets/sheet1.xml"]);
+    assert!(!sh_xml.contains("timelineRef") && !sh_xml.contains("<drawing "), "{sh_xml}");
 }
 
 /// GEOAPP-1899: per-field `compact`, `outline`, and `subtotalTop` attributes on `<pivotField>`

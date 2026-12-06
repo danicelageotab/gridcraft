@@ -103,8 +103,8 @@ fn show_as_percent_of_parent_row_column_and_base_field() {
     let p = pt(&s);
     let r = p.last_range.unwrap();
     let data_row = r.end.row;
-    assert_close(&val(&s, &CellRef::new(data_row, 1).a1()), 160.0 / 415.0, "East/Apples % of parent col");
-    assert_close(&val(&s, &CellRef::new(data_row, 4).a1()), 415.0 / TOTAL, "East Total % of parent col");
+    assert_close(&val(&s, &CellRef::new(data_row, 0).a1()), 160.0 / 415.0, "East/Apples % of parent col");
+    assert_close(&val(&s, &CellRef::new(data_row, 3).a1()), 415.0 / TOTAL, "East Total % of parent col");
     assert_close(&val(&s, &CellRef::new(data_row, r.end.col).a1()), 1.0, "Grand Total % of parent col");
 
     // 3. % of Parent Total with explicit baseField: Region -> Product on rows.

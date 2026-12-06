@@ -1,16 +1,16 @@
 use gridcraft_core::{CellError, Value};
-use gridcraft_model::{PivotBaseItem, PivotDataCell, PivotItemRef, PivotManualGroup, PivotNumericGroup, pivot_key};
+use gridcraft_model::{PivotDataCell, PivotItemRef, PivotManualGroup, PivotNumericGroup, pivot_key};
 use std::{
     collections::{BTreeMap, HashSet},
     sync::Arc,
 };
 
 use super::{
-    CUSTOM_SUBTOTALS, CellRef, Ctx, DateSystem, EXT_GC_DATA_FIELD, EXT_X14_FIELD, EXT_X14_TABLE, EXT_XPDL_TABLE, El, HashMap, IoError, LABEL_FILTERS,
-    MAX_FIELDS, PivotBaseField, PivotCalcField, PivotCalcItem, PivotColRole, PivotCustomStyle, PivotDateGroup, PivotField, PivotFilter, PivotFunc,
-    PivotLabelFilter, PivotLabelOp, PivotLayout, PivotRowRole, PivotScopeItem, PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid,
-    PivotStyleLayout, PivotStyleOptions, PivotTable, PivotValue, PivotValueFilter, PivotValueOp, RangeRef, VALUE_FILTERS, VALUES_FIELD, abs_range,
-    func_caption, func_from, number_to_text, quote_sheet, same, serial_from_iso_ymd,
+    BASE_ITEM_NEXT, BASE_ITEM_NONE, BASE_ITEM_PREVIOUS, CUSTOM_SUBTOTALS, CellRef, Ctx, DateSystem, EXT_GC_DATA_FIELD, EXT_X14_FIELD, EXT_X14_TABLE,
+    EXT_XPDL_TABLE, El, HashMap, IoError, LABEL_FILTERS, MAX_FIELDS, PivotBaseField, PivotBaseItem, PivotCalcField, PivotCalcItem, PivotColRole,
+    PivotCustomStyle, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLabelFilter, PivotLabelOp, PivotLayout, PivotRowRole, PivotScopeItem,
+    PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions, PivotTable, PivotValue, PivotValueFilter,
+    PivotValueOp, RangeRef, VALUE_FILTERS, VALUES_FIELD, abs_range, func_caption, func_from, number_to_text, quote_sheet, same, serial_from_iso_ymd,
 };
 use crate::xml::decode_xstring;
 use gridcraft_model::{
@@ -1071,7 +1071,12 @@ pub fn read_pivots(
         let warned = cx.warn_count;
         if let Some(mut pt) = read_table(cx, &x, &cache, caches.next_id) {
             let losses = cache.lossy || cx.warn_count > warned;
-            pt.import = gridcraft_model::PivotImport { refresh_on_load: cache.refresh_on_load, losses, unrefreshable: pt.import.unrefreshable };
+            pt.import = gridcraft_model::PivotImport {
+                refresh_on_load: cache.refresh_on_load,
+                losses,
+                unrefreshable: pt.import.unrefreshable,
+                baked_styles: true,
+            };
             if cache.refresh_on_load && losses {
                 cx.warn(format!(
                     "PivotTable \"{}\" on sheet \"{sheet_name}\" is set to refresh when the file opens, but it uses something GridCraft can't compute (see the other warnings): it shows the result Excel last saved, not refreshed",
@@ -1402,6 +1407,8 @@ fn read_table_options(x: &El, first_axis: Option<&El>, pt: &mut PivotTable) {
     pt.data_caption = caption("dataCaption").filter(|c| c != "Values");
     pt.grand_total_caption = caption("grandTotalCaption");
     pt.empty_caption = caption("missingCaption").filter(|_| x.flag("showMissing", true));
+    pt.error_caption = x.flag("showError", false).then(|| x.attr("errorCaption").unwrap_or("").to_string());
+    pt.preserve_formatting = x.flag("preserveFormatting", true);
     pt.show_values_row = !x14_ext(x, EXT_X14_TABLE).is_some_and(|e| e.flag("hideValuesRow", false));
     pt.classic_layout = x.flag("gridDropZones", false);
 }
@@ -1440,11 +1447,41 @@ fn parse_data_field_show_as(
             PivotShowAs::Normal
         }
     };
-    let base_field_idx = d.attr_i64("baseField").filter(|i| *i >= 0).map(|i| i as usize);
+    let raw_bf = d.attr_i64("baseField").filter(|i| *i >= 0).map(|i| i as usize);
+    let raw_bi = d.attr_u32("baseItem");
     let default_axis_bf = axis_ix.first().copied();
-    let is_default_axis_bf = matches!(show_as, PivotShowAs::RunningTotal | PivotShowAs::Rank) && base_field_idx == default_axis_bf;
-    let base_field = if show_as.uses_base_field() && !is_default_axis_bf {
-        base_field_idx.and_then(|bfi| {
+    let uses_base_item = show_as.uses_base_item();
+    // Excel writes `baseField="0" baseItem="0"` as a placeholder on modes that don't use a base field.
+    let excel_dummy =
+        !uses_base_item && !show_as.uses_base_field() && raw_bf == Some(0) && matches!(raw_bi, None | Some(0) | Some(BASE_ITEM_NONE));
+    let base_item = if raw_bf.is_none() || excel_dummy {
+        None
+    } else {
+        let bf_idx = raw_bf.or(default_axis_bf).unwrap_or(0);
+        match raw_bi {
+            None | Some(BASE_ITEM_NONE) => None,
+            Some(0) if show_as.uses_base_field() && !uses_base_item => None,
+            Some(BASE_ITEM_PREVIOUS) => Some(PivotBaseItem::Previous),
+            Some(BASE_ITEM_NEXT) => Some(PivotBaseItem::Next),
+            Some(k) => {
+                let idx = k as usize;
+                cache.fields.get(bf_idx).and_then(|cf| {
+                    let labels = cf.labels();
+                    let resolved = match pfs.get(bf_idx).and_then(|pf| pf.child("items")) {
+                        Some(its) => its.kids("item").nth(idx).and_then(|it| it.attr_u32("x")).and_then(|sx| labels.get(sx as usize)),
+                        None => labels.get(idx),
+                    };
+                    resolved.map(|lbl| PivotBaseItem::Item(lbl.clone()))
+                })
+            }
+        }
+    };
+    let is_default_axis_bf =
+        matches!(show_as, PivotShowAs::RunningTotal | PivotShowAs::Rank) && base_item.is_none() && raw_bf == default_axis_bf;
+    let base_field = if excel_dummy || is_default_axis_bf {
+        None
+    } else {
+        raw_bf.and_then(|bfi| {
             if let Some(af) = axis_ix.iter().position(|&x| x == bfi).and_then(|pos| pt.rows.iter().chain(&pt.columns).nth(pos)) {
                 let shares_col_and_dg =
                     pt.rows.iter().chain(&pt.columns).filter(|o| same(&o.source_col, &af.source_col) && o.date_group == af.date_group).count() > 1;
@@ -1464,26 +1501,6 @@ fn parse_data_field_show_as(
             }
             Some(PivotBaseField { source_col: cf.name.clone(), date_group: PivotDateGroup::None })
         })
-    } else {
-        None
-    };
-    let base_item = if show_as.uses_base_item() {
-        d.attr_u32("baseItem").and_then(|bi| match bi {
-            1_048_828 => Some(PivotBaseItem::Previous),
-            1_048_829 => Some(PivotBaseItem::Next),
-            idx if idx as usize == OOXML_SENTINEL_ITEM => None,
-            idx => base_field_idx.and_then(|bfi| {
-                let cf = cache.fields.get(bfi)?;
-                let labels = cf.labels();
-                let resolved = match pfs.get(bfi).and_then(|pf| pf.child("items")) {
-                    Some(its) => its.kids("item").nth(idx as usize).and_then(|it| it.attr_u32("x")).and_then(|sx| labels.get(sx as usize)),
-                    None => labels.get(idx as usize),
-                };
-                resolved.map(|lbl| PivotBaseItem::Item(lbl.clone()))
-            }),
-        })
-    } else {
-        None
     };
     (show_as, base_field, base_item)
 }
@@ -1635,9 +1652,9 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
     let table_layout = pt.layout;
     let table_subtotals = pt.subtotals;
     let table_subtotals_top = pt.subtotals_top;
-    // Lower-cased names of the fields already filtered on an axis, the first of which wins (as
-    // `same` compares them): scanning the filters for each field would be quadratic.
-    let mut axis_filtered: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Lower-cased (name, date_group) pairs already filtered on an axis, the first of which wins
+    // (as `same` compares names): keeps multi-level date filters on the same source column apart.
+    let mut axis_filtered: HashSet<String> = HashSet::new();
     // (fields, position of Σ Values (`-2`) among them)
     let mut axis = |cx: &mut Ctx<'_>, list: &[i64], filters: &mut Vec<PivotFilter>| -> (Vec<PivotField>, Option<usize>) {
         let mut v = Vec::new();
@@ -1687,6 +1704,7 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
                 let own_top = e.flag("subtotalTop", true);
                 f.subtotal_top = (own_top != table_subtotals_top).then_some(own_top);
                 f.repeat_labels = x14_ext(e, EXT_X14_FIELD).is_some_and(|x| x.flag("fillDownLabels", false));
+                f.insert_blank_row = e.flag("insertBlankRow", false);
                 if group == PivotDateGroup::None {
                     f.number_format = pivot_number_format(e, cx);
                 }
