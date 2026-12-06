@@ -45,10 +45,24 @@ pub(super) struct FieldItems {
     index: HashMap<String, u32>,
 }
 
-/// Sort classes: numbers, text, logicals, errors, dates (a number whose own cell has a date
-/// format, which Excel caches as `<d>` and sorts after errors), blanks.
+/// Sort classes: numbers (0), text (1), logicals (2), errors (3), dates (4 — a number whose own
+/// cell has a date format, which Excel caches as `<d>` and sorts after errors, or a date group),
+/// blanks (5).
+const DATE_CLASS: u8 = 4;
+const BLANK_CLASS: u8 = 5;
+
 fn cmp_items(a: &Item, b: &Item) -> Ordering {
     a.class.cmp(&b.class).then(a.num.total_cmp(&b.num)).then_with(|| gridcraft_core::compare_text(&a.text, &b.text))
+}
+
+/// Descending item order: reverses non-blank items while keeping `(blank)` last, as Excel does.
+fn cmp_items_desc(a: &Item, b: &Item) -> Ordering {
+    match (a.class == BLANK_CLASS, b.class == BLANK_CLASS) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => cmp_items(b, a),
+    }
 }
 
 /// (identity key, item) for a source value under a field's date grouping; `date` marks a number
@@ -66,10 +80,11 @@ fn make_item(wb: &Workbook, v: &Value, group: PivotDateGroup, fmt: &str, date: b
         rank: None,
     };
     match v {
-        Value::Empty => ("b".into(), it(Value::Empty, "(blank)".into(), 5, 0.0, false)),
+        Value::Empty => ("b".into(), it(Value::Empty, "(blank)".into(), BLANK_CLASS, 0.0, false)),
         Value::Number(n) => {
             if group != PivotDateGroup::None
                 && let Some(dt) = datetime_from_serial(wb.date_system, *n)
+                && dt.day > 0
             {
                 let mon = MONTHS.get(dt.month.saturating_sub(1) as usize).copied().unwrap_or("Jan");
                 let (label, key) = match group {
@@ -81,10 +96,10 @@ fn make_item(wb: &Workbook, v: &Value, group: PivotDateGroup, fmt: &str, date: b
                     PivotDateGroup::Months => (mon.to_string(), dt.month as f64),
                     _ => (format!("{}-{mon}", dt.day), (dt.month * 100 + dt.day) as f64),
                 };
-                return (format!("g{key}"), it(Value::text(label.as_str()), label, 0, key, false));
+                return (format!("g{key}"), it(Value::text(label.as_str()), label, DATE_CLASS, key, false));
             }
             let shown = crate::display::format(v, fmt, wb);
-            let class = if date { 4 } else { 0 };
+            let class = if date { DATE_CLASS } else { 0 };
             (format!("n{}", n.to_bits()), it(v.clone(), shown.text, class, *n, true))
         }
         Value::Text(t) => (format!("t{}", t.to_lowercase()), it(v.clone(), t.to_string(), 1, 0.0, false)),
@@ -107,6 +122,29 @@ impl FieldItems {
         self.items.push(item);
         self.index.insert(key, i);
         i
+    }
+    /// Interns a calculated item label (text item) if not already present, returning its item id.
+    /// Refuses any name that already exists (by Unicode case-insensitive match or intern key).
+    pub(super) fn intern_calc_item(&mut self, name: &str, first: usize) -> Option<u32> {
+        let lower = name.to_lowercase();
+        let key = format!("t{lower}");
+        if self.index.contains_key(&key) || self.find(name).is_some() {
+            return None;
+        }
+        let i = self.items.len() as u32;
+        self.items.push(Item {
+            value: Value::text(name),
+            label: name.to_string(),
+            class: 1,
+            num: 0.0,
+            text: lower,
+            first,
+            formatted: false,
+            caption: None,
+            rank: None,
+        });
+        self.index.insert(key, i);
+        Some(i)
     }
     pub(super) fn get(&self, i: u32) -> Option<&Item> {
         self.items.get(i as usize)
@@ -287,7 +325,7 @@ pub fn slicer_tiles(wb: &Workbook, pt: &PivotTable, sheet: usize, field: &str, s
     let mut items: Vec<(Item, bool)> = fi.items.into_iter().zip(data).collect();
     match sort {
         PivotSort::Asc => items.sort_by(|a, b| cmp_items(&a.0, &b.0)),
-        PivotSort::Desc => items.sort_by(|a, b| cmp_items(&b.0, &a.0)),
+        PivotSort::Desc => items.sort_by(|a, b| cmp_items_desc(&a.0, &b.0)),
         PivotSort::None => {}
     }
     if cross == SlicerCrossFilter::ShowItemsWithDataAtTop {
@@ -492,7 +530,7 @@ pub(super) fn build_tree(paths: &[&[u32]], depth: usize, fields: &[&PivotField],
     let by_label = |a: &Node, b: &Node| match (fi.get(a.item), fi.get(b.item)) {
         (Some(x), Some(y)) => match field.sort {
             PivotSort::Asc => cmp_items(x, y),
-            PivotSort::Desc => cmp_items(y, x),
+            PivotSort::Desc => cmp_items_desc(x, y),
             PivotSort::None => x.rank.unwrap_or(usize::MAX).cmp(&y.rank.unwrap_or(usize::MAX)).then_with(|| {
                 // Date groups are in date order, like the groups Excel's cache lists.
                 if field.date_group == PivotDateGroup::None { x.first.cmp(&y.first) } else { cmp_items(x, y) }

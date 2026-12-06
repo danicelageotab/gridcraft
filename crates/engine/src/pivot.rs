@@ -12,12 +12,12 @@ use gridcraft_core::date::datetime_from_serial;
 pub use gridcraft_core::quote_sheet;
 use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, number_to_text, split_sheet};
 use gridcraft_model::{
-    Cell, Chart, Color, HAlign, NumFmt, PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotIndexError, PivotItemRef,
-    PivotLayout, PivotLookup, PivotRowRole, PivotShowAs, PivotSort, PivotSource, PivotStyleGrid, PivotStyleLayout, PivotTable, PivotValue, Series,
-    SlicerCrossFilter, Style, StyleId, Workbook,
+    Cell, Chart, Color, HAlign, NumFmt, PivotBaseField, PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotIndexError,
+    PivotItemRef, PivotLayout, PivotLookup, PivotRowRole, PivotShowAs, PivotSort, PivotSource, PivotStyleGrid, PivotStyleLayout, PivotTable,
+    PivotValue, Series, SlicerCrossFilter, Style, StyleId, Workbook,
 };
 
-use crate::pivot_calc::CalcSet;
+use crate::pivot_calc::{CalcItemSet, CalcSet};
 
 #[cfg(test)]
 mod binding_tests;
