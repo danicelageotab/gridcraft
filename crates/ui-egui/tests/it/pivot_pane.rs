@@ -120,18 +120,7 @@ fn report_layout_dropdown_reflects_active_layout_and_updates_on_selection() {
         .unwrap();
     session.execute("selection.set", json!({"cell": "D3"})).unwrap();
 
-    let mut h = egui_kittest::Harness::builder()
-        .with_context_setup(gridcraft_ui_egui::framework::install_headless)
-        .with_size(vec2(1200.0, 800.0))
-        .build_ui_state(
-            |ui, app: &mut SheetApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            crate::common::app(session),
-        );
-    h.run_steps(4);
+    let mut h = crate::common::harness_with(crate::common::builder().with_size(vec2(1200.0, 800.0)), crate::common::app(session), 4);
 
     assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Report Layout").value().as_deref(), Some("Compact"));
     h.get_by_role_and_label(Role::ComboBox, "Report Layout").click();

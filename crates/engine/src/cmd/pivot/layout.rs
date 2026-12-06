@@ -101,6 +101,9 @@ pub(super) fn group(s: &mut Session, p: &Json) -> Result<Json> {
             if !src.numeric.get(c).copied().unwrap_or(false) {
                 return Err(other("Cannot group that selection."));
             }
+            if pt.calculated_items.iter().any(|ci| ci.field.eq_ignore_ascii_case(&field)) {
+                return Err(other("Cannot group a field that has calculated items."));
+            }
         }
         let (prev, canonical) = {
             let f = axis_field(C, pt, &field)?;
@@ -327,6 +330,7 @@ pub(super) fn change_source(s: &mut Session, p: &Json) -> Result<Json> {
         let calculated = &pt.calculated_fields;
         pt.values.retain(|f| calculated.iter().any(|c| c.name.eq_ignore_ascii_case(f.source_col.trim())) || keep(&f.source_col, &mut dropped));
         pt.filters.retain(|f| keep(&f.source_col, &mut dropped));
+        pt.calculated_items.retain(|ci| src.col(&ci.field).is_some());
         drop(src);
         let area = cx.refresh_pivot_report(si, pi, replace).map_err(other)?;
         Ok(json!({"source": source, "dropped": dropped, "range": area.a1()}))

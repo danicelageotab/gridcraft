@@ -38,7 +38,7 @@ pub use home::FONTS;
 use home::home;
 use insert::{draw, insert};
 use page_layout::page_layout;
-pub(crate) use pivot_tabs::{ANALYZE, DESIGN, field_list_enabled};
+pub(crate) use pivot_tabs::{ANALYZE, DESIGN, field_list_enabled, set_field_list_enabled};
 use review::review;
 pub(crate) use shortcuts::quick_analysis;
 pub use shortcuts::shortcut;
