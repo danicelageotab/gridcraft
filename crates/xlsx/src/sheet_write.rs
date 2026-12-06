@@ -783,14 +783,16 @@ fn build_sheet_printing(sheet: &Sheet, print: &mut CraftPrint, kept: &crate::pas
     });
     let paper_size = paper_id(&p.paper);
     let custom_paper = if paper_size.is_none() { gridcraft_model::paper::size_pt(&p.paper) } else { None };
+    let (fit_width, fit_height) = p.fit_dimensions();
+    let non_default_fit = (fit_width, fit_height) != (1, 1);
     print.setup = Some(CraftPageSetup {
         paper_size: paper_size.filter(|&id| id != 1),
         paper_width: custom_paper.map(|(w, _)| format!("{w}pt")),
         paper_height: custom_paper.map(|(_, h)| format!("{h}pt")),
         scale: (p.scale != 100 && (10..=400).contains(&p.scale)).then_some(u32::from(p.scale)),
         first_page_number: p.first_page_number,
-        fit_to_width: p.fit_to.map(|(w, _)| u32::from(w)).filter(|&w| w != 1),
-        fit_to_height: p.fit_to.map(|(_, h)| u32::from(h)).filter(|&h| h != 1),
+        fit_to_width: non_default_fit.then_some(u32::from(fit_width)),
+        fit_to_height: non_default_fit.then_some(u32::from(fit_height)),
         page_order: (p.page_order != PageOrder::DownThenOver).then(|| p.page_order.id().to_string()),
         orientation: Some(if p.orientation == Orientation::Landscape { "landscape" } else { "portrait" }.to_string()),
         use_first_page_number: p.first_page_number.map(|_| true),

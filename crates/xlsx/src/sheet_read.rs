@@ -529,11 +529,11 @@ fn apply_xml_print(root: &El, fit_to_page: bool, sheet: &mut Sheet) {
         if let Some(s) = ps.attr_u32("scale") {
             sheet.print.scale = s.clamp(10, 400) as u16;
         }
-        if fit_to_page {
-            let w = ps.attr_u32("fitToWidth").unwrap_or(1).min(32767) as u16;
-            let h = ps.attr_u32("fitToHeight").unwrap_or(1).min(32767) as u16;
-            sheet.print.fit_to = Some((w, h));
-        }
+        let w = ps.attr_u32("fitToWidth").unwrap_or(1).min(32767) as u16;
+        let h = ps.attr_u32("fitToHeight").unwrap_or(1).min(32767) as u16;
+        sheet.print.set_fit_to_page(fit_to_page, (w, h));
+    } else if fit_to_page {
+        sheet.print.set_fit_to_page(true, (1, 1));
     }
     if let Some(hf) = root.child("headerFooter") {
         let pr = &mut sheet.print;
