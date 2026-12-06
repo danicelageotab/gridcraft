@@ -681,8 +681,10 @@ fn write_sheet_drawing_rel(
         Some(ids) => sheet.controls.iter().enumerate().map(|(i, c)| (c, ids.control(sheet, i))).collect(),
         None => Vec::new(),
     };
+    let opaque_drawings: Vec<&gridcraft_model::OpaqueDrawing> =
+        sheet.opaque_drawings.iter().filter(|o| !o.is_timeline() || kept.keeps_timeline_drawing(o.timeline_name())).collect();
     let mut drels = Rels::default();
-    crate::passthrough::write_opaque_drawing_parts(sheet, &mut drels, out);
+    crate::passthrough::write_opaque_drawing_parts(&opaque_drawings, &mut drels, out);
     let proxies = kept.control_proxies(&mut drels);
     if images.is_empty()
         && sheet.charts.is_empty()
@@ -690,7 +692,7 @@ fn write_sheet_drawing_rel(
         && slicers.is_empty()
         && stand_ins.is_empty()
         && proxies.is_empty()
-        && sheet.opaque_drawings.is_empty()
+        && opaque_drawings.is_empty()
     {
         return None;
     }
@@ -745,7 +747,7 @@ fn write_sheet_drawing_rel(
             objs.push(Obj::Slicer(sl, p.name.clone()));
         }
     }
-    objs.extend(sheet.opaque_drawings.iter().map(Obj::Opaque));
+    objs.extend(opaque_drawings.into_iter().map(Obj::Opaque));
     let objects = objs.iter().filter_map(|o| match o {
         Obj::Image(i, _) => Some(DrawingRef::Image(i.id)),
         Obj::Shape(s) => Some(DrawingRef::Shape(s.id)),

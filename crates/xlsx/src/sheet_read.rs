@@ -1267,7 +1267,7 @@ pub fn parse_sqref(s: Option<&str>) -> Vec<RangeRef> {
 }
 
 /// Worksheet extensions: x14 data validations and sparklines. `rels` are the sheet's
-/// relationships (the slicer parts a table slicer list names).
+/// relationships (the slicer parts a slicer list names).
 fn read_ext(cx: &mut Ctx<'_>, e: &El, rels: &[Rel], sheet: &mut Sheet, cf_kept_ranges: &mut usize) {
     let slicer_parts: HashSet<&str> =
         rels.iter().filter(|r| !r.external && r.kind.eq_ignore_ascii_case("slicer") && cx.pkg.has(&r.target)).map(|r| r.id.as_str()).collect();

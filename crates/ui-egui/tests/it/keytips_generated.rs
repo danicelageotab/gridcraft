@@ -1039,7 +1039,10 @@ fn keytip_htn_() {
 fn keytip_htp_() {
     let mut h = harness(blank());
     sequence(&mut h, "HTP", false);
-    assert!(h.state().message.is_some() || h.state().toast.is_some(), "HTP must invoke table.style and surface its missing-params error");
+    assert!(h.state().dialog.is_none(), "HTP must not open a dialog");
+    assert!(h.state().message.is_none(), "HTP must not open a message box");
+    assert!(h.state().toast.is_none(), "HTP must not raise a toast");
+    assert!(h.state().session.journal.is_empty(), "HTP must not journal");
 }
 
 #[test]

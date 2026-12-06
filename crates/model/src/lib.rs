@@ -38,9 +38,10 @@ pub use macros::*;
 pub use password::PasswordHash;
 pub use pivot_source::{FoundSource, PivotSource, SavedSource};
 pub use preserved::{
-    OpaqueDrawing, OpaqueDrawingParts, Preserved, PreservedCellMeta, PreservedChart, PreservedControlProxies, PreservedIndex, PreservedIndexed,
-    PreservedMetadata, PreservedName, PreservedNoteFill, PreservedNoteFills, PreservedObjectLink, PreservedObjectLinks, PreservedPart,
-    PreservedPivot, PreservedRel, PreservedSheet, PreservedSheetKind, PreservedTable, PreservedTableColumn, PreservedTheme, PreservedXml,
+    OpaqueDrawing, OpaqueDrawingKind, OpaqueDrawingParts, Preserved, PreservedCellMeta, PreservedChart, PreservedControlProxies, PreservedIndex,
+    PreservedIndexed, PreservedMetadata, PreservedName, PreservedNoteFill, PreservedNoteFills, PreservedObjectLink, PreservedObjectLinks,
+    PreservedPart, PreservedPivot, PreservedRel, PreservedSheet, PreservedSheetKind, PreservedTable, PreservedTableColumn, PreservedTheme,
+    PreservedXml,
 };
 pub use python::{PyCode, PyOutput};
 pub use rich::{FontScheme, RichId, RichText, RichTexts, RunColor, RunColorSource, RunFont, TextRun};

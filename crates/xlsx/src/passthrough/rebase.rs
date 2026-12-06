@@ -7,16 +7,20 @@ pub struct SheetKept<'a> {
     p: Option<&'a Preserved>,
     names: NameMap,
     ids: HashMap<String, String>,
+    /// Lowercased `<timeline name="..."/>` values surviving in this sheet's written timeline parts.
+    live_timeline_names: HashSet<String>,
 }
 
 impl<'a> SheetKept<'a> {
     /// Writes the sheet's kept parts and adds their relationships to the sheet's.
     pub fn write(sheet: &'a Sheet, rels: &mut Rels, out: &mut Out) -> SheetKept<'a> {
-        let Some(p) = sheet.preserved.as_deref() else { return SheetKept { p: None, names: NameMap::new(), ids: HashMap::new() } };
-        let owned = sheet_owned_parts(p);
+        let Some(p) = sheet.preserved.as_deref() else {
+            return SheetKept { p: None, names: NameMap::new(), ids: HashMap::new(), live_timeline_names: HashSet::new() };
+        };
+        let mut owned = sheet_owned_parts(p);
         // A kept PivotTable whose cache wasn't kept with the workbook is left out.
-        let (wb_names, cache_ids) = (&out.kept.wb_names, &out.kept.cache_ids);
-        let orphan: HashSet<String> = owned
+        let (wb_names, cache_ids, live_timeline_caches) = (&out.kept.wb_names, &out.kept.cache_ids, &out.kept.live_timeline_caches);
+        let mut orphan: HashSet<String> = owned
             .iter()
             .filter(|q| {
                 let direct = q.rels.iter().filter(|r| !r.external && is_kind(r, &["pivotCacheDefinition"]));
@@ -30,6 +34,23 @@ impl<'a> SheetKept<'a> {
             })
             .map(|q| normalize(&q.name))
             .collect();
+        let mut live_timeline_names = HashSet::new();
+        for q in &mut owned {
+            if !q.content_type.eq_ignore_ascii_case("application/vnd.ms-excel.timeline+xml") {
+                continue;
+            }
+            match filter_timeline_part(&q.data, live_timeline_caches) {
+                Some((patched, names)) => {
+                    if let Some(bytes) = patched {
+                        q.data = Arc::from(bytes);
+                    }
+                    live_timeline_names.extend(names);
+                }
+                None => {
+                    orphan.insert(normalize(&q.name));
+                }
+            }
+        }
         let (parts, sheet_rels): (Cow<'_, [PreservedPart]>, Cow<'_, [PreservedRel]>) = if orphan.is_empty() {
             (Cow::Borrowed(&owned), Cow::Borrowed(&p.rels))
         } else {
@@ -40,7 +61,7 @@ impl<'a> SheetKept<'a> {
         };
         let names = write_parts(out, parts.iter());
         let ids = attach(rels, &sheet_rels, &names);
-        SheetKept { p: Some(p), names, ids }
+        SheetKept { p: Some(p), names, ids, live_timeline_names }
     }
 
     /// Drawing relationships have their own id space, separate from the worksheet's.
@@ -193,10 +214,99 @@ impl<'a> SheetKept<'a> {
         format!("<ext uri=\"{EXT_SHEET_TIMELINES}\" xmlns:x15=\"{NS_X15}\"><x15:timelineRefs>{refs}</x15:timelineRefs></ext>")
     }
 
+    /// Whether a kept timeline drawing frame (`<timeslicer>`) still has a live backing timeline
+    /// part and `x15:timelineRef` on this sheet.
+    pub fn keeps_timeline_drawing(&self, name: Option<&str>) -> bool {
+        let Some(p) = self.p else { return false };
+        if !p.elements.iter().any(|e| e.slot == SLOT_TIMELINE_REF && self.ids.contains_key(&e.xml)) {
+            return false;
+        }
+        match name {
+            Some(n) => self.live_timeline_names.contains(&n.to_ascii_lowercase()),
+            None => !self.live_timeline_names.is_empty(),
+        }
+    }
+
     fn slot(&self, slot: &str) -> String {
         let Some(p) = self.p else { return String::new() };
         p.elements.iter().filter(|e| e.slot == slot).filter_map(|e| remap(&e.xml, &self.ids)).collect()
     }
+}
+
+/// Filters `<timeline>` elements in an `xl/timelines/timeline*.xml` part against surviving
+/// workbook timeline caches. Returns `None` when no `<timeline>` survives (prune the part), or
+/// `Some((optional_patched_xml, surviving_lowercased_names))`.
+fn filter_timeline_part(data: &[u8], live_caches: &HashSet<String>) -> Option<(Option<Vec<u8>>, Vec<String>)> {
+    if live_caches.is_empty() {
+        return None;
+    }
+    let text = xml::to_utf8(data);
+    let mut reader = Reader::from_reader(text.as_ref());
+    let mut writer = Writer::new(Vec::with_capacity(data.len()));
+    let mut buf = Vec::new();
+    let mut live_names = Vec::new();
+    let mut kept_any = false;
+    let mut dropped_any = false;
+    let mut skip_depth: usize = 0;
+    let timeline_keep = |e: &BytesStart<'_>| -> Option<Option<String>> {
+        let mut cache = None;
+        let mut name = None;
+        for a in e.attributes().with_checks(false) {
+            let a = a.ok()?;
+            let local_k = a.key.local_name();
+            if local_k.as_ref() == "cache" {
+                cache = a.normalized_value(XmlVersion::Explicit1_0).ok().map(|v| v.to_ascii_lowercase());
+            } else if local_k.as_ref() == "name" {
+                name = a.normalized_value(XmlVersion::Explicit1_0).ok().map(|v| v.to_ascii_lowercase());
+            }
+        }
+        Some(cache.filter(|c| live_caches.contains(c)).map(|_| name.unwrap_or_default()))
+    };
+    loop {
+        let ev = reader.read_event_into(&mut buf).ok()?;
+        if skip_depth > 0 {
+            match ev {
+                Event::Eof => break,
+                Event::Start(_) => skip_depth += 1,
+                Event::End(_) => skip_depth -= 1,
+                _ => {}
+            }
+            buf.clear();
+            continue;
+        }
+        match ev {
+            Event::Eof => break,
+            Event::Start(e) if e.name().local_name().as_ref() == "timeline" => match timeline_keep(&e)? {
+                Some(name) => {
+                    kept_any = true;
+                    if !name.is_empty() {
+                        live_names.push(name);
+                    }
+                    writer.write_event(Event::Start(e)).ok()?;
+                }
+                None => {
+                    dropped_any = true;
+                    skip_depth = 1;
+                }
+            },
+            Event::Empty(e) if e.name().local_name().as_ref() == "timeline" => match timeline_keep(&e)? {
+                Some(name) => {
+                    kept_any = true;
+                    if !name.is_empty() {
+                        live_names.push(name);
+                    }
+                    writer.write_event(Event::Empty(e)).ok()?;
+                }
+                None => dropped_any = true,
+            },
+            ev => writer.write_event(ev).ok()?,
+        }
+        buf.clear();
+    }
+    if !kept_any {
+        return None;
+    }
+    Some((dropped_any.then(|| writer.into_inner()), live_names))
 }
 
 /// The parts that hang off a table part, and the file's numbering of the table's columns, for a

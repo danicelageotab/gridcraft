@@ -89,23 +89,22 @@ use std::fmt::Write as _;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
-use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS};
-use gridcraft_model::{
-    Anchor, Cell, Chart, Preserved, PreservedCellMeta, PreservedChart, PreservedControlProxies, PreservedIndex, PreservedIndexed, PreservedMetadata,
-    PreservedName, PreservedNoteFill, PreservedNoteFills, PreservedPart, PreservedRel, PreservedSheet, PreservedSheetKind, PreservedTable,
-    PreservedTableColumn, PreservedTheme, PreservedXml, Sheet, Table, Visibility, Workbook,
-};
-use quick_xml::events::attributes::Attribute;
-use quick_xml::events::{BytesStart, Event};
-use quick_xml::name::QName;
-use quick_xml::{Reader, Writer};
-
 use crate::IoError;
 use crate::package::{self, normalize};
 use crate::pivot::{CT_PIVOT_CACHE_DEF, CT_PIVOT_TABLE, ExternalPivot, KeptSource};
 use crate::read::Ctx;
 use crate::write::{NS_REL, Out, Rels, XML_DECL};
 use crate::xml::{self, esc_attr};
+use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS};
+use gridcraft_model::{
+    Anchor, Cell, Chart, OpaqueDrawing, Preserved, PreservedCellMeta, PreservedChart, PreservedControlProxies, PreservedIndex, PreservedIndexed,
+    PreservedMetadata, PreservedName, PreservedNoteFill, PreservedNoteFills, PreservedPart, PreservedRel, PreservedSheet, PreservedSheetKind,
+    PreservedTable, PreservedTableColumn, PreservedTheme, PreservedXml, Sheet, Table, Visibility, Workbook,
+};
+use quick_xml::events::attributes::Attribute;
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::name::QName;
+use quick_xml::{Reader, Writer, XmlVersion};
 
 mod names;
 mod objects;

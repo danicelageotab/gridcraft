@@ -1187,6 +1187,51 @@ fn has_external_preserved(sheet: &gridcraft_model::Sheet, pt: &PivotTable) -> bo
     sheet.preserved.as_deref().and_then(|p| find_passthrough_meta(p, pt)).is_some_and(|m| m.external_source)
 }
 
+/// Whether [`PivotWriter::add_sheet`] will emit a PivotTable part for `wb.sheets[si].pivots[idx]`.
+pub(crate) fn will_write_pivot(wb: &Workbook, catalog: Option<&Workbook>, si: usize, idx: usize) -> bool {
+    let Some(sheet) = wb.sheet(si) else { return false };
+    let Some(pt) = sheet.pivots.get(idx) else { return false };
+    if let Some(cached) = &pt.cached {
+        if let PivotCacheKind::Consolidation(c) = &cached.kind
+            && consolidation_xml(wb, si, c).is_err()
+        {
+            return false;
+        }
+        if cached.records.as_ref().is_some_and(|rs| {
+            (rs.len() as u64).saturating_mul(cached.fields.len() as u64) > MAX_RECORD_CELLS || rs.iter().any(|r| r.len() != cached.fields.len())
+        }) {
+            return false;
+        }
+        return true;
+    }
+    let has_preserved_parts = || {
+        let Some(p) = sheet.preserved.as_deref() else { return false };
+        let Some(meta) = find_passthrough_meta(p, pt) else { return false };
+        let tk = crate::package::normalize(meta.table_part);
+        let ck = crate::package::normalize(meta.cache_part);
+        p.parts.iter().any(|q| crate::package::normalize(&q.name) == tk) && p.parts.iter().any(|q| crate::package::normalize(&q.name) == ck)
+    };
+    if has_external_preserved(sheet, pt) && has_preserved_parts() {
+        return true;
+    }
+    let Some(catalog) = catalog else { return false };
+    let Ok(found) = wb.pivot_source(pt, si) else { return false };
+    let bound = bound_source(wb, catalog, pt, si, &found);
+    if matches!(bound, BoundSource::Hidden(_)) {
+        return false;
+    }
+    if found.rebound.is_none() && crate::passthrough::kept_pivot(sheet, pt).is_some() {
+        return true;
+    }
+    if let Some((src_si, r, _)) = resolve_pivot(wb, catalog, pt, si)
+        && r.count() <= MAX_SOURCE_CELLS
+        && wb.sheet(src_si).is_some()
+    {
+        return true;
+    }
+    found.rebound.is_none() && has_preserved_parts()
+}
+
 /// Whether a PivotChart names the PivotTable `name` of sheet `sheet_name`: a chart of the model (a
 /// kept chart part goes back only while its chart is as read) or a chart part kept as the file
 /// had it (a kept chart sheet's).

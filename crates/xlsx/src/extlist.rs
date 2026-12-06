@@ -3,11 +3,11 @@
 //! An extension is kept only when its URI is on an allowlist of entries that are one element
 //! holding attributes and nothing else: no children, no text, no relationship ids, no references
 //! to cells, names or parts GridCraft renumbers. They are rebuilt from the parsed element with the
-//! schema's attributes only, in source order. Extensions that point at other content (slicer
-//! caches and lists, timelines, the data model, PivotTable caches, Google Sheets custom data with
-//! its `r:id`) are left out: GridCraft rewrites or drops what they point at. Extensions GridCraft
-//! models itself (x14 conditional formats, data validations, sparklines) are read into the model
-//! and written by the sheet writer, never kept here. The x15 table slicer lists are written from
+//! schema's attributes only, in source order. Extensions that point at other content (the data
+//! model, PivotTable caches, Google Sheets custom data with its `r:id`) are left out:
+//! GridCraft rewrites or drops what they point at. Extensions GridCraft models itself (x14
+//! conditional formats, data validations, sparklines) are read into the model and written by the
+//! sheet writer, never kept here. The x14 PivotTable and x15 table slicer lists are written from
 //! the model by the slicer writer ([`crate::slicer::is_regenerated_ext`]): those holding only what
 //! it writes are neither kept nor counted. Every other extension is dropped and counted in a read
 //! warning.
@@ -146,8 +146,8 @@ fn warn_dropped(cx: &mut Ctx<'_>, owner: &str, list: &[String]) {
 
 /// Keeps the workbook's calcFeatures and allowlisted extensions from `ext_lst` (the workbook's
 /// `<extLst>`), in source order, as elements of slot `"ext"` of `p`; warns about the others but
-/// the table slicer list the slicer writer regenerates. `slicer_caches` are the ids of the
-/// workbook's relationships to slicer cache parts in the package.
+/// the slicer lists the slicer writer regenerates and timeline extensions kept by pass-through.
+/// `slicer_caches` are the ids of the workbook's relationships to slicer cache parts in the package.
 pub(crate) fn keep_workbook(
     cx: &mut Ctx<'_>,
     ext_lst: Option<&El>,
@@ -185,9 +185,9 @@ pub(crate) fn keep_workbook(
 }
 
 /// While a sheet is read: keeps the allowlisted extension `ext` of its `<extLst>` until
-/// [`keep_sheet`] attaches it, or counts it as dropped. Modelled extensions, and the table slicer
-/// list the slicer writer regenerates, are left to their readers. `slicer_parts` are the ids of
-/// the sheet's relationships to slicer parts in the package.
+/// [`keep_sheet`] attaches it, or counts it as dropped. Modelled extensions, the slicer lists
+/// the slicer writer regenerates, and kept timeline lists are left to their readers. `slicer_parts`
+/// are the ids of the sheet's relationships to slicer parts in the package.
 pub(crate) fn read_sheet_ext(cx: &mut Ctx<'_>, ext: &El, slicer_parts: &HashSet<&str>, timeline_parts: &HashSet<&str>) {
     if crate::slicer::is_regenerated_ext(ext, true, |id| slicer_parts.contains(id)) {
         return;

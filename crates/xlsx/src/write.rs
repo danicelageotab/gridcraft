@@ -786,7 +786,7 @@ fn write_sheets(
 ) -> (String, crate::passthrough::WorkbookKept, crate::pivot::PivotWriter, Vec<usize>) {
     // Kept content first: the chart, dialog and macro sheets among the worksheets need their
     // relationship ids. Macro sheets only go into a macro-enabled package, like the VBA project.
-    let kept = crate::passthrough::write_workbook(wb, wb_rels, out, macros);
+    let kept = crate::passthrough::write_workbook(wb, catalog, wb_rels, out, macros);
     let mut pivots = crate::pivot::PivotWriter::new(kept.pivot_cache_ids(), kept.pivot_cache_entries());
     let mut sheets_xml = String::new();
     let mut sheet_ids = Vec::with_capacity(wb.sheets.len());

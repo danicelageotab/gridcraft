@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use craft_xml::{El, Event, Options};
-use gridcraft_model::{Anchor, ChildTransform, DrawingRef, OpaqueDrawing, OpaqueDrawingParts, PreservedRel, Sheet};
+use gridcraft_model::{Anchor, ChildTransform, DrawingRef, OpaqueDrawing, OpaqueDrawingKind, OpaqueDrawingParts, PreservedRel, Sheet};
 
 use crate::package::{Rel, normalize};
 use crate::passthrough::{KeptReader, MAX_FRAGMENT, attribute_spans, raw_drawing_rels};
@@ -45,6 +45,15 @@ fn timeline_frame(e: &El) -> Option<&El> {
     }
     let gd = e.path(&["a:graphic", "a:graphicData"])?;
     (gd.attr("uri") == Some(TIMELINE) && gd.elements().any(|c| c.name == "timeslicer" || c.name.ends_with(":timeslicer"))).then_some(e)
+}
+
+fn timeline_name(frame: &El) -> Option<Arc<str>> {
+    let gd = frame.path(&["a:graphic", "a:graphicData"])?;
+    gd.elements()
+        .find(|c| c.name == "timeslicer" || c.name.ends_with(":timeslicer"))
+        .and_then(|c| c.attr("name"))
+        .filter(|n| !n.is_empty())
+        .map(Arc::from)
 }
 
 pub(super) fn is_timeline_ac(e: &El) -> bool {
@@ -92,12 +101,16 @@ impl<'a> Reader<'a> {
 
     pub(super) fn object(&mut self, cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, anchor: Anchor) -> Option<Result<u32, String>> {
         let kind = kind(e, &self.external_images)?;
+        let opaque_kind = match kind {
+            Kind::Timeline(frame) => OpaqueDrawingKind::Timeline(timeline_name(frame)),
+            Kind::Diagram(_) | Kind::Linked(_) => OpaqueDrawingKind::Other,
+        };
         let allowance = self.kept.opaque_drawing_allowance();
         let kept = self.keep(cx, e, kind).and_then(|(xml, package)| {
             // These are sheet-local temporary IDs, in a variant distinct from visible objects.
             // Finalize them after importing every visible object in the workbook.
             let index = u32::try_from(sheet.opaque_drawings.len()).map_err(|_| "too many kept drawing objects")?;
-            sheet.opaque_drawings.push(OpaqueDrawing { id: index, anchor, xml: Arc::from(xml), package: Arc::new(package) });
+            sheet.opaque_drawings.push(OpaqueDrawing { id: index, anchor, kind: opaque_kind, xml: Arc::from(xml), package: Arc::new(package) });
             Ok(index)
         });
         // A dropped object keeps nothing, so what it charged stays available to the rest.
