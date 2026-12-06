@@ -1452,8 +1452,7 @@ fn parse_data_field_show_as(
     let default_axis_bf = axis_ix.first().copied();
     let uses_base_item = show_as.uses_base_item();
     // Excel writes `baseField="0" baseItem="0"` as a placeholder on modes that don't use a base field.
-    let excel_dummy =
-        !uses_base_item && !show_as.uses_base_field() && raw_bf == Some(0) && matches!(raw_bi, None | Some(0) | Some(BASE_ITEM_NONE));
+    let excel_dummy = !uses_base_item && !show_as.uses_base_field() && raw_bf == Some(0) && matches!(raw_bi, None | Some(0) | Some(BASE_ITEM_NONE));
     let base_item = if raw_bf.is_none() || excel_dummy {
         None
     } else {
@@ -1476,8 +1475,7 @@ fn parse_data_field_show_as(
             }
         }
     };
-    let is_default_axis_bf =
-        matches!(show_as, PivotShowAs::RunningTotal | PivotShowAs::Rank) && base_item.is_none() && raw_bf == default_axis_bf;
+    let is_default_axis_bf = matches!(show_as, PivotShowAs::RunningTotal | PivotShowAs::Rank) && base_item.is_none() && raw_bf == default_axis_bf;
     let base_field = if excel_dummy || is_default_axis_bf {
         None
     } else {
@@ -1557,8 +1555,10 @@ fn read_unplaced_filters(cx: &mut Ctx<'_>, pfs: &[&El], cache: &CacheIn, placed_
             continue;
         }
         // Items of a grouping GridCraft can't compute could never match a source value.
-        if let Some(f) =
-            cache.fields.get(i).filter(|f| f.group.as_ref().is_some_and(|g| g.by.is_none() && g.numeric.is_none() && g.discrete.is_empty()))
+        if let Some(f) = cache
+            .fields
+            .get(i)
+            .filter(|f| f.group.as_ref().is_some_and(|g| g.by.is_none() && g.numeric.is_none() && extract_manual_groups(cache, g).is_none()))
         {
             cx.warn(format!("PivotTable \"{pt_name}\": the filter on grouped field \"{}\" is not supported and was ignored", f.name));
             continue;

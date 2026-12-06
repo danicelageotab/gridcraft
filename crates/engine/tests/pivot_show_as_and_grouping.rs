@@ -659,3 +659,78 @@ fn review_r3_m2_and_m3_values_position_and_stale_filter_cleanup() {
     s4.execute("pivot.group", json!({"field": "Sales", "by": "none"})).unwrap();
     assert!(pt(&s4).filters.is_empty(), "stale numeric filter must be dropped on ungroup");
 }
+
+#[test]
+fn review_r4_m1_and_m2_captioned_layout_props_and_multi_same_typed_filter() {
+    // M1: pivot.subtotals, pivot.reportLayout (repeatLabels), and pivot.blankRows target
+    // captioned & multi-level grouped axis chips via axis_field instead of only source_col.
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Date", "Region"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.group", json!({"field": "Date", "by": ["years", "quarters", "months"]})).unwrap();
+    s.execute("pivot.group", json!({"field": "Region", "items": ["East"], "name": "Coastal", "keepDetail": true})).unwrap();
+    // rows = [Years (Date), Quarters (Date), Date (Months), Region2 (Region manual), Region].
+    let res = s.execute("pivot.subtotals", json!({"field": "Quarters", "subtotal": false})).unwrap();
+    assert_eq!(res["field"], json!("Quarters"));
+    assert_eq!(pt(&s).rows[0].subtotal, None);
+    assert_eq!(pt(&s).rows[1].subtotal, Some(false));
+    assert_eq!(pt(&s).rows[2].subtotal, None);
+    assert_eq!(pt(&s).rows[3].subtotal, None);
+    assert_eq!(pt(&s).rows[4].subtotal, None);
+
+    // Targeting uncaptioned leaf "Date" hits index 2 (not index 0 "Years").
+    s.execute("pivot.reportLayout", json!({"field": "Date", "repeatLabels": true})).unwrap();
+    assert!(!pt(&s).rows[0].repeat_labels);
+    assert!(!pt(&s).rows[1].repeat_labels);
+    assert!(pt(&s).rows[2].repeat_labels);
+
+    // Targeting captioned manual group "Region2" hits index 3 (not index 4 "Region").
+    s.execute("pivot.blankRows", json!({"field": "Region2", "blankRows": true})).unwrap();
+    assert!(!pt(&s).rows[0].insert_blank_row);
+    assert!(!pt(&s).rows[1].insert_blank_row);
+    assert!(!pt(&s).rows[2].insert_blank_row);
+    assert!(pt(&s).rows[3].insert_blank_row);
+    assert!(!pt(&s).rows[4].insert_blank_row);
+
+    // M2: pivot.filter on multi_same fields runs typed inferred_keys AND hydrates selected on keys-only calls.
+    let mut m = Session::new();
+    m.new_workbook();
+    m.execute(
+        "range.setValues",
+        json!({"range": "A1", "values": [
+            ["Code", "Sales"],
+            [100, 10],
+            ["100", 20],
+            [null, 30],
+            ["(blank)", 40],
+            ["Other", 50],
+        ]}),
+    )
+    .unwrap();
+    // Ensure A3 is stored as text "100" rather than coerced to number 100.
+    m.execute("cell.set", json!({"cell": "A3", "input": "'100"})).unwrap();
+    m.execute("insert.pivotTable", json!({"source": "Sheet1!A1:B6", "rows": ["Code"], "values": ["Sales"]})).unwrap();
+    // Manual group with keepDetail: true -> multi_same = true (Code2 + ungrouped detail Code).
+    m.execute("pivot.group", json!({"field": "Code", "items": ["Other"], "name": "Misc", "keepDetail": true})).unwrap();
+    assert_eq!(pt(&m).rows.len(), 2);
+
+    // Typed numeric filter [100] must match only numeric 100 (Sales = 10), not text "100" (Sales = 20).
+    m.execute("pivot.filter", json!({"field": "Code", "selected": [100]})).unwrap();
+    let fl = &pt(&m).filters[0];
+    assert!(fl.selected_keys.is_some(), "multi_same typed numeric filter must populate selected_keys");
+    let gt_row = find_row(&m, "Grand Total").unwrap();
+    assert_eq!(val(&m, &CellRef::new(gt_row, 1).a1()), Value::Number(10.0));
+
+    // Typed null filter [null] must match only actual blank (Sales = 30), not literal "(blank)" (Sales = 40).
+    m.execute("pivot.filter", json!({"field": "Code", "selected": [null]})).unwrap();
+    assert_eq!(pt(&m).filters[0].selected_keys.as_deref(), Some(&["\0b".to_string()][..]));
+    let gt_row = find_row(&m, "Grand Total").unwrap();
+    assert_eq!(val(&m, &CellRef::new(gt_row, 1).a1()), Value::Number(30.0));
+
+    // Keys-only filter (selected omitted) must hydrate selected labels so Clear Filter / moves keep it.
+    m.execute("pivot.filter", json!({"field": "Code", "selected": null})).unwrap();
+    m.execute("pivot.filter", json!({"field": "Code", "keys": ["\0b"]})).unwrap();
+    assert_eq!(pt(&m).filters[0].selected.as_deref(), Some(&["(blank)".to_string()][..]));
+    assert_eq!(pt(&m).filters[0].selected_keys.as_deref(), Some(&["\0b".to_string()][..]));
+    let gt_row = find_row(&m, "Grand Total").unwrap();
+    assert_eq!(val(&m, &CellRef::new(gt_row, 1).a1()), Value::Number(30.0));
+}

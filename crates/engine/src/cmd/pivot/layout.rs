@@ -8,6 +8,97 @@ use super::{
     Result, Session, Workbook, bad, bool_param, edit, find_pivot, json, other, pv, split_sheet, str_param,
 };
 
+enum SelectedEntry {
+    Typed { label: String, key: String, is_number: bool },
+    Label(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_filter_selection(
+    wb: &Workbook,
+    src: &pv::Source,
+    source_col: &str,
+    group: PivotDateGroup,
+    explicit_keys: Option<Vec<String>>,
+    selected: Option<Vec<String>>,
+    entries: &[SelectedEntry],
+    has_typed: bool,
+) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    let inferred_keys = if explicit_keys.is_none() && has_typed {
+        let numeric_unsupported = group != PivotDateGroup::None
+            && entries.iter().any(|e| {
+                matches!(
+                    e,
+                    SelectedEntry::Typed { label, is_number: true, .. }
+                        if gridcraft_model::pivot_date_group_key(group, label).is_none()
+                )
+            });
+        if numeric_unsupported {
+            None
+        } else {
+            let has_label = entries.iter().any(|e| matches!(e, SelectedEntry::Label(_)));
+            let by_label: HashMap<String, Vec<String>> = if has_label {
+                let items = src.col(source_col).map(|c| pv::distinct_items(wb, src, c, group, 100_000)).unwrap_or_default();
+                let mut map: HashMap<String, Vec<String>> = HashMap::with_capacity(items.len());
+                for it in items {
+                    map.entry(it.label.to_lowercase()).or_default().push(it.key.clone());
+                    if let Some(raw) = it.raw_key() {
+                        map.entry(raw.to_string()).or_default().push(it.key);
+                    }
+                }
+                map
+            } else {
+                HashMap::new()
+            };
+            let mut resolved = Vec::with_capacity(entries.len());
+            let mut seen = HashSet::with_capacity(entries.len());
+            for entry in entries {
+                match entry {
+                    SelectedEntry::Typed { label, key, is_number } => {
+                        let k = if *is_number && group != PivotDateGroup::None {
+                            gridcraft_model::pivot_date_group_key(group, label).unwrap_or_else(|| key.clone())
+                        } else {
+                            key.clone()
+                        };
+                        if seen.insert(k.clone()) {
+                            resolved.push(k);
+                        }
+                    }
+                    SelectedEntry::Label(label) => {
+                        let lower = label.to_lowercase();
+                        if let Some(ks) = by_label.get(&lower) {
+                            for k in ks {
+                                if seen.insert(k.clone()) {
+                                    resolved.push(k.clone());
+                                }
+                            }
+                        } else {
+                            let fallback = gridcraft_model::pivot_date_group_key(group, label).unwrap_or_else(|| format!("\0t:{lower}"));
+                            if seen.insert(fallback.clone()) {
+                                resolved.push(fallback);
+                            }
+                        }
+                    }
+                }
+            }
+            Some(resolved)
+        }
+    } else {
+        None
+    };
+    let keys = explicit_keys.or(inferred_keys);
+    let selected = match (selected, &keys) {
+        (Some(sel), _) => Some(sel),
+        (None, Some(ks)) => {
+            let items = src.col(source_col).map(|c| pv::distinct_items(wb, src, c, group, 100_000)).unwrap_or_default();
+            let by_key: HashMap<&str, &str> = items.iter().map(|it| (it.key.as_str(), it.label.as_str())).collect();
+            Some(ks.iter().map(|k| by_key.get(k.as_str()).copied().unwrap_or(k.as_str()).to_string()).collect())
+        }
+        (None, None) => None,
+    };
+    (selected, keys)
+}
+
 pub(super) fn filter(s: &mut Session, p: &Json) -> Result<Json> {
     const C: &str = "pivot.filter";
     let field = str_param(p, "field").ok_or_else(|| bad(C, "missing `field`"))?.to_string();
@@ -29,10 +120,6 @@ pub(super) fn filter(s: &mut Session, p: &Json) -> Result<Json> {
         }
         Some(_) => return Err(bad(C, "`keys` is a list of item identity strings or null")),
     };
-    enum SelectedEntry {
-        Typed { label: String, key: String, is_number: bool },
-        Label(String),
-    }
     let mut entries: Vec<SelectedEntry> = Vec::new();
     let mut has_typed = false;
     let selected: Option<Vec<String>> = match p.get("selected") {
@@ -93,7 +180,20 @@ pub(super) fn filter(s: &mut Session, p: &Json) -> Result<Json> {
             let multi_same = pt.axis().filter(|a| a.source_col.eq_ignore_ascii_case(&af.source_col)).count() > 1;
             if multi_same || af.numeric_group.is_some() || !af.manual_groups.is_empty() {
                 let cap = (!af.manual_groups.is_empty()).then(|| af.header().to_string());
-                let keys = (af.numeric_group.is_none() && af.manual_groups.is_empty()).then_some(explicit_keys.clone()).flatten();
+                let (sel, keys) = if af.numeric_group.is_none() && af.manual_groups.is_empty() {
+                    resolve_filter_selection(wb, src, &af.source_col, af.date_group, explicit_keys, selected, &entries, has_typed)
+                } else {
+                    let sel = match (selected, explicit_keys) {
+                        (Some(sel), _) => Some(sel),
+                        (None, Some(ks)) => {
+                            let items = src.col(&af.source_col).map(|c| pv::distinct_items_for_field(wb, src, c, &af, 100_000)).unwrap_or_default();
+                            let by_key: HashMap<&str, &str> = items.iter().map(|it| (it.key.as_str(), it.label.as_str())).collect();
+                            Some(ks.iter().map(|k| by_key.get(k.as_str()).copied().unwrap_or(k.as_str()).to_string()).collect())
+                        }
+                        (None, None) => None,
+                    };
+                    (sel, None)
+                };
                 let matches_af = |pt: &PivotTable, f: &PivotFilter| -> bool {
                     f.source_col.eq_ignore_ascii_case(&af.source_col)
                         && f.numeric_group == af.numeric_group
@@ -102,7 +202,7 @@ pub(super) fn filter(s: &mut Session, p: &Json) -> Result<Json> {
                         && f.field_caption.as_deref().is_none_or(|fc| fc.eq_ignore_ascii_case(af.header()))
                 };
                 let target_idx = pt.filters.iter().position(|f| matches_af(pt, f));
-                match (target_idx, selected, keys) {
+                match (target_idx, sel, keys) {
                     (Some(_), None, None) => {
                         let keep: Vec<bool> = pt.filters.iter().map(|f| !matches_af(pt, f)).collect();
                         let mut iter = keep.into_iter();
@@ -136,78 +236,7 @@ pub(super) fn filter(s: &mut Session, p: &Json) -> Result<Json> {
         let field = canonical(C, src, &field)?;
         let group =
             pt.filters.iter().find(|f| f.source_col.eq_ignore_ascii_case(&field)).map_or_else(|| pt.implied_group(&field), |f| pt.filter_group(f));
-        let inferred_keys = if explicit_keys.is_none() && has_typed {
-            let numeric_unsupported = group != PivotDateGroup::None
-                && entries.iter().any(|e| {
-                    matches!(
-                        e,
-                        SelectedEntry::Typed { label, is_number: true, .. }
-                            if gridcraft_model::pivot_date_group_key(group, label).is_none()
-                    )
-                });
-            if numeric_unsupported {
-                None
-            } else {
-                let has_label = entries.iter().any(|e| matches!(e, SelectedEntry::Label(_)));
-                let by_label: HashMap<String, Vec<String>> = if has_label {
-                    let items = src.col(&field).map(|c| pv::distinct_items(wb, src, c, group, 100_000)).unwrap_or_default();
-                    let mut map: HashMap<String, Vec<String>> = HashMap::with_capacity(items.len());
-                    for it in items {
-                        map.entry(it.label.to_lowercase()).or_default().push(it.key.clone());
-                        if let Some(raw) = it.raw_key() {
-                            map.entry(raw.to_string()).or_default().push(it.key);
-                        }
-                    }
-                    map
-                } else {
-                    HashMap::new()
-                };
-                let mut resolved = Vec::with_capacity(entries.len());
-                let mut seen = HashSet::with_capacity(entries.len());
-                for entry in &entries {
-                    match entry {
-                        SelectedEntry::Typed { label, key, is_number } => {
-                            let k = if *is_number && group != PivotDateGroup::None {
-                                gridcraft_model::pivot_date_group_key(group, label).unwrap_or_else(|| key.clone())
-                            } else {
-                                key.clone()
-                            };
-                            if seen.insert(k.clone()) {
-                                resolved.push(k);
-                            }
-                        }
-                        SelectedEntry::Label(label) => {
-                            let lower = label.to_lowercase();
-                            if let Some(ks) = by_label.get(&lower) {
-                                for k in ks {
-                                    if seen.insert(k.clone()) {
-                                        resolved.push(k.clone());
-                                    }
-                                }
-                            } else {
-                                let fallback = gridcraft_model::pivot_date_group_key(group, label).unwrap_or_else(|| format!("\0t:{lower}"));
-                                if seen.insert(fallback.clone()) {
-                                    resolved.push(fallback);
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(resolved)
-            }
-        } else {
-            None
-        };
-        let keys = explicit_keys.or(inferred_keys);
-        let selected = match (selected, &keys) {
-            (Some(sel), _) => Some(sel),
-            (None, Some(ks)) => {
-                let items = src.col(&field).map(|c| pv::distinct_items(wb, src, c, group, 100_000)).unwrap_or_default();
-                let by_key: HashMap<&str, &str> = items.iter().map(|it| (it.key.as_str(), it.label.as_str())).collect();
-                Some(ks.iter().map(|k| by_key.get(k.as_str()).copied().unwrap_or(k.as_str()).to_string()).collect())
-            }
-            (None, None) => None,
-        };
+        let (selected, keys) = resolve_filter_selection(wb, src, &field, group, explicit_keys, selected, &entries, has_typed);
         match pt.filters.iter().find(|f| f.source_col.eq_ignore_ascii_case(&field)) {
             Some(_) => {
                 pt.set_filter_with_keys(&field, selected, keys, group);
@@ -719,12 +748,7 @@ pub(super) fn layout(s: &mut Session, p: &Json) -> Result<Json> {
         }
         if let Some(v) = repeat {
             if let Some(name) = &target_field {
-                let f = pt
-                    .rows
-                    .iter_mut()
-                    .chain(pt.columns.iter_mut())
-                    .find(|f| f.source_col.eq_ignore_ascii_case(name))
-                    .ok_or_else(|| bad(C, format!("`{name}` is not in Rows or Columns")))?;
+                let f = axis_field(C, pt, name)?;
                 f.repeat_labels = v;
             } else {
                 for f in &mut pt.rows {
@@ -734,12 +758,7 @@ pub(super) fn layout(s: &mut Session, p: &Json) -> Result<Json> {
         }
         if let Some(v) = blank {
             if let Some(name) = &target_field {
-                let f = pt
-                    .rows
-                    .iter_mut()
-                    .chain(pt.columns.iter_mut())
-                    .find(|f| f.source_col.eq_ignore_ascii_case(name))
-                    .ok_or_else(|| bad(C, format!("`{name}` is not in Rows or Columns")))?;
+                let f = axis_field(C, pt, name)?;
                 f.insert_blank_row = v;
             } else {
                 for f in &mut pt.rows {
@@ -800,14 +819,9 @@ pub(super) fn subtotals(s: &mut Session, p: &Json) -> Result<Json> {
             },
         };
         return update(s, p, |pt, _, _| {
-            let f = pt
-                .rows
-                .iter_mut()
-                .chain(pt.columns.iter_mut())
-                .find(|f| f.source_col.eq_ignore_ascii_case(&field))
-                .ok_or_else(|| bad(C, format!("`{field}` is not in Rows or Columns")))?;
+            let f = axis_field(C, pt, &field)?;
             f.subtotal = setting;
-            Ok(json!({"field": f.source_col, "subtotal": f.subtotal}))
+            Ok(json!({"field": f.header(), "subtotal": f.subtotal}))
         });
     }
     let mode = str_param(p, "mode").unwrap_or("top");

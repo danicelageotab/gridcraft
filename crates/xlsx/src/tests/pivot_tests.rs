@@ -6357,3 +6357,61 @@ fn geoapp_1893_r3_m5_nested_and_malformed_discrete_pr_warns_with_losses() {
     assert!(pt_nested.import.losses, "nested <discretePr> must mark import.losses = true");
     assert!(pt_nested.rows.is_empty(), "nested <discretePr> must not bind source_col to non-database Region2: {:?}", pt_nested.rows);
 }
+
+/// GEOAPP-1893 R4 L1: unplaced hidden-item filters on malformed `<discretePr>` manual groups
+/// must be ignored with a warning rather than falling through to the ungrouped base field.
+#[test]
+fn geoapp_1893_r4_l1_unplaced_filter_on_malformed_discrete_pr_ignored() {
+    use gridcraft_model::PivotManualGroup;
+
+    let mut wb = workbook();
+    let report = wb.sheet_mut(1).unwrap();
+    report.pivots.clear();
+    report.pivots.push(PivotTable {
+        id: 1,
+        name: "Manual".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![PivotField {
+            source_col: "Region".into(),
+            caption: Some("Region2".into()),
+            manual_groups: vec![PivotManualGroup { name: "Coastal".into(), items: vec!["East".into(), "North".into()] }],
+            ..PivotField::default()
+        }],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        ..PivotTable::default()
+    });
+    let base_bytes = write_xlsx(&wb).unwrap();
+    let mut parts = unzip(&base_bytes);
+    let cache_key = "xl/pivotCache/pivotCacheDefinition1.xml".to_string();
+    let pt_key = "xl/pivotTables/pivotTable1.xml".to_string();
+
+    // Corrupt <discretePr> so extract_manual_groups returns None even though g.discrete is non-empty.
+    let cache_xml = String::from_utf8(parts[&cache_key].clone()).unwrap();
+    let bad_discrete = cache_xml.replace(r#"<x v="0"/>"#, r#"<x v="99"/>"#).replace(r#"<x v="1"/>"#, r#"<x v="99"/>"#);
+    assert_ne!(bad_discrete, cache_xml);
+    parts.insert(cache_key, bad_discrete.into_bytes());
+
+    // Unplace field 6 (Region2) from rows and add hidden items on its pivotField so read_unplaced_filters sees it.
+    let pt_xml = String::from_utf8(parts[&pt_key].clone()).unwrap();
+    let pt_xml = pt_xml.replace(r#"<rowFields count="1"><field x="6"/></rowFields>"#, r#"<rowFields count="1"><field x="0"/></rowFields>"#);
+    let start = pt_xml.find(r#"<pivotField axis="axisRow""#).expect("expected row pivotField");
+    let tail = &pt_xml[start..];
+    let close = tail.find("</pivotField>").map(|p| p + "</pivotField>".len()).or_else(|| tail.find("/>").map(|p| p + 2)).unwrap();
+    let pt_xml = format!(
+        r#"{}<pivotField showAll="0"><items count="2"><item x="0"/><item x="1" h="1"/></items></pivotField>{}"#,
+        &pt_xml[..start],
+        &tail[close..]
+    );
+    parts.insert(pt_key, pt_xml.into_bytes());
+
+    let refs: Vec<(&str, &[u8])> = parts.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let (back, rep) = read_xlsx(&super::make_zip(&refs)).unwrap();
+    assert!(
+        rep.warnings.iter().any(|w| w.contains("filter on grouped field") && w.contains("not supported and was ignored")),
+        "expected ignored unplaced grouped filter warning: {:?}",
+        rep.warnings
+    );
+    let pt_back = &back.sheet(1).unwrap().pivots[0];
+    assert!(pt_back.filters.is_empty(), "malformed <discretePr> unplaced filter must not attach to base column: {:?}", pt_back.filters);
+}

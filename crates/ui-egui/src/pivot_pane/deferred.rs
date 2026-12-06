@@ -335,6 +335,21 @@ fn place_in_area(info: &mut Json, field: &str, area: &str, func: Option<&str>, n
     }
 }
 
+fn find_axis_entry(arr: &[Json], field: &str) -> Option<usize> {
+    arr.iter()
+        .position(|e| e["caption"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(field)))
+        .or_else(|| arr.iter().position(|e| e["caption"].as_str().is_none() && e["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(field))))
+        .or_else(|| arr.iter().position(|e| e["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(field))))
+}
+
+fn axis_entry_mut<'a>(info: &'a mut Json, field: &str) -> Option<&'a mut Json> {
+    if let Some(i) = info["rows"].as_array().and_then(|arr| find_axis_entry(arr, field)) {
+        return info["rows"].as_array_mut()?.get_mut(i);
+    }
+    let i = info["columns"].as_array().and_then(|arr| find_axis_entry(arr, field))?;
+    info["columns"].as_array_mut()?.get_mut(i)
+}
+
 fn resolve_area_index(info: &Json, area: &str, params: &Json) -> Option<usize> {
     let arr = info[area].as_array()?;
     if let Some(index) = params["index"].as_u64().map(|i| i as usize) {
@@ -357,7 +372,7 @@ fn resolve_area_index(info: &Json, area: &str, params: &Json) -> Option<usize> {
             .enumerate()
             .filter(|(_, f)| f["report"].as_bool() != Some(false))
             .find_map(|(i, f)| f["field"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(field)).then_some(i)),
-        _ => arr.iter().position(|e| e["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(field))),
+        _ => find_axis_entry(arr, field),
     }
 }
 
@@ -513,14 +528,8 @@ fn preview_value_settings(info: &mut Json, params: &Json) {
 fn preview_axis_prop(info: &mut Json, params: &Json, prop: &str, param_key: &str) {
     let Some(field) = params["field"].as_str() else { return };
     let Some(val) = params.get(param_key).cloned() else { return };
-    for area in ["rows", "columns"] {
-        if let Some(arr) = info[area].as_array_mut() {
-            for entry in arr.iter_mut() {
-                if entry["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(field)) {
-                    entry[prop] = val.clone();
-                }
-            }
-        }
+    if let Some(entry) = axis_entry_mut(info, field) {
+        entry[prop] = val;
     }
 }
 
@@ -537,14 +546,8 @@ fn preview_subtotals(info: &mut Json, params: &Json) {
                 Some(_) => return,
             },
         };
-        for area in ["rows", "columns"] {
-            if let Some(arr) = info[area].as_array_mut() {
-                for entry in arr.iter_mut() {
-                    if entry["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(field)) {
-                        entry["subtotal"] = setting.clone();
-                    }
-                }
-            }
+        if let Some(entry) = axis_entry_mut(info, field) {
+            entry["subtotal"] = setting;
         }
         return;
     }
@@ -785,5 +788,55 @@ mod tests {
         assert_eq!(preview["valuesPosition"], expected["valuesPosition"]);
         assert_eq!(preview["columns"][0]["subtotal"], expected["columns"][0]["subtotal"]);
         assert_eq!(preview["columns"][0]["subtotal"], json!(false));
+    }
+
+    #[test]
+    fn preview_matches_engine_for_captioned_and_multi_level_grouped_axis_chips() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute(
+            "range.setValues",
+            json!({"range": "A1", "values": [
+                ["Date", "Region", "Sales"],
+                [45658, "East", 100],
+                [45748, "West", 200],
+            ]}),
+        )
+        .unwrap();
+        s.execute(
+            "insert.pivotTable",
+            json!({"source": "Sheet1!A1:C3", "destination": "Sheet1!E3", "rows": ["Date", "Region"], "values": ["Sales"]}),
+        )
+        .unwrap();
+        s.execute("pivot.group", json!({"field": "Date", "by": ["years", "quarters", "months"]})).unwrap();
+        s.execute("pivot.group", json!({"field": "Region", "items": ["East"], "name": "Coastal", "keepDetail": true})).unwrap();
+
+        let base = s.run("pivot.fields", json!({})).unwrap();
+        let mut defer = DeferredLayout { enabled: true, ..Default::default() };
+        assert!(!defer.sync(1, 1, 1, &base));
+
+        let ops: Vec<(&'static str, serde_json::Value)> = vec![
+            ("pivot.subtotals", json!({"field": "Years", "subtotal": false})),
+            ("pivot.sort", json!({"field": "Quarters", "order": "desc"})),
+            ("pivot.subtotals", json!({"field": "Date", "subtotal": false})),
+            ("pivot.subtotals", json!({"field": "Region2", "subtotal": false})),
+        ];
+        for (cmd, params) in &ops {
+            defer.queue(&base, cmd, params.clone());
+            s.execute(cmd, params.clone()).unwrap();
+        }
+
+        let expected = s.run("pivot.fields", json!({})).unwrap();
+        let preview = defer.active_info(&base);
+        for i in 0..5 {
+            assert_eq!(preview["rows"][i]["subtotal"], expected["rows"][i]["subtotal"], "row {i} subtotal mismatch");
+            assert_eq!(preview["rows"][i]["sort"], expected["rows"][i]["sort"], "row {i} sort mismatch");
+        }
+        assert_eq!(preview["rows"][0]["subtotal"], json!(false));
+        assert_eq!(preview["rows"][1]["subtotal"], json!(null));
+        assert_eq!(preview["rows"][1]["sort"], json!("desc"));
+        assert_eq!(preview["rows"][2]["subtotal"], json!(false));
+        assert_eq!(preview["rows"][3]["subtotal"], json!(false));
+        assert_eq!(preview["rows"][4]["subtotal"], json!(null));
     }
 }

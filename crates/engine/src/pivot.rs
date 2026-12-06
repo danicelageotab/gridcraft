@@ -36,7 +36,8 @@ pub use charts::{chart_link, chart_series, clear_output, detach_charts, links_to
 use compute::compute_from;
 pub use compute::{NOT_A_VALUE_CELL, detail_cells, detail_records};
 pub use items::{
-    DistinctItem, FilterSelection, SlicerTile, distinct_items, distinct_labels, distinct_labels_for_field, func_caption, item_label, slicer_tiles,
+    DistinctItem, FilterSelection, SlicerTile, distinct_items, distinct_items_for_field, distinct_labels, distinct_labels_for_field, func_caption,
+    item_label, slicer_tiles,
 };
 use output::cell_style;
 #[cfg(test)]

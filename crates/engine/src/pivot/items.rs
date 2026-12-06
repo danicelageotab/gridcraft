@@ -433,9 +433,14 @@ pub fn distinct_labels(wb: &Workbook, src: &Source, col: usize, group: PivotDate
     distinct_items(wb, src, col, group, limit).into_iter().map(|i| i.label).collect()
 }
 
+/// Distinct typed items of a source column under any axis field grouping (date, numeric, or manual).
+pub fn distinct_items_for_field(wb: &Workbook, src: &Source, col: usize, field: &PivotField, limit: usize) -> Vec<DistinctItem> {
+    distinct_items_grouped(wb, src, col, &CompiledGrouping::from_field(field), limit)
+}
+
 /// Distinct item labels of a source column under any axis field grouping (date, numeric, or manual).
 pub fn distinct_labels_for_field(wb: &Workbook, src: &Source, col: usize, field: &PivotField, limit: usize) -> Vec<String> {
-    distinct_items_grouped(wb, src, col, &CompiledGrouping::from_field(field), limit).into_iter().map(|i| i.label).collect()
+    distinct_items_for_field(wb, src, col, field, limit).into_iter().map(|i| i.label).collect()
 }
 
 /// Compiled item selection for a [`PivotFilter`]: exact typed item keys when set, else legacy
