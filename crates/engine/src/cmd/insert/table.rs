@@ -334,12 +334,82 @@ pub(super) fn table_rename(s: &mut Session, p: &Json) -> Result<Json> {
     })
 }
 
+fn rewrite_pivots_for_converted_table(wb: &mut gridcraft_model::Workbook, si: usize, ti: usize, table_name: &str, range_source: &str) {
+    let refs_table = |book: &gridcraft_model::Workbook, text: &str| {
+        let trimmed = text.trim().trim_start_matches('=').trim();
+        if book.table(trimmed) == Some((si, ti)) {
+            return true;
+        }
+        let (sheet, body) = gridcraft_core::split_sheet(trimmed);
+        sheet.is_some_and(|s| book.sheet_index(&s) == Some(si)) && body.eq_ignore_ascii_case(table_name)
+    };
+    let pivot_hits = |book: &gridcraft_model::Workbook, host: usize, pt: &gridcraft_model::PivotTable| match book.pivot_source(pt, host) {
+        Ok(f) => match f.source {
+            gridcraft_model::PivotSource::Table { sheet, table } => sheet == si && table == ti,
+            gridcraft_model::PivotSource::Text(text) => refs_table(book, text),
+            gridcraft_model::PivotSource::Name { .. } => false,
+        },
+        Err(_) => false,
+    };
+    let mut updates: Vec<(usize, Vec<usize>, Vec<usize>)> = Vec::new();
+    for (psi, sh) in wb.sheets.iter().enumerate() {
+        let direct: Vec<usize> = sh.pivots.iter().enumerate().filter(|(_, pt)| pivot_hits(wb, psi, pt)).map(|(i, _)| i).collect();
+        let cached: Vec<usize> = sh
+            .pivots
+            .iter()
+            .enumerate()
+            .filter(|(_, pt)| pt.consolidation_ranges().iter().any(|r| refs_table(wb, &r.source)))
+            .map(|(i, _)| i)
+            .collect();
+        if !direct.is_empty() || !cached.is_empty() {
+            updates.push((psi, direct, cached));
+        }
+    }
+    for (psi, direct, cached) in updates {
+        let mut consol_hits: Vec<(usize, Vec<usize>)> = Vec::new();
+        for pi in cached {
+            if let Some(pt) = wb.sheet(psi).and_then(|sh| sh.pivots.get(pi)) {
+                let idxs: Vec<usize> =
+                    pt.consolidation_ranges().iter().enumerate().filter(|(_, r)| refs_table(wb, &r.source)).map(|(i, _)| i).collect();
+                if !idxs.is_empty() {
+                    consol_hits.push((pi, idxs));
+                }
+            }
+        }
+        let Some(sh) = wb.sheet_mut(psi) else { continue };
+        for pi in direct {
+            if let Some(pt) = sh.pivots.get_mut(pi) {
+                pt.source = range_source.to_string();
+                pt.binding = Default::default();
+            }
+        }
+        for (pi, idxs) in consol_hits {
+            if let Some(pt) = sh.pivots.get_mut(pi)
+                && let Some(gridcraft_model::PivotCacheKind::Consolidation(c)) = pt.cached.as_mut().map(|c| &mut c.kind)
+            {
+                for ri in idxs {
+                    if let Some(r) = c.ranges.get_mut(ri) {
+                        r.source = range_source.to_string();
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn table_convert(s: &mut Session, p: &Json) -> Result<Json> {
     let (si, ti) = find_table(s, p)?;
     edit(s, |cx| {
-        // Apply the table look as plain formatting, then drop the table.
+        // Apply the table look as plain formatting, rewrite any PivotTables sourced from it to
+        // its header+data A1 range, then drop the table.
         let wb = &mut cx.wb;
-        let Some(t) = wb.sheet(si).and_then(|sh| sh.tables.get(ti)).cloned() else { return Ok(Json::Null) };
+        let Some((sheet_name, t)) = wb.sheet(si).and_then(|sh| Some((sh.name.clone(), sh.tables.get(ti)?.clone()))) else {
+            return Ok(Json::Null);
+        };
+        let end_row = t.range.end.row.saturating_sub(t.totals_row as u32).max(t.range.start.row);
+        let src_range = RangeRef::new(t.range.start, CellRef::new(end_row, t.range.end.col));
+        let range_source = crate::pivot::range_text(&sheet_name, src_range);
+        rewrite_pivots_for_converted_table(wb, si, ti, &t.name, &range_source);
         let looks: Vec<(CellRef, Style)> = t.range.iter().map(|c| (c, crate::tables::table_cell_style(wb, si, &t, c))).collect();
         for (c, st) in looks {
             let id = wb.styles.intern(st);

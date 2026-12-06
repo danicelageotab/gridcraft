@@ -397,6 +397,8 @@ pub struct GridState {
     /// The PivotTable Fields pane's `pivot.fields` answer, cached per (doc uid, revision, pivot):
     /// it scans the whole source list, far too slow to repeat every frame (#2113).
     pub pivot_fields: Option<((u64, u64, String), serde_json::Value)>,
+    /// Staged PivotTable Fields pane edits while "Defer Layout Update" is checked.
+    pub pivot_defer: crate::pivot_pane::DeferredLayout,
     /// The cells of a PivotTable report where the cell menu offers Show Details, relative to the
     /// report's top-left and cached per (doc uid, revision, sheet, pivot): finding them computes
     /// the whole report. `None` when the report can't be computed or is out of date: every cell

@@ -57,8 +57,10 @@ pub(super) fn delete_sheet(s: &mut Session, p: &Json) -> Result<Json> {
         // References to the deleted sheet become #REF!, like formulas; the deleted sheet's own
         // objects are not rewritten. Charts and linked cells follow `rewrite_references` below.
         crate::cmd::edit::rewrite_cell_links(&mut cx.wb, Some(i), |_, e| gridcraft_formula::adjust::delete_sheet(e, &name, &order));
+        crate::pivot::detach_charts(&mut cx.wb, &name, None, Some(i));
         cx.wb.sheets.remove(i);
         super::super::slicer::remove_orphaned_table_slicers(&before, &mut cx.wb);
+        super::super::slicer::drop_sheet_pivots(&mut cx.wb, &name);
         let new_order: Vec<String> = cx.wb.sheets.iter().map(|s| s.name.clone()).collect();
         let mut forgotten = Vec::new();
         for (si, sh) in cx.wb.sheets.iter().enumerate() {
@@ -217,6 +219,40 @@ fn retarget_copied_charts(sh: &mut gridcraft_model::Sheet, base: &str, copy: &st
     }
 }
 
+/// Retargets copied PivotCharts and PivotTable slicers on a copied sheet to the copied
+/// PivotTables' new sheet name, names and ids.
+fn retarget_copied_pivots(sh: &mut gridcraft_model::Sheet, base: &str, copy: &str, renames: &[(u32, u32, String, String)]) {
+    for ch in &mut sh.charts {
+        if let Some((sheet, pivot)) = ch.pivot.as_deref().and_then(crate::pivot::parse_chart_link)
+            && sheet.eq_ignore_ascii_case(base)
+            && let Some((_, _, _, new_name)) = renames.iter().find(|(_, _, old_name, _)| old_name.eq_ignore_ascii_case(&pivot))
+        {
+            ch.pivot = Some(crate::pivot::chart_link(copy, new_name));
+        }
+    }
+    crate::cmd::slicer::retarget_copied_pivots(&mut sh.slicers, base, copy, renames);
+}
+
+/// Unique workbook-wide names for copied PivotTables.
+fn copied_pivot_names(wb: &gridcraft_model::Workbook, pivots: &[gridcraft_model::PivotTable]) -> Vec<String> {
+    if pivots.is_empty() {
+        return Vec::new();
+    }
+    let mut allocated = std::collections::HashSet::new();
+    let mut next = 1usize;
+    pivots
+        .iter()
+        .map(|_| loop {
+            let candidate = format!("PivotTable{next}");
+            next += 1;
+            let taken = wb.sheets.iter().any(|s| s.pivots.iter().any(|p| p.name.eq_ignore_ascii_case(&candidate)));
+            if !taken && allocated.insert(candidate.to_ascii_lowercase()) {
+                return candidate;
+            }
+        })
+        .collect()
+}
+
 pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
     if s.doc()?.wb.protected_structure {
         return Err(EngineError::Other("The workbook is protected and cannot be changed.".into()));
@@ -238,10 +274,10 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
             // A copied sheet's charts plot the copy's own data, as Excel's do (its formulas keep
             // what they name).
             let copy_name = sh.name.clone();
-            crate::cmd::slicer::rename_report_sheet(&mut sh.slicers, &base, &copy_name);
             retarget_copied_charts(&mut sh, &base, &copy_name);
-            // The tables come along under names of their own (table names are unique).
+            // The tables and PivotTables come along under names of their own (names are unique).
             let renames = copied_table_names(&cx.wb, &sh.tables);
+            let pivot_names = copied_pivot_names(&cx.wb, &sh.pivots);
             sh.preserved = None; // kept file content (form controls, OLE objects…) stays with the original
             // Timeline drawing frames rely on the sheet's preserved timeline parts and `x15:timelineRefs`.
             sh.opaque_drawings.retain(|o| !o.is_timeline());
@@ -253,6 +289,7 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                 + sh.shapes.len()
                 + sh.tables.len()
                 + sh.slicers.len()
+                + sh.pivots.len()
                 + sh.controls.len()
                 + sh.groups.len()
                 + sh.opaque_drawings.len();
@@ -318,6 +355,15 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                 t.xlsx_name = None;
                 retargets.push((std::mem::replace(&mut t.name, name), t.name.clone()));
             }
+            let mut pivot_renames = Vec::with_capacity(pivot_names.len());
+            for (pt, new_name) in sh.pivots.iter_mut().zip(pivot_names) {
+                let old_id = pt.id;
+                let new_id = fresh();
+                pt.id = new_id;
+                let old_name = std::mem::replace(&mut pt.name, new_name);
+                pivot_renames.push((old_id, new_id, old_name, pt.name.clone()));
+            }
+            retarget_copied_pivots(&mut sh, &base, &copy_name, &pivot_renames);
             for c in &mut sh.controls {
                 let old = DrawingRef::Control(c.id);
                 c.id = fresh();

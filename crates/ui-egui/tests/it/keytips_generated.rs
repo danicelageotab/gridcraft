@@ -2736,7 +2736,8 @@ fn keytip_jts_() {
 fn keytip_jtv_() {
     let mut h = harness(blank());
     sequence(&mut h, "JTV", false);
-    assert!(h.state().message.is_some() || h.state().toast.is_some(), "JTV must invoke table.summarizePivot and surface its missing-params error");
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "JTV must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
 }
 
 #[test]

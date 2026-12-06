@@ -43,7 +43,7 @@ use gridcraft_core::date::{datetime_from_serial, iso_ymd, serial_from_iso_ymd};
 use gridcraft_core::{CellRef, DateSystem, RangeRef, Value, number_to_text};
 use gridcraft_formula::quote_sheet;
 use gridcraft_model::{
-    PivotBaseField, PivotBaseItem, PivotCalcField, PivotColRole, PivotCustomStyle, PivotDateGroup, PivotField, PivotFilter, PivotFunc,
+    PivotBaseField, PivotBaseItem, PivotCalcField, PivotCalcItem, PivotColRole, PivotCustomStyle, PivotDateGroup, PivotField, PivotFilter, PivotFunc,
     PivotLabelFilter, PivotLabelOp, PivotLayout, PivotRowRole, PivotScopeItem, PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid,
     PivotStyleLayout, PivotStyleOptions, PivotTable, PivotValue, PivotValueFilter, PivotValueOp, Workbook,
 };
@@ -161,6 +161,40 @@ const VALUE_FILTERS: [(&str, PivotValueOp); 11] = [
 pub(crate) fn is_x14_cache_definition(ns: &quick_xml::name::NamespaceResolver, e: &quick_xml::events::BytesStart<'_>) -> bool {
     let (resolved, name) = ns.resolve_element(e.name());
     name.as_ref() == "pivotCacheDefinition" && matches!(resolved, quick_xml::name::ResolveResult::Bound(uri) if uri.as_ref() == NS_X14)
+}
+
+/// Extracts `x14:pivotCacheDefinition/@pivotCacheId` from a `pivotCacheDefinition*.xml` part.
+pub(crate) fn x14_pivot_cache_id(xml: &[u8]) -> Option<u32> {
+    let text = crate::xml::to_utf8(xml);
+    let text = std::str::from_utf8(text.as_ref()).ok()?;
+    let mut reader = quick_xml::NsReader::from_str(text);
+    let mut path = Vec::new();
+    loop {
+        let ev = reader.read_event().ok()?;
+        match &ev {
+            quick_xml::events::Event::Eof => return None,
+            quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e) => {
+                if path == [true, true, true] && is_x14_cache_definition(reader.resolver(), e) {
+                    for a in e.attributes().with_checks(false).flatten() {
+                        if a.key.as_ref() == "pivotCacheId"
+                            && let Ok(v) = a.normalized_value(quick_xml::XmlVersion::Explicit1_0)
+                            && let Ok(id) = v.trim().parse::<u32>()
+                        {
+                            return Some(id);
+                        }
+                    }
+                }
+                if matches!(ev, quick_xml::events::Event::Start(_)) {
+                    let expected = ["pivotCacheDefinition", "extLst", "ext"].get(path.len()).copied();
+                    path.push(expected == Some(e.local_name().as_ref()));
+                }
+            }
+            quick_xml::events::Event::End(_) => {
+                path.pop();
+            }
+            _ => {}
+        }
+    }
 }
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];

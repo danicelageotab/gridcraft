@@ -23,6 +23,10 @@ pub(crate) fn field_list_enabled(app: &SheetApp, ctx: &Context) -> bool {
     !ctx.data(|data| data.get_temp(field_list_id(app)).unwrap_or(false))
 }
 
+pub(crate) fn set_field_list_enabled(app: &SheetApp, ctx: &Context, enabled: bool) {
+    ctx.data_mut(|data| data.insert_temp(field_list_id(app), !enabled));
+}
+
 fn activated(app: &mut SheetApp, ui: &Ui, response: &Response, target: &str) -> bool {
     control_keytip(app, ui, response, target);
     let keyed = invoke(app, target);
