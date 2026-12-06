@@ -237,6 +237,9 @@ fn pivot_source(wb: &Workbook, pt: &PivotTable, host: usize, reload: bool) -> Re
 /// Reads the source list in range `r` of the `si`th sheet.
 fn read_range(wb: &Workbook, (si, r): (usize, RangeRef)) -> Result<Source, String> {
     let sh = wb.sheet(si).ok_or("The reference isn't valid.")?;
+    if r.end.row <= r.start.row {
+        return Err(INVALID.into());
+    }
     if r.count() > MAX_SOURCE_CELLS {
         return Err("The source range is too large for a PivotTable.".into());
     }
@@ -262,8 +265,7 @@ fn read_range(wb: &Workbook, (si, r): (usize, RangeRef)) -> Result<Source, Strin
         next_suffix.insert(key, k);
         taken.insert(n.to_ascii_lowercase());
         headers.push(n);
-        let fmt =
-            if r.end.row > r.start.row { wb.styles.get(sh.style_id(CellRef::new(r.start.row + 1, c))).num_fmt.clone() } else { NumFmt::default() };
+        let fmt = wb.styles.get(sh.style_id(CellRef::new(r.start.row + 1, c))).num_fmt.clone();
         first_row_formats.push(fmt);
     }
     let w = headers.len();
@@ -274,41 +276,39 @@ fn read_range(wb: &Workbook, (si, r): (usize, RangeRef)) -> Result<Source, Strin
     let mut num_formats: Vec<Option<NumFmt>> = vec![None; w];
     let mut any_formats: Vec<Option<NumFmt>> = vec![None; w];
     let is_general = |f: &NumFmt| f.as_str().is_empty() || f.as_str().eq_ignore_ascii_case("General");
-    if r.end.row > r.start.row {
-        for row in r.start.row + 1..=r.end.row {
-            let rec: Vec<Value> = (r.start.col..=r.end.col).map(|c| sh.value(CellRef::new(row, c)).scalar()).collect();
-            if rec.iter().all(Value::is_empty) {
-                continue;
-            }
-            for (i, v) in rec.iter().enumerate() {
-                if !v.is_empty() {
-                    if let Some(a) = any.get_mut(i) {
-                        *a = true;
-                    }
-                    let is_num = v.is_number();
-                    if !is_num && let Some(n) = numeric.get_mut(i) {
-                        *n = false;
-                    }
-                    let need_fmt =
-                        (is_num && num_formats.get(i).is_some_and(Option::is_none)) || (!is_num && any_formats.get(i).is_some_and(Option::is_none));
-                    if need_fmt && let Ok(off) = u32::try_from(i) {
-                        let fmt = &wb.styles.get(sh.style_id(CellRef::new(row, r.start.col + off))).num_fmt;
-                        if !is_general(fmt) {
-                            if is_num && let Some(slot) = num_formats.get_mut(i) {
-                                *slot = Some(fmt.clone());
-                            }
-                            if let Some(slot) = any_formats.get_mut(i)
-                                && slot.is_none()
-                            {
-                                *slot = Some(fmt.clone());
-                            }
+    for row in r.start.row + 1..=r.end.row {
+        let rec: Vec<Value> = (r.start.col..=r.end.col).map(|c| sh.value(CellRef::new(row, c)).scalar()).collect();
+        if rec.iter().all(Value::is_empty) {
+            continue;
+        }
+        for (i, v) in rec.iter().enumerate() {
+            if !v.is_empty() {
+                if let Some(a) = any.get_mut(i) {
+                    *a = true;
+                }
+                let is_num = v.is_number();
+                if !is_num && let Some(n) = numeric.get_mut(i) {
+                    *n = false;
+                }
+                let need_fmt =
+                    (is_num && num_formats.get(i).is_some_and(Option::is_none)) || (!is_num && any_formats.get(i).is_some_and(Option::is_none));
+                if need_fmt && let Ok(off) = u32::try_from(i) {
+                    let fmt = &wb.styles.get(sh.style_id(CellRef::new(row, r.start.col + off))).num_fmt;
+                    if !is_general(fmt) {
+                        if is_num && let Some(slot) = num_formats.get_mut(i) {
+                            *slot = Some(fmt.clone());
+                        }
+                        if let Some(slot) = any_formats.get_mut(i)
+                            && slot.is_none()
+                        {
+                            *slot = Some(fmt.clone());
                         }
                     }
                 }
             }
-            record_rows.push(row);
-            rows.push(rec);
         }
+        record_rows.push(row);
+        rows.push(rec);
     }
     let formats: Vec<NumFmt> =
         num_formats.into_iter().zip(any_formats).zip(first_row_formats).map(|((nf, af), ff)| nf.or(af).unwrap_or(ff)).collect();

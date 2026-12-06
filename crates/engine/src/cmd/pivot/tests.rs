@@ -3497,3 +3497,58 @@ fn getpivotdata_ooxml_missing_and_literal_blank_before_and_after_refresh() {
     reopened.execute("pivot.refresh", json!({})).unwrap();
     check_all(&mut reopened, "H");
 }
+
+#[test]
+fn report_filter_caption_handles_zero_and_all_explicitly_selected_items() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Product"], "values": ["Sales"], "filters": ["Region"]})).unwrap();
+    assert_eq!(text(&s, "B1"), "(All)");
+    // Listing every distinct item in the field displays "(All)", not "(Multiple Items)".
+    s.execute("pivot.filter", json!({"field": "Region", "selected": ["East", "North", "West"]})).unwrap();
+    assert_eq!(text(&s, "B1"), "(All)");
+    s.execute("pivot.filter", json!({"field": "Region", "selected": ["east", "NORTH", "west"]})).unwrap();
+    assert_eq!(text(&s, "B1"), "(All)");
+    // Duplicate case variants of one item display that single item.
+    s.execute("pivot.filter", json!({"field": "Region", "selected": ["East", "east"]})).unwrap();
+    assert_eq!(text(&s, "B1"), "East");
+    // A proper subset of 2+ items displays "(Multiple Items)".
+    s.execute("pivot.filter", json!({"field": "Region", "selected": ["East", "West"]})).unwrap();
+    assert_eq!(text(&s, "B1"), "(Multiple Items)");
+    // Zero selected items (e.g. from an imported workbook with every item hidden) displays "(None)".
+    edit_pt(&mut s, |p| {
+        p.filters[0].selected = Some(vec![]);
+    });
+    assert_eq!(text(&s, "B1"), "(None)");
+    assert!(find_row(&s, "Apples").is_none());
+}
+
+#[test]
+fn single_row_header_only_source_is_rejected() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Product", "Sales"]]})).unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    assert!(s.execute("insert.pivotTable", json!({"source": "A1:C1"})).is_err());
+    assert!(s.execute("insert.pivotTable", json!({})).is_err());
+    // Header + at least one data row (even blank) is accepted; repointing back to a single row fails.
+    s.execute("insert.pivotTable", json!({"source": "A1:C2", "rows": ["Region"], "values": ["Sales"]})).unwrap();
+    assert!(s.execute("pivot.changeSource", json!({"source": "Sheet1!A1:C1"})).is_err());
+}
+
+#[test]
+fn outline_and_tabular_multi_column_fields_use_column_labels_caption() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Date"], "columns": ["Region", "Product"], "values": ["Sales"]})).unwrap();
+    assert_eq!(text(&s, "B3"), "Column Labels");
+    for layout in ["outline", "tabular"] {
+        s.execute("pivot.layout", json!({"layout": layout})).unwrap();
+        assert_eq!(text(&s, "B3"), "Column Labels", "{layout} with 2 column fields");
+    }
+    edit_pt(&mut s, |p| {
+        p.col_header_caption = Some("Segments".into());
+    });
+    assert_eq!(text(&s, "B3"), "Segments");
+    // Removing the second column field reverts Outline/Tabular to the single column field's header.
+    s.execute("pivot.removeField", json!({"field": "Product", "area": "columns"})).unwrap();
+    assert_eq!(text(&s, "B3"), "Region");
+}

@@ -254,6 +254,17 @@ impl FilterSelection {
         f.selected.as_ref().map(|s| Self::Labels(s.iter().map(|v| v.to_lowercase()).collect()))
     }
 
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Keys(keys) => keys.len(),
+            Self::Labels(labels) => labels.len(),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Whether this compiled selection includes `item` (O(1) average lookup).
     pub fn matches_distinct_item(&self, item: &DistinctItem) -> bool {
         match self {
