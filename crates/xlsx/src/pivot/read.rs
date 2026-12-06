@@ -1172,6 +1172,17 @@ fn read_table_options(x: &El, first_axis: Option<&El>, pt: &mut PivotTable) {
     pt.classic_layout = x.flag("gridDropZones", false);
 }
 
+fn read_base_field(d: &El, show_as: PivotShowAs, default_base: Option<u32>, cache: &CacheIn) -> Option<String> {
+    if !matches!(show_as, PivotShowAs::Rank | PivotShowAs::RunningTotal) {
+        return None;
+    }
+    let bi = d.attr_u32("baseField")?;
+    if Some(bi) == default_base {
+        return None;
+    }
+    cache.fields.get(bi as usize).map(|bf| bf.name.clone())
+}
+
 fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<PivotTable> {
     let mut pt = PivotTable { id, cache_id: gridcraft_model::PivotCacheId(Some(cache.id)), ..PivotTable::default() };
     pt.had_x14_cache_id.0 = cache.slicer_id.is_some();
@@ -1335,6 +1346,7 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
     let mut data_value: Vec<Option<usize>> = Vec::new();
     if let Some(df) = x.child("dataFields") {
         truncated |= df.kids("dataField").nth(MAX_FIELDS).is_some();
+        let default_base = row_x.iter().chain(&col_x).find(|&&i| i >= 0).map(|&i| i as u32);
         for d in df.kids("dataField").take(MAX_FIELDS) {
             data_value.push(None);
             let Some(i) = d.attr_u32("fld").map(|i| i as usize) else { continue };
@@ -1376,7 +1388,8 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
             if let Some(last) = data_value.last_mut() {
                 *last = Some(pt.values.len());
             }
-            pt.values.push(PivotValue { source_col: f.name.clone(), func, name, show_as, number_format });
+            let base_field = read_base_field(d, show_as, default_base, cache);
+            pt.values.push(PivotValue { source_col: f.name.clone(), func, name, show_as, base_field, number_format });
         }
     }
     // Filters on Rows and Columns fields; a value filter names one of the value fields just read.

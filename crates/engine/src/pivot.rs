@@ -17,7 +17,7 @@ use gridcraft_model::{
     SlicerCrossFilter, Style, StyleId, Workbook,
 };
 
-use crate::pivot_calc::CalcSet;
+use crate::pivot_calc::{CalcItemSet, CalcSet};
 
 #[cfg(test)]
 mod binding_tests;

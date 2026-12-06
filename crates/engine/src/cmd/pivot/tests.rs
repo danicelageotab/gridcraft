@@ -3497,3 +3497,220 @@ fn getpivotdata_ooxml_missing_and_literal_blank_before_and_after_refresh() {
     reopened.execute("pivot.refresh", json!({})).unwrap();
     check_all(&mut reopened, "H");
 }
+
+#[test]
+fn sort_z_to_a_keeps_blank_last() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let rows = json!([["Region", "Sales"], ["East", 100], [null, 50], ["West", 200], ["North", 75]]);
+    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+
+    // Ascending: East, North, West, (blank), Grand Total.
+    s.execute("pivot.sort", json!({"field": "Region", "order": "asc"})).unwrap();
+    assert_eq!(text(&s, "A4"), "East");
+    assert_eq!(text(&s, "A5"), "North");
+    assert_eq!(text(&s, "A6"), "West");
+    assert_eq!(text(&s, "A7"), "(blank)");
+    assert_eq!(text(&s, "A8"), "Grand Total");
+
+    // Descending (Z to A): West, North, East, (blank), Grand Total — blank stays at the bottom.
+    s.execute("pivot.sort", json!({"field": "Region", "order": "desc"})).unwrap();
+    assert_eq!(text(&s, "A4"), "West");
+    assert_eq!(text(&s, "A5"), "North");
+    assert_eq!(text(&s, "A6"), "East");
+    assert_eq!(text(&s, "A7"), "(blank)");
+    assert_eq!(text(&s, "A8"), "Grand Total");
+
+    // Slicer tiles descending also keep (blank) last.
+    let d = s.doc().unwrap();
+    let tiles = crate::pivot::slicer_tiles(&d.wb, &pt(&s), 0, "Region", PivotSort::Desc, gridcraft_model::SlicerCrossFilter::None);
+    let labels: Vec<&str> = tiles.iter().map(|t| t.label.as_str()).collect();
+    assert_eq!(labels, vec!["West", "North", "East", "(blank)"]);
+}
+
+#[test]
+fn running_total_grand_total_is_blank_and_respects_base_field() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "runningTotal"})).unwrap();
+    // East = 415, North = 135, West = 285 -> running: 415, 550, 835; Grand Total = blank.
+    assert_eq!(val(&s, "B4"), Value::Number(415.0));
+    assert_eq!(val(&s, "B5"), Value::Number(550.0));
+    assert_eq!(val(&s, "B6"), Value::Number(835.0));
+    assert_eq!(text(&s, "A7"), "Grand Total");
+    assert_eq!(val(&s, "B7"), Value::Empty);
+
+    // Multi-level rows [Region, Product] with baseField = "Product":
+    // East subtotals and Grand Total are blank; inner Product rows accumulate within each Region.
+    s.execute("pivot.addField", json!({"field": "Product", "area": "rows"})).unwrap();
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "runningTotal", "baseField": "Product"})).unwrap();
+    let r_east = find_row(&s, "East").unwrap();
+    let r_grand = find_row(&s, "Grand Total").unwrap();
+    assert_eq!(val(&s, &CellRef::new(r_east, 1).a1()), Value::Empty, "outer subtotal above base field is blank");
+    assert_eq!(val(&s, &CellRef::new(r_grand, 1).a1()), Value::Empty, "Grand Total is blank");
+    // East products in A-Z order: Apples (160), Pears (195), Plums (60) -> running: 160, 355, 415.
+    assert_eq!(val(&s, &CellRef::new(r_east + 1, 1).a1()), Value::Number(160.0));
+    assert_eq!(val(&s, &CellRef::new(r_east + 2, 1).a1()), Value::Number(355.0));
+    assert_eq!(val(&s, &CellRef::new(r_east + 3, 1).a1()), Value::Number(415.0));
+    // North resets: Apples (90), Pears (30), Plums (15) -> running: 90, 120, 135.
+    let r_north = find_row(&s, "North").unwrap();
+    assert_eq!(val(&s, &CellRef::new(r_north, 1).a1()), Value::Empty);
+    assert_eq!(val(&s, &CellRef::new(r_north + 1, 1).a1()), Value::Number(90.0));
+    assert_eq!(val(&s, &CellRef::new(r_north + 2, 1).a1()), Value::Number(120.0));
+    assert_eq!(val(&s, &CellRef::new(r_north + 3, 1).a1()), Value::Number(135.0));
+}
+
+#[test]
+fn rank_respects_base_field_and_does_not_rank_outer_subtotals() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region", "Product"], "values": ["Sales"]})).unwrap();
+
+    // Base field = Product: ranks inner Product rows within each Region; Region subtotals and Grand Total are blank.
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "rank", "baseField": "Product"})).unwrap();
+    let r_east = find_row(&s, "East").unwrap();
+    let r_north = find_row(&s, "North").unwrap();
+    let r_west = find_row(&s, "West").unwrap();
+    let r_grand = find_row(&s, "Grand Total").unwrap();
+    assert_eq!(val(&s, &CellRef::new(r_east, 1).a1()), Value::Empty);
+    assert_eq!(val(&s, &CellRef::new(r_north, 1).a1()), Value::Empty);
+    assert_eq!(val(&s, &CellRef::new(r_west, 1).a1()), Value::Empty);
+    assert_eq!(val(&s, &CellRef::new(r_grand, 1).a1()), Value::Empty);
+    // East: Apples=160 (#2), Pears=195 (#1), Plums=60 (#3).
+    assert_eq!(val(&s, &CellRef::new(r_east + 1, 1).a1()), Value::Number(2.0));
+    assert_eq!(val(&s, &CellRef::new(r_east + 2, 1).a1()), Value::Number(1.0));
+    assert_eq!(val(&s, &CellRef::new(r_east + 3, 1).a1()), Value::Number(3.0));
+    // North: Apples=90 (#1), Pears=30 (#2), Plums=15 (#3).
+    assert_eq!(val(&s, &CellRef::new(r_north + 1, 1).a1()), Value::Number(1.0));
+    assert_eq!(val(&s, &CellRef::new(r_north + 2, 1).a1()), Value::Number(2.0));
+    assert_eq!(val(&s, &CellRef::new(r_north + 3, 1).a1()), Value::Number(3.0));
+
+    // Base field = Region (explicit or default): ranks Region subtotals (East=415 #1, West=285 #2, North=135 #3)
+    // and ranks each Product across Regions (Apples: West=170 #1, East=160 #2, North=90 #3).
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "rank", "baseField": "Region"})).unwrap();
+    assert_eq!(val(&s, &CellRef::new(r_east, 1).a1()), Value::Number(1.0));
+    assert_eq!(val(&s, &CellRef::new(r_west, 1).a1()), Value::Number(2.0));
+    assert_eq!(val(&s, &CellRef::new(r_north, 1).a1()), Value::Number(3.0));
+    assert_eq!(val(&s, &CellRef::new(r_grand, 1).a1()), Value::Empty);
+    assert_eq!(val(&s, &CellRef::new(r_west + 1, 1).a1()), Value::Number(1.0));
+    assert_eq!(val(&s, &CellRef::new(r_east + 1, 1).a1()), Value::Number(2.0));
+    assert_eq!(val(&s, &CellRef::new(r_north + 1, 1).a1()), Value::Number(3.0));
+
+    // Base field not on any axis produces #N/A.
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "rank", "baseField": "Date"})).unwrap();
+    assert_eq!(val(&s, &CellRef::new(r_east, 1).a1()), Value::Error(CellError::NA));
+    assert_eq!(val(&s, &CellRef::new(r_east + 1, 1).a1()), Value::Error(CellError::NA));
+}
+
+#[test]
+fn date_grouping_days_guards_time_only_and_negative_serials() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let rows = json!([
+        ["Date", "Sales"],
+        [46037, 100], // 15-Jan-2026
+        [46063, 200], // 10-Feb-2026
+        [0.5, 30],    // time-only serial (12:00 PM on serial 0)
+        [0.0, 20],    // serial 0
+        [-5.0, 10]    // negative serial
+    ]);
+    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Date"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.group", json!({"field": "Date", "by": "days"})).unwrap();
+
+    let r = pt(&s).last_range.unwrap();
+    let labels: Vec<String> = (r.start.row + 1..r.end.row).map(|row| text(&s, &CellRef::new(row, r.start.col).a1())).collect();
+    assert!(!labels.iter().any(|l| l == "0-Jan"), "time-only serials must never format as 0-Jan: {labels:?}");
+    // Non-date numbers (-5, 0, 0.5) sort together BEFORE valid date groups (15-Jan, 10-Feb) — never interleaved.
+    assert_eq!(labels, vec!["-5", "0", "0.5", "15-Jan", "10-Feb"]);
+
+    // Descending order keeps date groups together (10-Feb, 15-Jan) before non-date numbers (0.5, 0, -5).
+    s.execute("pivot.sort", json!({"field": "Date", "order": "desc"})).unwrap();
+    let desc_labels: Vec<String> = (r.start.row + 1..r.end.row).map(|row| text(&s, &CellRef::new(row, r.start.col).a1())).collect();
+    assert_eq!(desc_labels, vec!["10-Feb", "15-Jan", "0.5", "0", "-5"]);
+}
+
+#[test]
+fn calculated_field_true_false_literals_with_true_false_columns() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let rows = json!([["Region", "Sales", "TRUE", "FALSE"], ["East", 150, 10, 20], ["West", 50, 30, 40]]);
+    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"]})).unwrap();
+    s.execute("pivot.calculatedField", json!({"name": "IsHigh", "formula": "=IF(Sales>100, TRUE, FALSE)"})).unwrap();
+    s.execute("pivot.calculatedField", json!({"name": "SumCols", "formula": "='TRUE'+'FALSE'"})).unwrap();
+    s.execute("pivot.addField", json!({"field": "IsHigh", "area": "values"})).unwrap();
+    s.execute("pivot.addField", json!({"field": "SumCols", "area": "values"})).unwrap();
+
+    let r_east = find_row(&s, "East").unwrap();
+    let r_west = find_row(&s, "West").unwrap();
+    assert_eq!(val(&s, &CellRef::new(r_east, 1).a1()), Value::Bool(true));
+    assert_eq!(val(&s, &CellRef::new(r_west, 1).a1()), Value::Bool(false));
+    assert_eq!(val(&s, &CellRef::new(r_east, 2).a1()), Value::Number(30.0));
+    assert_eq!(val(&s, &CellRef::new(r_west, 2).a1()), Value::Number(70.0));
+}
+
+#[test]
+fn calculated_items_create_evaluate_cross_axis_and_delete() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Product"], "values": ["Sales"]})).unwrap();
+    // Add calculated item on Rows: Coasts = East + West.
+    let res = s.execute("pivot.calculatedItem", json!({"field": "Region", "name": "Coasts", "formula": "=East+West"})).unwrap();
+    assert_eq!(res["name"], "Coasts");
+    assert_eq!(res["calculatedItems"].as_array().unwrap().len(), 1);
+
+    // East: Apples=160, Pears=195, Plums=60, Total=415
+    // West: Apples=170, Pears=45,  Plums=70, Total=285
+    // North: Apples=90, Pears=30,  Plums=15, Total=135
+    // Coasts = East + West: Apples=330, Pears=240, Plums=130, Total=700
+    // Grand Total includes Coasts: 835 + 700 = 1535.
+    let r_coasts = find_row(&s, "Coasts").unwrap();
+    let r_grand = find_row(&s, "Grand Total").unwrap();
+    assert_eq!(val(&s, &CellRef::new(r_coasts, 1).a1()), Value::Number(330.0));
+    assert_eq!(val(&s, &CellRef::new(r_coasts, 2).a1()), Value::Number(240.0));
+    assert_eq!(val(&s, &CellRef::new(r_coasts, 3).a1()), Value::Number(130.0));
+    assert_eq!(val(&s, &CellRef::new(r_coasts, 4).a1()), Value::Number(700.0));
+    assert_eq!(val(&s, &CellRef::new(r_grand, 4).a1()), Value::Number(TOTAL + 700.0));
+
+    // Add calculated item on Columns too: Pome = Apples + Pears (cross-axis intersection).
+    s.execute("pivot.calculatedItem", json!({"field": "Product", "name": "Pome", "formula": "=Apples+Pears"})).unwrap();
+    let r_coasts = find_row(&s, "Coasts").unwrap();
+    let r_grand = find_row(&s, "Grand Total").unwrap();
+    // Columns are A-Z: Apples(1), Pears(2), Plums(3), Pome(4), Grand Total(5).
+    // Wait: Pome sorts between Pears and Plums! Let's find its column from header row 4.
+    let p = pt(&s);
+    let rng = p.last_range.unwrap();
+    let pome_col = (rng.start.col..=rng.end.col).find(|&c| text(&s, &CellRef::new(rng.start.row + 1, c).a1()) == "Pome").unwrap();
+    let gt_col = rng.end.col;
+    // (Coasts, Pome) = 330 + 240 = 570.
+    assert_eq!(val(&s, &CellRef::new(r_coasts, pome_col).a1()), Value::Number(570.0));
+    // Column total for Pome = East(355) + North(120) + West(215) + Coasts(570) = 1260.
+    assert_eq!(val(&s, &CellRef::new(r_grand, pome_col).a1()), Value::Number(1260.0));
+    // Grand Total = base(835) + Coasts_base(700) + Pome_base(690) + (Coasts,Pome)(570) = 2795 (no double-counting).
+    assert_eq!(val(&s, &CellRef::new(r_grand, gt_col).a1()), Value::Number(835.0 + 700.0 + 690.0 + 570.0));
+
+    // Filtering out East hides East, keeps Coasts evaluating East + West (330), and excludes East from Grand Total.
+    s.execute("pivot.filter", json!({"field": "Region", "selected": ["North", "West", "Coasts"]})).unwrap();
+    assert_eq!(find_row(&s, "East"), None);
+    let r_coasts = find_row(&s, "Coasts").unwrap();
+    assert_eq!(val(&s, &CellRef::new(r_coasts, 1).a1()), Value::Number(330.0));
+    let r_grand = find_row(&s, "Grand Total").unwrap();
+    assert_eq!(val(&s, &CellRef::new(r_grand, 1).a1()), Value::Number(90.0 + 170.0 + 330.0));
+
+    // Deleting calculated item removes it cleanly and restores normal totals.
+    s.execute("pivot.filter", json!({"field": "Region", "selected": null})).unwrap();
+    s.execute("pivot.calculatedItem", json!({"field": "Region", "name": "Coasts", "delete": true})).unwrap();
+    s.execute("pivot.calculatedItem", json!({"field": "Product", "name": "Pome", "delete": true})).unwrap();
+    assert_eq!(find_row(&s, "Coasts"), None);
+    let r_grand = find_row(&s, "Grand Total").unwrap();
+    assert_eq!(val(&s, &CellRef::new(r_grand, pt(&s).last_range.unwrap().end.col).a1()), Value::Number(TOTAL));
+
+    // Duplicate name with existing source item is rejected.
+    assert!(s.execute("pivot.calculatedItem", json!({"field": "Region", "name": "East", "formula": "=West"})).is_err());
+    // Cyclic calculated items are rejected.
+    s.execute("pivot.calculatedItem", json!({"field": "Region", "name": "A", "formula": "=East+1"})).unwrap();
+    assert!(s.execute("pivot.calculatedItem", json!({"field": "Region", "name": "A", "formula": "=A+1"})).is_err());
+}

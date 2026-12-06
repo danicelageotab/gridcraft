@@ -2459,7 +2459,24 @@ fn write_data_fields(
     for (_, v) in vals {
         names.reserve(&v.name);
     }
-    let base_field = row_idx.first().or(col_idx.first()).copied().unwrap_or(0);
+    let default_base = row_idx.first().or(col_idx.first()).copied().unwrap_or(0);
+    let base_field_for = |v: &PivotValue| -> usize {
+        v.base_field
+            .as_deref()
+            .and_then(|name| {
+                row_idx
+                    .iter()
+                    .chain(col_idx)
+                    .copied()
+                    .find(|&idx| {
+                        axis_field(pt, axis_map, idx)
+                            .is_some_and(|af| af.source_col.eq_ignore_ascii_case(name) || af.header().eq_ignore_ascii_case(name))
+                            || c.fields.get(idx).is_some_and(|cf| cf.name.eq_ignore_ascii_case(name))
+                    })
+                    .or_else(|| c.fields.iter().position(|cf| cf.name.eq_ignore_ascii_case(name)))
+            })
+            .unwrap_or(default_base)
+    };
     for (i, v) in vals {
         let explicit = !v.name.trim().is_empty();
         let base = if explicit { Cow::Borrowed(v.name.as_str()) } else { Cow::Owned(format!("{} of {}", func_caption(v.func), c.fields[*i].name)) };
@@ -2474,10 +2491,12 @@ fn write_data_fields(
             PivotShowAs::PercentOfColumnTotal => s.push_str(" showDataAs=\"percentOfCol\" baseField=\"0\" baseItem=\"0\""),
             PivotShowAs::PercentOfRowTotal => s.push_str(" showDataAs=\"percentOfRow\" baseField=\"0\" baseItem=\"0\""),
             PivotShowAs::RunningTotal => {
-                let _ = write!(s, " showDataAs=\"runTotal\" baseField=\"{base_field}\" baseItem=\"0\"");
+                let bf = base_field_for(v);
+                let _ = write!(s, " showDataAs=\"runTotal\" baseField=\"{bf}\" baseItem=\"0\"");
             }
             PivotShowAs::Rank => {
-                let _ = write!(s, " baseField=\"{base_field}\" baseItem=\"0\"");
+                let bf = base_field_for(v);
+                let _ = write!(s, " baseField=\"{bf}\" baseItem=\"0\"");
             }
         }
         if let Some(id) = v.number_format.as_ref().and_then(fmt_id) {

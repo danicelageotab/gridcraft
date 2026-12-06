@@ -1,8 +1,8 @@
 use super::create::pivot_json;
 use super::params::{area_param, func_param, position_param, show_as_param};
 use super::{
-    Json, PivotCalcField, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotShowAs, PivotTable, PivotValue, Result, Session, SlicerSource,
-    Workbook, bad, bool_param, edit, find_pivot, json, ok, other, pv, str_param, u32_param,
+    Json, PivotCalcField, PivotCalcItem, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotShowAs, PivotTable, PivotValue, Result, Session,
+    SlicerSource, Workbook, bad, bool_param, edit, find_pivot, json, ok, other, pv, str_param, u32_param,
 };
 
 // ---------------------------------------------------------------- layout editing (pure)
@@ -211,7 +211,7 @@ fn place_in_area(pt: &mut PivotTable, src: &pv::Source, placement: AreaPlacement
                 _ => auto_name(f, &field),
             };
             let nm = unique_value_name(pt, &base, None);
-            let v = PivotValue { source_col: field, func: f, name: nm, show_as: PivotShowAs::Normal, number_format: None };
+            let v = PivotValue { source_col: field, func: f, name: nm, show_as: PivotShowAs::Normal, base_field: None, number_format: None };
             let at = position.clamped(pt.values.len());
             pt.values.insert(at, v);
         }
@@ -504,6 +504,72 @@ pub(super) fn calculated_field(s: &mut Session, p: &Json) -> Result<Json> {
     })
 }
 
+pub(super) fn calculated_item(s: &mut Session, p: &Json) -> Result<Json> {
+    const C: &str = "pivot.calculatedItem";
+    let field = str_param(p, "field").ok_or_else(|| bad(C, "missing `field`"))?.trim().to_string();
+    let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?.trim().to_string();
+    if name.is_empty() || name.chars().count() > 255 {
+        return Err(bad(C, "`name` must be 1 to 255 characters"));
+    }
+    let delete = bool_param(p, "delete").unwrap_or(false);
+    let formula = str_param(p, "formula").map(|f| {
+        let f = f.trim();
+        if f.starts_with('=') { f.to_string() } else { format!("={f}") }
+    });
+    if !delete && formula.is_none() {
+        return Err(bad(C, "missing `formula`"));
+    }
+    update(s, p, |pt, src, wb| {
+        let col = src.col(&field).ok_or_else(|| bad(C, format!("no field `{field}` in the source data")))?;
+        let canon_field = src.headers.get(col).cloned().unwrap_or_else(|| field.clone());
+        let existing = pt.calculated_items.iter().position(|c| c.field.eq_ignore_ascii_case(&canon_field) && c.name.eq_ignore_ascii_case(&name));
+        if delete {
+            let i = existing.ok_or_else(|| bad(C, format!("no calculated item `{name}` on `{canon_field}`")))?;
+            let gone = pt.calculated_items.remove(i);
+            return Ok(json!({"field": gone.field, "name": gone.name, "deleted": true}));
+        }
+        let grouped =
+            pt.rows.iter().chain(pt.columns.iter()).any(|f| f.source_col.eq_ignore_ascii_case(&canon_field) && f.date_group != PivotDateGroup::None);
+        if grouped {
+            return Err(other("A calculated item can't be added to a grouped field."));
+        }
+        let source_items = pv::distinct_labels(wb, src, col, PivotDateGroup::None, 100_000);
+        if source_items.iter().any(|s| s.trim().eq_ignore_ascii_case(&name)) {
+            return Err(other("PivotTable item name already exists."));
+        }
+        let formula = formula.clone().unwrap_or_default();
+        let canon_name = match existing {
+            Some(i) => {
+                let c = pt.calculated_items.get_mut(i).ok_or_else(|| other("There's no such calculated item."))?;
+                c.formula = formula.clone();
+                c.name.clone()
+            }
+            None => {
+                let field_count = pt.calculated_items.iter().filter(|c| c.field.eq_ignore_ascii_case(&canon_field)).count();
+                if field_count >= crate::pivot_calc::MAX_CALC_FIELDS {
+                    return Err(other(format!("A PivotTable field can have at most {} calculated items.", crate::pivot_calc::MAX_CALC_FIELDS)));
+                }
+                pt.calculated_items.push(PivotCalcItem { field: canon_field.clone(), name: name.clone(), formula: formula.clone() });
+                name.clone()
+            }
+        };
+        let set = crate::pivot_calc::CalcItemSet::new(pt, &canon_field, &source_items);
+        let i = set.index(&canon_name).ok_or_else(|| other("There's no such calculated item."))?;
+        if let Some(e) = set.error(i) {
+            return Err(bad(C, e.to_string()));
+        }
+        if set.is_cyclic(i) {
+            return Err(bad(C, format!("`{canon_name}` refers to itself through its formula")));
+        }
+        Ok(json!({
+            "field": canon_field,
+            "name": canon_name,
+            "formula": formula,
+            "calculatedItems": pt.calculated_items.iter().map(|c| json!({"field": c.field, "name": c.name, "formula": c.formula})).collect::<Vec<_>>(),
+        }))
+    })
+}
+
 pub(super) fn remove_field(s: &mut Session, p: &Json) -> Result<Json> {
     const C: &str = "pivot.removeField";
     let field = FieldRef::from_params(C, p)?;
@@ -613,6 +679,7 @@ pub(super) fn value_settings(s: &mut Session, p: &Json) -> Result<Json> {
         None => None,
     };
     let name = str_param(p, "name").map(str::to_string);
+    let base_field = p.get("baseField").cloned();
     let fmt = p.get("numberFormat").cloned();
     update(s, p, |pt, src, _| {
         let i = match (index, &field) {
@@ -658,6 +725,32 @@ pub(super) fn value_settings(s: &mut Session, p: &Json) -> Result<Json> {
         }
         if let Some(sa) = show {
             v.show_as = sa;
+        }
+        match &base_field {
+            Some(Json::String(bf)) if !bf.trim().is_empty() => {
+                let bf = bf.trim();
+                let resolved = pt
+                    .rows
+                    .iter()
+                    .chain(pt.columns.iter())
+                    .find_map(|f| {
+                        if f.header().eq_ignore_ascii_case(bf) {
+                            Some(f.header().to_string())
+                        } else if f.source_col.eq_ignore_ascii_case(bf) {
+                            Some(f.source_col.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| src.col(bf).and_then(|c| src.headers.get(c).cloned()))
+                    .or_else(|| ["Years", "Quarters", "Months", "Days"].iter().find(|g| g.eq_ignore_ascii_case(bf)).map(|g| (*g).to_string()))
+                    .ok_or_else(|| bad(C, format!("no field `{bf}` in the source data")))?;
+                v.base_field = Some(resolved);
+            }
+            Some(Json::Null) => v.base_field = None,
+            Some(Json::String(_)) => v.base_field = None,
+            Some(_) => return Err(bad(C, "`baseField` is a field name or null")),
+            None => {}
         }
         match &fmt {
             Some(Json::String(f)) if !f.is_empty() && f.len() <= 255 => v.number_format = Some(gridcraft_model::NumFmt::new(f)),

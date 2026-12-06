@@ -183,29 +183,29 @@ fn workbook() -> Workbook {
                 func: PivotFunc::Sum,
                 name: "Share".into(),
                 show_as: PivotShowAs::PercentOfGrandTotal,
-                number_format: None,
+                ..PivotValue::default()
             },
-            PivotValue { source_col: "Sales".into(), func: PivotFunc::Max, name: "Rank".into(), show_as: PivotShowAs::Rank, number_format: None },
+            PivotValue { source_col: "Sales".into(), func: PivotFunc::Max, name: "Rank".into(), show_as: PivotShowAs::Rank, ..PivotValue::default() },
             PivotValue {
                 source_col: "Sales".into(),
                 func: PivotFunc::Average,
                 name: "Running".into(),
                 show_as: PivotShowAs::RunningTotal,
-                number_format: None,
+                ..PivotValue::default()
             },
             PivotValue {
                 source_col: "Units".into(),
                 func: PivotFunc::StdDevP,
                 name: "Spread".into(),
                 show_as: PivotShowAs::PercentOfColumnTotal,
-                number_format: None,
+                ..PivotValue::default()
             },
             PivotValue {
                 source_col: "Units".into(),
                 func: PivotFunc::VarP,
                 name: "RowPct".into(),
                 show_as: PivotShowAs::PercentOfRowTotal,
-                number_format: None,
+                ..PivotValue::default()
             },
         ],
         filters: vec![
@@ -4240,4 +4240,62 @@ fn calculated_items_are_kept_on_save() {
 fn an_empty_calculated_items_list_leaves_the_pivot_refreshable() {
     let (wb, report) = read_xlsx(&pivot_with("", false, r#"<calculatedItems count="0"/>"#)).unwrap();
     assert_eq!(wb.sheet(0).unwrap().pivots[0].import.unrefreshable, None, "{:?}", report.warnings);
+}
+
+/// GEOAPP-1897 (M5): explicit base_field on Rank and RunningTotal round-trips through XLSX `<dataField baseField="...">`.
+#[test]
+fn rank_and_running_total_base_field_round_trips() {
+    let mut wb = Workbook::new();
+    wb.sheets[0] = workbook().sheets[0].clone();
+    let mut p = PivotTable {
+        name: "BaseFieldPivot".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: CellRef::new(0, 7),
+        rows: vec![
+            PivotField { source_col: "Region".into(), ..PivotField::default() },
+            PivotField { source_col: "Product".into(), ..PivotField::default() },
+        ],
+        values: vec![
+            PivotValue {
+                source_col: "Sales".into(),
+                func: PivotFunc::Sum,
+                name: "Rank by Product".into(),
+                show_as: PivotShowAs::Rank,
+                base_field: Some("Product".into()),
+                ..PivotValue::default()
+            },
+            PivotValue {
+                source_col: "Sales".into(),
+                func: PivotFunc::Sum,
+                name: "Run by Product".into(),
+                show_as: PivotShowAs::RunningTotal,
+                base_field: Some("Product".into()),
+                ..PivotValue::default()
+            },
+            PivotValue {
+                source_col: "Sales".into(),
+                func: PivotFunc::Sum,
+                name: "Rank Default".into(),
+                show_as: PivotShowAs::Rank,
+                base_field: None,
+                ..PivotValue::default()
+            },
+        ],
+        ..PivotTable::default()
+    };
+    p.last_range = Some(RangeRef::new(CellRef::new(0, 7), CellRef::new(10, 11)));
+    Arc::make_mut(&mut wb.sheets[0]).pivots.push(p);
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let table_xml = String::from_utf8(unzip(&bytes)["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+    assert!(table_xml.contains(r#"name="Rank by Product" fld="4" baseField="1""#), "{table_xml}");
+    assert!(table_xml.contains(r#"name="Run by Product" fld="4" showDataAs="runTotal" baseField="1""#), "{table_xml}");
+    assert!(table_xml.contains(r#"name="Rank Default" fld="4" baseField="0""#), "{table_xml}");
+
+    let (back, report) = read_xlsx(&bytes).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let got = &back.sheet(0).unwrap().pivots[0];
+    assert_eq!(got.values[0].base_field.as_deref(), Some("Product"));
+    assert_eq!(got.values[1].base_field.as_deref(), Some("Product"));
+    assert_eq!(got.values[2].base_field, None);
 }
