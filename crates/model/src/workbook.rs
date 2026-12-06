@@ -1396,6 +1396,7 @@ impl Workbook {
                     .chain(s.shapes.iter().map(|o| o.id))
                     .chain(s.tables.iter().map(|o| o.id))
                     .chain(s.slicers.iter().map(|o| o.id))
+                    .chain(s.pivots.iter().map(|o| o.id))
                     .chain(s.opaque_drawings.iter().map(|o| o.id))
                     // Members too: an id a group still lists (its object deleted) isn't handed out again.
                     .chain(s.groups.iter().flat_map(|g| {
