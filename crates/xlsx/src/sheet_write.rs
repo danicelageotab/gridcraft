@@ -220,7 +220,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
     build_sheet_printing(sheet, &mut part.features.print, &kept);
     let legacy = legacy_ids(sheet, &kept, out);
     part.features.drawing = write_sheet_drawing_rel(wb, si, &kept, legacy.as_ref(), &mut rels, out);
-    let (legacy_rid, notes_frag) = write_sheet_notes_frag(sheet, si, &kept, legacy, &mut rels, out);
+    let (legacy_rid, notes_frag) = write_sheet_notes_frag(sheet, &kept, legacy, &mut rels, out);
     part.features.legacy_drawing = legacy_rid;
 
     if !tables.is_empty() {
@@ -608,7 +608,6 @@ fn legacy_ids(sheet: &Sheet, kept: &crate::passthrough::SheetKept<'_>, out: &mut
 
 fn write_sheet_notes_frag(
     sheet: &Sheet,
-    si: usize,
     kept: &crate::passthrough::SheetKept<'_>,
     legacy: Option<LegacyIds>,
     rels: &mut Rels,
@@ -625,10 +624,10 @@ fn write_sheet_notes_frag(
         if !sheet.comments.is_empty() {
             out.comments += 1;
             let n = out.comments;
-            let ids = thread_ids(sheet, si);
+            let ids = thread_ids(sheet, &mut out.threaded);
             out.part(&format!("xl/comments{n}.xml"), Some(CT_COMMENTS), comments_xml(sheet, &ids).into_bytes());
             if !ids.is_empty() {
-                let x = threaded_xml(sheet, &ids, &mut out.persons);
+                let x = threaded_xml(sheet, &ids, &mut out.threaded);
                 out.part(&format!("xl/threadedComments/threadedComment{n}.xml"), Some(CT_THREADED_COMMENTS), x.into_bytes());
                 rels.add_uri(REL_THREADED_COMMENT, &format!("../threadedComments/threadedComment{n}.xml"));
             }

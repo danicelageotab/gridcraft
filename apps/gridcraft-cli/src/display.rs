@@ -588,7 +588,7 @@ fn drawings(out: &mut impl Write, sh: &Sheet, selection: Option<RangeRef>) -> io
         }
     }
     // Visible notes, as Excel lists them among the sheet's shapes; hidden notes aren't listed.
-    for (&cell, cm) in sh.comments.iter().filter(|(_, cm)| cm.visible && !cm.threaded) {
+    for (&cell, cm) in sh.comments.iter().map(|(cell, c)| (cell, &c.primary)).filter(|(_, cm)| cm.visible && !cm.threaded) {
         let [(from, dx, dy), (to, tx, ty)] = cm.note_box.as_ref().unwrap_or(&NoteBox::DEFAULT).corners(cell);
         // Excel for Mac measures legacy note offsets as points. A default box is written with the
         // same `<x:Anchor>` numbers as an imported one, so both use that unit; the model and the
@@ -1166,28 +1166,19 @@ mod tests {
         sh.geometry = gridcraft_engine::model::Geometry::Mac { digit_pt: 6 };
         sh.default_col_width = 72.0;
         sh.default_row_height = 20.0;
-        let note = |visible, note_box| Comment {
-            author: "A".into(),
-            text: "note".into(),
-            replies: vec![],
-            threaded: false,
-            resolved: false,
-            visible,
-            dates: vec![],
-            note_box,
-        };
+        let note = |visible, note_box| Comment { author: "A".into(), text: "note".into(), visible, note_box, ..Default::default() };
         // Synthetic VML corners; deliberately give the CSS size different dimensions.
         let imported = NoteBox {
             from: NoteCorner { col: 0, col_px: 18, row: 2, row_px: 7 },
             to: NoteCorner { col: 2, col_px: 21, row: 6, row_px: 11 },
             size_pt: Some((95.0, 61.0)),
         };
-        sh.comments.insert(address("A1"), note(true, Some(imported)));
-        sh.comments.insert(address("E1"), note(false, Some(imported)));
-        sh.comments.insert(address("H10"), note(true, None));
-        sh.comments.insert(address("K1"), Comment { threaded: true, ..note(true, None) });
+        sh.comments.insert(address("A1"), note(true, Some(imported)).into());
+        sh.comments.insert(address("E1"), note(false, Some(imported)).into());
+        sh.comments.insert(address("H10"), note(true, None).into());
+        sh.comments.insert(address("K1"), Comment { threaded: true, ..note(true, None) }.into());
         // An imported top offset can extend beyond the marker row.
-        sh.comments.insert(address("K2"), note(true, Some(NoteBox { from: NoteCorner { row_px: 17, ..imported.from }, ..imported })));
+        sh.comments.insert(address("K2"), note(true, Some(NoteBox { from: NoteCorner { row_px: 17, ..imported.from }, ..imported })).into());
         let result = render(&wb, None);
         assert_eq!(
             result["sheets"][0]["drawings"],

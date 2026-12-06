@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use gridcraft_core::{DateSystem, RangeRef};
 use gridcraft_model::{
-    CalcMode, CellPicture, DefinedName, PhoneticString, PreservedSheetKind, Sheet, ShowObjects, Style, StyleId, StyleTable, Visibility, Workbook,
-    WorkbookView,
+    CalcMode, CellPicture, DefinedName, PhoneticString, PreservedSheetKind, Sheet, ShowObjects, Style, StyleId, StyleTable, ThreadPerson, Visibility,
+    Workbook, WorkbookView,
 };
 
 use crate::package::{Package, Rel};
@@ -206,8 +206,8 @@ pub struct Ctx<'a> {
     pub styles: StyleTable,
     pub geometry: gridcraft_model::Geometry,
     pub normal_row_height_px: f32,
-    /// Threaded-comment person id → display name.
-    pub persons: std::collections::HashMap<String, String>,
+    /// Threaded-comment person GUID → display name and provider identity.
+    pub persons: HashMap<u128, (String, ThreadPerson)>,
     pub next_id: u32,
     /// Custom number formats from the styles part, by id.
     pub num_fmts: std::collections::HashMap<u32, String>,
@@ -826,8 +826,16 @@ pub fn read_xlsx<'a>(
         && let Ok(Some(x)) = cx.pkg.read_xml(&r.target)
     {
         for p in x.kids("person") {
-            if let (Some(id), Some(n)) = (p.attr("id"), p.attr("displayName")) {
-                cx.persons.insert(id.to_string(), n.to_string());
+            if let Some(id) = p.attr("id")
+                && let Some(key) = crate::threaded::guid_key(id)
+            {
+                let person = ThreadPerson {
+                    id: id.to_owned(),
+                    user_id: p.attr("userId").map(xml::decode_xstring),
+                    provider_id: p.attr("providerId").map(xml::decode_xstring),
+                };
+                let name = p.attr("displayName").map(xml::decode_xstring).unwrap_or_default();
+                cx.persons.entry(key).or_insert((name, person));
             }
         }
     }

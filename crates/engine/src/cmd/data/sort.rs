@@ -1,10 +1,10 @@
 use super::{
-    Anchor, AnchorMode, Arc, Cell, CellRef, Comment, EngineError, Hyperlink, Json, LineInfo, Ordering, RangeRef, Result, Session, Sheet, Value, bad,
+    Anchor, AnchorMode, Arc, Cell, CellRef, EngineError, Hyperlink, Json, LineInfo, Ordering, RangeRef, Result, Session, Sheet, Value, bad,
     bool_param, col_param, data_range, edit, guess_header, json, ok, sort_compare, split_sheet, str_param, target_sheet,
 };
 use crate::cmd::sheet::{changed_lines, drawing_placement_hits};
 use gridcraft_core::MAX_ROWS;
-use gridcraft_model::{DrawingRef, FloatingRef, ObjectRect};
+use gridcraft_model::{CellComments, DrawingRef, FloatingRef, ObjectRect};
 
 enum SortGeometry {
     /// In a group overlapping the sorted block: keeps its place on the sheet.
@@ -217,7 +217,7 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
         // Notes and hyperlinks hang off a cell, not a row, so they travel with the row they
         // describe — the way cell pictures and row heights do. Collect them before inserting,
         // so a swap can't resurrect one from a destination that is also a source.
-        let side: Vec<(CellRef, Comment)> = moves
+        let side: Vec<(CellRef, CellComments)> = moves
             .iter()
             .flat_map(|&(dst_i, src_i)| lanes.iter().map(move |&k| (src_i, dst_i, k)))
             .filter_map(|(src_i, dst_i, k)| sh.comments.get(&line(src_i, k)).map(|cm| (line(dst_i, k), cm.clone())))

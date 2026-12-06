@@ -189,8 +189,7 @@ pub struct Out {
     pub vmls: u32,
     pub vml_block: u32,
     pub ctrl_props: u32,
-    /// Authors of threaded comments, in first-use order; written to `xl/persons/person.xml`.
-    pub persons: Vec<String>,
+    pub threaded: crate::threaded::ThreadedOut,
     pub table_id: u32,
     pub dynamic_arrays: bool,
     pub needs_calc: bool,
@@ -272,14 +271,7 @@ impl Out {
     }
 }
 
-/// Id of the i-th person of `xl/persons/person.xml`: a GUID-shaped, deterministic id (the
-/// file only needs ids that are unique within it).
-pub fn person_guid(i: usize) -> String {
-    format!("{{00000000-0000-4000-8002-{:012X}}}", i as u64 & 0xFFFF_FFFF_FFFF)
-}
-
-/// Id of the i-th Excel 2010 conditional format rule of the package (deterministic and unique,
-/// like [`person_guid`]).
+/// Id of an Excel 2010 conditional format rule of the package (deterministic and unique).
 pub fn x14_cf_rule_guid(i: u32) -> String {
     format!("{{00000000-0000-4000-8003-{i:012X}}}")
 }
@@ -487,7 +479,7 @@ fn write_package(
         vmls: 0,
         vml_block: 0,
         ctrl_props: 0,
-        persons: vec![],
+        threaded: crate::threaded::ThreadedOut::new(wb),
         table_id: 0,
         dynamic_arrays: false,
         needs_calc: false,
@@ -577,13 +569,7 @@ fn write_package(
     if !write_cell_metadata(wb, &mut out, &mut wb_rels)? {
         return Ok(None);
     }
-    if !out.persons.is_empty() {
-        let mut x = format!("{XML_DECL}<personList xmlns=\"{NS_THREADED}\" xmlns:x=\"{NS_MAIN}\">");
-        for (i, name) in out.persons.iter().enumerate() {
-            let n = esc_attr(name);
-            let _ = write!(x, "<person displayName=\"{n}\" id=\"{}\" userId=\"{n}\" providerId=\"None\"/>", person_guid(i));
-        }
-        x.push_str("</personList>");
+    if let Some(x) = out.threaded.people_xml() {
         out.part("xl/persons/person.xml", Some(CT_PERSONS), x.into_bytes());
         wb_rels.add_uri(REL_PERSON, "persons/person.xml");
     }
