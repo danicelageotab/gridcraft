@@ -375,6 +375,7 @@ pub struct Ctx<'a> {
     /// function reads, like sheet protection.
     pub recalc_all: bool,
     pub sel: &'a mut Selection,
+    pub sheet_selections: &'a mut Vec<Selection>,
     /// Rows whose automatic height should be recomputed (sheet, row).
     pub fit_rows: Vec<(usize, u32)>,
     /// This command already chose its fit rows; don't infer additional rows from changed cells.
@@ -480,12 +481,14 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     let t0 = if cfg!(target_arch = "wasm32") { None } else { std::env::var_os("GRIDCRAFT_PROFILE").map(|_| wall_clock()) };
     let since = |t0: std::time::Duration| wall_clock().saturating_sub(t0);
     let mut sel = d.selection.clone();
+    let mut sheet_selections = d.sheet_selections.clone();
     let mut ctx = Ctx {
         wb: (*d.wb).clone(),
         changed: Vec::new(),
         structural: false,
         recalc_all: false,
         sel: &mut sel,
+        sheet_selections: &mut sheet_selections,
         fit_rows: Vec::new(),
         explicit_fit_rows: false,
         protection_checked: false,
@@ -651,6 +654,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     sheet::discard_placement_after_line_changes(&d.wb, &mut wb, &shifted);
     d.wb = std::sync::Arc::new(wb);
     d.selection = sel;
+    d.sheet_selections = sheet_selections;
     Ok(r)
 }
 

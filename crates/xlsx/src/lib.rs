@@ -49,6 +49,7 @@ pub mod testing;
 mod theme;
 mod write;
 mod xls;
+mod xls_pivot;
 mod xlsb;
 mod xml;
 

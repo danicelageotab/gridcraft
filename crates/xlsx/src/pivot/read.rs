@@ -1215,17 +1215,28 @@ fn read_filters(
     unrefreshable
 }
 
-fn read_table_options(x: &El, first_axis: Option<&El>, pt: &mut PivotTable) {
-    let (compact, outline) = match first_axis {
-        Some(f) => (f.flag("compact", true), f.flag("outline", true)),
-        None => (x.flag("compact", true), x.flag("outline", false)),
-    };
-    pt.layout = if compact {
+fn field_layout(e: &El) -> PivotLayout {
+    if e.flag("compact", true) {
         PivotLayout::Compact
-    } else if outline {
+    } else if e.flag("outline", true) {
         PivotLayout::Outline
     } else {
         PivotLayout::Tabular
+    }
+}
+
+fn read_table_options(x: &El, first_axis: Option<&El>, pt: &mut PivotTable) {
+    pt.layout = match first_axis {
+        Some(f) => field_layout(f),
+        None => {
+            if x.flag("compact", true) {
+                PivotLayout::Compact
+            } else if x.flag("outline", false) {
+                PivotLayout::Outline
+            } else {
+                PivotLayout::Tabular
+            }
+        }
     };
     if let Some(f) = first_axis {
         pt.subtotals = x14_ext(x, EXT_XPDL_TABLE)
@@ -1258,6 +1269,31 @@ fn read_base_field(cx: &mut Ctx<'_>, d: &El, show_as: PivotShowAs, default_base:
     }
     let (source_col, date_group) = field_ref(cx, cache, bf)?;
     Some(PivotBaseField { source_col, date_group })
+}
+
+fn read_unplaced_filters(cx: &mut Ctx<'_>, pfs: &[&El], cache: &CacheIn, placed_axes: [&[i64]; 3], pt_name: &str, filters: &mut Vec<PivotFilter>) {
+    // Hidden items of a field in no area: a slicer's selection on a field the table doesn't show.
+    // A date-grouped cache field keeps its grouping, so the items are its groups.
+    for (i, e) in pfs.iter().enumerate() {
+        let placed = placed_axes.iter().any(|l| l.contains(&(i as i64)));
+        let items = items_of(e);
+        if placed || !items.iter().any(|it| it.flag("h", false)) {
+            continue;
+        }
+        // Items of a grouping GridCraft can't compute could never match a source value.
+        if let Some(f) = cache.fields.get(i).filter(|f| f.group.as_ref().is_some_and(|g| g.by.is_none())) {
+            cx.warn(format!("PivotTable \"{pt_name}\": the filter on grouped field \"{}\" is not supported and was ignored", f.name));
+            continue;
+        }
+        let Some((name, group)) = field_ref(cx, cache, i) else { continue };
+        if filters.iter().any(|f| same(&f.source_col, &name)) {
+            continue;
+        }
+        let labels = cache.fields.get(i).map(|f| f.labels().to_vec()).unwrap_or_default();
+        let shown =
+            items.iter().filter(|it| !it.flag("h", false)).filter_map(|it| it.attr_u32("x").and_then(|k| labels.get(k as usize)).cloned()).collect();
+        filters.push(PivotFilter { source_col: name, selected: Some(shown), hidden: true, date_group: group });
+    }
 }
 
 fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<PivotTable> {
@@ -1311,7 +1347,9 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
     // Per axis field (in rows-then-columns order): its cache field and its sort by value.
     let mut sort_by: Vec<Option<AutoSort>> = Vec::new();
     let mut axis_ix: Vec<usize> = Vec::new();
+    let table_layout = pt.layout;
     let table_subtotals = pt.subtotals;
+    let table_subtotals_top = pt.subtotals_top;
     // Lower-cased names of the fields already filtered on an axis, the first of which wins (as
     // `same` compares them): scanning the filters for each field would be quadratic.
     let mut axis_filtered: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1346,6 +1384,10 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
                 }
                 let own = field_subtotals(e);
                 f.subtotal = (own != table_subtotals).then_some(own);
+                let own_layout = field_layout(e);
+                f.layout = (own_layout != table_layout).then_some(own_layout);
+                let own_top = e.flag("subtotalTop", true);
+                f.subtotal_top = (own_top != table_subtotals_top).then_some(own_top);
                 f.repeat_labels = x14_ext(e, EXT_X14_FIELD).is_some_and(|x| x.flag("fillDownLabels", false));
                 if group == PivotDateGroup::None {
                     f.number_format = pivot_number_format(e, cx);
@@ -1387,35 +1429,15 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
     pt.rows = rows;
     pt.columns = columns;
     // Σ Values: where its `-2` entry is, else `dataOnRows` and `dataPosition`; after the last
-    // field by default. In Columns it always comes last, as the column layout puts it there.
+    // field by default.
     pt.values_on_rows = rows_values.is_some() || (cols_values.is_none() && x.flag("dataOnRows", false));
-    pt.values_position =
-        if pt.values_on_rows { rows_values.or_else(|| x.attr_u32("dataPosition").map(|p| p as usize)).filter(|p| *p < pt.rows.len()) } else { None };
+    let axis_values = if pt.values_on_rows { rows_values } else { cols_values };
+    let axis_len = if pt.values_on_rows { pt.rows.len() } else { pt.columns.len() };
+    pt.values_position = axis_values.or_else(|| x.attr_u32("dataPosition").map(|p| p as usize)).filter(|p| *p < axis_len);
     filters.extend(page_filters);
     filters.extend(axis_filters);
-    // Hidden items of a field in no area: a slicer's selection on a field the table doesn't show.
-    // A date-grouped cache field keeps its grouping, so the items are its groups.
     let page_x: Vec<i64> = pages.iter().filter_map(|p| p.attr_i64("fld")).collect();
-    for (i, e) in pfs.iter().enumerate() {
-        let placed = [&row_x, &col_x, &page_x].iter().any(|l| l.contains(&(i as i64)));
-        let items = items_of(e);
-        if placed || !items.iter().any(|it| it.flag("h", false)) {
-            continue;
-        }
-        // Items of a grouping GridCraft can't compute could never match a source value.
-        if let Some(f) = cache.fields.get(i).filter(|f| f.group.as_ref().is_some_and(|g| g.by.is_none())) {
-            cx.warn(format!("PivotTable \"{}\": the filter on grouped field \"{}\" is not supported and was ignored", pt.name, f.name));
-            continue;
-        }
-        let Some((name, group)) = field_ref(cx, cache, i) else { continue };
-        if filters.iter().any(|f| same(&f.source_col, &name)) {
-            continue;
-        }
-        let labels = cache.fields.get(i).map(|f| f.labels().to_vec()).unwrap_or_default();
-        let shown =
-            items.iter().filter(|it| !it.flag("h", false)).filter_map(|it| it.attr_u32("x").and_then(|k| labels.get(k as usize)).cloned()).collect();
-        filters.push(PivotFilter { source_col: name, selected: Some(shown), hidden: true, date_group: group });
-    }
+    read_unplaced_filters(cx, &pfs, cache, [&row_x, &col_x, &page_x], &pt.name, &mut filters);
     pt.filters = filters;
     pt.normalize_filter_groups();
 
