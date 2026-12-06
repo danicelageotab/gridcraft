@@ -306,12 +306,32 @@ pub fn compute(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Result<Out
     compute_from(wb, pt, &src, None)
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum ConflictPolicy {
+    /// Interactive default: refuse overwriting cells with content or non-inherited formatting.
+    AnyCell,
+    /// Automatic refresh on open: refuse overwriting cells with content, but allow format-only
+    /// empty cells (e.g. Google Sheets exports or pre-styled templates).
+    ContentOnly,
+    /// Explicit `replace: true`: overwrite any cells (still refusing external merged cells).
+    ReplaceAll,
+}
+
 /// Recomputes a pivot and writes its report. With `replace` false, refuses when the target area
 /// holds other data. Returns the written area.
 pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Result<RangeRef, String> {
     let pt = wb.sheet(sheet).and_then(|s| s.pivots.get(idx)).ok_or("There's no such PivotTable.")?;
     let src = read_pivot_source(wb, pt, sheet)?;
-    render_report(wb, sheet, idx, replace, src)
+    let policy = if replace { ConflictPolicy::ReplaceAll } else { ConflictPolicy::AnyCell };
+    render_report_with(wb, sheet, idx, policy, src)
+}
+
+/// Automatic refresh when opening a workbook: preserves cells with content while allowing
+/// format-only empty cells so styled templates and empty-location exports still refresh.
+pub(crate) fn refresh_on_open(wb: &mut Workbook, sheet: usize, idx: usize) -> Result<RangeRef, String> {
+    let pt = wb.sheet(sheet).and_then(|s| s.pivots.get(idx)).ok_or("There's no such PivotTable.")?;
+    let src = read_pivot_source(wb, pt, sheet)?;
+    render_report_with(wb, sheet, idx, ConflictPolicy::ContentOnly, src)
 }
 
 /// Explicit Refresh (as opposed to re-rendering after a layout edit).
@@ -319,11 +339,17 @@ pub(crate) fn reload(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool)
     let pt = wb.sheet(sheet).and_then(|s| s.pivots.get(idx)).ok_or("There's no such PivotTable.")?;
     let src = pivot_source(wb, pt, sheet, true)?;
     let count = src.rows.len();
-    render_report(wb, sheet, idx, replace, src)?;
+    let policy = if replace { ConflictPolicy::ReplaceAll } else { ConflictPolicy::AnyCell };
+    render_report_with(wb, sheet, idx, policy, src)?;
     Ok(count)
 }
 
 pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool, src: Source) -> Result<RangeRef, String> {
+    let policy = if replace { ConflictPolicy::ReplaceAll } else { ConflictPolicy::AnyCell };
+    render_report_with(wb, sheet, idx, policy, src)
+}
+
+fn render_report_with(wb: &mut Workbook, sheet: usize, idx: usize, policy: ConflictPolicy, src: Source) -> Result<RangeRef, String> {
     let pt = wb.sheet(sheet).and_then(|s| s.pivots.get(idx)).cloned().ok_or("There's no such PivotTable.")?;
     // A refresh would drop what GridCraft can't compute and change the report: it keeps Excel's.
     if let Some(why) = pt.import.unrefreshable {
@@ -370,9 +396,14 @@ pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace
     if sh.merges.iter().any(|m| !m.is_single() && m.intersects(&area) && !pt.last_range.is_some_and(|r| r.contains_range(m))) {
         return Err("A PivotTable report cannot overlap merged cells.".into());
     }
-    if !replace {
+    if policy != ConflictPolicy::ReplaceAll {
         for (c, cell) in sh.cells.iter_range(area) {
-            if !cell.is_redundant(sh.inherited_style_id(c)) && !pt.last_range.is_some_and(|r| r.contains(c)) {
+            let blocked = match policy {
+                ConflictPolicy::AnyCell => !cell.is_redundant(sh.inherited_style_id(c)),
+                ConflictPolicy::ContentOnly => cell.has_content(),
+                ConflictPolicy::ReplaceAll => false,
+            };
+            if blocked && !pt.last_range.is_some_and(|r| r.contains(c)) {
                 return Err(format!(
                     "There's already data in {}!{}. Do you want to replace it? (Run again with replace: true to overwrite.)",
                     quote_sheet(&sh.name),
@@ -443,7 +474,7 @@ pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace
         shm.take_cells(old);
     }
     shm.take_cells(area);
-    shm.merges.retain(|m| !m.intersects(&area));
+    shm.merges.retain(|m| !m.intersects(&area) && !pt.last_range.is_some_and(|o| o.contains_range(m)));
     for (c, cell) in cells {
         shm.set_cell(c, cell);
     }

@@ -378,6 +378,7 @@ pub fn clear_output(wb: &mut Workbook, sheet: usize, idx: usize) {
     let Some(shm) = wb.sheet_mut(sheet) else { return };
     let Some(r) = shm.pivots.get(idx).and_then(|p| p.last_range) else { return };
     shm.take_cells(r);
+    shm.merges.retain(|m| !r.contains_range(m));
     if let Some(p) = shm.pivots.get_mut(idx) {
         p.last_range = None;
         p.data_index = PivotLookup::default();
@@ -405,6 +406,7 @@ fn str_array_literal(cats: &[String]) -> String {
 /// Freezes a PivotChart's series data into literal array constants so detaching it from a deleted
 /// PivotTable or deleted sheet leaves a working ordinary chart instead of blanking it.
 fn freeze_chart_series(ch: &Chart, resolved: &gridcraft_chart::ChartData) -> Vec<Series> {
+    let mut shared_cats: Option<String> = None;
     ch.series
         .iter()
         .enumerate()
@@ -416,7 +418,7 @@ fn freeze_chart_series(ch: &Chart, resolved: &gridcraft_chart::ChartData) -> Vec
                     frozen.categories = if let Some(xs) = rs.x.as_deref() {
                         (!xs.is_empty()).then(|| num_array_literal(xs))
                     } else if !resolved.categories.is_empty() {
-                        Some(str_array_literal(&resolved.categories))
+                        Some(shared_cats.get_or_insert_with(|| str_array_literal(&resolved.categories)).clone())
                     } else {
                         None
                     };
