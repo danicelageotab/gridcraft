@@ -282,7 +282,7 @@ impl<'a> FieldLayout<'a> {
                     if let Some(bi) = base_item {
                         params["baseItem"] = json!(bi);
                     }
-                    app.run_or_alert("pivot.valueSettings", params);
+                    self.dispatch(app, "pivot.valueSettings", params);
                     ui.close();
                 }
             }
@@ -306,7 +306,7 @@ impl<'a> FieldLayout<'a> {
         }
         ui.menu_button(lang.tr("More Date Grouping"), |ui| {
             if ui.button(lang.tr("Group by Days")).clicked() {
-                app.run_or_alert("pivot.group", json!({"pivot": self.pivot, "field": field, "by": "days"}));
+                self.dispatch(app, "pivot.group", json!({"pivot": self.pivot, "field": field, "by": "days"}));
                 ui.close();
             }
             for (levels, label) in [
@@ -315,7 +315,7 @@ impl<'a> FieldLayout<'a> {
                 (json!(["years", "months"]), "Years + Months"),
             ] {
                 if ui.button(lang.tr(label)).clicked() {
-                    app.run_or_alert("pivot.group", json!({"pivot": self.pivot, "field": field, "by": levels}));
+                    self.dispatch(app, "pivot.group", json!({"pivot": self.pivot, "field": field, "by": levels}));
                     ui.close();
                 }
             }

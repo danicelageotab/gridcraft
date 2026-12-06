@@ -4848,3 +4848,66 @@ fn model_calculated_items_round_trip_through_xlsx() {
     assert_eq!(got.import.unrefreshable, None);
     assert_eq!(got.calculated_items, vec![PivotCalcItem { field: "Region".into(), name: "Coasts".into(), formula: "=East+West".into() }]);
 }
+
+/// GEOAPP-1893 R3 M5: nested and malformed `<discretePr>` manual groups must emit warnings
+/// (`pt.import.losses = true`) and never bind `source_col` to a non-existent base column.
+#[test]
+fn geoapp_1893_r3_m5_nested_and_malformed_discrete_pr_warns_with_losses() {
+    use gridcraft_model::PivotManualGroup;
+
+    let mut wb = workbook();
+    let report = wb.sheet_mut(1).unwrap();
+    report.pivots.clear();
+    report.pivots.push(PivotTable {
+        id: 1,
+        name: "Manual".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![PivotField {
+            source_col: "Region".into(),
+            caption: Some("Region2".into()),
+            manual_groups: vec![PivotManualGroup { name: "Coastal".into(), items: vec!["East".into(), "North".into()] }],
+            ..PivotField::default()
+        }],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        ..PivotTable::default()
+    });
+    let base_bytes = write_xlsx(&wb).unwrap();
+
+    // Case 1: Malformed <discretePr> (out-of-range group index -> empty extracted groups).
+    let mut malformed_parts = unzip(&base_bytes);
+    let cache_key = "xl/pivotCache/pivotCacheDefinition1.xml".to_string();
+    let cache_xml = String::from_utf8(malformed_parts[&cache_key].clone()).unwrap();
+    let bad_discrete = cache_xml.replace(r#"<x v="0"/>"#, r#"<x v="99"/>"#).replace(r#"<x v="1"/>"#, r#"<x v="99"/>"#);
+    assert_ne!(bad_discrete, cache_xml);
+    malformed_parts.insert(cache_key.clone(), bad_discrete.into_bytes());
+    let refs: Vec<(&str, &[u8])> = malformed_parts.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let (back_malformed, rep_malformed) = read_xlsx(&super::make_zip(&refs)).unwrap();
+    assert!(rep_malformed.warnings.iter().any(|w| w.contains("grouping")), "expected grouping warning: {:?}", rep_malformed.warnings);
+    let pt_malformed = &back_malformed.sheet(1).unwrap().pivots[0];
+    assert!(pt_malformed.import.losses, "malformed <discretePr> must mark import.losses = true");
+    assert!(pt_malformed.rows[0].manual_groups.is_empty());
+    assert_eq!(pt_malformed.rows[0].source_col, "Region");
+
+    // Case 2: Nested <discretePr> (Region3 points base="6" to non-database manual group Region2).
+    let mut nested_parts = unzip(&base_bytes);
+    let pt_key = "xl/pivotTables/pivotTable1.xml".to_string();
+    let cache_xml2 = String::from_utf8(nested_parts[&cache_key].clone()).unwrap();
+    let nested_field = r#"<cacheField name="Region3" numFmtId="0" databaseField="0"><fieldGroup base="6"><discretePr count="2"><x v="0"/><x v="0"/></discretePr><groupItems count="1"><s v="Super"/></groupItems></fieldGroup></cacheField>"#;
+    let cache_xml2 = cache_xml2
+        .replace(r#"<cacheFields count="7">"#, r#"<cacheFields count="8">"#)
+        .replace("</cacheFields>", &format!("{nested_field}</cacheFields>"));
+    nested_parts.insert(cache_key, cache_xml2.into_bytes());
+    let pt_xml = String::from_utf8(nested_parts[&pt_key].clone()).unwrap();
+    let pt_xml = pt_xml
+        .replace(r#"<pivotFields count="7">"#, r#"<pivotFields count="8">"#)
+        .replace("</pivotFields>", r#"<pivotField axis="axisRow" showAll="0"/></pivotFields>"#)
+        .replace(r#"<rowFields count="1"><field x="6"/></rowFields>"#, r#"<rowFields count="1"><field x="7"/></rowFields>"#);
+    nested_parts.insert(pt_key, pt_xml.into_bytes());
+    let refs2: Vec<(&str, &[u8])> = nested_parts.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let (back_nested, rep_nested) = read_xlsx(&super::make_zip(&refs2)).unwrap();
+    assert!(rep_nested.warnings.iter().any(|w| w.contains("Region3")), "expected nested group warning: {:?}", rep_nested.warnings);
+    let pt_nested = &back_nested.sheet(1).unwrap().pivots[0];
+    assert!(pt_nested.import.losses, "nested <discretePr> must mark import.losses = true");
+    assert!(pt_nested.rows.is_empty(), "nested <discretePr> must not bind source_col to non-database Region2: {:?}", pt_nested.rows);
+}

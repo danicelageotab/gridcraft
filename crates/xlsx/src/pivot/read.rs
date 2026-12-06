@@ -1116,6 +1116,9 @@ fn extract_manual_groups(cache: &CacheIn, g: &FieldGroupIn) -> Option<Vec<PivotM
         return None;
     }
     let base_field = g.base.and_then(|b| cache.fields.get(b))?;
+    if !base_field.database || base_field.group.is_some() {
+        return None;
+    }
     let mut grouped: Vec<(String, Vec<String>)> = g.items.iter().map(|lbl| (lbl.clone(), Vec::new())).collect();
     for (base_idx, &grp_idx) in g.discrete.iter().enumerate() {
         let Some(base_label) = base_field.items.get(base_idx) else { continue };
@@ -1128,7 +1131,7 @@ fn extract_manual_groups(cache: &CacheIn, g: &FieldGroupIn) -> Option<Vec<PivotM
         .filter(|(name, members)| !members.is_empty() && (members.len() > 1 || !same(&members[0], name)))
         .map(|(name, items)| PivotManualGroup { name, items })
         .collect();
-    Some(groups)
+    (!groups.is_empty()).then_some(groups)
 }
 
 /// Source column and grouping of a cache field used on an axis or filter.
@@ -1140,38 +1143,42 @@ fn field_ref(cx: &mut Ctx<'_>, cache: &CacheIn, i: usize) -> Option<ResolvedFiel
     }
     match &f.group {
         Some(g) => {
-            let base_name = if f.database { f.name.clone() } else { g.base.and_then(|b| cache.fields.get(b))?.name.clone() };
-            if let Some(by) = g.by {
-                return Some(ResolvedField {
-                    source_col: base_name,
-                    date_group: by,
-                    numeric_group: None,
-                    manual_groups: Vec::new(),
-                    manual_caption: None,
-                });
-            }
-            if let Some(ng) = g.numeric {
-                return Some(ResolvedField {
-                    source_col: base_name,
-                    date_group: PivotDateGroup::None,
-                    numeric_group: Some(ng),
-                    manual_groups: Vec::new(),
-                    manual_caption: None,
-                });
-            }
-            if let Some(mg) = extract_manual_groups(cache, g) {
-                let manual_caption = (!f.database && !same(&f.name, &base_name)).then(|| f.name.clone());
-                return Some(ResolvedField {
-                    source_col: base_name,
-                    date_group: PivotDateGroup::None,
-                    numeric_group: None,
-                    manual_groups: mg,
-                    manual_caption,
-                });
+            let base_field = if f.database { Some(f) } else { g.base.and_then(|b| cache.fields.get(b)) };
+            if let Some(base) = base_field {
+                let base_name = base.name.clone();
+                if let Some(by) = g.by {
+                    return Some(ResolvedField {
+                        source_col: base_name,
+                        date_group: by,
+                        numeric_group: None,
+                        manual_groups: Vec::new(),
+                        manual_caption: None,
+                    });
+                }
+                if let Some(ng) = g.numeric {
+                    return Some(ResolvedField {
+                        source_col: base_name,
+                        date_group: PivotDateGroup::None,
+                        numeric_group: Some(ng),
+                        manual_groups: Vec::new(),
+                        manual_caption: None,
+                    });
+                }
+                if let Some(mg) = extract_manual_groups(cache, g) {
+                    let manual_caption = (!f.database && !same(&f.name, &base_name)).then(|| f.name.clone());
+                    return Some(ResolvedField {
+                        source_col: base_name,
+                        date_group: PivotDateGroup::None,
+                        numeric_group: None,
+                        manual_groups: mg,
+                        manual_caption,
+                    });
+                }
             }
             cx.warn(format!("PivotTable grouping of \"{}\" is not supported; the field is ungrouped", f.name));
+            let base = base_field.filter(|b| b.database)?;
             Some(ResolvedField {
-                source_col: base_name,
+                source_col: base.name.clone(),
                 date_group: PivotDateGroup::None,
                 numeric_group: None,
                 manual_groups: Vec::new(),

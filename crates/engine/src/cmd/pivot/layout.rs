@@ -4,8 +4,8 @@ use super::create::{insert_sheet_before_active, source_param};
 use super::fields::{canonical, shift_values, update};
 use super::params::{date_group_caption, date_groups_param, group_param, layout_name};
 use super::{
-    CellRef, Chart, Json, PivotDateGroup, PivotField, PivotFilter, PivotLayout, PivotManualGroup, PivotNumericGroup, PivotSort, PivotTable,
-    RangeRef, Result, Session, Workbook, bad, bool_param, edit, find_pivot, json, other, pv, split_sheet, str_param,
+    CellRef, Chart, Json, PivotDateGroup, PivotField, PivotFilter, PivotLayout, PivotManualGroup, PivotNumericGroup, PivotSort, PivotTable, RangeRef,
+    Result, Session, Workbook, bad, bool_param, edit, find_pivot, json, other, pv, split_sheet, str_param,
 };
 
 pub(super) fn filter(s: &mut Session, p: &Json) -> Result<Json> {
@@ -258,41 +258,43 @@ fn numeric_bounds(src: &pv::Source, col: usize) -> Option<(f64, f64)> {
 
 fn replace_axis_group(pt: &mut PivotTable, is_row: bool, source_col: &str, replacement: Vec<PivotField>) -> Result<()> {
     let other_len = if is_row { pt.columns.len() } else { pt.rows.len() };
+    let old_axis = if is_row { &pt.rows } else { &pt.columns };
+    let kept_count = old_axis.iter().filter(|f| !f.source_col.eq_ignore_ascii_case(source_col)).count();
+    if kept_count + replacement.len() + other_len > pv::MAX_AXIS_FIELDS {
+        return Err(other(format!("A PivotTable can have at most {} row and column fields.", pv::MAX_AXIS_FIELDS)));
+    }
+    let first_old_idx = old_axis.iter().position(|f| f.source_col.eq_ignore_ascii_case(source_col)).unwrap_or(old_axis.len());
+    let rep_len = replacement.len();
+    let new_values_pos = if pt.values_on_rows == is_row {
+        pt.values_position.and_then(|vp| {
+            let kept_before_vp = old_axis.iter().take(vp).filter(|f| !f.source_col.eq_ignore_ascii_case(source_col)).count();
+            let new_vp = if vp <= first_old_idx { kept_before_vp } else { kept_before_vp + rep_len };
+            (new_vp < kept_count + rep_len).then_some(new_vp)
+        })
+    } else {
+        pt.values_position
+    };
     let old_axis = if is_row { std::mem::take(&mut pt.rows) } else { std::mem::take(&mut pt.columns) };
-    let mut first_pos: Option<usize> = None;
-    let mut kept = Vec::with_capacity(old_axis.len() + replacement.len());
-    let mut removed_positions = Vec::new();
+    let mut kept = Vec::with_capacity(kept_count + rep_len);
+    let mut replacement = Some(replacement);
     for f in old_axis {
         if f.source_col.eq_ignore_ascii_case(source_col) {
-            if first_pos.is_none() {
-                first_pos = Some(kept.len());
+            if let Some(rep) = replacement.take() {
+                kept.extend(rep);
             }
-            removed_positions.push(kept.len());
         } else {
             kept.push(f);
         }
     }
-    if kept.len() + replacement.len() + other_len > pv::MAX_AXIS_FIELDS {
-        if is_row {
-            pt.rows = kept;
-        } else {
-            pt.columns = kept;
-        }
-        return Err(other(format!("A PivotTable can have at most {} row and column fields.", pv::MAX_AXIS_FIELDS)));
-    }
-    for pos in removed_positions {
-        shift_values(pt, is_row, pos, false);
-    }
-    let insert_at = first_pos.unwrap_or(kept.len());
-    for (offset, f) in replacement.into_iter().enumerate() {
-        kept.insert(insert_at + offset, f);
-        shift_values(pt, is_row, insert_at + offset, true);
+    if let Some(rep) = replacement {
+        kept.extend(rep);
     }
     if is_row {
         pt.rows = kept;
     } else {
         pt.columns = kept;
     }
+    pt.values_position = new_values_pos;
     Ok(())
 }
 
@@ -476,17 +478,16 @@ pub(super) fn group(s: &mut Session, p: &Json) -> Result<Json> {
         }
         let mut dropped_any = false;
         for (i, dg, ng, mg) in prev_filters {
-            let still_on_axis = pt.axis().any(|a| {
-                a.source_col.eq_ignore_ascii_case(&canonical)
-                    && a.date_group == dg
-                    && a.numeric_group == ng
-                    && a.manual_groups == mg
-            });
-            if !still_on_axis
-                && let Some(fl) = pt.filters.get_mut(i)
-            {
-                fl.selected = None;
-                dropped_any = true;
+            let still_on_axis = pt
+                .axis()
+                .any(|a| a.source_col.eq_ignore_ascii_case(&canonical) && a.date_group == dg && a.numeric_group == ng && a.manual_groups == mg);
+            if let Some(fl) = pt.filters.get_mut(i) {
+                if !still_on_axis {
+                    fl.selected = None;
+                    dropped_any = true;
+                } else if dg != PivotDateGroup::None && ng.is_none() && mg.is_empty() {
+                    fl.date_group = dg;
+                }
             }
         }
         if dropped_any {

@@ -587,3 +587,74 @@ fn review_r2_high_2_and_medium_5_reloaded_date_filter_and_running_total_overflow
     assert_eq!(val(&ov, &CellRef::new(row_c, 1).a1()), Value::Error(CellError::Num));
     assert_eq!(val(&ov, &CellRef::new(row_d, 1).a1()), Value::Error(CellError::Num));
 }
+
+#[test]
+fn review_r3_m2_and_m3_values_position_and_stale_filter_cleanup() {
+    // M2: replace_axis_group preserves pt.values_position across grouping/ungrouping.
+    let mut s = sales();
+    s.execute(
+        "insert.pivotTable",
+        json!({
+            "rows": ["Date", "Region"],
+            "values": [
+                {"field": "Sales", "func": "sum"},
+                {"field": "Units", "func": "sum"}
+            ]
+        }),
+    )
+    .unwrap();
+    // Place Σ Values between Date (0) and Region (1): [Date, Σ Values, Region].
+    s.execute("pivot.moveField", json!({"field": "Σ Values", "from": "columns", "to": "rows", "position": 1})).unwrap();
+    assert_eq!(pt(&s).values_position, Some(1));
+    // Expanding Date -> [Years, Months] shifts Σ Values past both levels: [Years, Months, Σ Values, Region].
+    s.execute("pivot.group", json!({"field": "Date", "by": ["years", "months"]})).unwrap();
+    assert_eq!(pt(&s).values_position, Some(2));
+    // Ungrouping Date -> [Date] shifts Σ Values back ahead of Region: [Date, Σ Values, Region].
+    s.execute("pivot.group", json!({"field": "Date", "by": "none"})).unwrap();
+    assert_eq!(pt(&s).values_position, Some(1));
+
+    // Place Σ Values at index 0: [Σ Values, Date, Region]; grouping Date keeps Σ Values at 0.
+    s.execute("pivot.moveField", json!({"field": "Σ Values", "from": "rows", "to": "rows", "position": 0})).unwrap();
+    assert_eq!(pt(&s).values_position, Some(0));
+    s.execute("pivot.group", json!({"field": "Date", "by": ["years", "months"]})).unwrap();
+    assert_eq!(pt(&s).values_position, Some(0));
+
+    // Place Σ Values immediately before the grouped field ([Region, Σ Values, Date]):
+    // grouping Date keeps Σ Values ahead of Years/Months at index 1.
+    let mut s2 = sales();
+    s2.execute(
+        "insert.pivotTable",
+        json!({
+            "rows": ["Region", "Date"],
+            "values": [
+                {"field": "Sales", "func": "sum"},
+                {"field": "Units", "func": "sum"}
+            ]
+        }),
+    )
+    .unwrap();
+    s2.execute("pivot.moveField", json!({"field": "Σ Values", "from": "columns", "to": "rows", "position": 1})).unwrap();
+    assert_eq!(pt(&s2).values_position, Some(1));
+    s2.execute("pivot.group", json!({"field": "Date", "by": ["years", "months"]})).unwrap();
+    assert_eq!(pt(&s2).values_position, Some(1));
+
+    // M3: re-grouping [Months] (with Months filter) -> [Years, Months] preserves the filter on Months,
+    // while switching to [Years] drops the stale Months filter; ungrouping numeric drops stale numeric filter.
+    let mut s3 = sales();
+    s3.execute("insert.pivotTable", json!({"rows": [{"field": "Date", "group": "months"}], "values": ["Sales"]})).unwrap();
+    s3.execute("pivot.filter", json!({"field": "Date", "selected": ["Jan"]})).unwrap();
+    assert_eq!(pt(&s3).filters.len(), 1);
+    s3.execute("pivot.group", json!({"field": "Date", "by": ["years", "months"]})).unwrap();
+    assert_eq!(pt(&s3).filters.len(), 1);
+    assert_eq!(pt(&s3).filter_group(&pt(&s3).filters[0]), PivotDateGroup::Months);
+    s3.execute("pivot.group", json!({"field": "Date", "by": "years"})).unwrap();
+    assert!(pt(&s3).filters.is_empty(), "stale Months filter must be dropped when switching to Years");
+
+    let mut s4 = sales();
+    s4.execute("insert.pivotTable", json!({"rows": ["Sales"], "values": ["Units"]})).unwrap();
+    s4.execute("pivot.group", json!({"field": "Sales", "start": 0.0, "end": 500.0, "step": 100.0})).unwrap();
+    s4.execute("pivot.filter", json!({"field": "Sales", "selected": ["0-100"]})).unwrap();
+    assert_eq!(pt(&s4).filters.len(), 1);
+    s4.execute("pivot.group", json!({"field": "Sales", "by": "none"})).unwrap();
+    assert!(pt(&s4).filters.is_empty(), "stale numeric filter must be dropped on ungroup");
+}
