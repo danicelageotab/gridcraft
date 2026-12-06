@@ -105,3 +105,43 @@ fn the_field_list_scrollbar_sits_at_the_pane_edge() {
         .expect("the field list draws a scrollbar");
     assert!(bar.right() > 1200.0 - 20.0, "the scrollbar {bar:?} sits at the pane's right edge, not beside the field names ({first:?})");
 }
+
+#[test]
+fn report_layout_dropdown_reflects_active_layout_and_updates_on_selection() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable as _;
+    use gridcraft_engine::model::PivotLayout;
+
+    let mut session = Session::new();
+    session.new_workbook();
+    session.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Sales"], ["East", 100], ["West", 80]]})).unwrap();
+    session
+        .execute("insert.pivotTable", json!({"source": "Sheet1!A1:B3", "destination": "Sheet1!D3", "rows": ["Region"], "values": ["Sales"]}))
+        .unwrap();
+    session.execute("selection.set", json!({"cell": "D3"})).unwrap();
+
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(gridcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1200.0, 800.0))
+        .build_ui_state(
+            |ui, app: &mut SheetApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            crate::common::app(session),
+        );
+    h.run_steps(4);
+
+    assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Report Layout").value().as_deref(), Some("Compact"));
+    h.get_by_role_and_label(Role::ComboBox, "Report Layout").click();
+    h.run_steps(2);
+    h.get_by_label("Outline").click();
+    h.run_steps(4);
+    assert_eq!(h.state().session.active().unwrap().wb.active().unwrap().pivots[0].layout, PivotLayout::Outline);
+    assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Report Layout").value().as_deref(), Some("Outline"));
+
+    h.state_mut().session.execute("pivot.layout", json!({"pivot": "PivotTable1", "layout": "tabular"})).unwrap();
+    h.run_steps(4);
+    assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Report Layout").value().as_deref(), Some("Tabular"));
+}

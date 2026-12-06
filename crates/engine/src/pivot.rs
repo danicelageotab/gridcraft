@@ -237,6 +237,9 @@ fn pivot_source(wb: &Workbook, pt: &PivotTable, host: usize, reload: bool) -> Re
 /// Reads the source list in range `r` of the `si`th sheet.
 fn read_range(wb: &Workbook, (si, r): (usize, RangeRef)) -> Result<Source, String> {
     let sh = wb.sheet(si).ok_or("The reference isn't valid.")?;
+    if r.end.row <= r.start.row {
+        return Err(INVALID.into());
+    }
     if r.count() > MAX_SOURCE_CELLS {
         return Err("The source range is too large for a PivotTable.".into());
     }
@@ -262,8 +265,7 @@ fn read_range(wb: &Workbook, (si, r): (usize, RangeRef)) -> Result<Source, Strin
         next_suffix.insert(key, k);
         taken.insert(n.to_ascii_lowercase());
         headers.push(n);
-        let fmt =
-            if r.end.row > r.start.row { wb.styles.get(sh.style_id(CellRef::new(r.start.row + 1, c))).num_fmt.clone() } else { NumFmt::default() };
+        let fmt = wb.styles.get(sh.style_id(CellRef::new(r.start.row + 1, c))).num_fmt.clone();
         formats.push(fmt);
     }
     let w = headers.len();
@@ -271,27 +273,25 @@ fn read_range(wb: &Workbook, (si, r): (usize, RangeRef)) -> Result<Source, Strin
     let mut record_rows = Vec::new();
     let mut numeric = vec![true; w];
     let mut any = vec![false; w];
-    if r.end.row > r.start.row {
-        for row in r.start.row + 1..=r.end.row {
-            let rec: Vec<Value> = (r.start.col..=r.end.col).map(|c| sh.value(CellRef::new(row, c)).scalar()).collect();
-            if rec.iter().all(Value::is_empty) {
-                continue;
-            }
-            for (i, v) in rec.iter().enumerate() {
-                if !v.is_empty() {
-                    if let Some(a) = any.get_mut(i) {
-                        *a = true;
-                    }
-                    if !v.is_number()
-                        && let Some(n) = numeric.get_mut(i)
-                    {
-                        *n = false;
-                    }
+    for row in r.start.row + 1..=r.end.row {
+        let rec: Vec<Value> = (r.start.col..=r.end.col).map(|c| sh.value(CellRef::new(row, c)).scalar()).collect();
+        if rec.iter().all(Value::is_empty) {
+            continue;
+        }
+        for (i, v) in rec.iter().enumerate() {
+            if !v.is_empty() {
+                if let Some(a) = any.get_mut(i) {
+                    *a = true;
+                }
+                if !v.is_number()
+                    && let Some(n) = numeric.get_mut(i)
+                {
+                    *n = false;
                 }
             }
-            record_rows.push(row);
-            rows.push(rec);
         }
+        record_rows.push(row);
+        rows.push(rec);
     }
     for (n, a) in numeric.iter_mut().zip(any.iter()) {
         *n = *n && *a;

@@ -318,7 +318,7 @@ pub struct PivotTable {
     pub last_range: Option<RangeRef>,
     /// Header of the row labels in Compact layout; `None` = "Row Labels".
     pub row_header_caption: Option<String>,
-    /// Header of the column labels in Compact layout; `None` = "Column Labels".
+    /// Header of the column labels in Compact layout, or Outline/Tabular with multiple column fields; `None` = "Column Labels".
     pub col_header_caption: Option<String>,
     /// Caption of the Values field; `None` = "Values".
     pub data_caption: Option<String>,

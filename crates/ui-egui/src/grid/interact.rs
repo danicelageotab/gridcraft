@@ -887,7 +887,7 @@ fn handle_release(app: &mut SheetApp, input: &InteractionInput<'_>) {
                 }
             }
             Drag::Freeze { cols, to: Some(to) } => {
-                let (rows_now, cols_now) = (geo.fr, geo.fc);
+                let (rows_now, cols_now) = sh.freeze.unwrap_or((0, 0));
                 let (rows, cols) = if cols { (rows_now, to) } else { (to, cols_now) };
                 if (rows, cols) != (rows_now, cols_now) {
                     // A1 (nothing left frozen) unfreezes.
@@ -1206,7 +1206,7 @@ fn freeze_boundary(geo: &Geo, sh: &Sheet, p: Pos2, cols: bool) -> u32 {
         let c = geo.col_at(sh, p.x);
         let (l, r) = (geo.x(sh, c), geo.x_end(sh, c));
         let b = if p.x - l > r - p.x { c.saturating_add(1) } else { c };
-        let room = geo.ci.at((((geo.cells.width() - 40.0) / geo.z).max(0.0)) as f64);
+        let room = geo.ci.at((((geo.cells.width() - super::geo::MIN_SCROLL_ROOM) / geo.z).max(0.0)) as f64);
         b.min(room).min(MAX_COLS - 1)
     } else {
         if p.y <= geo.cells.top() {
@@ -1215,7 +1215,7 @@ fn freeze_boundary(geo: &Geo, sh: &Sheet, p: Pos2, cols: bool) -> u32 {
         let rr = geo.row_at(sh, p.y);
         let (t, b2) = (geo.y(sh, rr), geo.y_end(sh, rr));
         let b = if p.y - t > b2 - p.y { rr.saturating_add(1) } else { rr };
-        let room = geo.ri.at((((geo.cells.height() - 40.0) / geo.z).max(0.0)) as f64);
+        let room = geo.ri.at((((geo.cells.height() - super::geo::MIN_SCROLL_ROOM) / geo.z).max(0.0)) as f64);
         b.min(room).min(MAX_ROWS - 1)
     }
 }
