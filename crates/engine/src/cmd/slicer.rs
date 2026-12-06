@@ -524,6 +524,45 @@ pub(super) fn rename_report_sheet(slicers: &mut [Slicer], old: &str, name: &str)
     }
 }
 
+/// Disconnects every PivotTable on `sheet` from its slicers; slicers left with no PivotTable
+/// are deleted (used when `sheet` is deleted).
+pub(crate) fn drop_sheet_pivots(wb: &mut Workbook, sheet: &str) {
+    let linked = |p: &SlicerPivot| p.sheet.eq_ignore_ascii_case(sheet);
+    let links = |sl: &Slicer| matches!(&sl.source, SlicerSource::Pivot { pivots, .. } if pivots.iter().any(linked));
+    for i in 0..wb.sheets.len() {
+        if !wb.sheet(i).is_some_and(|sh| sh.slicers.iter().any(links)) {
+            continue;
+        }
+        let Some(sh) = wb.sheet_mut(i) else { continue };
+        for sl in sh.slicers.iter_mut() {
+            if let SlicerSource::Pivot { pivots, .. } = &mut sl.source {
+                pivots.retain(|p| !linked(p));
+            }
+        }
+        sh.slicers.retain(|sl| !matches!(&sl.source, SlicerSource::Pivot { pivots, .. } if pivots.is_empty()));
+    }
+}
+
+/// Retargets PivotTable slicers on a copied sheet from the source sheet's PivotTables to the
+/// copies' new sheet name, PivotTable names and ids.
+pub(super) fn retarget_copied_pivots(slicers: &mut [Slicer], old_sheet: &str, new_sheet: &str, renames: &[(u32, u32, String, String)]) {
+    for sl in slicers {
+        if let SlicerSource::Pivot { pivots, .. } = &mut sl.source {
+            for link in pivots.iter_mut().filter(|link| link.sheet.eq_ignore_ascii_case(old_sheet)) {
+                link.sheet = new_sheet.into();
+                if let Some((_, new_id, _, new_name)) =
+                    renames.iter().find(|(old_id, _, old_name, _)| link.name.eq_ignore_ascii_case(old_name) && link.id.is_none_or(|id| id == *old_id))
+                {
+                    link.name = new_name.clone();
+                    if link.id.is_some() {
+                        link.id = Some(*new_id);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn follows_report_sheet(sl: &Slicer, sheet: &str) -> bool {
     matches!(&sl.source, SlicerSource::Pivot { pivots, .. } if pivots.iter().any(|link| link.sheet.eq_ignore_ascii_case(sheet)))
 }
