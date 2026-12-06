@@ -2383,12 +2383,13 @@ fn write_pivot_fields(
         if f.formula.is_some() {
             s.push_str(" dragToRow=\"0\" dragToCol=\"0\" dragToPage=\"0\"");
         }
-        match pt.layout {
+        let af = field_at(i);
+        let layout = af.and_then(|f| f.layout).unwrap_or(pt.layout);
+        match layout {
             PivotLayout::Compact => {}
             PivotLayout::Outline => s.push_str(" compact=\"0\""),
             PivotLayout::Tabular => s.push_str(" compact=\"0\" outline=\"0\""),
         }
-        let af = field_at(i);
         if f.group.is_some() {
             s.push_str(" numFmtId=\"14\"");
         } else if let Some(id) = af.and_then(|f| f.number_format.as_ref()).and_then(fmt_id) {
@@ -2423,7 +2424,8 @@ fn write_pivot_fields(
         if !subtotals {
             s.push_str(" defaultSubtotal=\"0\"");
         }
-        if !pt.subtotals_top {
+        let subtotals_top = af.and_then(|f| f.subtotal_top).unwrap_or(pt.subtotals_top);
+        if !subtotals_top {
             s.push_str(" subtotalTop=\"0\"");
         }
         if af.is_some_and(|f| f.insert_blank_row) {
