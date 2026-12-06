@@ -305,10 +305,46 @@ impl Dialog {
                 "pivotOptions",
                 "PivotTable Options",
                 "pivot.options",
-                vec![Field::Check { key: "enableShowDetails", label: "Enable show details" }],
-                json!({"pivot": pivot.id, "enableShowDetails": pivot.enable_show_details}),
+                vec![
+                    Field::Check { key: "enableShowDetails", label: "Enable show details" },
+                    Field::Check { key: "autofitOnUpdate", label: "Autofit column widths on update" },
+                    Field::Check { key: "preserveFormatting", label: "Preserve cell formatting on update" },
+                    Field::Text { key: "forEmptyCellsShow", label: "For empty cells show:" },
+                    Field::Check { key: "showErrorValues", label: "For error values show:" },
+                    Field::Text { key: "forErrorValuesShow", label: "Error display text:" },
+                ],
+                json!({
+                    "pivot": pivot.id,
+                    "enableShowDetails": pivot.enable_show_details,
+                    "autofitOnUpdate": pivot.autofit_on_update,
+                    "preserveFormatting": pivot.preserve_formatting,
+                    "forEmptyCellsShow": pivot.empty_caption,
+                    "showErrorValues": pivot.error_caption.is_some(),
+                    "forErrorValuesShow": pivot.error_caption.as_deref().unwrap_or(""),
+                }),
             )
         })
+    }
+
+    fn show_comments(app: &mut SheetApp) {
+        app.grid.pane = None;
+        app.run_or_alert("review.showComments", json!({"on": true}));
+    }
+
+    fn comment_form(app: &mut SheetApp, threaded: bool) -> Option<Self> {
+        let comments = app.session.active().and_then(|d| d.wb.active().and_then(|s| s.comments.get(&d.selection.active)));
+        if comments.is_some_and(|cs| !cs.additional_threads.is_empty()) {
+            Self::show_comments(app);
+            return None;
+        }
+        let existing = comments.map(|cs| cs.primary.text.as_str()).unwrap_or_default();
+        Some(Self::form(
+            if threaded { "comment" } else { "note" },
+            if threaded { "New Comment" } else { "New Note" },
+            if threaded { "review.newComment" } else { "review.newNote" },
+            vec![Field::Text { key: "text", label: if threaded { "Start a conversation:" } else { "Note:" } }],
+            json!({"text": existing}),
+        ))
     }
 
     /// Opens the named dialog with defaults from the active workbook, including a cell's stored hyperlink.
@@ -320,6 +356,46 @@ impl Dialog {
     /// The question a save asks first about what it would lose.
     pub(crate) fn save_loss(pending: crate::state::PendingSave) -> Dialog {
         Dialog { save: Some(pending), ..Dialog::custom("saveLoss", "Save Workbook", json!({})) }
+    }
+
+    fn page_setup(app: &SheetApp) -> Dialog {
+        use Field::*;
+        // One command sets the visible settings together as one undo step.
+        let (margins, order, scale, fit, (fit_width, fit_height)) = app
+            .session
+            .active()
+            .and_then(|d| d.wb.active())
+            .map(|s| (s.print.margins, s.print.page_order, s.print.scale, s.print.fit_to.is_some(), s.print.fit_dimensions()))
+            .unwrap_or(([0.7, 0.7, 0.75, 0.75, 0.3, 0.3], Default::default(), 100, false, (1, 1)));
+        // Round off f32 noise so the form shows 0.1, not 0.10000000149.
+        let [left, right, top, bottom, header, footer] = margins.map(|v| (f64::from(v) * 1e4).round() / 1e4);
+        Self::form(
+            "pageSetup",
+            "Page Setup",
+            "pageLayout.pageSetup",
+            vec![
+                Choice { key: "scalingMode", label: "Scaling", options: vec![("scale", "Scale by percentage"), ("fit", "Fit to pages")] },
+                Number { key: "scale", label: "Scale (%):" },
+                Number { key: "fitWidth", label: "Pages wide:" },
+                Number { key: "fitHeight", label: "Pages tall:" },
+                Note("Use 0 for automatic width or height.".into()),
+                Number { key: "left", label: "Left margin (in):" },
+                Number { key: "right", label: "Right margin (in):" },
+                Number { key: "top", label: "Top margin (in):" },
+                Number { key: "bottom", label: "Bottom margin (in):" },
+                Number { key: "header", label: "Header (in):" },
+                Number { key: "footer", label: "Footer (in):" },
+                Choice {
+                    key: "pageOrder",
+                    label: "Page order",
+                    options: vec![("downThenOver", "Down, then over"), ("overThenDown", "Over, then down")],
+                },
+            ],
+            json!({
+                "scalingMode": if fit { "fit" } else { "scale" }, "scale": scale, "fitWidth": fit_width, "fitHeight": fit_height,
+                "left": left, "right": right, "top": top, "bottom": bottom, "header": header, "footer": footer, "pageOrder": order.id(),
+            }),
+        )
     }
 
     pub fn open(app: &mut SheetApp, name: &str, params: Json) -> Option<Dialog> {
@@ -611,21 +687,7 @@ impl Dialog {
                 ],
                 json!({"direction": if p("direction") == "rows" { "rows" } else { "columns" }, "type": "linear", "dateUnit": "day", "step": 1}),
             ),
-            "comment" => {
-                let threaded = p("threaded").as_bool().unwrap_or(true);
-                let existing = app
-                    .session
-                    .active()
-                    .and_then(|d| d.wb.active().and_then(|s| s.comments.get(&d.selection.active).map(|c| c.text.clone())))
-                    .unwrap_or_default();
-                Dialog::form(
-                    if threaded { "comment" } else { "note" },
-                    if threaded { "New Comment" } else { "New Note" },
-                    if threaded { "review.newComment" } else { "review.newNote" },
-                    vec![Text { key: "text", label: if threaded { "Start a conversation:" } else { "Note:" } }],
-                    json!({"text": existing}),
-                )
-            }
+            "comment" => Self::comment_form(app, p("threaded").as_bool().unwrap_or(true))?,
             // Asks before a web or e-mail link leaves the workbook. OK opens it through
             // `Session::open_confirmed_link` (which refuses anything but http, https and mailto),
             // not a command: `link.open` refuses web addresses for programmatic callers, and a
@@ -690,37 +752,7 @@ impl Dialog {
                     json!({"header": header, "footer": footer})
                 },
             ),
-            "pageSetup" => {
-                // Opens on the active sheet's saved margins and page order, so OK without edits
-                // rewrites them unchanged. One `pageLayout.pageSetup` sets them all: one undo step.
-                let (margins, order) = app
-                    .session
-                    .active()
-                    .and_then(|d| d.wb.active())
-                    .map(|s| (s.print.margins, s.print.page_order))
-                    .unwrap_or(([0.7, 0.7, 0.75, 0.75, 0.3, 0.3], Default::default()));
-                // Round off f32 noise so the form shows 0.1, not 0.10000000149.
-                let [left, right, top, bottom, header, footer] = margins.map(|v| (f64::from(v) * 1e4).round() / 1e4);
-                Dialog::form(
-                    "pageSetup",
-                    "Page Setup",
-                    "pageLayout.pageSetup",
-                    vec![
-                        Number { key: "left", label: "Left margin (in):" },
-                        Number { key: "right", label: "Right margin (in):" },
-                        Number { key: "top", label: "Top margin (in):" },
-                        Number { key: "bottom", label: "Bottom margin (in):" },
-                        Number { key: "header", label: "Header (in):" },
-                        Number { key: "footer", label: "Footer (in):" },
-                        Choice {
-                            key: "pageOrder",
-                            label: "Page order",
-                            options: vec![("downThenOver", "Down, then over"), ("overThenDown", "Over, then down")],
-                        },
-                    ],
-                    json!({"left": left, "right": right, "top": top, "bottom": bottom, "header": header, "footer": footer, "pageOrder": order.id()}),
-                )
-            }
+            "pageSetup" => Self::page_setup(app),
             "textToColumns" => Dialog::form(
                 "textToColumns",
                 "Convert Text to Columns",
@@ -1190,8 +1222,7 @@ impl Dialog {
             "saveChanges" => Dialog::custom("saveChanges", "Save Changes?", json!({"title": p("title"), "quit": p("quit")})),
             "start" => Dialog::custom("start", "GridCraft", json!({})),
             "comments" => {
-                app.grid.pane = None;
-                app.run_or_alert("review.showComments", json!({"on": true}));
+                Self::show_comments(app);
                 return None;
             }
             "watch" | "selectionPane" | "formatChart" => {
@@ -1366,5 +1397,29 @@ mod tests {
         let d = Dialog::open(&mut app, "dataValidation", json!({})).unwrap();
         assert_eq!(d.values["type"], "list");
         assert!(d.values.get("formula1").is_none());
+    }
+
+    #[test]
+    fn pivot_options_dialog_does_not_trap_empty_error_caption() {
+        let mut session = gridcraft_engine::Session::default();
+        session.new_workbook();
+        session.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Sales"], ["East", 10]]})).unwrap();
+        session.execute("insert.pivotTable", json!({"source": "A1:B2", "rows": ["Region"], "values": ["Sales"]})).unwrap();
+        let mut app = SheetApp::new(session, Default::default());
+        let mut d = Dialog::open(&mut app, "pivotOptions", json!({})).unwrap();
+        assert_eq!(d.values["showErrorValues"], json!(false));
+        // Submitting without checking showErrorValues keeps error_caption as None.
+        app.run(d.command.unwrap(), build_params(&d)).unwrap();
+        assert_eq!(app.session.active().unwrap().wb.active().unwrap().pivots[0].error_caption, None);
+
+        // Checking showErrorValues with empty string sets Some(""), and unchecking restores None.
+        d.set_value("showErrorValues", json!(true));
+        d.set_value("forErrorValuesShow", json!(""));
+        app.run(d.command.unwrap(), build_params(&d)).unwrap();
+        assert_eq!(app.session.active().unwrap().wb.active().unwrap().pivots[0].error_caption.as_deref(), Some(""));
+
+        d.set_value("showErrorValues", json!(false));
+        app.run(d.command.unwrap(), build_params(&d)).unwrap();
+        assert_eq!(app.session.active().unwrap().wb.active().unwrap().pivots[0].error_caption, None);
     }
 }

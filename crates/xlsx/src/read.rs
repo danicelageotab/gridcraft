@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use gridcraft_core::{DateSystem, RangeRef};
 use gridcraft_model::{
-    CalcMode, CellPicture, DefinedName, PhoneticString, PreservedSheetKind, Sheet, ShowObjects, Style, StyleId, StyleTable, Visibility, Workbook,
-    WorkbookView,
+    CalcMode, CellPicture, DefinedName, PhoneticString, PreservedSheetKind, Sheet, ShowObjects, Style, StyleId, StyleTable, ThreadPerson, Visibility,
+    Workbook, WorkbookView,
 };
 
 use crate::package::{Package, Rel};
@@ -206,8 +206,8 @@ pub struct Ctx<'a> {
     pub styles: StyleTable,
     pub geometry: gridcraft_model::Geometry,
     pub normal_row_height_px: f32,
-    /// Threaded-comment person id → display name.
-    pub persons: std::collections::HashMap<String, String>,
+    /// Threaded-comment person GUID → display name and provider identity.
+    pub persons: HashMap<u128, (String, ThreadPerson)>,
     pub next_id: u32,
     /// Custom number formats from the styles part, by id.
     pub num_fmts: std::collections::HashMap<u32, String>,
@@ -237,6 +237,8 @@ pub struct Ctx<'a> {
     pub sheet_exts: Vec<(String, String)>,
     /// URIs of the current sheet's extensions that were dropped.
     pub sheet_exts_dropped: Vec<String>,
+    /// Relationship ids of `<x15:timelineRef>` entries in the current sheet's `<extLst>`.
+    pub sheet_timeline_refs: Vec<String>,
     /// Cells of the worksheet being read whose formulas lack dynamic-array metadata (legacy
     /// formulas, evaluated with implicit intersection), collected per sheet.
     pub legacy_formulas: Vec<gridcraft_core::CellRef>,
@@ -784,6 +786,7 @@ pub fn read_xlsx<'a>(
         slicers: Default::default(),
         sheet_exts: vec![],
         sheet_exts_dropped: vec![],
+        sheet_timeline_refs: vec![],
         legacy_formulas: vec![],
         shared_formula_bytes: 0,
         known_function,
@@ -826,8 +829,16 @@ pub fn read_xlsx<'a>(
         && let Ok(Some(x)) = cx.pkg.read_xml(&r.target)
     {
         for p in x.kids("person") {
-            if let (Some(id), Some(n)) = (p.attr("id"), p.attr("displayName")) {
-                cx.persons.insert(id.to_string(), n.to_string());
+            if let Some(id) = p.attr("id")
+                && let Some(key) = crate::threaded::guid_key(id)
+            {
+                let person = ThreadPerson {
+                    id: id.to_owned(),
+                    user_id: p.attr("userId").map(xml::decode_xstring),
+                    provider_id: p.attr("providerId").map(xml::decode_xstring),
+                };
+                let name = p.attr("displayName").map(xml::decode_xstring).unwrap_or_default();
+                cx.persons.entry(key).or_insert((name, person));
             }
         }
     }
@@ -1045,7 +1056,7 @@ pub fn read_xlsx<'a>(
     }
     preserve_unresolvable_pivots(&mut cx, &mut kept, &mut wb, pending_pivot_sources);
     // The kept macro sheets name their text by shared-string index: they are resolved here.
-    wb.preserved = kept.workbook(&mut cx, &wb_part, &wb_xml, &file_to_model, &names_by_file);
+    wb.preserved = kept.workbook(&mut cx, &wb_part, &wb_xml, &wb.sheets, &file_to_model, &names_by_file);
     if let Some(q) = &qualifiers {
         q.rewrite_kept(&mut wb, &mut cx);
     }

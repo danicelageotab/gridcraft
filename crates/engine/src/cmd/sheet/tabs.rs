@@ -281,6 +281,8 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
             let renames = copied_table_names(&cx.wb, &sh.tables);
             let pivot_names = copied_pivot_names(&cx.wb, &sh.pivots);
             sh.preserved = None; // kept file content (form controls, OLE objects…) stays with the original
+            // Timeline drawing frames rely on the sheet's preserved timeline parts and `x15:timelineRefs`.
+            sh.opaque_drawings.retain(|o| !o.is_timeline());
             // Object ids are unique across the workbook (selection and the `{kind, id}` commands
             // rely on it), so the copied objects get fresh ones (free ones, even when a file used
             // the largest id).
@@ -325,16 +327,18 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                     })
                 });
                 if let Some(file) = &mut g.file {
-                    for member in &mut file.members {
-                        if let Some(&new) = remap.get(&member.reference) {
+                    file.members.retain_mut(|member| {
+                        remap.get(&member.reference).is_some_and(|&new| {
                             member.reference = new;
-                        }
-                    }
-                    for (r, _) in &mut file.member_rotations {
-                        if let Some(&new) = remap.get(r) {
+                            true
+                        })
+                    });
+                    file.member_rotations.retain_mut(|(r, _)| {
+                        remap.get(r).is_some_and(|&new| {
                             *r = new;
-                        }
-                    }
+                            true
+                        })
+                    });
                 }
             }
             for slicer in &mut sh.slicers {

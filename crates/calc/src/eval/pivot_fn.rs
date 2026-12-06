@@ -251,17 +251,17 @@ impl<'h> Evaluator<'h> {
         let on_rows = pt.values_on_rows && k > 1;
         let row_levels = pt.rows_len + usize::from(on_rows);
         let compact = pt.layout == PivotLayout::Compact;
-        let l = if row_levels == 0 && pt.cols_len == 0 {
+        let l = if row_levels == 0 {
             0
         } else if compact {
             1
         } else {
-            row_levels.max(1)
+            row_levels
         };
         let header_rows = if pt.cols_len > 0 {
-            1 + pt.cols_len + usize::from(k > 1 && !on_rows)
+            usize::from(pt.show_headers) + pt.cols_len + usize::from(k > 1 && !on_rows)
         } else {
-            usize::from(!(row_levels == 0 && k <= 1) && (pt.show_headers || (!on_rows && k > 1)))
+            usize::from(pt.show_headers || k > 0)
         };
         let body_start_row = (r0 + header_rows as u32).min(r1);
         let first_data_col = (c0 + l as u32).min(c1);
@@ -309,19 +309,31 @@ impl<'h> Evaluator<'h> {
             let col = if k <= 1 || on_rows { c1 } else { (c1 + 1).saturating_sub(k as u32) + vi as u32 };
             return (col >= c_start && col <= c1).then_some(col).ok_or(CellError::Ref);
         }
-        let first_level_row = (r0 + 1).min(r1);
+        let first_level_row = (r0 + u32::from(pt.show_headers)).min(r1);
+        let cvpos = (k > 1 && !on_rows).then(|| pt.values_position.unwrap_or(pt.cols_len).min(pt.cols_len));
         let last_req = col_req.iter().rposition(Option::is_some).unwrap_or(0);
         let is_subtotal = last_req + 1 < pt.cols_len;
         let mut cur: Vec<Value> = vec![Value::Empty; pt.cols_len];
+        let mut cur_val: Value = Value::Empty;
         for c in c_start..=c1 {
             let top_v = self.cell(sheet, CellRef::new(first_level_row, c));
             if is_grand_label(&top_v, None) {
                 break;
             }
+            if let Some(vp) = cvpos {
+                let vv = self.cell(sheet, CellRef::new((first_level_row + vp as u32).min(r1), c));
+                if !vv.is_empty() {
+                    cur_val = vv;
+                    for deeper in cur.iter_mut().skip(vp) {
+                        *deeper = Value::Empty;
+                    }
+                }
+            }
             let mut subtotal_at = None;
             let mut any_subtotal = false;
             for lv in 0..pt.cols_len {
-                let v = self.cell(sheet, CellRef::new((first_level_row + lv as u32).min(r1), c));
+                let row_off = lv + usize::from(cvpos.is_some_and(|vp| lv >= vp));
+                let v = self.cell(sheet, CellRef::new((first_level_row + row_off as u32).min(r1), c));
                 if !v.is_empty() {
                     if let Some(req) = col_req.get(lv).copied().flatten()
                         && is_subtotal_of(&v, &req.text, val_name)
@@ -341,7 +353,10 @@ impl<'h> Evaluator<'h> {
                 }
             }
             if is_subtotal {
-                if subtotal_at == Some(last_req) && self.col_prefix_matches(&cur, col_req, last_req) {
+                if subtotal_at == Some(last_req)
+                    && self.col_prefix_matches(&cur, col_req, last_req)
+                    && (cvpos.is_none_or(|vp| vp > last_req) || cur_val.to_text().is_ok_and(|t| same_label(&t, val_name)))
+                {
                     return Ok(c);
                 }
                 continue;
@@ -349,10 +364,8 @@ impl<'h> Evaluator<'h> {
             if any_subtotal || !self.col_prefix_matches(&cur, col_req, last_req + 1) {
                 continue;
             }
-            if k > 1 && !on_rows {
-                let val_row = (first_level_row + pt.cols_len as u32).min(r1);
-                let hv = self.cell(sheet, CellRef::new(val_row, c));
-                if hv.to_text().is_ok_and(|t| same_label(&t, val_name)) {
+            if cvpos.is_some() {
+                if cur_val.to_text().is_ok_and(|t| same_label(&t, val_name)) {
                     return Ok(c);
                 }
             } else {

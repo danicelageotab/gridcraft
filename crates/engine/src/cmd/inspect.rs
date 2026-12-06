@@ -9,7 +9,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "document.inspect", "Inspect Workbook", [], None, "{} → sheets, selection, names, tables, charts, dirty, trust (local|fromFile), history", has_doc, inspect),
         cmd!(query "sheet.read", "Read Range", [], None, "{range?: \"A1:D10\" (default: used range), sheet?, formulas?: bool, formatted?: bool} → rows of values", has_doc, read),
-        cmd!(query "cell.get", "Get Cell", [], None, "{cell?, sheet?} → value, formula, display text, style, comment, link, python {code, output, typeName, preview, stale}", has_doc, cell_get),
+        cmd!(query "cell.get", "Get Cell", [], None, "{cell?, sheet?} → value, formula, display text, style, comment (primary), comments (all entries in zero-based thread index order), link, python {code, output, typeName, preview, stale}", has_doc, cell_get),
         cmd!(query "selection.stats", "Selection Statistics", [], None, "{} → count, sum, average, min, max", has_doc, sel_stats),
         cmd!(query "history.list", "Undo History", [], None, "{} → undo/redo labels, grouping (an undo group is open)", has_doc, history),
         cmd!(query "app.commands", "List Commands", [], None, "{search?} → ids, labels, params", always, list_commands),
@@ -128,6 +128,7 @@ fn cell_get(s: &mut Session, p: &Json) -> Result<Json> {
     let input = formula.as_deref().filter(|_| !sh.cell_pictures.contains_key(&c) && cell.is_some_and(|x| x.py.is_none()));
     let input = input.map_or_else(|| std::borrow::Cow::Owned(sh.input_text(c)), std::borrow::Cow::Borrowed);
     let mut cf = crate::cf::CfCache::new();
+    let comments = sh.comments.get(&c);
     Ok(json!({
         "cell": c.a1(),
         "value": value_json(&sh.value(c)),
@@ -140,7 +141,8 @@ fn cell_get(s: &mut Session, p: &Json) -> Result<Json> {
         "spill": sh.spill_ranges.get(&c).map(|r| r.a1()),
         "style": style,
         "merge": sh.merge_at(c).map(|m| m.a1()),
-        "comment": sh.comments.get(&c),
+        "comment": comments.map(|cs| &cs.primary),
+        "comments": comments.into_iter().flat_map(|cs| cs.iter()).collect::<Vec<_>>(),
         "hyperlink": crate::links::cell_link(&d.wb, sheet, c),
         "python": cell.and_then(|x| x.py.as_deref()).map(|py| json!({
             "code": py.code,

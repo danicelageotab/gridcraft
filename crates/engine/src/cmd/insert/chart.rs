@@ -237,7 +237,25 @@ fn pivot_shape(s: &Session, si: usize, pi: usize, p: &Json) -> Result<Shape> {
 /// PivotTable, the one `insert.pivotChart` makes, not a chart of the report's cells (their
 /// caption, totals and date items don't read as categories and series).
 fn pivot_source(s: &Session, p: &Json) -> Option<(usize, usize)> {
-    if p.get("range").is_some() {
+    if let Some(v) = p.get("range")
+        && !v.is_null()
+        && v.as_str() != Some("")
+    {
+        if bool_param(p, "_pivotFromRange").unwrap_or(false)
+            && let Some(r_str) = v.as_str()
+            && let Ok(d) = s.doc()
+        {
+            let (sh_name, body) = gridcraft_core::split_sheet(r_str.trim().trim_start_matches('='));
+            let si = match sh_name {
+                Some(n) => d.wb.sheet_index(&n)?,
+                None => d.wb.active_sheet(),
+            };
+            let range = RangeRef::parse(body)?;
+            let sh = d.wb.sheet(si)?;
+            if let Some(pi) = sh.pivots.iter().position(|pt| pt.last_range.is_some_and(|pr| pr.contains_range(&range))) {
+                return Some((si, pi));
+            }
+        }
         return None;
     }
     crate::cmd::pivot::pivot_at_active_cell(s)

@@ -15,12 +15,7 @@ pub fn default_source(s: &Session) -> Result<String> {
         return Ok(t.name.clone());
     }
     let sel = d.selection.current();
-    let r = if sel.is_single() {
-        current_region(sh, d.selection.active)
-    } else {
-        let used = sh.used_range().unwrap_or(sel);
-        sel.intersection(&used).unwrap_or(sel)
-    };
+    let r = if sel.is_single() { current_region(sh, d.selection.active) } else { sel };
     if r.is_single() && sh.value(r.start).is_empty() {
         return Err(other("The reference isn't valid. Select a cell in a range with labeled columns, or pass `source`."));
     }
@@ -284,22 +279,76 @@ pub(super) fn show_details(s: &mut Session, p: &Json) -> Result<Json> {
 /// The message Show Details gives while Enable show details is off.
 const SHOW_DETAILS_OFF: &str = "Show Details is turned off for this PivotTable.";
 
-/// PivotTable Options: Enable show details (Data). Changes only the option; the report is not
-/// refreshed. Without params it returns the current setting.
+/// PivotTable Options: Enable show details, For empty cells show, For error values show,
+/// Autofit column widths on update, and Preserve cell formatting on update.
+/// Without option params it returns the current settings.
 pub(super) fn options(s: &mut Session, p: &Json) -> Result<Json> {
+    const C: &str = "pivot.options";
     let (si, pi) = find_pivot(s, p)?;
-    let enable = bool_param(p, "enableShowDetails");
-    if p.get("enableShowDetails").is_some_and(|v| !v.is_null()) && enable.is_none() {
-        return Err(bad("pivot.options", "`enableShowDetails` must be true or false"));
-    }
+    let check_bool = |key: &str| -> Result<Option<bool>> {
+        let v = bool_param(p, key);
+        if p.get(key).is_some_and(|x| !x.is_null()) && v.is_none() {
+            return Err(bad(C, format!("`{key}` must be true or false")));
+        }
+        Ok(v)
+    };
+    let check_opt_str = |key: &str| -> Result<Option<Option<String>>> {
+        match p.get(key) {
+            None => Ok(None),
+            Some(Json::Null) => Ok(Some(None)),
+            Some(Json::String(v)) => Ok(Some(Some(v.clone()))),
+            _ => Err(bad(C, format!("`{key}` must be a string or null"))),
+        }
+    };
+    let enable = check_bool("enableShowDetails")?;
+    let autofit = check_bool("autofitOnUpdate")?;
+    let preserve = check_bool("preserveFormatting")?;
+    let empty_cap = check_opt_str("forEmptyCellsShow")?.map(|opt| opt.filter(|v| !v.is_empty()));
+    let show_error = check_bool("showErrorValues")?;
+    let raw_error_cap = check_opt_str("forErrorValuesShow")?;
+    let resolve_error_cap = |existing: &Option<String>| -> Option<Option<String>> {
+        match (show_error, raw_error_cap.as_ref()) {
+            (Some(false), _) => Some(None),
+            (Some(true), Some(Some(s))) => Some(Some(s.clone())),
+            (Some(true), Some(None)) => Some(Some(String::new())),
+            (Some(true), None) => Some(Some(existing.clone().unwrap_or_default())),
+            (None, Some(None)) => Some(None),
+            (None, Some(Some(s))) if s.is_empty() => Some(None),
+            (None, Some(Some(s))) => Some(Some(s.clone())),
+            (None, None) => None,
+        }
+    };
+    let snapshot = |pt: &PivotTable| {
+        json!({
+            "enableShowDetails": pt.enable_show_details,
+            "forEmptyCellsShow": pt.empty_caption,
+            "showErrorValues": pt.error_caption.is_some(),
+            "forErrorValuesShow": pt.error_caption,
+            "autofitOnUpdate": pt.autofit_on_update,
+            "preserveFormatting": pt.preserve_formatting,
+        })
+    };
     let current = |s: &Session| -> Result<Json> {
         let pt = s.doc()?.wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).ok_or_else(|| other("There's no such PivotTable."))?;
-        Ok(json!({"enableShowDetails": pt.enable_show_details}))
+        Ok(snapshot(pt))
     };
-    let Some(on) = enable else { return current(s) };
-    if current(s)?["enableShowDetails"] == json!(on) {
+    if enable.is_none() && autofit.is_none() && preserve.is_none() && empty_cap.is_none() && show_error.is_none() && raw_error_cap.is_none() {
         return current(s);
     }
+    let (changed, needs_refresh) = {
+        let pt = s.doc()?.wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).ok_or_else(|| other("There's no such PivotTable."))?;
+        let error_cap = resolve_error_cap(&pt.error_caption);
+        let ch_enable = enable.is_some_and(|v| v != pt.enable_show_details);
+        let ch_autofit = autofit.is_some_and(|v| v != pt.autofit_on_update);
+        let ch_preserve = preserve.is_some_and(|v| v != pt.preserve_formatting);
+        let ch_empty = empty_cap.as_ref().is_some_and(|v| *v != pt.empty_caption);
+        let ch_error = error_cap.as_ref().is_some_and(|v| *v != pt.error_caption);
+        (ch_enable || ch_autofit || ch_preserve || ch_empty || ch_error, ch_autofit || ch_preserve || ch_empty || ch_error)
+    };
+    if !changed {
+        return current(s);
+    }
+    let replace = bool_param(p, "replace").unwrap_or(false);
     edit(s, |cx| {
         let sheet_name = cx.wb.sheet(si).map(|sh| sh.name.clone()).unwrap_or_default();
         let pt = cx.sheet_mut(si)?.pivots.get_mut(pi).ok_or_else(|| other("There's no such PivotTable."))?;
@@ -311,8 +360,38 @@ pub(super) fn options(s: &mut Session, p: &Json) -> Result<Json> {
                 why.describe()
             )));
         }
-        pt.enable_show_details = on;
-        Ok(json!({"enableShowDetails": on}))
+        let is_cached = pt.cached.is_some();
+        let error_cap = resolve_error_cap(&pt.error_caption);
+        if let Some(v) = enable {
+            pt.enable_show_details = v;
+        }
+        if let Some(v) = autofit {
+            pt.autofit_on_update = v;
+        }
+        if let Some(v) = preserve {
+            pt.preserve_formatting = v;
+        }
+        if let Some(v) = empty_cap {
+            pt.empty_caption = v;
+        }
+        if let Some(v) = error_cap {
+            pt.error_caption = v;
+        }
+        let out = snapshot(pt);
+        if needs_refresh {
+            // Cached pivots (scenarios, consolidations) re-render from their snapshot without reloading.
+            if is_cached {
+                let src = {
+                    let pt = cx.wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).ok_or_else(|| other("There's no such PivotTable."))?;
+                    pv::read_pivot_source(&cx.wb, pt, si).map_err(other)?
+                };
+                pv::render_report(&mut cx.wb, si, pi, replace, src).map_err(other)?;
+                cx.allow_pivot_report_writes();
+            } else {
+                cx.refresh_pivot_report(si, pi, replace).map_err(other)?;
+            }
+        }
+        Ok(out)
     })
 }
 
@@ -341,10 +420,14 @@ fn field_json(f: &PivotField) -> Json {
         "group": group_name(f.date_group),
         "numberFormat": f.number_format.as_ref().map(NumFmt::as_str),
         "collapsed": f.collapsed_items,
+        "subtotal": f.subtotal,
+        "repeatLabels": f.repeat_labels,
+        "insertBlankRow": f.insert_blank_row,
     })
 }
 
 pub(super) fn pivot_json(wb: &Workbook, si: usize, pt: &PivotTable) -> Json {
+    let repeat_labels = !pt.rows.is_empty() && pt.rows.iter().all(|f| f.repeat_labels);
     json!({
         "id": pt.id,
         "name": pt.name,
@@ -360,12 +443,23 @@ pub(super) fn pivot_json(wb: &Workbook, si: usize, pt: &PivotTable) -> Json {
         "grandTotalsRows": pt.grand_totals_rows,
         "grandTotalsCols": pt.grand_totals_cols,
         "subtotals": if !pt.subtotals { "none" } else if pt.subtotals_top { "top" } else { "bottom" },
+        "blankRows": pt.has_blank_rows(),
+        "repeatLabels": repeat_labels,
         "style": pt.style,
+        "rowHeaders": pt.style_options.show_row_headers,
+        "colHeaders": pt.style_options.show_col_headers,
+        "bandedRows": pt.style_options.show_row_stripes,
+        "bandedCols": pt.style_options.show_col_stripes,
         "showHeaders": pt.show_headers,
         "calculatedFields": pt.calculated_fields.iter().map(|c| json!({"name": c.name, "formula": c.formula})).collect::<Vec<_>>(),
         "calculatedItems": pt.calculated_items.iter().map(|c| json!({"field": c.field, "name": c.name, "formula": c.formula})).collect::<Vec<_>>(),
         "valuesOnRows": pt.values_on_rows,
         "valuesPosition": pt.values_position,
         "enableShowDetails": pt.enable_show_details,
+        "forEmptyCellsShow": pt.empty_caption,
+        "showErrorValues": pt.error_caption.is_some(),
+        "forErrorValuesShow": pt.error_caption,
+        "autofitOnUpdate": pt.autofit_on_update,
+        "preserveFormatting": pt.preserve_formatting,
     })
 }

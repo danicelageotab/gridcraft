@@ -350,7 +350,7 @@ impl WorkbookSnap {
             let cond_formats = cond_format_list(&sh);
             let validations = sh.validations.len();
             let charts = sheet_chart_list(&sh);
-            let comments = sh.comments.len();
+            let comments = sh.comments.values().map(|c| 1 + c.additional_threads.len()).sum();
             let hyperlinks = sh.hyperlinks.len();
             let pivots = pivot_count(&sh);
             let raw_name = sh.name.clone();
@@ -562,7 +562,7 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
         if sa.charts != cb_charts {
             charts.push(|| format!("{name}: {:?} → {:?}", sa.charts, cb_charts));
         }
-        diff_count(&mut comments, &name, sa.comments, sb.comments.len());
+        diff_count(&mut comments, &name, sa.comments, sb.comments.values().map(|c| 1 + c.additional_threads.len()).sum());
         diff_count(&mut hyperlinks, &name, sa.hyperlinks, sb.hyperlinks.len());
         diff_count(&mut pivots, &name, sa.pivots, pivot_count(&sb));
         diff_filters(&mut filters, &name, &sa.filters, &sb);

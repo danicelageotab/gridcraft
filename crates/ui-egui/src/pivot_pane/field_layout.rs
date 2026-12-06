@@ -141,11 +141,7 @@ impl<'a> FieldLayout<'a> {
             .collect();
         let values_area = if self.info["valuesOnRows"].as_bool() == Some(true) { Area::Rows } else { Area::Columns };
         if area == values_area && self.info["values"].as_array().is_some_and(|v| v.len() > 1) {
-            let at = if area == Area::Rows {
-                self.info["valuesPosition"].as_u64().map_or(chips.len(), |p| (p as usize).min(chips.len()))
-            } else {
-                chips.len()
-            };
+            let at = self.info["valuesPosition"].as_u64().map_or(chips.len(), |p| (p as usize).min(chips.len()));
             chips.insert(at, Chip { source: Source::ValuesAxis(area), field: VALUES_FIELD, caption: VALUES_FIELD, calculated: false });
         }
         chips
@@ -200,11 +196,9 @@ impl<'a> FieldLayout<'a> {
 
     fn chip_menu(&self, app: &mut SheetApp, ui: &mut Ui, area: Area, chip: Chip<'_>, i: usize, chips: &[Chip<'_>]) {
         let lang = i18n::current(ui.ctx());
-        let pinned = columns_values_last(chips);
-        let last = chips.len() - 1 - usize::from(pinned && !matches!(chip.source, Source::ValuesAxis(_)));
-        let can_reorder = !(pinned && matches!(chip.source, Source::ValuesAxis(_)));
+        let last = chips.len() - 1;
         for (target, label) in [(i.saturating_sub(1), "Move Up"), ((i + 1).min(last), "Move Down"), (0, "Move to Beginning"), (last, "Move to End")] {
-            if ui.add_enabled(can_reorder && i != target, egui::Button::new(lang.tr(label))).clicked() {
+            if ui.add_enabled(i != target, egui::Button::new(lang.tr(label))).clicked() {
                 self.place(app, chip.source, chip.field, area, Some(target));
                 ui.close();
             }
@@ -221,7 +215,7 @@ impl<'a> FieldLayout<'a> {
         if area == Area::Values {
             self.value_menu(app, ui, index, chip.calculated);
         } else if matches!(area, Area::Rows | Area::Columns) {
-            self.axis_menu(app, ui, chip.field);
+            self.axis_menu(app, ui, area, index, chip.field);
         }
         if ui.button(lang.tr("Remove Field")).clicked() {
             self.dispatch(app, "pivot.removeField", json!({"pivot": self.pivot, "index": index, "area": area.key()}));
@@ -266,8 +260,15 @@ impl<'a> FieldLayout<'a> {
         ui.separator();
     }
 
-    fn axis_menu(&self, app: &mut SheetApp, ui: &mut Ui, field: &str) {
+    fn axis_menu(&self, app: &mut SheetApp, ui: &mut Ui, area: Area, index: usize, field: &str) {
         let lang = i18n::current(ui.ctx());
+        let table_sub = self.info["subtotals"].as_str() != Some("none");
+        let mut field_sub = self.info[area.key()].get(index).and_then(|f| f["subtotal"].as_bool()).unwrap_or(table_sub);
+        if ui.checkbox(&mut field_sub, lang.tr("Subtotals")).changed() {
+            self.dispatch(app, "pivot.subtotals", json!({"pivot": self.pivot, "field": field, "subtotal": field_sub}));
+            ui.close();
+        }
+        ui.separator();
         for (order, label) in [("asc", "Sort A to Z"), ("desc", "Sort Z to A")] {
             if ui.button(lang.tr(label)).clicked() {
                 self.dispatch(app, "pivot.sort", json!({"pivot": self.pivot, "field": field, "order": order}));
@@ -315,13 +316,7 @@ impl<'a> FieldLayout<'a> {
             return;
         };
         let Some(pointer) = ui.input(|i| i.pointer.interact_pos()).filter(|p| zone.contains(*p)) else { return };
-        let mut slot = dnd::insert_index(rects, pointer.y);
-        // Σ Values is fixed at the end of Columns but can move anywhere within Rows.
-        if area == Area::Columns && matches!(drag.source, Source::ValuesAxis(_)) {
-            slot = chips.len();
-        } else if columns_values_last(chips) {
-            slot = slot.min(chips.len() - 1);
-        }
+        let slot = dnd::insert_index(rects, pointer.y);
         dnd::drop_marker_at(ui, zone, rects, slot);
         if ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
             DragAndDrop::take_payload::<Drag>(ui.ctx());
@@ -335,10 +330,11 @@ impl<'a> FieldLayout<'a> {
                 chips.iter().position(|c| matches!(c.source, Source::Chip { .. }) && c.field.eq_ignore_ascii_case(&drag.field))
             });
             // Moving one of the last two Values removes the synthetic axis chip too.
-            let values_axis_removed_before_slot = area == Area::Rows
+            let values_area = if self.info["valuesOnRows"].as_bool() == Some(true) { Area::Rows } else { Area::Columns };
+            let values_axis_removed_before_slot = area == values_area
                 && matches!(drag.source, Source::Chip { area: Area::Values, .. })
                 && self.info["values"].as_array().is_some_and(|v| v.len() == 2)
-                && chips.iter().take(slot).any(|c| c.source == Source::ValuesAxis(Area::Rows));
+                && chips.iter().take(slot).any(|c| c.source == Source::ValuesAxis(values_area));
             let index = slot - usize::from(existing.is_some_and(|i| i < slot)) - usize::from(values_axis_removed_before_slot);
             let original_slot = if drag.source == Source::List { existing } else { same };
             if original_slot != Some(index) {
@@ -346,8 +342,4 @@ impl<'a> FieldLayout<'a> {
             }
         }
     }
-}
-
-fn columns_values_last(chips: &[Chip<'_>]) -> bool {
-    chips.last().is_some_and(|chip| chip.source == Source::ValuesAxis(Area::Columns))
 }

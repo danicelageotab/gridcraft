@@ -260,6 +260,27 @@ fn pivot_pane_defer_layout_update_stages_edits_until_update_or_uncheck() {
 }
 
 #[test]
+fn defer_layout_update_stages_per_field_subtotals_until_flush() {
+    let mut s = sales_session();
+    s.execute("insert.pivotTable", json!({"source": "Sheet1!A1:E4", "destination": "Sheet1!G3", "rows": ["Region", "Quarter"], "values": ["Sales"]}))
+        .unwrap();
+    s.execute("selection.set", json!({"cell": "G3"})).unwrap();
+    let mut h = harness(s);
+
+    click(&mut h, "Defer Layout Update");
+    click(&mut h, "Region ▾");
+    click(&mut h, "Subtotals");
+    assert_eq!(pivot(&h).rows[0].subtotal, None, "per-field subtotal toggle must be staged, not applied immediately");
+    assert!(!h.get_by_label("Update").accesskit_node().is_disabled(), "Update must enable after staging pivot.subtotals");
+
+    // Reopening the chip menu reflects the staged preview state (unchecked), then Update applies it.
+    let undo_before = h.state().session.active().unwrap().undo.len();
+    click(&mut h, "Update");
+    assert_eq!(pivot(&h).rows[0].subtotal, Some(false), "Update must apply staged per-field subtotal toggle");
+    assert_eq!(h.state().session.active().unwrap().undo.len(), undo_before + 1);
+}
+
+#[test]
 fn defer_layout_flush_rolls_back_atomically_on_mid_queue_error() {
     let mut h = harness(pivot_session());
     click(&mut h, "Defer Layout Update");

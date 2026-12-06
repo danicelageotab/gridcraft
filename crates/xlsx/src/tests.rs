@@ -53,6 +53,7 @@ mod table_collisions;
 mod table_slicers;
 mod tablefilter;
 mod theme_fonts;
+mod threaded_comments;
 mod trendline_roundtrip;
 mod xls_dv_tests;
 mod xls_style_tests;

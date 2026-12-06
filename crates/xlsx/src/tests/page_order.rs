@@ -143,6 +143,27 @@ fn scale_and_default_fit_to_do_not_inject_fit_to_width_or_height() {
 }
 
 #[test]
+fn page_setup_writes_fit_dimensions_and_percent_independently_of_the_mode() {
+    let mut wb = Workbook::new();
+    for fit in [true, false] {
+        let print = &mut wb.sheet_mut(0).unwrap().print;
+        print.scale = 73;
+        print.set_fit_to_page(fit, (1, 0));
+        let bytes = write_xlsx(&wb).unwrap();
+        let xml = sheet_xml(&bytes);
+        let ps = page_setup(&xml);
+        assert_eq!(xml.contains(r#"<pageSetUpPr fitToPage="1"/>"#), fit, "{xml}");
+        assert!(ps.contains(r#"scale="73""#), "{ps}");
+        assert!(ps.contains(r#"fitToWidth="1" fitToHeight="0""#), "{ps}");
+        let (back, _) = read_xlsx(&bytes).unwrap();
+        let print = &back.sheet(0).unwrap().print;
+        assert_eq!(print.scale, 73);
+        assert_eq!(print.fit_to, fit.then_some((1, 0)));
+        assert_eq!(print.fit_dimensions(), (1, 0));
+    }
+}
+
+#[test]
 fn default_row_height_custom_survives_json_and_programmatic_sheets() {
     // (a) Source XLSX without customHeight="1" keeps customHeight omitted even across JSON serde.
     let body_plain = r#"<sheetFormatPr defaultRowHeight="12.75"/><sheetData/>"#;

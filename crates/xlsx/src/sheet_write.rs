@@ -220,7 +220,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
     build_sheet_printing(sheet, &mut part.features.print, &kept);
     let legacy = legacy_ids(sheet, &kept, out);
     part.features.drawing = write_sheet_drawing_rel(wb, si, &kept, legacy.as_ref(), &mut rels, out);
-    let (legacy_rid, notes_frag) = write_sheet_notes_frag(sheet, si, &kept, legacy, &mut rels, out);
+    let (legacy_rid, notes_frag) = write_sheet_notes_frag(sheet, &kept, legacy, &mut rels, out);
     part.features.legacy_drawing = legacy_rid;
 
     if !tables.is_empty() {
@@ -250,7 +250,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
     }
 
     let mut ext_xml = String::new();
-    write_sheet_extensions(&mut ext_xml, sheet, &x14_cf, &out.slicers.on_sheet(si), out, &mut rels);
+    write_sheet_extensions(&mut ext_xml, sheet, &kept, &x14_cf, &out.slicers.on_sheet(si), out, &mut rels);
     push_fragment_kids(&mut part.root, &ext_xml);
 
     // Build the compact worksheet shell once with empty rows, then splice streamed `<sheetData>`.
@@ -530,12 +530,21 @@ fn named_reading(wb: &Workbook, sheet: &Sheet, at: CellRef, cell: Option<&Cell>)
     }
 }
 
-fn write_sheet_extensions(s: &mut String, sheet: &Sheet, x14_cf: &str, slicers: &[crate::slicer::SheetSlicer], out: &mut Out, rels: &mut Rels) {
+fn write_sheet_extensions(
+    s: &mut String,
+    sheet: &Sheet,
+    kept: &crate::passthrough::SheetKept<'_>,
+    x14_cf: &str,
+    slicers: &[crate::slicer::SheetSlicer],
+    out: &mut Out,
+    rels: &mut Rels,
+) {
     // Excel 2010 extensions: conditional formats, sparklines, PivotTable slicers, then Excel 2013's
-    // table slicers, then kept extensions.
+    // table slicers and kept timelines, then kept extensions.
     let slicer_ext = crate::slicer::SlicerWriter::sheet_part(sheet, slicers, out, rels);
+    let timeline_ext = kept.timeline_ext();
     let has_kept_exts = !crate::extlist::sheet_exts(sheet, "").is_empty();
-    let has_exts = !x14_cf.is_empty() || !sheet.sparklines.is_empty() || !slicer_ext.is_empty() || has_kept_exts;
+    let has_exts = !x14_cf.is_empty() || !sheet.sparklines.is_empty() || !slicer_ext.is_empty() || !timeline_ext.is_empty() || has_kept_exts;
     if has_exts {
         s.push_str("<extLst>");
     }
@@ -568,6 +577,7 @@ fn write_sheet_extensions(s: &mut String, sheet: &Sheet, x14_cf: &str, slicers: 
         s.push_str("</x14:sparklineGroups></ext>");
     }
     s.push_str(&slicer_ext);
+    s.push_str(&timeline_ext);
     if has_exts {
         // Only a sheet with kept extensions scans what was just written for their URIs.
         if has_kept_exts {
@@ -608,7 +618,6 @@ fn legacy_ids(sheet: &Sheet, kept: &crate::passthrough::SheetKept<'_>, out: &mut
 
 fn write_sheet_notes_frag(
     sheet: &Sheet,
-    si: usize,
     kept: &crate::passthrough::SheetKept<'_>,
     legacy: Option<LegacyIds>,
     rels: &mut Rels,
@@ -625,10 +634,10 @@ fn write_sheet_notes_frag(
         if !sheet.comments.is_empty() {
             out.comments += 1;
             let n = out.comments;
-            let ids = thread_ids(sheet, si);
+            let ids = thread_ids(sheet, &mut out.threaded);
             out.part(&format!("xl/comments{n}.xml"), Some(CT_COMMENTS), comments_xml(sheet, &ids).into_bytes());
             if !ids.is_empty() {
-                let x = threaded_xml(sheet, &ids, &mut out.persons);
+                let x = threaded_xml(sheet, &ids, &mut out.threaded);
                 out.part(&format!("xl/threadedComments/threadedComment{n}.xml"), Some(CT_THREADED_COMMENTS), x.into_bytes());
                 rels.add_uri(REL_THREADED_COMMENT, &format!("../threadedComments/threadedComment{n}.xml"));
             }
@@ -671,8 +680,10 @@ fn write_sheet_drawing_rel(
         Some(ids) => sheet.controls.iter().enumerate().map(|(i, c)| (c, ids.control(sheet, i))).collect(),
         None => Vec::new(),
     };
+    let opaque_drawings: Vec<&gridcraft_model::OpaqueDrawing> =
+        sheet.opaque_drawings.iter().filter(|o| !o.is_timeline() || kept.keeps_timeline_drawing(o.timeline_name())).collect();
     let mut drels = Rels::default();
-    crate::passthrough::write_opaque_drawing_parts(sheet, &mut drels, out);
+    crate::passthrough::write_opaque_drawing_parts(&opaque_drawings, &mut drels, out);
     let proxies = kept.control_proxies(&mut drels);
     if images.is_empty()
         && sheet.charts.is_empty()
@@ -680,7 +691,7 @@ fn write_sheet_drawing_rel(
         && slicers.is_empty()
         && stand_ins.is_empty()
         && proxies.is_empty()
-        && sheet.opaque_drawings.is_empty()
+        && opaque_drawings.is_empty()
     {
         return None;
     }
@@ -735,7 +746,7 @@ fn write_sheet_drawing_rel(
             objs.push(Obj::Slicer(sl, p.name.clone()));
         }
     }
-    objs.extend(sheet.opaque_drawings.iter().map(Obj::Opaque));
+    objs.extend(opaque_drawings.into_iter().map(Obj::Opaque));
     let objects = objs.iter().filter_map(|o| match o {
         Obj::Image(i, _) => Some(DrawingRef::Image(i.id)),
         Obj::Shape(s) => Some(DrawingRef::Shape(s.id)),
@@ -784,14 +795,16 @@ fn build_sheet_printing(sheet: &Sheet, print: &mut CraftPrint, kept: &crate::pas
     });
     let paper_size = paper_id(&p.paper);
     let custom_paper = if paper_size.is_none() { gridcraft_model::paper::size_pt(&p.paper) } else { None };
+    let (fit_width, fit_height) = p.fit_dimensions();
+    let non_default_fit = (fit_width, fit_height) != (1, 1);
     print.setup = Some(CraftPageSetup {
         paper_size: paper_size.filter(|&id| id != 1),
         paper_width: custom_paper.map(|(w, _)| format!("{w}pt")),
         paper_height: custom_paper.map(|(_, h)| format!("{h}pt")),
         scale: (p.scale != 100 && (10..=400).contains(&p.scale)).then_some(u32::from(p.scale)),
         first_page_number: p.first_page_number,
-        fit_to_width: p.fit_to.map(|(w, _)| u32::from(w)).filter(|&w| w != 1),
-        fit_to_height: p.fit_to.map(|(_, h)| u32::from(h)).filter(|&h| h != 1),
+        fit_to_width: non_default_fit.then_some(u32::from(fit_width)),
+        fit_to_height: non_default_fit.then_some(u32::from(fit_height)),
         page_order: (p.page_order != PageOrder::DownThenOver).then(|| p.page_order.id().to_string()),
         orientation: Some(if p.orientation == Orientation::Landscape { "landscape" } else { "portrait" }.to_string()),
         use_first_page_number: p.first_page_number.map(|_| true),

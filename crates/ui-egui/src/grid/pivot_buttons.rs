@@ -136,7 +136,13 @@ fn add_axis_buttons<'a>(sh: &Sheet, pivot: &'a PivotTable, body: u32, col: u32, 
     let row_levels = pivot.rows.len() as u32 + u32::from(on_rows);
     let mut row_header = body;
     if let Some(first) = pivot.columns.first() {
-        let label_cols = if compact { 1 } else { row_levels.max(1) };
+        let label_cols = if row_levels == 0 {
+            0
+        } else if compact {
+            1
+        } else {
+            row_levels
+        };
         let cell = CellRef::new(body, col + label_cols);
         let caption =
             if compact || pivot.columns.len() > 1 { pivot.col_header_caption.as_deref().unwrap_or("Column Labels") } else { first.header() };
@@ -224,14 +230,34 @@ mod tests {
         let sh = s.active().unwrap().wb.active().unwrap();
         let geo = Geo::new(sh, Rect::from_min_max(pos2(0.0, 0.0), pos2(900.0, 500.0)), Vec2::ZERO);
         let buttons = on_sheet(sh);
-        for (at, field, active) in [("G2", "CAFÉ", false), ("G4", "Quarter", true), ("F5", "Region", false)] {
+        for (at, field, active) in [("G1", "CAFÉ", false), ("G3", "Quarter", true), ("F4", "Region", false)] {
             let cell = CellRef::parse(at).unwrap();
             let b = &buttons.filters[&cell];
             assert_eq!(b.fields.names().collect::<Vec<_>>(), [field]);
             assert_eq!(b.active, active, "{field}");
             assert!(geo.cell_rect(sh, cell).contains_rect(rect(&geo, sh, cell).unwrap()));
         }
-        assert!(!buttons.contains_filter(&CellRef::parse("F2").unwrap()), "the report field label is not the button");
+        assert!(!buttons.contains_filter(&CellRef::parse("F1").unwrap()), "the report field label is not the button");
+    }
+
+    #[test]
+    fn zero_row_pivot_places_column_labels_filter_button_at_anchor_col() {
+        for layout in ["compact", "outline", "tabular"] {
+            let mut s = Session::new();
+            s.new_workbook();
+            s.execute("range.setValues", json!({"range": "A1", "values": [["Quarter", "Sales"], ["Q1", 10], ["Q2", 20]]})).unwrap();
+            s.execute(
+                "insert.pivotTable",
+                json!({"source": "Sheet1!A1:B3", "destination": "Sheet1!F2", "columns": ["Quarter"], "values": ["Sales"]}),
+            )
+            .unwrap();
+            s.execute("pivot.layout", json!({"layout": layout})).unwrap();
+            let sh = s.active().unwrap().wb.active().unwrap();
+            let buttons = on_sheet(sh);
+            let f2 = CellRef::parse("F2").unwrap();
+            assert!(buttons.contains_filter(&f2), "{layout}: Column Labels filter button must sit at F2 (anchor col 0)");
+            assert_eq!(buttons.get(&f2).unwrap().fields.names().collect::<Vec<_>>(), ["Quarter"]);
+        }
     }
 
     #[test]

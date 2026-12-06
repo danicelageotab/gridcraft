@@ -423,17 +423,52 @@ fn category_table(wb: &Workbook, sheet: usize, formula: &str, values: &str, limi
     });
     let kept =
         |i: usize| layout.is_none_or(|(l, w, h)| if l.by_columns { i % w + 1 + l.outer as usize >= w } else { i / w + 1 + l.outer as usize >= h });
+    let union_srcs: Option<Vec<(usize, RangeRef, usize)>> = (src.is_none())
+        .then(|| {
+            let parts = union_parts(formula)?;
+            parts
+                .into_iter()
+                .map(|p| {
+                    let (sh, r) = parse_ref(wb, sheet, p)?;
+                    let count = (r.width() as usize).saturating_mul(r.height() as usize);
+                    Some((sh, r, count))
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+        .flatten();
     let mut room = MAX_CATEGORY_BYTES;
+    let mut part_idx = 0usize;
+    let mut part_offset = 0usize;
     let texts: Vec<String> = vals
         .iter()
         .enumerate()
         .map(|(i, v)| {
+            let part_entry = union_srcs.as_deref().and_then(|parts| {
+                while let Some(&(sh, r, count)) = parts.get(part_idx) {
+                    if part_offset < count {
+                        let off = part_offset;
+                        part_offset += 1;
+                        if part_offset == count {
+                            part_idx += 1;
+                            part_offset = 0;
+                        }
+                        return Some((sh, r, off));
+                    }
+                    part_idx += 1;
+                    part_offset = 0;
+                }
+                None
+            });
             if !kept(i) {
                 return String::new();
             }
-            let label = category_label(wb, src, i, v, room);
-            room = room.saturating_sub(label.len());
-            label
+            let s = if let Some((sh, r, off)) = part_entry {
+                category_label(wb, wb.sheet(sh).map(|s| (s, r)), off, v, room)
+            } else {
+                category_label(wb, src, i, v, room)
+            };
+            room = room.saturating_sub(s.len());
+            s
         })
         .collect();
     let Some((levels, w, h)) = layout else { return (texts, vec![]) };
@@ -810,5 +845,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn union_category_table_resolves_all_parts_linearly() {
+        let mut wb = Workbook::new();
+        let n = 4_000u32;
+        let sh = wb.sheet_mut(0).unwrap();
+        for r in 0..n {
+            sh.set_value(CellRef::new(r * 2, 0), Value::text(format!("Cat{r}")));
+        }
+        let parts: Vec<String> = (0..n).map(|r| format!("Sheet1!$A${}", r * 2 + 1)).collect();
+        let formula = format!("({})", parts.join(","));
+        let (texts, outer) = super::category_table(&wb, 0, &formula, "", MAX_POINTS, false);
+        assert!(outer.is_empty());
+        assert_eq!(texts.len(), n as usize);
+        assert_eq!(texts[0], "Cat0");
+        assert_eq!(texts[1_999], "Cat1999");
+        assert_eq!(texts[3_999], "Cat3999");
     }
 }

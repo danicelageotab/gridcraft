@@ -33,7 +33,7 @@ use create::{insert_pivot, options, show_details, summarize_table};
 #[cfg(test)]
 use fields::has_connected_slicer;
 use fields::{add_field, calculated_field, calculated_item, fields, list, move_field, remove_field, value_settings};
-use layout::{change_source, collapse, delete, filter, grand_totals, group, layout, move_pivot, refresh, refresh_all, rename, sort};
+use layout::{change_source, collapse, delete, filter, grand_totals, group, layout, move_pivot, refresh, refresh_all, rename, sort, subtotals};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -163,7 +163,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "PivotTable Layout",
             ["PivotTable Design", "Layout"],
             None,
-            "{pivot?, layout?: compact|outline|tabular, grandTotalsRows?: bool, grandTotalsCols?: bool, subtotals?: bool|top|bottom|none, style?: \"PivotStyleLight16\", showHeaders?: bool, replace?}",
+            "{pivot?, layout?: compact|outline|tabular, grandTotalsRows?: bool, grandTotalsCols?: bool, subtotals?: bool|top|bottom|none, repeatLabels?: bool, blankRows?: bool, rowHeaders?: bool, colHeaders?: bool, bandedRows?: bool, bandedCols?: bool, style?: \"PivotStyleLight16\", showHeaders?: bool, replace?}",
             has_doc,
             layout
         ),
@@ -176,19 +176,25 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             grand_totals
         ),
-        cmd!("pivot.subtotals", "Subtotals", ["PivotTable Design", "Layout"], None, "{pivot?, mode: none|top|bottom}", has_doc, |s, p| {
-            let mode = str_param(p, "mode").unwrap_or("top");
-            layout(s, &with(p, "subtotals", json!(mode)))
-        }),
+        cmd!(
+            "pivot.subtotals",
+            "Subtotals",
+            ["PivotTable Design", "Layout"],
+            None,
+            "{pivot?, mode?: none|top|bottom, field?, subtotal?: bool|null}",
+            has_doc,
+            subtotals
+        ),
         cmd!(
             "pivot.reportLayout",
             "Report Layout",
             ["PivotTable Design", "Layout"],
             None,
-            "{pivot?, layout: compact|outline|tabular}",
+            "{pivot?, layout?: compact|outline|tabular, repeatLabels?: bool}",
             has_doc,
             layout
         ),
+        cmd!("pivot.blankRows", "Blank Rows", ["PivotTable Design", "Layout"], None, "{pivot?, field?, blankRows: bool}", has_doc, layout),
         cmd!(
             "pivot.style",
             "PivotTable Styles",
@@ -231,7 +237,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "PivotTable Options",
             ["PivotTable Analyze", "PivotTable"],
             None,
-            "{pivot?, enableShowDetails?: bool (Data › Enable show details: off, Show Details and double-clicking a value cell list no records)} → {enableShowDetails}",
+            "{pivot?, enableShowDetails?: bool, autofitOnUpdate?: bool, preserveFormatting?: bool, forEmptyCellsShow?: string|null, showErrorValues?: bool, forErrorValuesShow?: string|null} → options snapshot",
             has_doc,
             options
         ),

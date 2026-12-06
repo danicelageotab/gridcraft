@@ -31,21 +31,28 @@ fn from_clipboard_params(d: &Dialog) -> Json {
     json!({"text": d.values.get("text"), "delimiter": delimiter, "at": d.values.get("at")})
 }
 
+fn pivot_options_params(d: &Dialog, v: &mut Json) {
+    let show_err = d.values.get("showErrorValues").and_then(Json::as_bool).unwrap_or(false);
+    if !show_err {
+        v["forErrorValuesShow"] = Json::Null;
+    } else if v.get("forErrorValuesShow").is_none_or(Json::is_null) {
+        v["forErrorValuesShow"] = json!("");
+    }
+}
+
 /// Builds the command params from form values for dialogs that need translation.
 /// The parameters OK sends to the dialog's command: its field values, reshaped per dialog.
 /// Unchanged hyperlink display text is omitted so its number or formula stays intact.
 pub(crate) fn build_params(d: &Dialog) -> Json {
-    if d.name == "fromClipboard" {
-        return from_clipboard_params(d);
-    }
-    match d.name.as_str() {
+    let mut v = match d.name.as_str() {
+        "fromClipboard" => return from_clipboard_params(d),
+        "pageSetup" => return page_setup_params(d.values.clone()),
         "createPivotTable" => return build_create_pivot_params(d),
         "recommendedPivotTables" => return build_recommended_pivots_params(d),
         "pivotValueSettings" => return build_value_settings_params(d),
         "pivotGroup" => return build_group_params(d),
-        _ => {}
-    }
-    let mut v = Json::Object(d.values.clone());
+        _ => Json::Object(d.values.clone()),
+    };
     match d.name.as_str() {
         "insertLink" => {
             if d.original_link_text.as_deref().is_some_and(|text| d.values.get("text").and_then(Json::as_str) == Some(text))
@@ -56,6 +63,7 @@ pub(crate) fn build_params(d: &Dialog) -> Json {
         }
         // An empty Change Data Source box is not a request to use the current selection.
         "pivotChangeSource" if v["source"].as_str().is_some_and(|source| source.trim().is_empty()) => v["source"] = Json::Null,
+        "pivotOptions" => pivot_options_params(d, &mut v),
         "advancedFilter" => {
             if let Some(m) = v.as_object_mut() {
                 m.remove("action");
@@ -136,18 +144,24 @@ pub(crate) fn build_params(d: &Dialog) -> Json {
                 }
             }
         }
-        "pageSetup" => {
-            // A margin dragged below zero is zero, as the Margins command makes it (Page Setup
-            // refuses negative margins from other callers).
-            for key in ["left", "right", "top", "bottom", "header", "footer"] {
-                if let Some(inches) = d.values.get(key).and_then(Json::as_f64) {
-                    v[key] = json!(inches.max(0.0));
-                }
-            }
-        }
         _ => {}
     }
     v
+}
+
+fn page_setup_params(mut values: Map<String, Json>) -> Json {
+    // A margin dragged below zero is zero, as the Margins command makes it. Page Setup
+    // refuses negative margins from other callers.
+    for key in ["left", "right", "top", "bottom", "header", "footer"] {
+        if let Some(value) = values.get_mut(key)
+            && let Some(inches) = value.as_f64()
+        {
+            *value = json!(inches.max(0.0));
+        }
+    }
+    let fit = values.remove("scalingMode").as_ref().and_then(Json::as_str) == Some("fit");
+    values.insert("fitToPage".into(), json!(fit));
+    Json::Object(values)
 }
 
 fn command_error(app: &mut SheetApp, d: &mut Dialog, e: String) {
@@ -288,7 +302,14 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                 "recordMacro" => crate::macro_ui::record_dialog(app, ui, &mut d, &mut open),
                 "statistics" | "accessibility" | "errorChecking" | "evaluateFormula" | "comments" => {
                     let r = if d.name == "comments" {
-                        app.session.active().and_then(|doc| doc.wb.active().map(|s| json!(s.comments.iter().map(|(c, m)| json!({"cell": c.a1(), "author": m.author, "text": m.text})).collect::<Vec<_>>())))
+                        app.session.active().and_then(|doc| {
+                            doc.wb.active().map(|s| {
+                                json!(s.comments.iter().flat_map(|(c, cs)| {
+                                    let cell = c.a1();
+                                    cs.iter().enumerate().map(move |(thread, m)| json!({"cell": cell, "thread": thread, "author": m.author, "text": m.text}))
+                                }).collect::<Vec<_>>())
+                            })
+                        })
                     } else {
                         d.result.clone()
                     };
@@ -691,11 +712,13 @@ pub(super) fn form_fields(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
                             .get(key)
                             .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| if v.is_null() { String::new() } else { v.to_string() }))
                             .unwrap_or_default();
+                        let enabled = !(d.name == "pivotOptions" && key == "forErrorValuesShow")
+                            || d.values.get("showErrorValues").and_then(Json::as_bool).unwrap_or(false);
                         let multiline = key == "text";
                         let r = if multiline {
-                            ui.add(egui::TextEdit::multiline(&mut s).desired_rows(4).desired_width(320.0)).labelled_by(label.id)
+                            ui.add_enabled(enabled, egui::TextEdit::multiline(&mut s).desired_rows(4).desired_width(320.0)).labelled_by(label.id)
                         } else {
-                            ui.add(egui::TextEdit::singleline(&mut s).desired_width(320.0)).labelled_by(label.id)
+                            ui.add_enabled(enabled, egui::TextEdit::singleline(&mut s).desired_width(320.0)).labelled_by(label.id)
                         };
                         take_first_focus(d, &r);
                         if r.changed() {
@@ -723,6 +746,9 @@ pub(super) fn form_fields(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
                         }
                         ui.checkbox(&mut d.show_password, lang.tr("Show password"));
                     });
+                }
+                Field::Number { key: key @ ("scale" | "fitWidth" | "fitHeight"), label } if d.name == "pageSetup" => {
+                    page_setup_scale_number(ui, d, key, label);
                 }
                 Field::Number { key, label } => {
                     ui.horizontal(|ui| {
@@ -790,6 +816,31 @@ pub(super) fn form_fields(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
                 }
             }
             ui.end_row();
+        }
+    });
+}
+
+fn page_setup_scale_number(ui: &mut egui::Ui, d: &mut Dialog, key: &str, label: &str) {
+    let lang = crate::i18n::current(ui.ctx());
+    let percent = key == "scale";
+    let fit = d.values.get("scalingMode").and_then(Json::as_str) == Some("fit");
+    let enabled = fit != percent;
+    ui.horizontal(|ui| {
+        let label = ui.label(lang.tr(label));
+        let mut n = d.values.get(key).and_then(Json::as_u64).unwrap_or(if percent { 100 } else { 1 }).min(32767) as u16;
+        let mut value = egui::DragValue::new(&mut n).range(if percent { 10..=400 } else { 0..=32767 }).update_while_editing(true);
+        if !percent {
+            let automatic = lang.tr("Automatic");
+            value = value
+                .custom_formatter(move |v, _| if v == 0.0 { automatic.into() } else { v.to_string() })
+                .custom_parser(move |text| if text == automatic { Some(0.0) } else { text.parse::<u16>().ok().map(f64::from) });
+        }
+        let r = ui.add_enabled(enabled, value).labelled_by(label.id);
+        if enabled {
+            take_first_focus(d, &r);
+        }
+        if r.changed() {
+            d.set_value(key, json!(n));
         }
     });
 }

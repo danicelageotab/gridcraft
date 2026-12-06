@@ -1155,7 +1155,15 @@ fn build_pivot(view: &RawView, id: u32, ctx: &mut BuildCtx<'_>) -> Option<PivotT
                 c
             }
         };
-        values.push(PivotValue { source_col, func: di.func, name: caption, show_as: di.show_as, number_format: None, base_field: None });
+        values.push(PivotValue {
+            source_col,
+            func: di.func,
+            name: caption,
+            show_as: di.show_as,
+            number_format: None,
+            base_field: None,
+            base_item: None,
+        });
     }
 
     let mut filters = Vec::new();
