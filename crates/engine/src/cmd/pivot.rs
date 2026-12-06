@@ -184,7 +184,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             layout
         ),
-        cmd!("pivot.blankRows", "Blank Rows", ["PivotTable Design", "Layout"], None, "{pivot?, blankRows: bool}", has_doc, layout),
+        cmd!("pivot.blankRows", "Blank Rows", ["PivotTable Design", "Layout"], None, "{pivot?, field?, blankRows: bool}", has_doc, layout),
         cmd!(
             "pivot.style",
             "PivotTable Styles",
@@ -227,7 +227,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "PivotTable Options",
             ["PivotTable Analyze", "PivotTable"],
             None,
-            "{pivot?, enableShowDetails?: bool (Data › Enable show details: off, Show Details and double-clicking a value cell list no records)} → {enableShowDetails}",
+            "{pivot?, enableShowDetails?: bool, autofitOnUpdate?: bool, preserveFormatting?: bool, forEmptyCellsShow?: string|null, showErrorValues?: bool, forErrorValuesShow?: string|null} → options snapshot",
             has_doc,
             options
         ),

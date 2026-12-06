@@ -200,7 +200,19 @@ pub(super) fn layout(s: &mut Session, p: &Json) -> Result<Json> {
             }
         }
         if let Some(v) = blank {
-            pt.blank_rows = v;
+            if let Some(name) = &target_field {
+                let f = pt
+                    .rows
+                    .iter_mut()
+                    .chain(pt.columns.iter_mut())
+                    .find(|f| f.source_col.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| bad(C, format!("`{name}` is not in Rows or Columns")))?;
+                f.insert_blank_row = v;
+            } else {
+                for f in &mut pt.rows {
+                    f.insert_blank_row = v;
+                }
+            }
         }
         if let Some(st) = &style
             && *st != pt.style

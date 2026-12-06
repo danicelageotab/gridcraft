@@ -2010,7 +2010,7 @@ fn table_xml(pt: &PivotTable, name: &str, cache_id: u32, c: &Cache, axis_map: &[
     // when field headers are shown. Page-filter layouts retain their classic header row
     // unless the table explicitly hides the Values row.
     let hide_values_row = col_values.is_some() && col_idx.is_empty() && (pages.is_empty() || !pt.show_values_row) && pt.show_headers;
-    let first_header_row = usize::from(!hide_values_row);
+    let first_header_row = if !pt.show_headers && !col_idx.is_empty() { 0 } else { usize::from(!hide_values_row).min(first_data_row) };
     let _ = write!(
         s,
         "<location ref=\"{}\" firstHeaderRow=\"{first_header_row}\" firstDataRow=\"{first_data_row}\" firstDataCol=\"{first_data_col}\"",
@@ -2332,7 +2332,7 @@ fn write_pivot_fields(
         if !pt.subtotals_top {
             s.push_str(" subtotalTop=\"0\"");
         }
-        if pt.blank_rows && row_idx.len() > 1 && row_idx[..row_idx.len() - 1].contains(&i) {
+        if af.is_some_and(|f| f.insert_blank_row) {
             s.push_str(" insertBlankRow=\"1\"");
         }
         if axis.is_some() || ((f.itemized || f.group.is_some()) && (hidden.contains_key(&i) || c.slicer_fields.contains(&i))) {

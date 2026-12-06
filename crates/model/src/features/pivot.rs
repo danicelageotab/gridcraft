@@ -101,6 +101,8 @@ pub struct PivotField {
     pub subtotal: Option<bool>,
     /// Repeat the item labels on every row (Outline/Tabular, Repeat Item Labels).
     pub repeat_labels: bool,
+    /// Insert a blank separator row after each item of this row field (OOXML `insertBlankRow`).
+    pub insert_blank_row: bool,
     /// Number format of the item labels (Field Settings > Number Format); `None` = the source
     /// column's format.
     pub number_format: Option<NumFmt>,
@@ -298,8 +300,6 @@ pub struct PivotTable {
     pub subtotals: bool,
     /// Subtotals at the top of each group (Compact/Outline); otherwise below it.
     pub subtotals_top: bool,
-    /// Insert a blank separator row after each outer row item group (Design › Blank Rows).
-    pub blank_rows: bool,
     pub style: String,
     /// Style display flags from `<pivotTableStyleInfo>` (ECMA-376 §18.10.1.74).
     #[serde(default)]
@@ -472,6 +472,15 @@ impl PivotTable {
             _ => &[],
         }
     }
+    /// Whether blank separator rows are enabled for the table's outer row fields
+    /// (or the sole row field when there is only one).
+    pub fn has_blank_rows(&self) -> bool {
+        match self.rows.len() {
+            0 => false,
+            1 => self.rows[0].insert_blank_row,
+            n => self.rows[..n - 1].iter().all(|f| f.insert_blank_row),
+        }
+    }
 }
 
 impl PivotCachedSource {
@@ -557,6 +566,10 @@ pub struct PivotImport {
     /// The file has a part GridCraft can't compute that a refresh would drop, changing the
     /// report: the PivotTable is not refreshed, and a save keeps it as the file had it.
     pub unrefreshable: Option<PivotUnrefreshable>,
+    /// Worksheet cells inside `last_range` still hold Excel's baked-in PivotTable theme
+    /// formatting from import; cleared on the first GridCraft render so baked fills/bold/borders
+    /// are never snapshotted as user overrides by `preserve_formatting`.
+    pub baked_styles: bool,
 }
 
 /// What keeps a PivotTable read from a file from being refreshed ([`PivotImport::unrefreshable`]).
@@ -1012,7 +1025,6 @@ impl Default for PivotTable {
             grand_totals_cols: true,
             subtotals: true,
             subtotals_top: true,
-            blank_rows: false,
             style: "PivotStyleLight16".into(),
             style_options: PivotStyleOptions::default(),
             custom_style: PivotCustomStyle::default(),

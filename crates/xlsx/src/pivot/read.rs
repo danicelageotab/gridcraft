@@ -921,7 +921,12 @@ pub fn read_pivots(
         let warned = cx.warn_count;
         if let Some(mut pt) = read_table(cx, &x, &cache, caches.next_id) {
             let losses = cache.lossy || cx.warn_count > warned;
-            pt.import = gridcraft_model::PivotImport { refresh_on_load: cache.refresh_on_load, losses, unrefreshable: pt.import.unrefreshable };
+            pt.import = gridcraft_model::PivotImport {
+                refresh_on_load: cache.refresh_on_load,
+                losses,
+                unrefreshable: pt.import.unrefreshable,
+                baked_styles: true,
+            };
             if cache.refresh_on_load && losses {
                 cx.warn(format!(
                     "PivotTable \"{}\" on sheet \"{sheet_name}\" is set to refresh when the file opens, but it uses something GridCraft can't compute (see the other warnings): it shows the result Excel last saved, not refreshed",
@@ -1260,6 +1265,7 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
                 let own = field_subtotals(e);
                 f.subtotal = (own != table_subtotals).then_some(own);
                 f.repeat_labels = x14_ext(e, EXT_X14_FIELD).is_some_and(|x| x.flag("fillDownLabels", false));
+                f.insert_blank_row = e.flag("insertBlankRow", false);
                 if group == PivotDateGroup::None {
                     f.number_format = pivot_number_format(e, cx);
                 }
@@ -1297,7 +1303,6 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
     let mut axis_filters = Vec::new();
     let (rows, rows_values) = axis(cx, &row_x, &mut axis_filters);
     let (columns, cols_values) = axis(cx, &col_x, &mut axis_filters);
-    pt.blank_rows = row_x.iter().filter(|&&i| i >= 0).filter_map(|&i| pf(i as usize)).any(|e| e.flag("insertBlankRow", false));
     pt.rows = rows;
     pt.columns = columns;
     // Σ Values: where its `-2` entry is, else `dataOnRows` and `dataPosition`; after the last

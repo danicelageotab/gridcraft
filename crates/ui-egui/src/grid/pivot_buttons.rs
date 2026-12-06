@@ -80,7 +80,13 @@ fn add_axis_buttons<'a>(sh: &Sheet, pivot: &'a PivotTable, body: u32, col: u32, 
     let row_levels = pivot.rows.len() as u32 + u32::from(on_rows);
     let mut row_header = body;
     if let Some(first) = pivot.columns.first() {
-        let label_cols = if compact { 1 } else { row_levels.max(1) };
+        let label_cols = if row_levels == 0 {
+            0
+        } else if compact {
+            1
+        } else {
+            row_levels
+        };
         let cell = CellRef::new(body, col + label_cols);
         let caption = if compact { pivot.col_header_caption.as_deref().unwrap_or("Column Labels") } else { first.header() };
         if has_caption(sh, cell, caption) {
@@ -158,5 +164,25 @@ mod tests {
             assert!(geo.cell_rect(sh, cell).contains_rect(rect(&geo, sh, cell).unwrap()));
         }
         assert!(!buttons.contains_key(&CellRef::parse("F2").unwrap()), "the report field label is not the button");
+    }
+
+    #[test]
+    fn zero_row_pivot_places_column_labels_filter_button_at_anchor_col() {
+        for layout in ["compact", "outline", "tabular"] {
+            let mut s = Session::new();
+            s.new_workbook();
+            s.execute("range.setValues", json!({"range": "A1", "values": [["Quarter", "Sales"], ["Q1", 10], ["Q2", 20]]})).unwrap();
+            s.execute(
+                "insert.pivotTable",
+                json!({"source": "Sheet1!A1:B3", "destination": "Sheet1!F2", "columns": ["Quarter"], "values": ["Sales"]}),
+            )
+            .unwrap();
+            s.execute("pivot.layout", json!({"layout": layout})).unwrap();
+            let sh = s.active().unwrap().wb.active().unwrap();
+            let buttons = on_sheet(sh);
+            let f2 = CellRef::parse("F2").unwrap();
+            assert!(buttons.contains_key(&f2), "{layout}: Column Labels filter button must sit at F2 (anchor col 0)");
+            assert_eq!(buttons[&f2].fields.names().collect::<Vec<_>>(), ["Quarter"]);
+        }
     }
 }

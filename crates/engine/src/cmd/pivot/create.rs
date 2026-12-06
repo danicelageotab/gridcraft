@@ -310,11 +310,25 @@ pub(super) fn options(s: &mut Session, p: &Json) -> Result<Json> {
     let autofit = check_bool("autofitOnUpdate")?;
     let preserve = check_bool("preserveFormatting")?;
     let empty_cap = check_opt_str("forEmptyCellsShow")?.map(|opt| opt.filter(|v| !v.is_empty()));
-    let error_cap = check_opt_str("forErrorValuesShow")?;
+    let show_error = check_bool("showErrorValues")?;
+    let raw_error_cap = check_opt_str("forErrorValuesShow")?;
+    let resolve_error_cap = |existing: &Option<String>| -> Option<Option<String>> {
+        match (show_error, raw_error_cap.as_ref()) {
+            (Some(false), _) => Some(None),
+            (Some(true), Some(Some(s))) => Some(Some(s.clone())),
+            (Some(true), Some(None)) => Some(Some(String::new())),
+            (Some(true), None) => Some(Some(existing.clone().unwrap_or_default())),
+            (None, Some(None)) => Some(None),
+            (None, Some(Some(s))) if s.is_empty() => Some(None),
+            (None, Some(Some(s))) => Some(Some(s.clone())),
+            (None, None) => None,
+        }
+    };
     let snapshot = |pt: &PivotTable| {
         json!({
             "enableShowDetails": pt.enable_show_details,
             "forEmptyCellsShow": pt.empty_caption,
+            "showErrorValues": pt.error_caption.is_some(),
             "forErrorValuesShow": pt.error_caption,
             "autofitOnUpdate": pt.autofit_on_update,
             "preserveFormatting": pt.preserve_formatting,
@@ -324,11 +338,12 @@ pub(super) fn options(s: &mut Session, p: &Json) -> Result<Json> {
         let pt = s.doc()?.wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).ok_or_else(|| other("There's no such PivotTable."))?;
         Ok(snapshot(pt))
     };
-    if enable.is_none() && autofit.is_none() && preserve.is_none() && empty_cap.is_none() && error_cap.is_none() {
+    if enable.is_none() && autofit.is_none() && preserve.is_none() && empty_cap.is_none() && show_error.is_none() && raw_error_cap.is_none() {
         return current(s);
     }
     let (changed, needs_refresh) = {
         let pt = s.doc()?.wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).ok_or_else(|| other("There's no such PivotTable."))?;
+        let error_cap = resolve_error_cap(&pt.error_caption);
         let ch_enable = enable.is_some_and(|v| v != pt.enable_show_details);
         let ch_autofit = autofit.is_some_and(|v| v != pt.autofit_on_update);
         let ch_preserve = preserve.is_some_and(|v| v != pt.preserve_formatting);
@@ -351,6 +366,7 @@ pub(super) fn options(s: &mut Session, p: &Json) -> Result<Json> {
                 why.describe()
             )));
         }
+        let error_cap = resolve_error_cap(&pt.error_caption);
         if let Some(v) = enable {
             pt.enable_show_details = v;
         }
@@ -401,6 +417,7 @@ fn field_json(f: &PivotField) -> Json {
         "collapsed": f.collapsed_items,
         "subtotal": f.subtotal,
         "repeatLabels": f.repeat_labels,
+        "insertBlankRow": f.insert_blank_row,
     })
 }
 
@@ -421,7 +438,7 @@ pub(super) fn pivot_json(wb: &Workbook, si: usize, pt: &PivotTable) -> Json {
         "grandTotalsRows": pt.grand_totals_rows,
         "grandTotalsCols": pt.grand_totals_cols,
         "subtotals": if !pt.subtotals { "none" } else if pt.subtotals_top { "top" } else { "bottom" },
-        "blankRows": pt.blank_rows,
+        "blankRows": pt.has_blank_rows(),
         "repeatLabels": repeat_labels,
         "style": pt.style,
         "rowHeaders": pt.style_options.show_row_headers,
@@ -434,6 +451,7 @@ pub(super) fn pivot_json(wb: &Workbook, si: usize, pt: &PivotTable) -> Json {
         "valuesPosition": pt.values_position,
         "enableShowDetails": pt.enable_show_details,
         "forEmptyCellsShow": pt.empty_caption,
+        "showErrorValues": pt.error_caption.is_some(),
         "forErrorValuesShow": pt.error_caption,
         "autofitOnUpdate": pt.autofit_on_update,
         "preserveFormatting": pt.preserve_formatting,

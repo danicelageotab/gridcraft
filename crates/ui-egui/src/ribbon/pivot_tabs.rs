@@ -324,7 +324,7 @@ pub(super) fn design(app: &mut SheetApp, ui: &mut Ui) {
     );
     let headers = pivot.show_headers;
     let repeat_labels = !pivot.rows.is_empty() && pivot.rows.iter().all(|f| f.repeat_labels);
-    let blank_rows = pivot.blank_rows;
+    let blank_rows = pivot.has_blank_rows();
     let mut row_headers = pivot.style_options.show_row_headers;
     let mut col_headers = pivot.style_options.show_col_headers;
     let mut banded_rows = pivot.style_options.show_row_stripes;

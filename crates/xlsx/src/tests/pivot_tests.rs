@@ -413,7 +413,7 @@ fn pivot_xml_details() {
     let parts = unzip(&write_xlsx(&workbook()).unwrap());
     let t1 = String::from_utf8(parts.get("xl/pivotTables/pivotTable1.xml").unwrap().clone()).unwrap();
     assert!(
-        t1.contains("<location ref=\"A4:H12\" firstHeaderRow=\"1\" firstDataRow=\"2\" firstDataCol=\"1\" rowPageCount=\"1\" colPageCount=\"1\"/>"),
+        t1.contains("<location ref=\"A4:H12\" firstHeaderRow=\"0\" firstDataRow=\"2\" firstDataCol=\"1\" rowPageCount=\"1\" colPageCount=\"1\"/>"),
         "{t1}"
     );
     assert!(t1.contains("<field x=\"-2\"/>"));
@@ -4248,11 +4248,11 @@ fn round_trip_error_caption_preserve_formatting_blank_rows_and_col_values_positi
     {
         let p = &mut wb.sheet_mut(1).unwrap().pivots[0];
         p.rows.push(PivotField { source_col: "Date".into(), ..PivotField::default() });
+        p.rows[0].insert_blank_row = true;
         p.values_on_rows = false;
         p.values_position = Some(0);
         p.error_caption = Some("N/A".into());
         p.preserve_formatting = false;
-        p.blank_rows = true;
     }
     let bytes = write_xlsx(&wb).unwrap();
     let parts = unzip(&bytes);
@@ -4260,13 +4260,87 @@ fn round_trip_error_caption_preserve_formatting_blank_rows_and_col_values_positi
     assert!(xml.contains("showError=\"1\""), "{xml}");
     assert!(xml.contains("errorCaption=\"N/A\""), "{xml}");
     assert!(xml.contains("preserveFormatting=\"0\""), "{xml}");
-    assert!(xml.contains("insertBlankRow=\"1\""), "{xml}");
+    assert_eq!(xml.matches("insertBlankRow=\"1\"").count(), 1, "only the field with insert_blank_row gets insertBlankRow: {xml}");
     assert!(xml.contains("<colFields count=\"2\"><field x=\"-2\"/><field x="), "{xml}");
     let (again, _) = read_xlsx(&bytes).unwrap();
     let p2 = &again.sheet(1).unwrap().pivots[0];
     assert_eq!(p2.error_caption.as_deref(), Some("N/A"));
     assert!(!p2.preserve_formatting);
-    assert!(p2.blank_rows);
+    assert!(p2.rows[0].insert_blank_row);
+    assert!(!p2.rows[1].insert_blank_row);
     assert!(!p2.values_on_rows);
     assert_eq!(p2.values_position, Some(0));
+}
+
+#[test]
+fn insert_blank_row_stays_per_field_across_three_row_fields_on_round_trip() {
+    let cols = [
+        ("Region", vec![Value::text("East"), Value::text("West")]),
+        ("Category", vec![Value::text("Food"), Value::text("Drink")]),
+        ("Product", vec![Value::text("Apples"), Value::text("Water")]),
+        ("Sales", vec![Value::number(10.0), Value::number(20.0)]),
+    ];
+    let mut wb = Workbook::new();
+    let data = wb.sheet_mut(0).unwrap();
+    data.name = "Data".into();
+    for (c, (h, vals)) in cols.iter().enumerate() {
+        data.cells.set(CellRef::new(0, c as u32), Cell::value(Value::text(*h)));
+        for (r, v) in vals.iter().enumerate() {
+            data.cells.set(CellRef::new(r as u32 + 1, c as u32), Cell::value(v.clone()));
+        }
+    }
+    let mut table = PivotTable {
+        id: 1,
+        name: "PT".into(),
+        source: "Data!$A$1:D3".into(),
+        anchor: at("A3"),
+        rows: vec![
+            PivotField { source_col: "Region".into(), insert_blank_row: true, ..PivotField::default() },
+            PivotField { source_col: "Category".into(), insert_blank_row: false, ..PivotField::default() },
+            PivotField { source_col: "Product".into(), insert_blank_row: false, ..PivotField::default() },
+        ],
+        values: vec![PivotValue { source_col: "Sales".into(), name: "Sum of Sales".into(), ..PivotValue::default() }],
+        ..PivotTable::default()
+    };
+    table.last_range = Some(RangeRef::new(at("A3"), at("D8")));
+    let mut report = Sheet::new("Report");
+    report.pivots = vec![table];
+    wb.sheets.push(Arc::new(report));
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let xml = String::from_utf8(parts["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+    assert_eq!(xml.matches("insertBlankRow=\"1\"").count(), 1, "must not widen insertBlankRow to other fields: {xml}");
+    let (back, _) = read_xlsx(&bytes).unwrap();
+    let p2 = &back.sheet(1).unwrap().pivots[0];
+    assert!(p2.rows[0].insert_blank_row);
+    assert!(!p2.rows[1].insert_blank_row);
+    assert!(!p2.rows[2].insert_blank_row);
+}
+
+#[test]
+fn location_first_header_row_never_exceeds_first_data_row_when_headers_hidden() {
+    let cols = [
+        ("Region", vec![Value::text("East"), Value::text("West")]),
+        ("Quarter", vec![Value::text("Q1"), Value::text("Q2")]),
+        ("Sales", vec![Value::number(10.0), Value::number(20.0)]),
+    ];
+    // 1. Zero values, zero columns, show_headers=false => firstDataRow="0", firstHeaderRow="0".
+    let zero_val = small_pivot(&cols, |p| {
+        p.rows = vec![field("Region")];
+        p.values.clear();
+        p.show_headers = false;
+    });
+    let t1 = &zero_val["xl/pivotTables/pivotTable1.xml"];
+    assert!(t1.contains("firstHeaderRow=\"0\" firstDataRow=\"0\""), "{t1}");
+
+    // 2. Column field with show_headers=false => caption row omitted, column header starts at row 0, data at row 1.
+    let with_col = small_pivot(&cols, |p| {
+        p.rows = vec![field("Region")];
+        p.columns = vec![field("Quarter")];
+        p.values = vec![PivotValue { source_col: "Sales".into(), name: "Sum of Sales".into(), ..PivotValue::default() }];
+        p.show_headers = false;
+    });
+    let t2 = &with_col["xl/pivotTables/pivotTable1.xml"];
+    assert!(t2.contains("firstHeaderRow=\"0\" firstDataRow=\"1\""), "{t2}");
 }

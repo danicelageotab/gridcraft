@@ -3658,8 +3658,8 @@ fn tabular_layout_rejects_top_subtotals_mismatch_and_supports_all_layout_options
 
     // Blank Rows inserts a blank separator row between outer items.
     s.execute("pivot.blankRows", json!({"blankRows": true})).unwrap();
-    assert!(pt(&s).blank_rows);
-    // East has 3 products (rows 4, 5, 6) + 1 subtotal (row 7), then blank row at row 8, then North at row 9.
+    assert!(pt(&s).has_blank_rows());
+    assert!(pt(&s).rows.iter().all(|f| f.insert_blank_row));
     assert_eq!(text(&s, "A7"), "East Total");
     assert_eq!(text(&s, "A8"), "");
     assert_eq!(text(&s, "B8"), "");
@@ -3811,4 +3811,133 @@ fn values_position_before_and_between_column_fields() {
     assert_eq!(text(&s, "B5"), "Sum of Sales");
     assert_eq!(text(&s, "B6"), "Apples");
     assert_eq!(val(&s, "A25"), Value::Number(160.0));
+}
+
+#[test]
+fn preserve_formatting_ignores_imported_baked_styles_and_tracks_user_overrides_semantically() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    let r = pt(&s).last_range.unwrap();
+    let hdr = r.start;
+
+    // 1. Simulate an imported XLSX PivotTable with Excel's baked-in header fill & bold font.
+    {
+        let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+        let si = wb.active_sheet();
+        let mut baked = gridcraft_model::Style::default();
+        baked.fill = gridcraft_model::Fill::solid(gridcraft_model::Color::Rgb(0xFF_00_55_AA));
+        baked.font.bold = true;
+        let sid = wb.styles.intern(baked);
+        let sh = wb.sheet_mut(si).unwrap();
+        sh.set_style(hdr, sid);
+        sh.pivots[0].import.baked_styles = true;
+    }
+    // First refresh / style change must NOT snapshot baked-in imported fills into cell xf.
+    s.execute("pivot.layout", json!({"style": "PivotStyleMedium9"})).unwrap();
+    {
+        let d = s.doc().unwrap();
+        let sh = d.wb.active().unwrap();
+        let st = d.wb.styles.get(sh.style_id(hdr));
+        assert_eq!(st.fill, gridcraft_model::Fill::default(), "baked imported fill must be cleared on first render");
+        assert!(!st.font.bold, "baked imported bold must not be frozen onto cell xf");
+        assert!(!sh.pivots[0].import.baked_styles);
+    }
+
+    // 2. Apply explicit user fill to East's Sales cell, then sort descending so East moves rows.
+    let east_row = (r.start.row..=r.end.row).find(|&rr| text(&s, &CellRef::new(rr, r.start.col).a1()) == "East").unwrap();
+    let east_val = CellRef::new(east_row, r.start.col + 1);
+    s.execute("home.fillColor", json!({"range": east_val.a1(), "color": "#FFFF00"})).unwrap();
+    let yellow = s.doc().unwrap().wb.styles.get(s.doc().unwrap().wb.active().unwrap().style_id(east_val)).fill;
+    assert_ne!(yellow, gridcraft_model::Fill::default());
+
+    s.execute("pivot.sort", json!({"field": "Region", "order": "desc"})).unwrap();
+    let r2 = pt(&s).last_range.unwrap();
+    let new_east_row = (r2.start.row..=r2.end.row).find(|&rr| text(&s, &CellRef::new(rr, r2.start.col).a1()) == "East").unwrap();
+    assert_ne!(new_east_row, east_row, "descending sort must move East to a different row");
+    let d = s.doc().unwrap();
+    let sh = d.wb.active().unwrap();
+    assert_eq!(
+        d.wb.styles.get(sh.style_id(CellRef::new(new_east_row, r2.start.col + 1))).fill,
+        yellow,
+        "explicit user fill follows East across sort"
+    );
+    assert_eq!(
+        d.wb.styles.get(sh.style_id(east_val)).fill,
+        gridcraft_model::Fill::default(),
+        "old coordinate does not keep East's fill after another item moves into it"
+    );
+
+    // Filtering out East must not stamp its fill onto any remaining cell.
+    s.execute("pivot.filter", json!({"field": "Region", "selected": ["North"]})).unwrap();
+    let r3 = pt(&s).last_range.unwrap();
+    let d = s.doc().unwrap();
+    let sh = d.wb.active().unwrap();
+    for c in r3.iter() {
+        assert_ne!(d.wb.styles.get(sh.style_id(c)).fill, yellow, "filtered-out item's fill must not leak to {}", c.a1());
+    }
+}
+
+#[test]
+fn pivot_options_error_caption_requires_show_error_values_for_blank_and_clears_cleanly() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Sales", "Units"], ["West", 50, 0]]})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A1:C2", "rows": ["Region"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.calculatedField", json!({"name": "Price", "formula": "Sales / Units"})).unwrap();
+
+    // Setting a caption replaces #DIV/0!.
+    let res = s.execute("pivot.options", json!({"forErrorValuesShow": "ERR"})).unwrap();
+    assert_eq!(res["showErrorValues"], json!(true));
+    assert_eq!(pt(&s).error_caption.as_deref(), Some("ERR"));
+
+    // Clearing to "" without showErrorValues=true restores None instead of trapping user in Some("").
+    let res = s.execute("pivot.options", json!({"forErrorValuesShow": ""})).unwrap();
+    assert_eq!(res["showErrorValues"], json!(false));
+    assert_eq!(pt(&s).error_caption, None);
+
+    // Explicitly checking showErrorValues=true with "" hides errors as blank.
+    let res = s.execute("pivot.options", json!({"showErrorValues": true, "forErrorValuesShow": ""})).unwrap();
+    assert_eq!(res["showErrorValues"], json!(true));
+    assert_eq!(pt(&s).error_caption.as_deref(), Some(""));
+
+    // Unchecking showErrorValues=false restores None so #DIV/0! displays again.
+    let res = s.execute("pivot.options", json!({"showErrorValues": false, "forErrorValuesShow": ""})).unwrap();
+    assert_eq!(res["showErrorValues"], json!(false));
+    assert_eq!(pt(&s).error_caption, None);
+}
+
+#[test]
+fn autofit_preserves_custom_width_on_vacated_columns_with_other_cells() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({"range": "A1", "values": [
+            ["Region", "Product", "Sales"],
+            ["East", "Apples", 10],
+            ["East", "Oranges", 20],
+            ["East", "Pears", 30]
+        ]}),
+    )
+    .unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A1:C4", "rows": ["Region"], "columns": ["Product"], "values": ["Sales"]})).unwrap();
+    let r = pt(&s).last_range.unwrap();
+    let vacated_col = r.end.col; // Grand Total column when all 3 products are shown
+    // Place an unrelated note below the PivotTable in `vacated_col` and give that column a custom width.
+    s.execute("cell.set", json!({"cell": CellRef::new(r.end.row + 10, vacated_col).a1(), "input": "Unrelated note"})).unwrap();
+    {
+        let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+        let si = wb.active_sheet();
+        let sh = wb.sheet_mut(si).unwrap();
+        let entry = sh.cols.entry(vacated_col).or_default();
+        entry.size = Some(220.0);
+        entry.custom = true;
+    }
+    // Filter to 1 product so the PivotTable shrinks horizontally and vacates `vacated_col`.
+    s.execute("pivot.filter", json!({"field": "Product", "selected": ["Apples"]})).unwrap();
+    let r_after = pt(&s).last_range.unwrap();
+    assert!(r_after.end.col < vacated_col, "expected PivotTable to shrink past col {vacated_col}");
+    let col_info = s.doc().unwrap().wb.active().unwrap().cols.get(&vacated_col).copied().unwrap();
+    assert!(col_info.custom, "vacated column must keep entry.custom = true");
+    assert_eq!(col_info.size, Some(220.0), "vacated column must keep its custom width");
 }

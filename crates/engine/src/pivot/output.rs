@@ -331,7 +331,7 @@ impl Ctx<'_> {
                     });
                 }
             }
-            if self.pt.blank_rows && depth + 1 < n && idx + 1 < nodes.len() {
+            if field.is_some_and(|f| f.insert_blank_row) && depth + 1 < n && idx + 1 < nodes.len() {
                 out.push(Line { kind: LineKind::Blank, leaf: false, path: vec![], values: false, labels: vec![], vi: None, cat_col: None });
             }
             prefix.pop();
@@ -425,7 +425,7 @@ impl Ctx<'_> {
                     });
                 }
             }
-            if self.pt.blank_rows && depth + 1 < n && i + 1 < nodes.len() {
+            if field.is_some_and(|f| f.insert_blank_row) && depth + 1 < n && i + 1 < nodes.len() {
                 out.push(Line { kind: LineKind::Blank, leaf: false, path: vec![], values: false, labels: vec![], vi: None, cat_col: None });
             }
             prefix.pop();
