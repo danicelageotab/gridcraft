@@ -1271,6 +1271,31 @@ fn read_base_field(cx: &mut Ctx<'_>, d: &El, show_as: PivotShowAs, default_base:
     Some(PivotBaseField { source_col, date_group })
 }
 
+fn read_unplaced_filters(cx: &mut Ctx<'_>, pfs: &[&El], cache: &CacheIn, placed_axes: [&[i64]; 3], pt_name: &str, filters: &mut Vec<PivotFilter>) {
+    // Hidden items of a field in no area: a slicer's selection on a field the table doesn't show.
+    // A date-grouped cache field keeps its grouping, so the items are its groups.
+    for (i, e) in pfs.iter().enumerate() {
+        let placed = placed_axes.iter().any(|l| l.contains(&(i as i64)));
+        let items = items_of(e);
+        if placed || !items.iter().any(|it| it.flag("h", false)) {
+            continue;
+        }
+        // Items of a grouping GridCraft can't compute could never match a source value.
+        if let Some(f) = cache.fields.get(i).filter(|f| f.group.as_ref().is_some_and(|g| g.by.is_none())) {
+            cx.warn(format!("PivotTable \"{pt_name}\": the filter on grouped field \"{}\" is not supported and was ignored", f.name));
+            continue;
+        }
+        let Some((name, group)) = field_ref(cx, cache, i) else { continue };
+        if filters.iter().any(|f| same(&f.source_col, &name)) {
+            continue;
+        }
+        let labels = cache.fields.get(i).map(|f| f.labels().to_vec()).unwrap_or_default();
+        let shown =
+            items.iter().filter(|it| !it.flag("h", false)).filter_map(|it| it.attr_u32("x").and_then(|k| labels.get(k as usize)).cloned()).collect();
+        filters.push(PivotFilter { source_col: name, selected: Some(shown), hidden: true, date_group: group });
+    }
+}
+
 fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<PivotTable> {
     let mut pt = PivotTable { id, cache_id: gridcraft_model::PivotCacheId(Some(cache.id)), ..PivotTable::default() };
     pt.had_x14_cache_id.0 = cache.slicer_id.is_some();
@@ -1411,29 +1436,8 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
     pt.values_position = axis_values.or_else(|| x.attr_u32("dataPosition").map(|p| p as usize)).filter(|p| *p < axis_len);
     filters.extend(page_filters);
     filters.extend(axis_filters);
-    // Hidden items of a field in no area: a slicer's selection on a field the table doesn't show.
-    // A date-grouped cache field keeps its grouping, so the items are its groups.
     let page_x: Vec<i64> = pages.iter().filter_map(|p| p.attr_i64("fld")).collect();
-    for (i, e) in pfs.iter().enumerate() {
-        let placed = [&row_x, &col_x, &page_x].iter().any(|l| l.contains(&(i as i64)));
-        let items = items_of(e);
-        if placed || !items.iter().any(|it| it.flag("h", false)) {
-            continue;
-        }
-        // Items of a grouping GridCraft can't compute could never match a source value.
-        if let Some(f) = cache.fields.get(i).filter(|f| f.group.as_ref().is_some_and(|g| g.by.is_none())) {
-            cx.warn(format!("PivotTable \"{}\": the filter on grouped field \"{}\" is not supported and was ignored", pt.name, f.name));
-            continue;
-        }
-        let Some((name, group)) = field_ref(cx, cache, i) else { continue };
-        if filters.iter().any(|f| same(&f.source_col, &name)) {
-            continue;
-        }
-        let labels = cache.fields.get(i).map(|f| f.labels().to_vec()).unwrap_or_default();
-        let shown =
-            items.iter().filter(|it| !it.flag("h", false)).filter_map(|it| it.attr_u32("x").and_then(|k| labels.get(k as usize)).cloned()).collect();
-        filters.push(PivotFilter { source_col: name, selected: Some(shown), hidden: true, date_group: group });
-    }
+    read_unplaced_filters(cx, &pfs, cache, [&row_x, &col_x, &page_x], &pt.name, &mut filters);
     pt.filters = filters;
     pt.normalize_filter_groups();
 

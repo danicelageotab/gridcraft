@@ -502,6 +502,7 @@ struct CacheField {
 
 struct LoadedCache {
     fields: Vec<CacheField>,
+    db_field_count: usize,
 }
 
 fn load_caches(
@@ -532,10 +533,10 @@ fn load_caches(
             break;
         };
         budget.cache_stream_bytes_left = budget.cache_stream_bytes_left.saturating_sub(data.len());
-        if let Some(fields) = parse_cache_stream(&data, sys, budget)
-            && !fields.is_empty()
+        if let Some(cache) = parse_cache_stream(&data, sys, budget)
+            && !cache.fields.is_empty()
         {
-            out.insert(idx, LoadedCache { fields });
+            out.insert(idx, cache);
         }
     }
     out
@@ -547,8 +548,9 @@ enum ItemRead {
     BudgetExceeded,
 }
 
-fn parse_cache_stream(stream: &[u8], sys: DateSystem, budget: &mut PivotBudget) -> Option<Vec<CacheField>> {
+fn parse_cache_stream(stream: &[u8], sys: DateSystem, budget: &mut PivotBudget) -> Option<LoadedCache> {
     let mut fields: Vec<CacheField> = Vec::new();
+    let mut db_field_count: Option<usize> = None;
     let mut pos = 0;
     let mut skip_range_bounds = 0u8;
     while pos + 4 <= stream.len() {
@@ -565,11 +567,18 @@ fn parse_cache_stream(stream: &[u8], sys: DateSystem, budget: &mut PivotBudget) 
         pos = end;
         match id {
             REC_EOF | REC_SXDBB => break,
-            REC_SXDB | REC_CONTINUE => {}
+            REC_SXDB => {
+                skip_range_bounds = 0;
+                // [MS-XLS] §2.4.275: offset 10 is signed i16 cfdbdb (count of source database fields).
+                if let Some(n) = i16_le(data, 10).and_then(|v| usize::try_from(v).ok()) {
+                    db_field_count = Some(n);
+                }
+            }
+            REC_CONTINUE => {}
             REC_SXFDB => {
                 skip_range_bounds = 0;
                 if fields.len() < MAX_FIELDS {
-                    if let Some(f) = parse_sxfdb(data, budget) {
+                    if let Some(f) = parse_sxfdb(data, fields.len(), db_field_count, budget) {
                         fields.push(f);
                     } else if budget.exceeded {
                         return None;
@@ -621,14 +630,14 @@ fn parse_cache_stream(stream: &[u8], sys: DateSystem, budget: &mut PivotBudget) 
             }
         }
     }
-    Some(fields)
+    Some(LoadedCache { db_field_count: db_field_count.unwrap_or(0), fields })
 }
 
 fn accepts_cache_item(f: &CacheField) -> bool {
     if f.grp_expected > 0 { !f.saw_range_or_group && f.items.len() < f.grp_expected } else { f.items.len() < f.src_expected }
 }
 
-fn parse_sxfdb(data: &[u8], budget: &mut PivotBudget) -> Option<CacheField> {
+fn parse_sxfdb(data: &[u8], field_idx: usize, db_field_count: Option<usize>, budget: &mut PivotBudget) -> Option<CacheField> {
     let grbit = u16_le(data, 0)?;
     let ifdb_base = u16_le(data, 4)?;
     let csxoper = u16_le(data, 8)?;
@@ -636,9 +645,15 @@ fn parse_sxfdb(data: &[u8], budget: &mut PivotBudget) -> Option<CacheField> {
     let mut off = 14;
     let name = read_xl_string(data, &mut off, budget)?;
     let f_all_atoms = (grbit & 0x0001) != 0;
-    let base_idx = (ifdb_base != 0xFFFF).then_some(usize::from(ifdb_base));
     // [MS-XLS] §2.4.283: bit 15 (0x8000) is fCalculatedField; bit 9 (0x0200) is fShortIitms.
     let is_calc = (grbit & 0x8000) != 0;
+    // [MS-XLS] §2.4.283 & §2.2.5.3.7: ifdbBase is an unsigned index < cfdbdb and only applies to
+    // derived non-database grouping fields (idx >= cfdbdb). Database fields (idx < cfdbdb),
+    // including the base field of a date grouping, store 0 here and keep their own column name.
+    let base_idx = db_field_count.and_then(|cfdbdb| {
+        let base = usize::from(ifdb_base);
+        (!is_calc && field_idx >= cfdbdb && base < cfdbdb).then_some(base)
+    });
     Some(CacheField {
         name,
         base_idx,
@@ -1073,8 +1088,11 @@ fn col_letters(mut col: u32) -> String {
 
 fn cache_field_ref(cache: &LoadedCache, idx: usize) -> Option<(&str, PivotDateGroup)> {
     let f = cache.fields.get(idx)?;
-    if let Some(base) = f.base_idx.and_then(|b| cache.fields.get(b))
+    if let Some(base_idx) = f.base_idx
+        && idx >= cache.db_field_count
+        && base_idx < cache.db_field_count
         && f.date_group != PivotDateGroup::None
+        && let Some(base) = cache.fields.get(base_idx)
     {
         return Some((&base.name, f.date_group));
     }
@@ -1137,7 +1155,7 @@ fn build_pivot(view: &RawView, id: u32, ctx: &mut BuildCtx<'_>) -> Option<PivotT
                 c
             }
         };
-        values.push(PivotValue { source_col, func: di.func, name: caption, show_as: di.show_as, number_format: None });
+        values.push(PivotValue { source_col, func: di.func, name: caption, show_as: di.show_as, number_format: None, base_field: None });
     }
 
     let mut filters = Vec::new();
