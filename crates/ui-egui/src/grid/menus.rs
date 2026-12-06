@@ -318,11 +318,13 @@ struct PivotMenuCtx {
 struct PivotMenuLayout {
     area: RangeRef,
     body: u32,
-    row_header: u32,
+    first_data_row: u32,
+    col_first_level: u32,
     compact: bool,
     on_rows: bool,
     label_cols: u32,
     values_at: usize,
+    col_values_at: Option<usize>,
     is_grand_row: bool,
     is_subtotal_row: bool,
     is_grand_col: bool,
@@ -334,29 +336,52 @@ impl PivotMenuLayout {
 
         let axes = |field: &str| pt.rows.iter().chain(&pt.columns).any(|axis| axis.source_col.eq_ignore_ascii_case(field));
         let filter_rows = pt.filters.iter().filter(|f| !f.hidden && !axes(&f.source_col)).count() as u32;
-        let body = area.start.row + filter_rows + u32::from(filter_rows > 0);
+        let fallback_body = area.start.row + filter_rows + u32::from(filter_rows > 0);
+        let sl = pt.style_grid.0.as_deref();
+        let body = sl.and_then(|s| s.body_range).map_or(fallback_body, |r| r.start.row);
+        let body_col = sl.and_then(|s| s.body_range).map_or(area.start.col, |r| r.start.col);
         let compact = pt.layout == PivotLayout::Compact;
         let on_rows = pt.values_on_rows && pt.values.len() > 1;
         let row_levels = pt.rows.len() as u32 + u32::from(on_rows);
-        let label_cols = if compact { 1 } else { row_levels.max(1) };
+        let label_cols = sl.map_or_else(
+            || {
+                if row_levels == 0 {
+                    0
+                } else if compact {
+                    1
+                } else {
+                    row_levels
+                }
+            },
+            |s| s.first_data_col,
+        );
         let values_at = pt.values_position.unwrap_or(pt.rows.len()).min(pt.rows.len());
-        let mut row_header = body;
-        if !pt.columns.is_empty() {
-            row_header += pt.columns.len() as u32 + u32::from(pt.values.len() > 1 && !on_rows);
-        } else if !compact && pt.show_headers && (pt.values.len() == 1 && pt.classic_layout || pt.values.len() > 1 && !on_rows && pt.show_values_row)
-        {
-            row_header += 1;
-        }
+        let col_values_at =
+            (!on_rows && pt.values.len() > 1 && !pt.columns.is_empty()).then(|| pt.values_position.unwrap_or(pt.columns.len()).min(pt.columns.len()));
+        let col_first_level = body + u32::from(pt.show_headers);
+        let first_data_row = sl.map_or_else(
+            || {
+                if !pt.columns.is_empty() {
+                    col_first_level + pt.columns.len() as u32 + u32::from(col_values_at.is_some())
+                } else {
+                    let extra = u32::from(
+                        !compact
+                            && pt.show_headers
+                            && (pt.values.len() == 1 && pt.classic_layout || pt.values.len() > 1 && !on_rows && pt.show_values_row),
+                    );
+                    body + extra + u32::from(pt.show_headers || !pt.values.is_empty())
+                }
+            },
+            |s| body + s.first_data_row,
+        );
 
         let grand_cap = pt.grand_total_caption.as_deref().unwrap_or("Grand Total");
         let is_grand_text = |txt: &str, multi_val: bool| {
             txt.eq_ignore_ascii_case(grand_cap) || (multi_val && pt.values.iter().any(|v| txt.eq_ignore_ascii_case(&format!("Total {}", v.name))))
         };
-        let (is_grand_row, is_subtotal_row, gc_from_roles) = if let Some(sl) = pt.style_grid.0.as_deref() {
-            let body_r = sl.body_range.map_or(body, |r| r.start.row);
-            let body_c = sl.body_range.map_or(area.start.col, |r| r.start.col);
-            let r_role = at.row.checked_sub(body_r + sl.first_data_row).and_then(|dr| sl.row_roles.get(dr as usize)).copied();
-            let c_role = at.col.checked_sub(body_c + sl.first_data_col).and_then(|dc| sl.col_roles.get(dc as usize)).copied();
+        let (is_grand_row, is_subtotal_row, gc_from_roles) = if let Some(sl) = sl {
+            let r_role = at.row.checked_sub(first_data_row).and_then(|dr| sl.row_roles.get(dr as usize)).copied();
+            let c_role = at.col.checked_sub(body_col + sl.first_data_col).and_then(|dc| sl.col_roles.get(dc as usize)).copied();
             (
                 r_role == Some(PivotRowRole::GrandTotal),
                 matches!(r_role, Some(PivotRowRole::Subtotal(_))),
@@ -364,7 +389,7 @@ impl PivotMenuLayout {
             )
         } else {
             let gr = pt.grand_totals_cols
-                && at.row > row_header
+                && at.row >= first_data_row
                 && cell_text_at(sh, CellRef::new(at.row, area.start.col)).is_some_and(|t| is_grand_text(t, on_rows));
             (gr, false, None)
         };
@@ -372,13 +397,26 @@ impl PivotMenuLayout {
             pt.grand_totals_rows
                 && !pt.columns.is_empty()
                 && at.col >= area.start.col + label_cols
-                && cell_text_at(sh, CellRef::new(body + 1, at.col)).is_some_and(|t| is_grand_text(t, !on_rows && pt.values.len() > 1))
+                && cell_text_at(sh, CellRef::new(col_first_level, at.col)).is_some_and(|t| is_grand_text(t, !on_rows && pt.values.len() > 1))
         });
-        Self { area, body, row_header, compact, on_rows, label_cols, values_at, is_grand_row, is_subtotal_row, is_grand_col }
+        Self {
+            area,
+            body,
+            first_data_row,
+            col_first_level,
+            compact,
+            on_rows,
+            label_cols,
+            values_at,
+            col_values_at,
+            is_grand_row,
+            is_subtotal_row,
+            is_grand_col,
+        }
     }
 
     fn is_grand_label(&self, at: CellRef) -> bool {
-        (self.is_grand_row && at.col < self.area.start.col + self.label_cols) || (self.is_grand_col && at.row <= self.row_header)
+        (self.is_grand_row && at.col < self.area.start.col + self.label_cols) || (self.is_grand_col && at.row < self.first_data_row)
     }
 }
 
@@ -419,11 +457,12 @@ fn pivot_axis_at_cell(
     lay: &PivotMenuLayout,
     at: CellRef,
 ) -> Option<(String, &'static str)> {
-    if !lay.is_grand_row && at.row >= lay.row_header {
+    let row_header_row = (pt.show_headers && lay.first_data_row > lay.body).then(|| lay.first_data_row - 1);
+    if !lay.is_grand_row && (at.row >= lay.first_data_row || Some(at.row) == row_header_row) {
         if lay.compact {
             if at.col == lay.area.start.col && !pt.rows.is_empty() {
-                if at.row == lay.row_header {
-                    return pt.show_headers.then(|| (pt.rows[0].source_col.clone(), "rows"));
+                if Some(at.row) == row_header_row {
+                    return Some((pt.rows[0].source_col.clone(), "rows"));
                 }
                 let indent = wb.styles.get(sh.style_id(at)).align.indent as usize;
                 let field_idx = if lay.on_rows {
@@ -448,22 +487,26 @@ fn pivot_axis_at_cell(
         } else {
             for (i, f) in pt.rows.iter().enumerate() {
                 let col = lay.area.start.col + i as u32 + u32::from(lay.on_rows && i >= lay.values_at);
-                if at.col == col && (at.row > lay.row_header || pt.show_headers) {
+                if at.col == col {
                     return Some((f.source_col.clone(), "rows"));
                 }
             }
         }
     }
-    // Column headers: `write_headers` always places the caption row at `body` and column field
-    // levels at `body + 1 .. body + 1 + pt.columns.len()` across Compact, Outline, and Tabular.
+    // Column headers: when `show_headers` is true, `write_headers` places the caption row at `body`
+    // and column levels (including `Σ Values` at `col_values_at`) starting at `col_first_level`.
     if !lay.is_grand_col && !pt.columns.is_empty() && at.col >= lay.area.start.col + lay.label_cols {
-        let col_end = lay.body + 1 + pt.columns.len() as u32;
-        if at.row == lay.body {
-            return pt.show_headers.then(|| (pt.columns[0].source_col.clone(), "columns"));
+        if pt.show_headers && at.row == lay.body {
+            return Some((pt.columns[0].source_col.clone(), "columns"));
         }
-        if at.row > lay.body && at.row < col_end {
-            let lvl = (at.row - lay.body - 1) as usize;
-            return pt.columns.get(lvl).map(|f| (f.source_col.clone(), "columns"));
+        let col_levels = pt.columns.len() + usize::from(lay.col_values_at.is_some());
+        if at.row >= lay.col_first_level && at.row < lay.col_first_level + col_levels as u32 {
+            let lv = (at.row - lay.col_first_level) as usize;
+            if lay.col_values_at == Some(lv) {
+                return None;
+            }
+            let fi = if lay.col_values_at.is_some_and(|p| lv > p) { lv - 1 } else { lv };
+            return pt.columns.get(fi).map(|f| (f.source_col.clone(), "columns"));
         }
     }
     None
@@ -484,12 +527,26 @@ fn pivot_value_index_at(
     if pt.values.len() == 1 {
         return (!is_grand_label).then_some(0);
     }
-    let is_col_header = !lay.on_rows && at.col >= lay.area.start.col + lay.label_cols && at.row <= lay.row_header;
-    if !lay.on_rows && at.col >= lay.area.start.col + lay.label_cols {
-        let start = if pt.columns.is_empty() { lay.row_header } else { lay.body + 1 };
-        for r in (start..=lay.row_header).rev() {
+    let is_col_header = !lay.on_rows && at.col >= lay.area.start.col + lay.label_cols && at.row < lay.first_data_row;
+    if !lay.on_rows && at.col >= lay.area.start.col + lay.label_cols && lay.first_data_row > lay.body {
+        let start = if pt.columns.is_empty() { lay.first_data_row - 1 } else { lay.col_first_level };
+        for r in (start..lay.first_data_row).rev() {
             if let Some(vi) = cell_text_at(sh, CellRef::new(r, at.col)).and_then(|t| match_pivot_value_text(pt, t, true)) {
                 return Some(vi);
+            }
+        }
+        if let Some(cp) = lay.col_values_at {
+            let val_row = lay.col_first_level + cp as u32;
+            let first_col = lay.area.start.col + lay.label_cols;
+            if val_row < lay.first_data_row && at.col > first_col {
+                for c in (first_col..at.col).rev() {
+                    if let Some(t) = cell_text_at(sh, CellRef::new(val_row, c)) {
+                        if let Some(vi) = match_pivot_value_text(pt, t, true) {
+                            return Some(vi);
+                        }
+                        break;
+                    }
+                }
             }
         }
     }
@@ -499,7 +556,7 @@ fn pivot_value_index_at(
         return Some(vi);
     }
     if lay.on_rows
-        && at.row > lay.row_header
+        && at.row >= lay.first_data_row
         && let Some(vi) = pivot_row_value_ancestor(sh, wb, pt, lay, at)
     {
         return Some(vi);
@@ -525,7 +582,7 @@ fn pivot_row_value_ancestor(
     }
     // When `Σ Values` is not the innermost row field, child item rows inherit their enclosing
     // `Σ Values` ancestor above within the same outer group.
-    for r in (lay.row_header + 1..at.row).rev() {
+    for r in (lay.first_data_row..at.row).rev() {
         if lay.compact {
             let c = CellRef::new(r, lay.area.start.col);
             let ind = wb.styles.get(sh.style_id(c)).align.indent as usize;
@@ -580,7 +637,7 @@ fn pivot_menu_context(app: &mut SheetApp, ctx: &egui::Context) -> Option<PivotMe
     }
 
     let value_index = pivot_value_index_at(sh, &d.wb, pt, &lay, at, show_details);
-    let is_data_cell = at.row > lay.row_header && at.col >= area.start.col + lay.label_cols;
+    let is_data_cell = at.row >= lay.first_data_row && at.col >= area.start.col + lay.label_cols;
     let is_grand_label = lay.is_grand_label(at);
     let is_grand_row = lay.is_grand_row;
     let is_grand_col = lay.is_grand_col;

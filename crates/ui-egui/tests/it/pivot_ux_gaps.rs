@@ -808,3 +808,198 @@ fn pivot_pane_value_settings_and_group_dialogs_respect_defer_layout_update() {
         assert_eq!(pt.rows[1].date_group, PivotDateGroup::Quarters);
     }
 }
+
+#[test]
+fn pivot_context_menu_handles_columns_with_hidden_headers() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["Region", "Year", "Sales", "Units"],
+                ["East", "2024", 100, 2],
+                ["East", "2025", 150, 3],
+                ["West", "2024", 200, 4]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute(
+        "insert.pivotTable",
+        json!({
+            "source": "Sheet1!A1:D4",
+            "destination": "Sheet1!F2",
+            "rows": ["Region"],
+            "columns": ["Year"],
+            "values": ["Sales", "Units"]
+        }),
+    )
+    .unwrap();
+    s.execute("pivot.options", json!({"showHeaders": false})).unwrap();
+    let mut h = os_harness(s, egui::os::OperatingSystem::Windows);
+    h.run_steps(4);
+
+    // With show_headers == false and columns = ["Year"], values = ["Sales", "Units"]:
+    // F2 is empty (no caption row), G2 = "2024", I2 = "2025";
+    // G3 = "Sum of Sales", H3 = "Sum of Units";
+    // F4 = "East" (first data row), G4 = 100, H4 = 2.
+    let col_hdr_pos = cell_center(&h, "G2");
+    click_pos(&mut h, col_hdr_pos, PointerButton::Secondary);
+    assert!(h.state().grid.context_menu.is_some(), "context menu must open on column level-0 cell G2 when show_headers == false");
+    assert!(h.query_by_label_contains("Remove \"Year\"").is_some(), "G2 at body row with show_headers == false must target column field Year");
+    press_escape(&mut h);
+
+    let first_row_pos = cell_center(&h, "F4");
+    click_pos(&mut h, first_row_pos, PointerButton::Secondary);
+    assert!(h.state().grid.context_menu.is_some(), "context menu must open on first data row F4");
+    assert!(h.query_by_label_contains("Remove \"Region\"").is_some(), "F4 first data row with columns + show_headers == false must target Region");
+    press_escape(&mut h);
+
+    let units_cell_pos = cell_center(&h, "H4");
+    click_pos(&mut h, units_cell_pos, PointerButton::Secondary);
+    assert!(h.state().grid.context_menu.is_some(), "context menu must open on Value #1 data cell H4");
+    assert!(
+        h.query_by_label_contains("Remove \"Sum of Units\"").is_some(),
+        "H4 Value #1 data cell with columns + show_headers == false must target Sum of Units"
+    );
+    press_escape(&mut h);
+
+    // When columns and values are both empty and show_headers == false, write_headers pushes 0 header
+    // rows, so the first data row sits at body (F2).
+    h.state_mut().session.execute("pivot.removeField", json!({"area": "columns", "index": 0})).unwrap();
+    h.state_mut().session.execute("pivot.removeField", json!({"area": "values", "index": 1})).unwrap();
+    h.state_mut().session.execute("pivot.removeField", json!({"area": "values", "index": 0})).unwrap();
+    h.state_mut().after_engine();
+    h.run_steps(4);
+
+    let body_row_pos = cell_center(&h, "F2");
+    click_pos(&mut h, body_row_pos, PointerButton::Secondary);
+    assert!(h.state().grid.context_menu.is_some(), "context menu must open on body row F2 when columns & values are empty and show_headers == false");
+    assert!(h.query_by_label_contains("Remove \"Region\"").is_some(), "F2 at body with 0 header rows must target Region");
+}
+
+#[test]
+fn pivot_context_menu_handles_zero_row_pivot_col_zero() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["Year", "Sales", "Units"],
+                ["2024", 100, 2],
+                ["2025", 150, 3]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute(
+        "insert.pivotTable",
+        json!({
+            "source": "Sheet1!A1:C3",
+            "destination": "Sheet1!E2",
+            "columns": ["Year"],
+            "values": ["Sales", "Units"]
+        }),
+    )
+    .unwrap();
+    let mut h = os_harness(s, egui::os::OperatingSystem::Windows);
+    h.run_steps(4);
+
+    // Zero-row PivotTable has label_cols == 0: column E (col 0 of pivot) is the first column-header/data column.
+    // E2 = caption ("Year"), E3 = "2024", E4 = "Sum of Sales", F4 = "Sum of Units", E5 = 100, F5 = 2.
+    let col0_hdr_pos = cell_center(&h, "E3");
+    click_pos(&mut h, col0_hdr_pos, PointerButton::Secondary);
+    assert!(h.state().grid.context_menu.is_some(), "context menu must open on zero-row col-0 column header E3");
+    assert!(h.query_by_label_contains("Remove \"Year\"").is_some(), "zero-row col-0 header E3 must target Year");
+    press_escape(&mut h);
+
+    let col0_data_pos = cell_center(&h, "E5");
+    click_pos(&mut h, col0_data_pos, PointerButton::Secondary);
+    assert!(h.state().grid.context_menu.is_some(), "context menu must open on zero-row col-0 data cell E5");
+    assert!(h.query_by_label_contains("Remove \"Sum of Sales\"").is_some(), "zero-row col-0 data cell E5 must target Sum of Sales");
+    press_escape(&mut h);
+
+    let col1_data_pos = cell_center(&h, "F5");
+    click_pos(&mut h, col1_data_pos, PointerButton::Secondary);
+    assert!(h.state().grid.context_menu.is_some(), "context menu must open on zero-row col-1 data cell F5");
+    assert!(h.query_by_label_contains("Remove \"Sum of Units\"").is_some(), "zero-row col-1 data cell F5 must target Sum of Units");
+}
+
+#[test]
+fn pivot_context_menu_handles_columns_values_position_zero() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["Region", "Year", "Sales", "Units"],
+                ["East", "2024", 100, 2],
+                ["East", "2025", 150, 3],
+                ["West", "2024", 200, 4],
+                ["West", "2025", 250, 5]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute(
+        "insert.pivotTable",
+        json!({
+            "source": "Sheet1!A1:D5",
+            "destination": "Sheet1!F2",
+            "rows": ["Region"],
+            "columns": ["Year"],
+            "values": ["Sales", "Units"]
+        }),
+    )
+    .unwrap();
+    s.execute("pivot.moveField", json!({"field": "Σ Values", "from": "columns", "to": "columns", "position": 0})).unwrap();
+    let mut h = os_harness(s, egui::os::OperatingSystem::Windows);
+    h.run_steps(4);
+
+    // Layout at F2 with valuesPosition = 0 on columns:
+    // Row 2: caption ("Column Labels" at G2)
+    // Row 3 (col_first_level + 0 = Σ Values): G3 = "Sum of Sales", H3 = "", I3 = "Sum of Units", J3 = ""
+    // Row 4 (col_first_level + 1 = Year):     G4 = "2024", H4 = "2025", I4 = "2024", J4 = "2025"
+    // Row 5 (first_data_row):                 F5 = "East", G5 = 100, H5 = 150, I5 = 2, J5 = 3
+
+    // Σ Values header row (G3) must NOT target column field Year, and must target Sum of Sales.
+    let val_hdr_pos = cell_center(&h, "G3");
+    click_pos(&mut h, val_hdr_pos, PointerButton::Secondary);
+    assert!(h.state().grid.context_menu.is_some(), "context menu must open on Σ Values column header G3");
+    assert!(h.query_by_label_contains("Remove \"Year\"").is_none(), "Σ Values header row G3 must not target Year");
+    assert!(h.query_by_label_contains("Remove \"Sum of Sales\"").is_some(), "Σ Values header row G3 must target Sum of Sales");
+    press_escape(&mut h);
+
+    // Second column under Sum of Sales (H4 = "2025", where H3 is empty): must target Year and expose value actions via leftward scan.
+    let second_year_hdr_pos = cell_center(&h, "H4");
+    click_pos(&mut h, second_year_hdr_pos, PointerButton::Secondary);
+    assert!(h.state().grid.context_menu.is_some(), "context menu must open on Year header H4 under Sum of Sales");
+    assert!(h.query_by_label_contains("Remove \"Year\"").is_some(), "H4 must target column field Year when valuesPosition == 0");
+    assert!(h.query_by_label("Value Field Settings…").is_some(), "H4 must resolve enclosing Sum of Sales via leftward scan on col_first_level + 0");
+    press_escape(&mut h);
+
+    // Second column data cell under Sum of Sales (H5, where H3 is empty): must target Sum of Sales via leftward scan to G3.
+    let sales_second_col_pos = cell_center(&h, "H5");
+    click_pos(&mut h, sales_second_col_pos, PointerButton::Secondary);
+    assert!(h.state().grid.context_menu.is_some(), "context menu must open on data cell H5 under Sum of Sales / 2025");
+    assert!(
+        h.query_by_label_contains("Remove \"Sum of Sales\"").is_some(),
+        "H5 data cell must resolve Sum of Sales via leftward scan on col_first_level + 0"
+    );
+    press_escape(&mut h);
+
+    // Second column data cell under Sum of Units (J5, where J3 is empty): must target Sum of Units via leftward scan to I3.
+    let units_second_col_pos = cell_center(&h, "J5");
+    click_pos(&mut h, units_second_col_pos, PointerButton::Secondary);
+    assert!(h.state().grid.context_menu.is_some(), "context menu must open on data cell J5 under Sum of Units / 2025");
+    assert!(
+        h.query_by_label_contains("Remove \"Sum of Units\"").is_some(),
+        "J5 data cell must resolve Sum of Units via leftward scan on col_first_level + 0"
+    );
+}
