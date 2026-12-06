@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use gridcraft_core::{CellRef, RangeRef};
 use gridcraft_model::{
-    Anchor, Cell, Chart, ChartKind, LegendPos, NumFmt, PivotBaseItem, PivotCalcField, PivotDateGroup, PivotField, PivotFilter, PivotFunc,
-    PivotLayout, PivotManualGroup, PivotNumericGroup, PivotShowAs, PivotSort, PivotTable, PivotValue, Sheet, SlicerSource, StyleId, Workbook,
+    Anchor, Cell, Chart, ChartKind, LegendPos, NumFmt, PivotBaseField, PivotBaseItem, PivotCalcField, PivotDateGroup, PivotField, PivotFilter,
+    PivotFunc, PivotLayout, PivotManualGroup, PivotNumericGroup, PivotShowAs, PivotSort, PivotTable, PivotValue, Sheet, SlicerSource, StyleId,
+    Workbook,
 };
 use serde_json::{Value as Json, json};
 
@@ -116,7 +117,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Value Field Settings",
             ["PivotTable Analyze", "Active Field"],
             None,
-            "{pivot?, field: caption or source field | index: n, func?, name?, showAs?: normal|percentOfGrandTotal|percentOfColumnTotal|percentOfRowTotal|percentOfParentRowTotal|percentOfParentColumnTotal|percentOfParentTotal|differenceFrom|percentDifferenceFrom|percentOf|runningTotal|percentRunningTotal|rankSmallestToLargest|rank|index, baseField?: string | null, baseItem?: \"(previous)\"|\"(next)\"|label | null, numberFormat?: \"#,##0\" | null, replace?}",
+            "{pivot?, field: caption or source field | index: n, func?, name?, showAs?: normal|percentOfGrandTotal|percentOfColumnTotal|percentOfRowTotal|percentOfParentRowTotal|percentOfParentColumnTotal|percentOfParentTotal|differenceFrom|percentDifferenceFrom|percentOf|runningTotal|percentRunningTotal|rankSmallestToLargest|rank|index, baseField?: string | {field, dateGroup?} | null, baseItem?: \"(previous)\"|\"(next)\"|label | null, numberFormat?: \"#,##0\" | null, replace?}",
             has_doc,
             value_settings
         ),

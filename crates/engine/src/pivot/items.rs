@@ -59,16 +59,11 @@ pub(super) fn filter_grouping<'a>(pt: &'a PivotTable, filter: &'a PivotFilter) -
         return FieldGrouping::Manual(&filter.manual_groups);
     }
     if let Some(cap) = filter.field_caption.as_deref()
-        && let Some(af) = pt
-            .axis()
-            .find(|a| a.source_col.eq_ignore_ascii_case(&filter.source_col) && a.header().eq_ignore_ascii_case(cap))
+        && let Some(af) = pt.axis().find(|a| a.source_col.eq_ignore_ascii_case(&filter.source_col) && a.header().eq_ignore_ascii_case(cap))
     {
         return field_grouping(af);
     }
-    pt.axis()
-        .find(|a| a.source_col.eq_ignore_ascii_case(&filter.source_col))
-        .map(field_grouping)
-        .unwrap_or(FieldGrouping::None)
+    pt.axis().find(|a| a.source_col.eq_ignore_ascii_case(&filter.source_col)).map(field_grouping).unwrap_or(FieldGrouping::None)
 }
 
 /// Pre-compiled [`FieldGrouping`] with an O(1) lowercase member map for manual groups.
@@ -410,16 +405,15 @@ pub fn slicer_tiles(wb: &Workbook, pt: &PivotTable, sheet: usize, field: &str, s
         && !af.source_col.eq_ignore_ascii_case(field)
     {
         FieldGrouping::Date(af.date_group)
-    } else if let Some(ng) = pt
-        .axis()
-        .filter(|a| a.source_col.eq_ignore_ascii_case(source_col))
-        .find_map(|a| a.numeric_group.filter(PivotNumericGroup::is_valid))
-        .or_else(|| {
-            pt.filters
-                .iter()
-                .filter(|f| f.source_col.eq_ignore_ascii_case(source_col))
-                .find_map(|f| f.numeric_group.filter(PivotNumericGroup::is_valid))
-        })
+    } else if let Some(ng) =
+        pt.axis().filter(|a| a.source_col.eq_ignore_ascii_case(source_col)).find_map(|a| a.numeric_group.filter(PivotNumericGroup::is_valid)).or_else(
+            || {
+                pt.filters
+                    .iter()
+                    .filter(|f| f.source_col.eq_ignore_ascii_case(source_col))
+                    .find_map(|f| f.numeric_group.filter(PivotNumericGroup::is_valid))
+            },
+        )
     {
         FieldGrouping::Numeric(ng)
     } else if let Some(mg) = pt
@@ -683,7 +677,11 @@ pub(super) fn build_tree(paths: &[&[u32]], depth: usize, fields: &[&PivotField],
             PivotSort::Desc => cmp_items(y, x),
             PivotSort::None => x.rank.unwrap_or(usize::MAX).cmp(&y.rank.unwrap_or(usize::MAX)).then_with(|| {
                 // Date and numeric range groups are in logical order, like the groups Excel's cache lists.
-                if field.date_group == PivotDateGroup::None && !field.numeric_group.is_some_and(|ng| ng.is_valid()) { x.first.cmp(&y.first) } else { cmp_items(x, y) }
+                if field.date_group == PivotDateGroup::None && !field.numeric_group.is_some_and(|ng| ng.is_valid()) {
+                    x.first.cmp(&y.first)
+                } else {
+                    cmp_items(x, y)
+                }
             }),
         },
         _ => Ordering::Equal,

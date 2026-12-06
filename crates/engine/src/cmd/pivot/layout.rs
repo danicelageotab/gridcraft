@@ -4,8 +4,8 @@ use super::create::source_param;
 use super::fields::{canonical, shift_values, update};
 use super::params::{date_group_caption, date_groups_param, group_param, layout_name};
 use super::{
-    Chart, Json, PivotDateGroup, PivotField, PivotFilter, PivotLayout, PivotManualGroup, PivotNumericGroup, PivotSort, PivotTable, Result, Session,
-    bad, bool_param, edit, find_pivot, json, other, pv, str_param,
+    Json, PivotDateGroup, PivotField, PivotFilter, PivotLayout, PivotManualGroup, PivotNumericGroup, PivotSort, PivotTable, Result, Session, bad,
+    bool_param, edit, find_pivot, json, other, pv, str_param,
 };
 
 pub(super) fn filter(s: &mut Session, p: &Json) -> Result<Json> {
@@ -38,19 +38,29 @@ pub(super) fn filter(s: &mut Session, p: &Json) -> Result<Json> {
             let af = (if is_row { &pt.rows } else { &pt.columns })[pos].clone();
             let multi_same = pt.axis().filter(|a| a.source_col.eq_ignore_ascii_case(&af.source_col)).count() > 1;
             if multi_same || af.numeric_group.is_some() || !af.manual_groups.is_empty() {
-                let cap = multi_same.then(|| af.header().to_string());
-                let target_idx = pt.filters.iter().position(|f| {
+                let cap = (!af.manual_groups.is_empty()).then(|| af.header().to_string());
+                let matches_af = |pt: &PivotTable, f: &PivotFilter| -> bool {
                     f.source_col.eq_ignore_ascii_case(&af.source_col)
-                        && f.date_group == af.date_group
                         && f.numeric_group == af.numeric_group
                         && f.manual_groups == af.manual_groups
-                        && f.field_caption.as_deref().map(str::to_ascii_lowercase) == cap.as_deref().map(str::to_ascii_lowercase)
-                });
+                        && pt.filter_group(f) == af.date_group
+                        && f.field_caption.as_deref().is_none_or(|fc| fc.eq_ignore_ascii_case(af.header()))
+                };
+                let target_idx = pt.filters.iter().position(|f| matches_af(pt, f));
                 match (target_idx, selected) {
-                    (Some(i), None) => {
-                        pt.filters.remove(i);
+                    (Some(_), None) => {
+                        let keep: Vec<bool> = pt.filters.iter().map(|f| !matches_af(pt, f)).collect();
+                        let mut iter = keep.into_iter();
+                        pt.filters.retain(|_| iter.next().unwrap_or(true));
                     }
-                    (Some(i), Some(sel)) => pt.filters[i].selected = Some(sel),
+                    (Some(i), Some(sel)) => {
+                        pt.filters[i].selected = Some(sel);
+                        pt.filters[i].date_group = af.date_group;
+                        pt.filters[i].field_caption = cap;
+                        let keep: Vec<bool> = pt.filters.iter().enumerate().map(|(idx, f)| idx == i || !matches_af(pt, f)).collect();
+                        let mut iter = keep.into_iter();
+                        pt.filters.retain(|_| iter.next().unwrap_or(true));
+                    }
                     (None, Some(sel)) => pt.filters.push(PivotFilter {
                         source_col: af.source_col.clone(),
                         selected: Some(sel),
@@ -417,11 +427,7 @@ fn apply_manual_grouping(
             .iter()
             .any(|f| f.source_col.eq_ignore_ascii_case(&source_col) && f.date_group != PivotDateGroup::None);
         if has_date_siblings {
-            let replacement = PivotField {
-                source_col: source_col.clone(),
-                manual_groups: resolved_groups,
-                ..PivotField::default()
-            };
+            let replacement = PivotField { source_col: source_col.clone(), manual_groups: resolved_groups, ..PivotField::default() };
             replace_axis_group(pt, is_row, &source_col, vec![replacement])?;
         } else {
             let axis = if is_row { &mut pt.rows } else { &mut pt.columns };
@@ -661,14 +667,7 @@ pub(super) fn delete(s: &mut Session, p: &Json) -> Result<Json> {
         // Its PivotCharts become ordinary charts, and its slicers lose it.
         let link = cx.wb.sheet(si).and_then(|sh| sh.pivots.get(pi).map(|pt| (sh.name.clone(), pt.name.clone())));
         if let Some((sheet, name)) = link {
-            for i in 0..cx.wb.sheets.len() {
-                let linked = |c: &Chart| c.pivot.as_deref().is_some_and(|l| pv::links_to(l, &sheet, &name));
-                if cx.wb.sheet(i).is_some_and(|sh| sh.charts.iter().any(linked)) {
-                    for c in cx.sheet_mut(i)?.charts.iter_mut().filter(|c| linked(c)) {
-                        c.pivot = None;
-                    }
-                }
-            }
+            pv::detach_charts(&mut cx.wb, &sheet, Some(&name), None);
             crate::cmd::slicer::drop_pivot(&mut cx.wb, &sheet, &name);
         }
         pv::clear_output(&mut cx.wb, si, pi);

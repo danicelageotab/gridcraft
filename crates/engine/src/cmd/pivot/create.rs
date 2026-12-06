@@ -1,7 +1,7 @@
 use super::fields::{AreaPlacement, add_to_area, in_axes};
 use super::params::{
-    base_item_name, base_item_param, date_group_caption, date_groups_param, func_name, func_param, group_name, layout_name, show_as_name,
-    show_as_param, sort_name,
+    base_field_param, base_item_name, base_item_param, date_group_caption, date_groups_param, func_name, func_param, group_name, layout_name,
+    show_as_name, show_as_param, sort_name,
 };
 use super::{
     Arc, Cell, CellRef, Ctx, EngineError, Json, NumFmt, PivotDateGroup, PivotField, PivotTable, RangeRef, Result, Session, Sheet, StyleId, Workbook,
@@ -33,15 +33,19 @@ fn default_source(s: &Session) -> Result<String> {
 pub(super) fn source_param(s: &Session, p: &Json) -> Result<String> {
     match str_param(p, "source").or_else(|| str_param(p, "range")) {
         Some(t) if !t.trim().is_empty() => {
-            // Bare ranges are on the active sheet; store them with the sheet name.
+            // Bare ranges and active-sheet-scoped defined names belong to the active sheet;
+            // store them with the sheet name so a PivotTable on a new or different sheet still resolves them.
             let d = s.doc()?;
-            let t = t.trim().trim_start_matches('=');
+            let t = t.trim().trim_start_matches('=').trim();
             if !t.contains('!')
-                && RangeRef::parse(t).is_some()
                 && let Some(sh) = d.wb.active()
-                && let Some(r) = RangeRef::parse(t)
             {
-                return Ok(pv::range_text(&sh.name, r));
+                if let Some(r) = RangeRef::parse(t) {
+                    return Ok(pv::range_text(&sh.name, r));
+                }
+                if d.wb.table(t).is_none() && d.wb.name_in_scope(t, Some(d.wb.active_sheet())).is_some() {
+                    return Ok(format!("{}!{t}", pv::quote_sheet(&sh.name)));
+                }
             }
             Ok(t.to_string())
         }
@@ -118,7 +122,8 @@ pub(super) fn insert_pivot(s: &mut Session, p: &Json) -> Result<Json> {
                 (at, CellRef::new(2, 0))
             }
         };
-        let mut pt = PivotTable { id, name: name.clone(), source: source.clone(), anchor, ..Default::default() };
+        let binding = cx.wb.bind_pivot_source(&source, si);
+        let mut pt = PivotTable { id, name: name.clone(), source: source.clone(), binding, anchor, ..Default::default() };
         let add = |pt: &mut PivotTable, list: &[Json], area: &str| -> Result<()> {
             for f in list {
                 match f {
@@ -142,8 +147,9 @@ pub(super) fn insert_pivot(s: &mut Session, p: &Json) -> Result<Json> {
                             && let Some(raw_group) = f.get("group")
                             && !raw_group.is_null()
                         {
-                            let levels = date_groups_param(raw_group)
-                                .ok_or_else(|| bad("insert.pivotTable", "invalid `group` (expected years, quarters, months, days, none, or an array)"))?;
+                            let levels = date_groups_param(raw_group).ok_or_else(|| {
+                                bad("insert.pivotTable", "invalid `group` (expected years, quarters, months, days, none, or an array)")
+                            })?;
                             if levels.iter().all(|g| *g != PivotDateGroup::None)
                                 && src.col(n).and_then(|c| src.numeric.get(c).copied()).unwrap_or(false)
                             {
@@ -173,23 +179,28 @@ pub(super) fn insert_pivot(s: &mut Session, p: &Json) -> Result<Json> {
                                 }
                             }
                         }
-                        if area == "values"
-                            && let Some(v) = pt.values.last_mut()
-                        {
-                            if let Some(raw_sa) = str_param(f, "showAs") {
-                                v.show_as = show_as_param(raw_sa).ok_or_else(|| bad("insert.pivotTable", format!("unknown showAs `{raw_sa}`")))?;
-                            }
-                            if let Some(bf) = str_param(f, "baseField").map(str::trim).filter(|s| !s.is_empty()) {
-                                v.base_field = Some(bf.to_string());
-                            }
-                            if let Some(bi) = str_param(f, "baseItem").map(str::trim).filter(|s| !s.is_empty()) {
-                                v.base_item = Some(base_item_param(bi));
-                            }
-                            if !v.show_as.uses_base_field() {
-                                v.base_field = None;
-                            }
-                            if !v.show_as.uses_base_item() {
-                                v.base_item = None;
+                        if area == "values" {
+                            let parsed_bf = match f.get("baseField") {
+                                Some(bf) => Some(base_field_param("insert.pivotTable", pt, &src.headers, bf)?),
+                                None => None,
+                            };
+                            if let Some(v) = pt.values.last_mut() {
+                                if let Some(raw_sa) = str_param(f, "showAs") {
+                                    v.show_as =
+                                        show_as_param(raw_sa).ok_or_else(|| bad("insert.pivotTable", format!("unknown showAs `{raw_sa}`")))?;
+                                }
+                                if let Some(bf) = parsed_bf {
+                                    v.base_field = bf;
+                                }
+                                if let Some(bi) = str_param(f, "baseItem").map(str::trim).filter(|s| !s.is_empty()) {
+                                    v.base_item = Some(base_item_param(bi));
+                                }
+                                if !v.show_as.uses_base_field() {
+                                    v.base_field = None;
+                                }
+                                if !v.show_as.uses_base_item() {
+                                    v.base_item = None;
+                                }
                             }
                         }
                     }
@@ -206,6 +217,7 @@ pub(super) fn insert_pivot(s: &mut Session, p: &Json) -> Result<Json> {
         sh.pivots.push(pt);
         let pi = sh.pivots.len() - 1;
         let area = cx.refresh_pivot_report(si, pi, replace).map_err(other)?;
+        let anchor = cx.wb.sheet(si).and_then(|s| s.pivots.get(pi)).map(|p| p.anchor).unwrap_or(anchor);
         cx.wb.set_active_sheet(si);
         *cx.sel = crate::Selection::at(anchor);
         let sheet_name = cx.wb.sheet(si).map(|s| s.name.clone()).unwrap_or_default();

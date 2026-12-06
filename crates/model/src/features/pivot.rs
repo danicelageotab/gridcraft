@@ -30,7 +30,7 @@ pub enum PivotSort {
 }
 
 /// Grouping of a date field (values are date serials).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PivotDateGroup {
     #[default]
     None,
@@ -50,6 +50,10 @@ impl PivotDateGroup {
             PivotDateGroup::Years => 3,
             PivotDateGroup::None => 4,
         }
+    }
+
+    pub fn is_none(&self) -> bool {
+        *self == PivotDateGroup::None
     }
 }
 
@@ -360,6 +364,16 @@ impl PivotShowAs {
     }
 }
 
+/// Reference field of a Show-Values-As calculation (`<dataField baseField>`).
+/// Keeps source column and date grouping together so multi-level date fields stay distinct.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PivotBaseField {
+    pub source_col: String,
+    #[serde(skip_serializing_if = "PivotDateGroup::is_none")]
+    pub date_group: PivotDateGroup,
+}
+
 /// Which item of `base_field` a relative Show Values As calculation compares against.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PivotBaseItem {
@@ -380,9 +394,9 @@ pub struct PivotValue {
     /// Caption, e.g. "Sum of Sales".
     pub name: String,
     pub show_as: PivotShowAs,
-    /// Base field (field caption or source column name) for modes where [`PivotShowAs::uses_base_field`].
+    /// Explicit base field for Show-Values-As calculations (`<dataField baseField>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_field: Option<String>,
+    pub base_field: Option<PivotBaseField>,
     /// Base item for modes where [`PivotShowAs::uses_base_item`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_item: Option<PivotBaseItem>,
@@ -552,7 +566,7 @@ pub struct PivotTable {
     pub last_range: Option<RangeRef>,
     /// Header of the row labels in Compact layout; `None` = "Row Labels".
     pub row_header_caption: Option<String>,
-    /// Header of the column labels in Compact layout; `None` = "Column Labels".
+    /// Header of the column labels in Compact layout, or Outline/Tabular with multiple column fields; `None` = "Column Labels".
     pub col_header_caption: Option<String>,
     /// Caption of the Values field; `None` = "Values".
     pub data_caption: Option<String>,

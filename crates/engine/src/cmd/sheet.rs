@@ -270,6 +270,13 @@ fn shift_sheet_features(sh: &mut Sheet, axis: Axis, at: u32, count: u32, insert:
         });
         let old = pt.last_range;
         pt.last_range = old.and_then(map_range);
+        if let Some(layout) = pt.style_grid.0.as_deref()
+            && let Some(body) = layout.body_range
+        {
+            let mut next = layout.clone();
+            next.body_range = map_range(body);
+            pt.style_grid = gridcraft_model::PivotStyleGrid(Some(std::sync::Arc::new(next)));
+        }
         // GETPIVOTDATA's value cells are stored as offsets from the report's top-left cell, so
         // lines inserted or deleted inside the report move them as well. The moved cells go into
         // a new index (the shared one stays with the undo snapshots); a value cell deleted with
@@ -842,13 +849,17 @@ fn check_pivot_shift(sh: &Sheet, r: RangeRef, horizontal: bool) -> Result<()> {
 fn insert_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let shift = str_param(p, "shift").unwrap_or("down");
     let r = target_range(s, p)?;
+    let sheet = target_sheet(s, p)?;
     match shift {
-        "row" | "entireRow" => return insert_lines(s, &json!({"rows": format!("{}:{}", r.start.row + 1, r.end.row + 1)}), Axis::Rows),
-        "column" | "entireColumn" => return insert_lines(s, &json!({"cols": RangeRef::cols(r.start.col, r.end.col).a1()}), Axis::Cols),
+        "row" | "entireRow" => {
+            return insert_lines(s, &json!({"rows": format!("{}:{}", r.start.row + 1, r.end.row + 1), "sheet": sheet}), Axis::Rows);
+        }
+        "column" | "entireColumn" => {
+            return insert_lines(s, &json!({"cols": RangeRef::cols(r.start.col, r.end.col).a1(), "sheet": sheet}), Axis::Cols);
+        }
         _ => {}
     }
     let e = Edit::InsertCells { axis: if shift == "right" { Axis::Cols } else { Axis::Rows }, range: r };
-    let sheet = target_sheet(s, p)?;
     if let Some(sh) = s.doc()?.wb.sheet(sheet) {
         check_pivot_shift(sh, r, shift == "right")?;
         check_table_shift(sh, &e)?;
@@ -883,13 +894,17 @@ fn insert_cells(s: &mut Session, p: &Json) -> Result<Json> {
 fn delete_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let shift = str_param(p, "shift").unwrap_or("up");
     let r = target_range(s, p)?;
+    let sheet = target_sheet(s, p)?;
     match shift {
-        "row" | "entireRow" => return delete_lines(s, &json!({"rows": format!("{}:{}", r.start.row + 1, r.end.row + 1)}), Axis::Rows),
-        "column" | "entireColumn" => return delete_lines(s, &json!({"cols": RangeRef::cols(r.start.col, r.end.col).a1()}), Axis::Cols),
+        "row" | "entireRow" => {
+            return delete_lines(s, &json!({"rows": format!("{}:{}", r.start.row + 1, r.end.row + 1), "sheet": sheet}), Axis::Rows);
+        }
+        "column" | "entireColumn" => {
+            return delete_lines(s, &json!({"cols": RangeRef::cols(r.start.col, r.end.col).a1(), "sheet": sheet}), Axis::Cols);
+        }
         _ => {}
     }
     let e = Edit::DeleteCells { axis: if shift == "left" { Axis::Cols } else { Axis::Rows }, range: r };
-    let sheet = target_sheet(s, p)?;
     if let Some(sh) = s.doc()?.wb.sheet(sheet) {
         check_pivot_shift(sh, r, shift == "left")?;
         check_table_shift(sh, &e)?;

@@ -1,4 +1,6 @@
-use super::{Json, PivotBaseItem, PivotDateGroup, PivotFunc, PivotLayout, PivotShowAs, PivotSort, Result, bad, u32_param};
+use super::{
+    Json, PivotBaseField, PivotBaseItem, PivotDateGroup, PivotFunc, PivotLayout, PivotShowAs, PivotSort, PivotTable, Result, bad, u32_param,
+};
 
 pub(super) fn area_param(cmd: &str, v: Option<&str>) -> Result<&'static str> {
     match v.map(str::to_ascii_lowercase) {
@@ -92,6 +94,59 @@ pub(super) fn base_item_param(v: &str) -> PivotBaseItem {
         "(previous)" => PivotBaseItem::Previous,
         "(next)" => PivotBaseItem::Next,
         _ => PivotBaseItem::Item(v.to_string()),
+    }
+}
+
+pub(super) fn base_field_param(cmd: &str, pt: &PivotTable, src_headers: &[String], v: &Json) -> Result<Option<PivotBaseField>> {
+    let axis = || pt.rows.iter().chain(pt.columns.iter());
+    let to_bf = |f: &gridcraft_model::PivotField| -> PivotBaseField {
+        let shares_col_and_dg = axis().filter(|o| o.source_col.eq_ignore_ascii_case(&f.source_col) && o.date_group == f.date_group).count() > 1;
+        let source_col = if f.date_group == PivotDateGroup::None && shares_col_and_dg && f.caption.is_some() {
+            f.header().to_string()
+        } else {
+            f.source_col.clone()
+        };
+        PivotBaseField { source_col, date_group: f.date_group }
+    };
+    match v {
+        Json::Null => Ok(None),
+        Json::String(s) => {
+            let name = s.trim();
+            if name.is_empty() {
+                return Ok(None);
+            }
+            if let Some(f) = axis()
+                .find(|f| f.header().eq_ignore_ascii_case(name) && f.date_group == PivotDateGroup::None)
+                .or_else(|| axis().find(|f| f.header().eq_ignore_ascii_case(name)))
+                .or_else(|| axis().find(|f| f.source_col.eq_ignore_ascii_case(name) && f.date_group == PivotDateGroup::None))
+                .or_else(|| axis().find(|f| f.source_col.eq_ignore_ascii_case(name)))
+            {
+                return Ok(Some(to_bf(f)));
+            }
+            let source_col = src_headers.iter().find(|h| h.eq_ignore_ascii_case(name)).cloned().unwrap_or_else(|| name.to_string());
+            Ok(Some(PivotBaseField { source_col, date_group: PivotDateGroup::None }))
+        }
+        Json::Object(o) => {
+            let raw = o
+                .get("field")
+                .or_else(|| o.get("source_col"))
+                .and_then(Json::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| bad(cmd, "`baseField` object requires `field`"))?;
+            let date_group = match o.get("dateGroup").or_else(|| o.get("date_group")) {
+                None | Some(Json::Null) => PivotDateGroup::None,
+                Some(Json::String(dg)) => group_param(Some(dg)).ok_or_else(|| bad(cmd, format!("unknown dateGroup `{dg}`")))?,
+                Some(_) => return Err(bad(cmd, "`baseField.dateGroup` must be a string")),
+            };
+            let source_col = axis()
+                .find(|f| f.source_col.eq_ignore_ascii_case(raw))
+                .map(|f| f.source_col.clone())
+                .or_else(|| src_headers.iter().find(|h| h.eq_ignore_ascii_case(raw)).cloned())
+                .unwrap_or_else(|| raw.to_string());
+            Ok(Some(PivotBaseField { source_col, date_group }))
+        }
+        _ => Err(bad(cmd, "`baseField` is a field name, object, or null")),
     }
 }
 

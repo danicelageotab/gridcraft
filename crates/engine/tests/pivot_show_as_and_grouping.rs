@@ -471,7 +471,7 @@ fn review_high_4_5_and_medium_2_3_4_validation_filters_stale_settings_and_slicer
     // Medium #2: value_settings clears stale base_field / base_item when switching back to Normal / PercentOfGrandTotal.
     s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
     s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "differenceFrom", "baseField": "Region", "baseItem": "East"})).unwrap();
-    assert_eq!(pt(&s).values[0].base_field.as_deref(), Some("Region"));
+    assert_eq!(pt(&s).values[0].base_field, Some(gridcraft_model::PivotBaseField { source_col: "Region".into(), date_group: PivotDateGroup::None }));
     assert!(pt(&s).values[0].base_item.is_some());
     s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "percentOfGrandTotal"})).unwrap();
     assert_eq!(pt(&s).values[0].base_field, None);
@@ -511,4 +511,73 @@ fn review_high_4_5_and_medium_2_3_4_validation_filters_stale_settings_and_slicer
     );
     let labels: Vec<&str> = tiles.iter().map(|t| t.label.as_str()).collect();
     assert_eq!(labels, vec!["Coastal", "North"]);
+}
+
+#[test]
+fn multi_level_date_base_field_object_and_caption_resolution() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": [{"field": "Date", "group": ["years", "months"]}], "values": ["Sales"]})).unwrap();
+    // Object form distinguishes Date(Months) from Date(Years).
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "percentRunningTotal", "baseField": {"field": "Date", "dateGroup": "months"}}))
+        .unwrap();
+    assert_eq!(pt(&s).values[0].base_field, Some(gridcraft_model::PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Months }));
+    // String caption "Years" resolves to Date(Years).
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "runningTotal", "baseField": "Years"})).unwrap();
+    assert_eq!(pt(&s).values[0].base_field, Some(gridcraft_model::PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Years }));
+}
+
+#[test]
+fn review_r2_high_2_and_medium_5_reloaded_date_filter_and_running_total_overflow() {
+    // High #2: reloaded / slicer-created multi-level date filter (field_caption: None,
+    // implied level date_group normalized to None) updates in place and clears cleanly.
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": [{"field": "Date", "group": ["years", "months"]}], "values": ["Sales"]})).unwrap();
+    {
+        let doc = s.active_mut().unwrap();
+        let wb = std::sync::Arc::make_mut(&mut doc.wb);
+        let si = usize::from(wb.active_sheet.clone());
+        let p = wb.sheet_mut(si).unwrap().pivots.last_mut().unwrap();
+        p.filters.push(gridcraft_model::PivotFilter {
+            source_col: "Date".into(),
+            selected: Some(vec!["2025".into()]),
+            hidden: false,
+            date_group: PivotDateGroup::None,
+            numeric_group: None,
+            manual_groups: Vec::new(),
+            field_caption: None,
+        });
+    }
+    s.execute("pivot.refresh", json!({})).unwrap();
+    // Updating "Years" replaces the existing filter instead of appending a conflicting duplicate.
+    s.execute("pivot.filter", json!({"field": "Years", "selected": ["2026"]})).unwrap();
+    assert_eq!(pt(&s).filters.len(), 1);
+    assert_eq!(pt(&s).filters[0].selected, Some(vec!["2026".into()]));
+    let gt_2026 = find_row(&s, "Grand Total").unwrap();
+    assert!(matches!(val(&s, &CellRef::new(gt_2026, 1).a1()), Value::Number(n) if n > 0.0));
+    // Clearing "Years" removes the filter cleanly instead of leaving it stuck.
+    s.execute("pivot.filter", json!({"field": "Years", "selected": null})).unwrap();
+    assert!(pt(&s).filters.is_empty());
+
+    // Medium #5: running_total stops on non-finite overflow so a later #DIV/0! does not overwrite #NUM!.
+    let mut ov = Session::new();
+    ov.execute("file.new", json!({})).unwrap();
+    ov.execute(
+        "range.setValues",
+        json!({
+            "range": "A1:B4",
+            "values": [
+                ["Item", "Val"],
+                ["A", 1e308],
+                ["B", 1e308],
+                ["C", "=1/0"],
+            ]
+        }),
+    )
+    .unwrap();
+    ov.execute("insert.pivotTable", json!({"source": "Sheet1!A1:B4", "rows": ["Item"], "values": [{"field": "Val", "showAs": "runningTotal"}]}))
+        .unwrap();
+    let row_b = find_row(&ov, "B").unwrap();
+    let row_c = find_row(&ov, "C").unwrap();
+    assert_eq!(val(&ov, &CellRef::new(row_b, 1).a1()), Value::Error(CellError::Num));
+    assert_eq!(val(&ov, &CellRef::new(row_c, 1).a1()), Value::Error(CellError::Num));
 }

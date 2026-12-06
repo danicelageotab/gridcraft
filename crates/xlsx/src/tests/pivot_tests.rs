@@ -185,20 +185,12 @@ fn workbook() -> Workbook {
                 show_as: PivotShowAs::PercentOfGrandTotal,
                 ..PivotValue::default()
             },
-            PivotValue {
-                source_col: "Sales".into(),
-                func: PivotFunc::Max,
-                name: "Rank".into(),
-                show_as: PivotShowAs::Rank,
-                base_field: Some("Date".into()),
-                ..PivotValue::default()
-            },
+            PivotValue { source_col: "Sales".into(), func: PivotFunc::Max, name: "Rank".into(), show_as: PivotShowAs::Rank, ..PivotValue::default() },
             PivotValue {
                 source_col: "Sales".into(),
                 func: PivotFunc::Average,
                 name: "Running".into(),
                 show_as: PivotShowAs::RunningTotal,
-                base_field: Some("Date".into()),
                 ..PivotValue::default()
             },
             PivotValue {
@@ -940,7 +932,13 @@ fn axis_filters_and_calculated_fields_dedupe_ignoring_case() {
     assert_eq!((pt.rows.len(), pt.columns.len()), (1, 1), "{:?}", report.warnings);
     assert_eq!(
         pt.filters,
-        vec![PivotFilter { source_col: "K".into(), selected: Some(vec!["a".into()]), hidden: false, date_group: Default::default(), ..PivotFilter::default() }]
+        vec![PivotFilter {
+            source_col: "K".into(),
+            selected: Some(vec!["a".into()]),
+            hidden: false,
+            date_group: Default::default(),
+            ..PivotFilter::default()
+        }]
     );
     assert_eq!(pt.calculated_fields, vec![PivotCalcField { name: "Price".into(), formula: "=1".into() }]);
 }
@@ -1167,7 +1165,11 @@ fn pivot_slicer_round_trips() {
     assert!(drawing.contains("mc:AlternateContent") && drawing.contains("mc:Fallback"), "{drawing}");
 
     let (back, report) = read_xlsx(&bytes).unwrap();
-    assert!(report.warnings.iter().all(|w| !w.contains("slicer") && !w.contains("embedded object")), "{:?}", report.warnings);
+    assert!(
+        report.warnings.iter().all(|w| !w.contains("slicer") && !w.contains("embedded object") && !w.contains("Excel extension")),
+        "{:?}",
+        report.warnings
+    );
     let a = &wb.sheet(1).unwrap();
     let b = &back.sheet(1).unwrap();
     assert_eq!(b.slicers.len(), 1);
@@ -1180,8 +1182,62 @@ fn pivot_slicer_round_trips() {
     let pb = b.pivots.iter().find(|p| p.name == "Sales by Region").unwrap();
     assert_eq!(pa.filters, pb.filters, "the slicer's selection is the pivot's hidden items");
     // A second save is stable.
-    let (again, _) = read_xlsx(&write_xlsx(&back).unwrap()).unwrap();
+    let (again, report) = read_xlsx(&write_xlsx(&back).unwrap()).unwrap();
+    assert!(report.warnings.iter().all(|w| !w.contains("Excel extension")), "{:?}", report.warnings);
     assert_eq!(again.sheet(1).unwrap().slicers, b.slicers);
+}
+
+#[test]
+fn pivot_slicer_cache_uses_excel_extension_uri() {
+    const EXCEL_URI: &str = "{725AE2AE-9491-48be-B2B4-4EB974FC3084}";
+    const LEGACY_URI: &str = "{B32A0D14-FB34-4B6B-9E93-C2C0030C7C23}";
+
+    let assert_excel_ext = |bytes: &[u8]| {
+        let parts = unzip(bytes);
+        let slicer_cache = String::from_utf8(parts["xl/slicerCaches/slicerCache1.xml"].clone()).unwrap();
+        let id = slicer_cache.split("pivotCacheId=\"").nth(1).and_then(|r| r.split('"').next()).expect("slicer pivotCacheId");
+        let expected = format!(
+            r#"<ext uri="{EXCEL_URI}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:pivotCacheDefinition pivotCacheId="{id}"/></ext>"#
+        );
+        let caches: Vec<String> = parts
+            .iter()
+            .filter(|(k, _)| k.starts_with("xl/pivotCache/pivotCacheDefinition") && k.ends_with(".xml"))
+            .map(|(_, v)| String::from_utf8(v.clone()).unwrap())
+            .collect();
+        assert!(caches.iter().any(|c| c.contains(&expected)), "missing Excel extension URI {expected} in {caches:?}");
+        assert!(caches.iter().all(|c| !c.contains(LEGACY_URI)), "unexpected legacy URI in {caches:?}");
+    };
+
+    // Fresh save writes Excel's URI.
+    let saved = write_xlsx(&slicer_workbook()).unwrap();
+    assert_excel_ext(&saved);
+
+    // Re-saving a workbook that already uses Excel's URI preserves it.
+    let (reopened, report) = read_xlsx(&saved).unwrap();
+    assert!(report.warnings.iter().all(|w| !w.contains("slicer")), "{:?}", report.warnings);
+    let resaved = write_xlsx(&reopened).unwrap();
+    assert_excel_ext(&resaved);
+
+    // Files saved by older GridCraft builds with the non-Excel URI still bind their slicers and
+    // upgrade to Excel's URI on re-save.
+    let mut legacy_parts = unzip(&saved);
+    let mut replaced = 0usize;
+    for (k, v) in &mut legacy_parts {
+        if k.starts_with("xl/pivotCache/pivotCacheDefinition") && k.ends_with(".xml") {
+            let xml = String::from_utf8(v.clone()).unwrap();
+            if xml.contains(EXCEL_URI) {
+                *v = xml.replace(EXCEL_URI, LEGACY_URI).into_bytes();
+                replaced += 1;
+            }
+        }
+    }
+    assert_eq!(replaced, 1);
+    let refs: Vec<(&str, &[u8])> = legacy_parts.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let (from_legacy, report) = read_xlsx(&super::make_zip(&refs)).unwrap();
+    assert!(report.warnings.iter().all(|w| !w.contains("slicer")), "{:?}", report.warnings);
+    assert_eq!(from_legacy.sheet(1).unwrap().slicers.len(), 1);
+    let upgraded = write_xlsx(&from_legacy).unwrap();
+    assert_excel_ext(&upgraded);
 }
 
 #[test]
@@ -4254,8 +4310,9 @@ fn an_empty_calculated_items_list_leaves_the_pivot_refreshable() {
 /// item grouping round-trip cleanly through OOXML without warnings.
 #[test]
 fn geoapp_1893_show_as_modes_and_numeric_manual_grouping_round_trip() {
-    use gridcraft_model::{PivotBaseItem, PivotManualGroup, PivotNumericGroup};
-
+    use gridcraft_model::{PivotBaseField, PivotBaseItem, PivotManualGroup, PivotNumericGroup};
+    let bf_region = || Some(PivotBaseField { source_col: "Region".into(), date_group: PivotDateGroup::None });
+    let bf_product = || Some(PivotBaseField { source_col: "Product".into(), date_group: PivotDateGroup::None });
     let mut wb = workbook();
     let all_modes = [
         (PivotShowAs::Normal, None, None),
@@ -4264,14 +4321,14 @@ fn geoapp_1893_show_as_modes_and_numeric_manual_grouping_round_trip() {
         (PivotShowAs::PercentOfRowTotal, None, None),
         (PivotShowAs::PercentOfParentRowTotal, None, None),
         (PivotShowAs::PercentOfParentColumnTotal, None, None),
-        (PivotShowAs::PercentOfParentTotal, Some("Region".to_string()), None),
-        (PivotShowAs::DifferenceFrom, Some("Region".to_string()), Some(PivotBaseItem::Item("East".into()))),
-        (PivotShowAs::PercentDifferenceFrom, Some("Region".to_string()), Some(PivotBaseItem::Previous)),
-        (PivotShowAs::PercentOf, Some("Region".to_string()), Some(PivotBaseItem::Next)),
-        (PivotShowAs::RunningTotal, Some("Region".to_string()), None),
-        (PivotShowAs::PercentRunningTotal, Some("Region".to_string()), None),
-        (PivotShowAs::RankSmallestToLargest, Some("Region".to_string()), None),
-        (PivotShowAs::Rank, Some("Region".to_string()), None),
+        (PivotShowAs::PercentOfParentTotal, bf_region(), None),
+        (PivotShowAs::DifferenceFrom, bf_region(), Some(PivotBaseItem::Item("East".into()))),
+        (PivotShowAs::PercentDifferenceFrom, bf_region(), Some(PivotBaseItem::Previous)),
+        (PivotShowAs::PercentOf, bf_region(), Some(PivotBaseItem::Next)),
+        (PivotShowAs::RunningTotal, bf_product(), None),
+        (PivotShowAs::PercentRunningTotal, bf_region(), None),
+        (PivotShowAs::RankSmallestToLargest, bf_region(), None),
+        (PivotShowAs::Rank, bf_product(), None),
         (PivotShowAs::Index, None, None),
     ];
     let values: Vec<PivotValue> = all_modes
@@ -4340,12 +4397,12 @@ fn geoapp_1893_show_as_modes_and_numeric_manual_grouping_round_trip() {
 /// GEOAPP-1893 review fixes (High #1, #5, #6):
 /// - Large numeric range (0..100000 by 1) with few rows emits only observed buckets (no 100k XML blowup).
 /// - Unresolved baseField/baseItem writes -1 / sentinel (never silently binds to field 0 / item 0).
-/// - Reordered `<pivotField><items>` resolves baseItem through `<items>` index (not raw cache order).
+/// - Reordered `<pivotField><items>` resolves baseItem against `<items>` index (not raw cache order).
 /// - Flat manual group with `caption: None` preserves `caption: None` and Unicode case-insensitivity on round-trip.
-/// - Simultaneous filters on multi-level date fields and keepDetail manual + detail fields both survive round-trip.
+/// - Simultaneous filters on multi-level date fields and multi-level date `PivotBaseField` both survive round-trip.
 #[test]
 fn geoapp_1893_review_hardening_round_trip() {
-    use gridcraft_model::{PivotBaseItem, PivotManualGroup, PivotNumericGroup};
+    use gridcraft_model::{PivotBaseField, PivotBaseItem, PivotManualGroup, PivotNumericGroup};
 
     // 1. High #1: 100k-bucket numeric group (0..=99_999 by 1 -> 100,000 buckets) with few observed
     //    rows must NOT emit 100,002 <s/> elements, and must still round-trip its numeric_group.
@@ -4404,7 +4461,7 @@ fn geoapp_1893_review_hardening_round_trip() {
                 func: PivotFunc::Sum,
                 name: "DiffEast".into(),
                 show_as: PivotShowAs::DifferenceFrom,
-                base_field: Some("Region".into()),
+                base_field: Some(PivotBaseField { source_col: "Region".into(), date_group: PivotDateGroup::None }),
                 base_item: Some(PivotBaseItem::Item("East".into())),
                 number_format: None,
             },
@@ -4413,7 +4470,7 @@ fn geoapp_1893_review_hardening_round_trip() {
                 func: PivotFunc::Sum,
                 name: "MissingBase".into(),
                 show_as: PivotShowAs::DifferenceFrom,
-                base_field: Some("NoSuchField".into()),
+                base_field: Some(PivotBaseField { source_col: "NoSuchField".into(), date_group: PivotDateGroup::None }),
                 base_item: Some(PivotBaseItem::Item("NoSuchItem".into())),
                 number_format: None,
             },
@@ -4426,13 +4483,13 @@ fn geoapp_1893_review_hardening_round_trip() {
     assert!(table_xml2.contains(r#"baseField="-1" baseItem="1048832""#), "{table_xml2}");
     let (back2, _) = read_xlsx(&bytes2).unwrap();
     let pt2 = &back2.sheet(1).unwrap().pivots[0];
-    assert_eq!(pt2.values[0].base_field.as_deref(), Some("Region"));
+    assert_eq!(pt2.values[0].base_field, Some(PivotBaseField { source_col: "Region".into(), date_group: PivotDateGroup::None }));
     assert_eq!(pt2.values[0].base_item, Some(PivotBaseItem::Item("East".into())));
     assert_eq!(pt2.values[1].base_field, None);
     assert_eq!(pt2.values[1].base_item, None);
     assert_eq!(pt2.rows[1].caption, None, "flat manual group must keep caption: None");
 
-    // 3. High #5: simultaneous filters on multi-level date fields both survive round-trip.
+    // 3. High #5 & PivotBaseField: simultaneous filters on multi-level date fields + distinct Years/Months base_field survive round-trip.
     let mut wb3 = workbook();
     let report3 = wb3.sheet_mut(1).unwrap();
     report3.pivots.clear();
@@ -4445,10 +4502,27 @@ fn geoapp_1893_review_hardening_round_trip() {
             PivotField { source_col: "Date".into(), caption: Some("Years".into()), date_group: PivotDateGroup::Years, ..PivotField::default() },
             PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Months, ..PivotField::default() },
         ],
-        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        values: vec![PivotValue {
+            source_col: "Sales".into(),
+            func: PivotFunc::Sum,
+            name: "RunByMonths".into(),
+            show_as: PivotShowAs::RunningTotal,
+            base_field: Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Months }),
+            ..PivotValue::default()
+        }],
         filters: vec![
-            PivotFilter { source_col: "Date".into(), selected: Some(vec!["2025".into()]), date_group: PivotDateGroup::Years, ..PivotFilter::default() },
-            PivotFilter { source_col: "Date".into(), selected: Some(vec!["Jan".into()]), date_group: PivotDateGroup::Months, ..PivotFilter::default() },
+            PivotFilter {
+                source_col: "Date".into(),
+                selected: Some(vec!["2025".into()]),
+                date_group: PivotDateGroup::Years,
+                ..PivotFilter::default()
+            },
+            PivotFilter {
+                source_col: "Date".into(),
+                selected: Some(vec!["Jan".into()]),
+                date_group: PivotDateGroup::Months,
+                ..PivotFilter::default()
+            },
         ],
         ..PivotTable::default()
     });
@@ -4456,4 +4530,124 @@ fn geoapp_1893_review_hardening_round_trip() {
     let (back3, _) = read_xlsx(&bytes3).unwrap();
     let pt3 = &back3.sheet(1).unwrap().pivots[0];
     assert_eq!(pt3.filters.len(), 2, "both multi-level date filters must survive round-trip: {:?}", pt3.filters);
+    assert_eq!(pt3.values[0].base_field, Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Months }));
+}
+
+/// GEOAPP-1893 R2 Medium #4: PivotTables sharing a source with different/absent numeric or manual
+/// groupings must not share a pivot cache.
+#[test]
+fn geoapp_1893_can_share_rejects_mismatched_numeric_and_manual_groupings() {
+    use gridcraft_model::{PivotManualGroup, PivotNumericGroup};
+
+    let mut wb = workbook();
+    let report = wb.sheet_mut(1).unwrap();
+    report.pivots.clear();
+    report.pivots.push(PivotTable {
+        id: 1,
+        name: "NumGrouped".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![PivotField {
+            source_col: "Units".into(),
+            numeric_group: Some(PivotNumericGroup { start: 0.0, end: 20.0, step: 5.0 }),
+            ..PivotField::default()
+        }],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        ..PivotTable::default()
+    });
+    report.pivots.push(PivotTable {
+        id: 2,
+        name: "Ungrouped".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A20"),
+        rows: vec![PivotField { source_col: "Units".into(), ..PivotField::default() }],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        ..PivotTable::default()
+    });
+    report.pivots.push(PivotTable {
+        id: 3,
+        name: "ManualGrouped".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A35"),
+        rows: vec![PivotField {
+            source_col: "Region".into(),
+            manual_groups: vec![PivotManualGroup { name: "Coastal".into(), items: vec!["East".into(), "North".into()] }],
+            ..PivotField::default()
+        }],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        ..PivotTable::default()
+    });
+    assert!(!crate::pivot::can_share(&wb, &wb, &[(1, 0), (1, 1)], &[]));
+    assert!(!crate::pivot::can_share(&wb, &wb, &[(1, 1), (1, 2)], &[]));
+    let bytes = write_xlsx(&wb).unwrap();
+    let (back, rep) = read_xlsx(&bytes).unwrap();
+    assert!(rep.warnings.iter().all(|w| !w.to_lowercase().contains("pivot")), "{:?}", rep.warnings);
+    let pivots = &back.sheet(1).unwrap().pivots;
+    assert_eq!(pivots.len(), 3);
+    assert_eq!(pivots[0].rows[0].numeric_group, Some(PivotNumericGroup { start: 0.0, end: 20.0, step: 5.0 }));
+    assert_eq!(pivots[1].rows[0].numeric_group, None);
+    assert_eq!(pivots[2].rows[0].manual_groups.len(), 1);
+}
+
+/// GEOAPP-1889: x14 PivotTable slicer lists are regenerated by the slicer writer, so an unknown
+/// extension beside them warns naming only itself, while unexpected content or a bad/cross-owner
+/// URI in the slicer lists still warns naming the list too.
+#[test]
+fn pivot_slicer_lists_warn_only_for_unmodelled_extensions() {
+    const SHEET_SLICERS: &str = "{A8765BA9-456A-4dab-B4F3-ACF838C121DE}";
+    const WB_SLICER_CACHES: &str = "{BBE1A952-AA13-448e-AADC-164F8A28A991}";
+    const UNKNOWN: &str = "{00000000-1111-2222-3333-444444444444}";
+
+    let mut parts: std::collections::BTreeMap<String, String> =
+        unzip(&write_xlsx(&slicer_workbook()).unwrap()).into_iter().map(|(k, v)| (k, String::from_utf8(v).unwrap())).collect();
+    let other = format!(r#"<ext uri="{UNKNOWN}" xmlns:u="urn:example"><u:thing a="1"/></ext></extLst>"#);
+    for part in ["xl/worksheets/sheet2.xml", "xl/workbook.xml"] {
+        let x = parts.get_mut(part).unwrap();
+        assert_eq!(x.matches("</extLst>").count(), 1, "{x}");
+        *x = x.replace("</extLst>", &other);
+    }
+    let open = |p: &std::collections::BTreeMap<String, String>| {
+        let refs: Vec<(&str, &[u8])> = p.iter().map(|(k, v)| (k.as_str(), v.as_bytes())).collect();
+        read_xlsx(&super::make_zip(&refs)).unwrap()
+    };
+    let (back, report) = open(&parts);
+    let dropped: Vec<&String> = report.warnings.iter().filter(|w| w.contains("Excel extension")).collect();
+    assert_eq!(dropped.len(), 2, "one per owner: {:?}", report.warnings);
+    for owner in ["sheet \"Report\"", "the workbook"] {
+        let w = format!("{owner}: 1 Excel extension GridCraft does not model was dropped ({UNKNOWN})");
+        assert!(dropped.iter().any(|d| **d == w), "{w} in {:?}", report.warnings);
+    }
+    assert_eq!(back.sheet(1).unwrap().slicers.len(), 1);
+
+    let list_id = |x: &str, item: &str| {
+        let open_tag = format!("<{item} r:id=\"");
+        let start = x.find(&open_tag).unwrap() + open_tag.len();
+        let end = start + x[start..].find('"').unwrap();
+        format!("{open_tag}{}\"", &x[start..end])
+    };
+    for (part, close, item, uri, wrong_owner_uri) in [
+        ("xl/worksheets/sheet2.xml", "</x14:slicerList>", "x14:slicer", SHEET_SLICERS, WB_SLICER_CACHES),
+        ("xl/workbook.xml", "</x14:slicerCaches>", "x14:slicerCache", WB_SLICER_CACHES, SHEET_SLICERS),
+    ] {
+        let x = parts.get(part).unwrap();
+        let id = list_id(x, item);
+        let ext = format!("<ext uri=\"{uri}\"");
+        assert_eq!((x.matches(close).count(), x.matches(&id).count(), x.matches(&ext).count()), (1, 1, 1), "{x}");
+        for (changed, expected_uri) in [
+            (x.replace(close, &format!("<x14:extra/>{close}")), uri),
+            (x.replace(&ext, &format!("{ext} extra=\"1\"")), uri),
+            (x.replace(&id, &format!("<{item} r:id=\"rIdMissing\"")), uri),
+            (x.replace(&format!("{id}/>"), ""), uri),
+            (x.replace(uri, wrong_owner_uri), wrong_owner_uri),
+        ] {
+            let mut changed_parts = parts.clone();
+            changed_parts.insert(part.to_owned(), changed);
+            let (_, report) = open(&changed_parts);
+            assert!(
+                report.warnings.iter().any(|w| w.contains("Excel extensions") && w.contains(expected_uri) && w.contains(UNKNOWN)),
+                "{:?}",
+                report.warnings
+            );
+        }
+    }
 }

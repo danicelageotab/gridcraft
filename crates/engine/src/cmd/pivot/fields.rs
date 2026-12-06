@@ -1,5 +1,5 @@
 use super::create::pivot_json;
-use super::params::{area_param, base_item_param, func_param, position_param, show_as_param};
+use super::params::{area_param, base_field_param, base_item_param, func_param, position_param, show_as_param};
 use super::{
     Json, PivotCalcField, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotShowAs, PivotTable, PivotValue, Result, Session, SlicerSource,
     Workbook, bad, bool_param, edit, find_pivot, json, ok, other, pv, str_param, u32_param,
@@ -669,11 +669,8 @@ pub(super) fn value_settings(s: &mut Session, p: &Json) -> Result<Json> {
         if let Some(sa) = show {
             v.show_as = sa;
         }
-        match &base_field {
-            Some(Json::String(s)) if !s.trim().is_empty() => v.base_field = Some(s.trim().to_string()),
-            Some(Json::Null) | Some(Json::String(_)) => v.base_field = None,
-            Some(_) => return Err(bad(C, "`baseField` is a field name or null")),
-            None => {}
+        if let Some(bf) = &base_field {
+            v.base_field = base_field_param(C, pt, &src.headers, bf)?;
         }
         match &base_item {
             Some(Json::String(s)) if !s.trim().is_empty() => v.base_item = Some(base_item_param(s)),

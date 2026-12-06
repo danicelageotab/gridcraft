@@ -361,7 +361,7 @@ fn refresh_on_open(wb: &mut Workbook) -> (Vec<(usize, RangeRef)>, Vec<String>) {
             if !needs_refresh {
                 continue;
             }
-            match crate::pivot::refresh(wb, si, idx, false) {
+            match crate::pivot::refresh_on_open(wb, si, idx) {
                 Ok(range) => refreshed.push((si, range)),
                 Err(e) if asked => {
                     let (sheet, name) =

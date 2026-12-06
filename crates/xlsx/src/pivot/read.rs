@@ -1,5 +1,5 @@
 use gridcraft_core::{CellError, Value};
-use gridcraft_model::{PivotBaseItem, PivotDataCell, PivotItemRef, PivotManualGroup, PivotNumericGroup, pivot_key};
+use gridcraft_model::{PivotBaseField, PivotBaseItem, PivotDataCell, PivotItemRef, PivotManualGroup, PivotNumericGroup, pivot_key};
 use std::{
     collections::{BTreeMap, HashSet},
     sync::Arc,
@@ -1262,7 +1262,7 @@ fn parse_data_field_show_as(
     pfs: &[&El],
     axis_ix: &[usize],
     pt: &PivotTable,
-) -> (PivotShowAs, Option<String>, Option<PivotBaseItem>) {
+) -> (PivotShowAs, Option<PivotBaseField>, Option<PivotBaseItem>) {
     let show_as = match (ext, d.attr("showDataAs")) {
         (Some("percentOfParentRow"), _) => PivotShowAs::PercentOfParentRowTotal,
         (Some("percentOfParentCol"), _) => PivotShowAs::PercentOfParentColumnTotal,
@@ -1289,14 +1289,28 @@ fn parse_data_field_show_as(
         }
     };
     let base_field_idx = d.attr_i64("baseField").filter(|i| *i >= 0).map(|i| i as usize);
-    let base_field = if show_as.uses_base_field() {
+    let default_axis_bf = axis_ix.first().copied();
+    let is_default_axis_bf = matches!(show_as, PivotShowAs::RunningTotal | PivotShowAs::Rank) && base_field_idx == default_axis_bf;
+    let base_field = if show_as.uses_base_field() && !is_default_axis_bf {
         base_field_idx.and_then(|bfi| {
-            axis_ix
-                .iter()
-                .position(|&x| x == bfi)
-                .and_then(|pos| pt.rows.iter().chain(&pt.columns).nth(pos))
-                .map(|af| af.header().to_string())
-                .or_else(|| cache.fields.get(bfi).map(|cf| cf.name.clone()))
+            if let Some(af) = axis_ix.iter().position(|&x| x == bfi).and_then(|pos| pt.rows.iter().chain(&pt.columns).nth(pos)) {
+                let shares_col_and_dg =
+                    pt.rows.iter().chain(&pt.columns).filter(|o| same(&o.source_col, &af.source_col) && o.date_group == af.date_group).count() > 1;
+                let source_col = if af.date_group == PivotDateGroup::None && shares_col_and_dg && af.caption.is_some() {
+                    af.header().to_string()
+                } else {
+                    af.source_col.clone()
+                };
+                return Some(PivotBaseField { source_col, date_group: af.date_group });
+            }
+            let cf = cache.fields.get(bfi)?;
+            if let Some(g) = &cf.group
+                && let Some(by) = g.by
+            {
+                let base_name = if cf.database { cf.name.clone() } else { g.base.and_then(|b| cache.fields.get(b))?.name.clone() };
+                return Some(PivotBaseField { source_col: base_name, date_group: by });
+            }
+            Some(PivotBaseField { source_col: cf.name.clone(), date_group: PivotDateGroup::None })
         })
     } else {
         None
@@ -1310,11 +1324,7 @@ fn parse_data_field_show_as(
                 let cf = cache.fields.get(bfi)?;
                 let labels = cf.labels();
                 let resolved = match pfs.get(bfi).and_then(|pf| pf.child("items")) {
-                    Some(its) => its
-                        .kids("item")
-                        .nth(idx as usize)
-                        .and_then(|it| it.attr_u32("x"))
-                        .and_then(|sx| labels.get(sx as usize)),
+                    Some(its) => its.kids("item").nth(idx as usize).and_then(|it| it.attr_u32("x")).and_then(|sx| labels.get(sx as usize)),
                     None => labels.get(idx as usize),
                 };
                 resolved.map(|lbl| PivotBaseItem::Item(lbl.clone()))
@@ -1492,7 +1502,10 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
             && af.date_group == PivotDateGroup::None
             && af.numeric_group.is_none()
             && af.manual_groups.is_empty()
-            && pt.axis().any(|a| same(&a.source_col, &af.source_col) && (!a.manual_groups.is_empty() || a.numeric_group.is_some() || a.date_group != PivotDateGroup::None))
+            && pt.axis().any(|a| {
+                same(&a.source_col, &af.source_col)
+                    && (!a.manual_groups.is_empty() || a.numeric_group.is_some() || a.date_group != PivotDateGroup::None)
+            })
         {
             af.field_caption = Some(af.source_col.clone());
         }
