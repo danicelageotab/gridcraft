@@ -1,4 +1,4 @@
-use super::controls::{act, anchor_keytip, control_keytip, keytip, menu_items, sep};
+use super::controls::{act, anchor_keytip, control_keytip, invoke, keytip, menu_items, sep};
 use super::galleries::{paint_table_swatch, table_gallery};
 use super::{Color32, Icon, Sense, SheetApp, Stroke, StrokeKind, Tokens, Ui, big_button, icon_button, json, keytip_table, vec2};
 use gridcraft_engine::cmd::slicer::pivot_in_selection;
@@ -38,6 +38,12 @@ pub(super) fn table_design(app: &mut SheetApp, ui: &mut Ui) {
         app.open_dialog("tableResize", json!({}));
     }
     sep(ui);
+    let __k = big_button(ui, Icon::PivotTable, "Summarize with\nPivotTable", "Summarize with PivotTable", false);
+    control_keytip(app, ui, &__k, "table.summarizePivot");
+    let keyed = invoke(app, "table.summarizePivot");
+    if __k.enabled() && (__k.clicked() || keyed) {
+        act(app, "table.summarizePivot", json!({"table": tname}));
+    }
     let __k = big_button(ui, Icon::Duplicates, "Remove\nDuplicates", "Remove Duplicates", false);
     control_keytip(app, ui, &__k, "data.removeDuplicates");
     if __k.clicked() {

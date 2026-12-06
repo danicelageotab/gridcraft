@@ -30,7 +30,7 @@ pub enum PivotSort {
 }
 
 /// Grouping of a date field (values are date serials).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PivotDateGroup {
     #[default]
     None,
@@ -50,6 +50,10 @@ impl PivotDateGroup {
             PivotDateGroup::Years => 3,
             PivotDateGroup::None => 4,
         }
+    }
+
+    pub fn is_none(&self) -> bool {
+        *self == PivotDateGroup::None
     }
 }
 
@@ -149,6 +153,16 @@ pub enum PivotShowAs {
     Rank,
 }
 
+/// Reference field of a Show-Values-As calculation (`<dataField baseField>`).
+/// Keeps source column and date grouping together so multi-level date fields stay distinct.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PivotBaseField {
+    pub source_col: String,
+    #[serde(skip_serializing_if = "PivotDateGroup::is_none")]
+    pub date_group: PivotDateGroup,
+}
+
 /// A field in the Values area.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -159,6 +173,10 @@ pub struct PivotValue {
     pub name: String,
     pub show_as: PivotShowAs,
     pub number_format: Option<NumFmt>,
+    /// Explicit base field for Show-Values-As calculations (`<dataField baseField>`).
+    /// `None` uses the default base field (first axis field for `RunningTotal`/`Rank`, else `-1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_field: Option<PivotBaseField>,
 }
 
 /// A report filter (or, for a field also in Rows/Columns, its hidden-items filter).
@@ -334,6 +352,9 @@ pub struct PivotTable {
     pub classic_layout: bool,
     /// Calculated fields, usable in the Values area by name.
     pub calculated_fields: Vec<PivotCalcField>,
+    /// Calculated items, evaluated as virtual items of their Rows or Columns field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calculated_items: Vec<PivotCalcItem>,
     /// Where GETPIVOTDATA finds the report's value cells, as of the last refresh. Shared between
     /// workbook clones (so editing the pivot's sheet doesn't copy it), set on refresh and saved
     /// with the report, so a reopened unrefreshed pivot still reads the report it stored. Only a
@@ -790,6 +811,20 @@ pub struct PivotCalcField {
     pub formula: String,
 }
 
+/// A calculated item: a virtual item of a Rows or Columns field whose value in each report cell
+/// is evaluated from a formula over other items of that field (`=East+West`,
+/// `='North America'-'South America'`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PivotCalcItem {
+    /// Source column header name of the field this calculated item belongs to.
+    pub field: String,
+    /// Item label shown in the report.
+    pub name: String,
+    /// Formula text, starting with `=`.
+    pub formula: String,
+}
+
 impl PivotTable {
     fn axis(&self) -> impl Iterator<Item = &PivotField> {
         self.rows.iter().chain(self.columns.iter())
@@ -1040,6 +1075,7 @@ impl Default for PivotTable {
             show_values_row: true,
             classic_layout: false,
             calculated_fields: vec![],
+            calculated_items: vec![],
             data_index: PivotLookup::default(),
             values_on_rows: false,
             values_position: None,

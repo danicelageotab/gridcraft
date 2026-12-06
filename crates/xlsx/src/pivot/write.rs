@@ -5,9 +5,9 @@ use std::fmt::Write as _;
 use super::{
     CT_PIVOT_CACHE_DEF, CT_PIVOT_CACHE_REC, CT_PIVOT_TABLE, CellRef, DateSystem, EXT_GC_DATA_FIELD, EXT_X14_CACHE_ID, EXT_X14_DATA_FIELD,
     EXT_X14_FIELD, EXT_X14_TABLE, EXT_XPDL_TABLE, HashMap, Key, LABEL_FILTERS, MAX_ITEMS, MAX_RECORD_CELLS, MAX_SOURCE_CELLS, MONTHS, NS_GC, NS_MAIN,
-    NS_REL, NS_X14, NS_XPDL, Out, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLabelOp, PivotLayout, PivotShowAs, PivotSort, PivotTable,
-    PivotValue, PivotValueOp, RangeRef, Rels, VALUE_FILTERS, VALUES_FIELD, Value, Workbook, XML_DECL, datetime_from_serial, esc_attr, func_caption,
-    func_name, group_by_name, group_caption, iso, key, label, mdy, number_to_text, same,
+    NS_REL, NS_X14, NS_XPDL, Out, PivotBaseField, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLabelOp, PivotLayout, PivotShowAs,
+    PivotSort, PivotTable, PivotValue, PivotValueOp, RangeRef, Rels, VALUE_FILTERS, VALUES_FIELD, Value, Workbook, XML_DECL, datetime_from_serial,
+    esc_attr, func_caption, func_name, group_by_name, group_caption, iso, key, label, mdy, number_to_text, same,
 };
 use gridcraft_model::{FoundSource, NumFmt, PivotCacheKind, PivotCachedSource, PivotConsolidation, PivotSource, SavedSource};
 
@@ -144,6 +144,14 @@ impl CField {
     }
 }
 
+/// A calculated item written to `<calculatedItems>` in `<pivotCacheDefinition>`.
+#[derive(Clone, PartialEq, Eq)]
+struct CCalcItem {
+    field: usize,
+    item: u32,
+    formula: String,
+}
+
 /// A cache built from the source of one or more PivotTables.
 #[derive(Clone)]
 struct Cache {
@@ -153,6 +161,8 @@ struct Cache {
     source_sheet: usize,
     source_range: RangeRef,
     fields: Vec<CField>,
+    /// Calculated items written after `<cacheFields>` in `<pivotCacheDefinition>`.
+    calculated_items: Vec<CCalcItem>,
     /// The `cacheSource` content.
     source_xml: String,
     records: Option<(u64, String)>,
@@ -208,6 +218,7 @@ fn cache_compatible(a: &Cache, b: &Cache) -> bool {
                     _ => false,
                 }
         })
+        && a.calculated_items == b.calculated_items
 }
 /// PivotTables being written; the tables themselves are finished after the styles part (their
 /// value number formats need style number-format ids).
@@ -401,6 +412,30 @@ impl PivotWriter {
                 }
             };
             written(out);
+            if !pt.calculated_items.is_empty() {
+                let c = &self.built[cache].3;
+                let dropped: Vec<&str> = pt
+                    .calculated_items
+                    .iter()
+                    .filter(|ci| {
+                        let name = ci.name.trim().to_lowercase();
+                        !c.calculated_items.iter().any(|w| {
+                            c.fields.get(w.field).is_some_and(|cf| {
+                                same(&cf.name, &ci.field) && cf.items.get(w.item as usize).is_some_and(|v| label(v).trim().to_lowercase() == name)
+                            })
+                        })
+                    })
+                    .map(|ci| ci.name.as_str())
+                    .collect();
+                if !dropped.is_empty() {
+                    out.warn(format!(
+                        "PivotTable \"{}\" on sheet \"{}\": calculated item(s) {} could not be saved to the pivot cache.",
+                        pt.name,
+                        sheet.name,
+                        dropped.join(", ")
+                    ));
+                }
+            }
             self.tables += 1;
             let t = self.tables;
             rels.add("pivotTable", &format!("../pivotTables/pivotTable{t}.xml"));
@@ -1361,8 +1396,16 @@ pub(crate) fn can_share(wb: &Workbook, catalog: &Workbook, members: &[(usize, us
         v.dedup_by(|a, b| a.0 == b.0);
         v
     };
+    let calc_items = |pt: &PivotTable| -> Vec<(String, String, String)> {
+        let mut v: Vec<(String, String, String)> =
+            pt.calculated_items.iter().map(|ci| (ci.field.trim().to_lowercase(), ci.name.trim().to_lowercase(), formula(&ci.formula))).collect();
+        v.sort();
+        v.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        v
+    };
     let first = pts.first().map(|(pt, _)| calc(pt)).unwrap_or_default();
-    pts.iter().all(|(pt, _)| calc(pt) == first)
+    let first_items = pts.first().map(|(pt, _)| calc_items(pt)).unwrap_or_default();
+    pts.iter().all(|(pt, _)| calc(pt) == first && calc_items(pt) == first_items)
 }
 
 /// The cache of `tables` (PivotTable, its sheet), which [`can_share`] one, and each table's axis
@@ -1413,6 +1456,14 @@ fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)
             if !on_axis
                 && let Some(i) = find(&fields, &f.source_col)
                 && let Some(cf) = fields.get_mut(i)
+            {
+                cf.itemized = true;
+            }
+        }
+        for ci in &pt.calculated_items {
+            if let Some(i) = find(&fields, &ci.field)
+                && let Some(cf) = fields.get_mut(i)
+                && cf.group.is_none()
             {
                 cf.itemized = true;
             }
@@ -1482,6 +1533,34 @@ fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)
             formula: Some(f.to_string()),
         });
     }
+    // Calculated items: appended to their database field's shared items after records are encoded
+    // (so source records never index into calculated items).
+    let mut calculated_items: Vec<CCalcItem> = Vec::new();
+    let mut seen_calc_items: HashSet<(usize, String)> = HashSet::new();
+    for ci in tables.iter().flat_map(|(pt, _)| pt.calculated_items.iter()) {
+        let name = ci.name.trim();
+        let f = ci.formula.trim();
+        let f = f.strip_prefix('=').unwrap_or(f).trim();
+        if name.is_empty() || f.is_empty() {
+            continue;
+        }
+        let Some(fi) = find(&fields, &ci.field) else { continue };
+        if fields[fi].group.is_some() {
+            continue;
+        }
+        let lower = name.to_lowercase();
+        if !seen_calc_items.insert((fi, lower.clone())) {
+            continue;
+        }
+        if fields[fi].items.iter().any(|v| label(v).trim().to_lowercase() == lower) || fields[fi].items.len() >= MAX_ITEMS {
+            continue;
+        }
+        let item_idx = fields[fi].items.len() as u32;
+        let val = Value::text(name);
+        fields[fi].stats.add(&val);
+        fields[fi].items.push(val);
+        calculated_items.push(CCalcItem { field: fi, item: item_idx, formula: f.to_string() });
+    }
     Some((
         Cache {
             cache_id: first.cache_id.0,
@@ -1489,6 +1568,7 @@ fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)
             source_sheet: si,
             source_range: r,
             fields,
+            calculated_items,
             source_xml,
             records,
             slicer_fields: slicer_idx,
@@ -1610,6 +1690,7 @@ fn cached_cache(cached: &PivotCachedSource, pt: &PivotTable, si: usize, source_t
         source_sheet: si,
         source_range: RangeRef::default(),
         fields,
+        calculated_items: vec![],
         source_xml,
         records,
         slicer_fields: vec![],
@@ -1865,6 +1946,19 @@ fn cache_xml(
         s.push_str("</cacheField>");
     }
     s.push_str("</cacheFields>");
+    if !c.calculated_items.is_empty() {
+        let _ = write!(s, "<calculatedItems count=\"{}\">", c.calculated_items.len());
+        for ci in &c.calculated_items {
+            let _ = write!(
+                s,
+                "<calculatedItem formula=\"{}\"><pivotArea cacheIndex=\"1\" outline=\"0\" fieldPosition=\"0\"><references count=\"1\"><reference field=\"{}\" count=\"1\"><x v=\"{}\"/></reference></references></pivotArea></calculatedItem>",
+                esc_attr(&ci.formula),
+                ci.field,
+                ci.item
+            );
+        }
+        s.push_str("</calculatedItems>");
+    }
     if let Some(id) = c.slicer_id {
         let _ = write!(
             s,
@@ -2474,7 +2568,21 @@ fn write_data_fields(
     for (_, v) in vals {
         names.reserve(&v.name);
     }
-    let base_field = row_idx.first().or(col_idx.first()).copied().unwrap_or(0);
+    let default_base = row_idx.first().or(col_idx.first()).copied().unwrap_or(0);
+    let resolve_base_field = |bf: &PivotBaseField| -> Option<usize> {
+        let axis_pos = pt.rows.iter().chain(pt.columns.iter()).position(|a| same(&a.source_col, &bf.source_col) && a.date_group == bf.date_group);
+        if let Some(i) = axis_pos.and_then(|p| axis_map.get(p).copied().flatten()) {
+            return Some(i);
+        }
+        if bf.date_group != PivotDateGroup::None
+            && let Some(b) = c.fields.iter().position(|f| f.col.is_some() && same(&f.name, &bf.source_col))
+            && let Some(i) = c.fields.iter().position(|cf| cf.group.as_ref().is_some_and(|gr| gr.base == b && gr.by == bf.date_group))
+        {
+            return Some(i);
+        }
+        c.fields.iter().position(|f| (f.col.is_some() || f.formula.is_some()) && same(&f.name, &bf.source_col))
+    };
+    let base_field_for = |v: &PivotValue| -> usize { v.base_field.as_ref().and_then(resolve_base_field).unwrap_or(default_base) };
     for (i, v) in vals {
         let explicit = !v.name.trim().is_empty();
         let base = if explicit { Cow::Borrowed(v.name.as_str()) } else { Cow::Owned(format!("{} of {}", func_caption(v.func), c.fields[*i].name)) };
@@ -2489,10 +2597,12 @@ fn write_data_fields(
             PivotShowAs::PercentOfColumnTotal => s.push_str(" showDataAs=\"percentOfCol\" baseField=\"0\" baseItem=\"0\""),
             PivotShowAs::PercentOfRowTotal => s.push_str(" showDataAs=\"percentOfRow\" baseField=\"0\" baseItem=\"0\""),
             PivotShowAs::RunningTotal => {
-                let _ = write!(s, " showDataAs=\"runTotal\" baseField=\"{base_field}\" baseItem=\"0\"");
+                let bf = base_field_for(v);
+                let _ = write!(s, " showDataAs=\"runTotal\" baseField=\"{bf}\" baseItem=\"0\"");
             }
             PivotShowAs::Rank => {
-                let _ = write!(s, " baseField=\"{base_field}\" baseItem=\"0\"");
+                let bf = base_field_for(v);
+                let _ = write!(s, " baseField=\"{bf}\" baseItem=\"0\"");
             }
         }
         if let Some(id) = v.number_format.as_ref().and_then(fmt_id) {

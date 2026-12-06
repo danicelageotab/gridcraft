@@ -12,12 +12,12 @@ use gridcraft_core::date::datetime_from_serial;
 pub use gridcraft_core::quote_sheet;
 use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, number_to_text, split_sheet};
 use gridcraft_model::{
-    Cell, Chart, Color, HAlign, NumFmt, PivotColRole, PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotIndexError,
+    Cell, Chart, Color, HAlign, NumFmt, PivotBaseField, PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotIndexError,
     PivotItemRef, PivotLayout, PivotLookup, PivotRowRole, PivotShowAs, PivotSort, PivotSource, PivotStyleGrid, PivotStyleLayout, PivotTable,
     PivotValue, Series, SlicerCrossFilter, Style, StyleId, Workbook, pivot_key,
 };
 
-use crate::pivot_calc::CalcSet;
+use crate::pivot_calc::{CalcItemSet, CalcSet};
 
 #[cfg(test)]
 mod binding_tests;
@@ -30,7 +30,7 @@ mod style;
 
 #[cfg(test)]
 pub use cached::SCENARIO_REFRESH;
-pub use charts::{chart_link, chart_series, clear_output, links_to, parse_chart_link};
+pub use charts::{chart_link, chart_series, clear_output, detach_charts, links_to, parse_chart_link};
 use compute::compute_from;
 pub use compute::{NOT_A_VALUE_CELL, detail_cells, detail_records};
 pub use items::{SlicerTile, distinct_labels, func_caption, item_label, slicer_tiles};
@@ -317,12 +317,32 @@ pub fn compute(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Result<Out
     compute_from(wb, pt, &src, None)
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum ConflictPolicy {
+    /// Interactive default: refuse overwriting cells with content or non-inherited formatting.
+    AnyCell,
+    /// Automatic refresh on open: refuse overwriting cells with content, but allow format-only
+    /// empty cells (e.g. Google Sheets exports or pre-styled templates).
+    ContentOnly,
+    /// Explicit `replace: true`: overwrite any cells (still refusing external merged cells).
+    ReplaceAll,
+}
+
 /// Recomputes a pivot and writes its report. With `replace` false, refuses when the target area
 /// holds other data. Returns the written area.
 pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Result<RangeRef, String> {
     let pt = wb.sheet(sheet).and_then(|s| s.pivots.get(idx)).ok_or("There's no such PivotTable.")?;
     let src = read_pivot_source(wb, pt, sheet)?;
-    render_report(wb, sheet, idx, replace, src)
+    let policy = if replace { ConflictPolicy::ReplaceAll } else { ConflictPolicy::AnyCell };
+    render_report_with(wb, sheet, idx, policy, src)
+}
+
+/// Automatic refresh when opening a workbook: preserves cells with content while allowing
+/// format-only empty cells so styled templates and empty-location exports still refresh.
+pub(crate) fn refresh_on_open(wb: &mut Workbook, sheet: usize, idx: usize) -> Result<RangeRef, String> {
+    let pt = wb.sheet(sheet).and_then(|s| s.pivots.get(idx)).ok_or("There's no such PivotTable.")?;
+    let src = read_pivot_source(wb, pt, sheet)?;
+    render_report_with(wb, sheet, idx, ConflictPolicy::ContentOnly, src)
 }
 
 /// Explicit Refresh (as opposed to re-rendering after a layout edit).
@@ -330,11 +350,17 @@ pub(crate) fn reload(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool)
     let pt = wb.sheet(sheet).and_then(|s| s.pivots.get(idx)).ok_or("There's no such PivotTable.")?;
     let src = pivot_source(wb, pt, sheet, true)?;
     let count = src.rows.len();
-    render_report(wb, sheet, idx, replace, src)?;
+    let policy = if replace { ConflictPolicy::ReplaceAll } else { ConflictPolicy::AnyCell };
+    render_report_with(wb, sheet, idx, policy, src)?;
     Ok(count)
 }
 
 pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool, src: Source) -> Result<RangeRef, String> {
+    let policy = if replace { ConflictPolicy::ReplaceAll } else { ConflictPolicy::AnyCell };
+    render_report_with(wb, sheet, idx, policy, src)
+}
+
+fn render_report_with(wb: &mut Workbook, sheet: usize, idx: usize, policy: ConflictPolicy, src: Source) -> Result<RangeRef, String> {
     let pt = wb.sheet(sheet).and_then(|s| s.pivots.get(idx)).cloned().ok_or("There's no such PivotTable.")?;
     // A refresh would drop what GridCraft can't compute and change the report: it keeps Excel's.
     if let Some(why) = pt.import.unrefreshable {
@@ -349,7 +375,8 @@ pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace
     let h = out.height().max(1);
     let w = out.width.max(1);
     let k = out.body_offset;
-    let origin_row = if pt.anchor.row >= k { pt.anchor.row - k } else { pt.anchor.row };
+    let origin_row = pt.anchor.row.saturating_sub(k);
+    let body_row = origin_row.saturating_add(k);
     let origin = CellRef::new(origin_row, pt.anchor.col);
     let end_row = origin.row as u64 + h as u64 - 1;
     let end_col = origin.col as u64 + w as u64 - 1;
@@ -377,9 +404,17 @@ pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace
     if sh.tables.iter().any(|t| t.range.intersects(&area)) {
         return Err("A PivotTable report cannot overlap a table.".into());
     }
-    if !replace {
+    if sh.merges.iter().any(|m| !m.is_single() && m.intersects(&area) && !pt.last_range.is_some_and(|r| r.contains_range(m))) {
+        return Err("A PivotTable report cannot overlap merged cells.".into());
+    }
+    if policy != ConflictPolicy::ReplaceAll {
         for (c, cell) in sh.cells.iter_range(area) {
-            if cell.has_content() && !pt.last_range.is_some_and(|r| r.contains(c)) {
+            let blocked = match policy {
+                ConflictPolicy::AnyCell => !cell.is_redundant(sh.inherited_style_id(c)),
+                ConflictPolicy::ContentOnly => cell.has_content(),
+                ConflictPolicy::ReplaceAll => false,
+            };
+            if blocked && !pt.last_range.is_some_and(|r| r.contains(c)) {
                 return Err(format!(
                     "There's already data in {}!{}. Do you want to replace it? (Run again with replace: true to overwrite.)",
                     quote_sheet(&sh.name),
@@ -454,6 +489,7 @@ pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace
         shm.take_cells(old);
     }
     shm.take_cells(area);
+    shm.merges.retain(|m| !m.intersects(&area) && !pt.last_range.is_some_and(|o| o.contains_range(m)));
     for (c, cell) in cells {
         shm.set_cell(c, cell);
     }
@@ -462,6 +498,7 @@ pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace
     }
     let style_layout = style_layout_from_output(origin, area, k, &out);
     if let Some(p) = shm.pivots.get_mut(idx) {
+        p.anchor.row = body_row;
         p.last_range = Some(area);
         p.style_grid = PivotStyleGrid(Some(std::sync::Arc::new(style_layout)));
         p.import.baked_styles = false;

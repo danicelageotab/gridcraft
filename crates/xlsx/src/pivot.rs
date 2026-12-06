@@ -43,9 +43,9 @@ use gridcraft_core::date::{datetime_from_serial, iso_ymd, serial_from_iso_ymd};
 use gridcraft_core::{CellRef, DateSystem, RangeRef, Value, number_to_text};
 use gridcraft_formula::quote_sheet;
 use gridcraft_model::{
-    PivotCalcField, PivotColRole, PivotCustomStyle, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLabelFilter, PivotLabelOp, PivotLayout,
-    PivotRowRole, PivotScopeItem, PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions, PivotTable,
-    PivotValue, PivotValueFilter, PivotValueOp, Workbook,
+    PivotBaseField, PivotCalcField, PivotCalcItem, PivotColRole, PivotCustomStyle, PivotDateGroup, PivotField, PivotFilter, PivotFunc,
+    PivotLabelFilter, PivotLabelOp, PivotLayout, PivotRowRole, PivotScopeItem, PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid,
+    PivotStyleLayout, PivotStyleOptions, PivotTable, PivotValue, PivotValueFilter, PivotValueOp, Workbook,
 };
 
 use crate::IoError;
