@@ -233,7 +233,7 @@ fn place_in_area(pt: &mut PivotTable, src: &pv::Source, placement: AreaPlacement
             take_from_axes(pt, &field);
             let entry = match existing {
                 Some(i) => PivotFilter { hidden: false, date_group: group, ..pt.filters.remove(i) },
-                None => PivotFilter { source_col: field, selected: None, hidden: false, date_group: group },
+                None => PivotFilter { source_col: field, selected: None, hidden: false, date_group: group, ..PivotFilter::default() },
             };
             insert_report_filter(pt, entry, position);
         }
@@ -680,6 +680,12 @@ pub(super) fn value_settings(s: &mut Session, p: &Json) -> Result<Json> {
             Some(Json::Null) | Some(Json::String(_)) => v.base_item = None,
             Some(_) => return Err(bad(C, "`baseItem` is an item label, \"(previous)\", \"(next)\", or null")),
             None => {}
+        }
+        if !v.show_as.uses_base_field() {
+            v.base_field = None;
+        }
+        if !v.show_as.uses_base_item() {
+            v.base_item = None;
         }
         match &fmt {
             Some(Json::String(f)) if !f.is_empty() && f.len() <= 255 => v.number_format = Some(gridcraft_model::NumFmt::new(f)),

@@ -17,6 +17,7 @@ test-support = []
 gridcraft-core = { workspace = true }
 gridcraft-formula = { workspace = true }
 gridcraft-math = { workspace = true }
+gridcraft-numfmt = { workspace = true }
 gridcraft-model = { workspace = true }
 craft-cfb = { workspace = true }
 craft-csv = { workspace = true }
@@ -38,7 +39,6 @@ log = { workspace = true }
 [dev-dependencies]
 # Every registered function name, for the formula file-spelling test.
 gridcraft-functions = { workspace = true }
-gridcraft-numfmt = { workspace = true }
 serde_json = { workspace = true }
 # Synthetic BIFF8 workbooks with a built-in date format, for the XLS format-identity test.
 craft-xls = { workspace = true, features = ["test-support"] }

@@ -1049,7 +1049,7 @@ fn extract_manual_groups(cache: &CacheIn, g: &FieldGroupIn) -> Option<Vec<PivotM
     }
     let groups: Vec<PivotManualGroup> = grouped
         .into_iter()
-        .filter(|(name, members)| !members.is_empty() && (members.len() > 1 || !members[0].eq_ignore_ascii_case(name)))
+        .filter(|(name, members)| !members.is_empty() && (members.len() > 1 || !same(&members[0], name)))
         .map(|(name, items)| PivotManualGroup { name, items })
         .collect();
     Some(groups)
@@ -1259,6 +1259,7 @@ fn parse_data_field_show_as(
     d: &El,
     ext: Option<&str>,
     cache: &CacheIn,
+    pfs: &[&El],
     axis_ix: &[usize],
     pt: &PivotTable,
 ) -> (PivotShowAs, Option<String>, Option<PivotBaseItem>) {
@@ -1304,10 +1305,20 @@ fn parse_data_field_show_as(
         d.attr_u32("baseItem").and_then(|bi| match bi {
             1_048_828 => Some(PivotBaseItem::Previous),
             1_048_829 => Some(PivotBaseItem::Next),
-            idx => base_field_idx
-                .and_then(|bfi| cache.fields.get(bfi))
-                .and_then(|cf| cf.labels().get(idx as usize))
-                .map(|lbl| PivotBaseItem::Item(lbl.clone())),
+            idx if idx as usize == OOXML_SENTINEL_ITEM => None,
+            idx => base_field_idx.and_then(|bfi| {
+                let cf = cache.fields.get(bfi)?;
+                let labels = cf.labels();
+                let resolved = match pfs.get(bfi).and_then(|pf| pf.child("items")) {
+                    Some(its) => its
+                        .kids("item")
+                        .nth(idx as usize)
+                        .and_then(|it| it.attr_u32("x"))
+                        .and_then(|sx| labels.get(sx as usize)),
+                    None => labels.get(idx as usize),
+                };
+                resolved.map(|lbl| PivotBaseItem::Item(lbl.clone()))
+            }),
         })
     } else {
         None
@@ -1404,7 +1415,7 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
                 };
                 by = auto_sort_scope(e);
                 if let Some(cap) = e.attr("name").filter(|n| !n.is_empty()) {
-                    f.caption = Some(cap.to_string());
+                    f.caption = (!same(cap, &name)).then(|| cap.to_string());
                 }
                 let custom = has_custom_subtotals(e);
                 if custom {
@@ -1428,9 +1439,25 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
                 if f.sort == PivotSort::None && (group == PivotDateGroup::None || reordered) {
                     f.item_order = items.iter().filter_map(|it| lab(it)).collect();
                 }
-                if items.iter().any(|it| it.flag("h", false)) && axis_filtered.insert(name.to_lowercase()) {
+                let dedupe_key = format!(
+                    "{}|{:?}|{:?}|{}",
+                    name.to_lowercase(),
+                    group,
+                    f.numeric_group.map(|ng| (ng.start.to_bits(), ng.end.to_bits(), ng.step.to_bits())),
+                    if f.manual_groups.is_empty() { String::new() } else { f.header().to_lowercase() }
+                );
+                if items.iter().any(|it| it.flag("h", false)) && axis_filtered.insert(dedupe_key) {
                     let shown: Vec<String> = items.iter().filter(|it| !it.flag("h", false)).filter_map(|it| lab(it)).collect();
-                    filters.push(PivotFilter { source_col: name.clone(), selected: Some(shown), hidden: false, date_group: group });
+                    let cap = (!f.manual_groups.is_empty()).then(|| f.header().to_string());
+                    filters.push(PivotFilter {
+                        source_col: name.clone(),
+                        selected: Some(shown),
+                        hidden: false,
+                        date_group: group,
+                        numeric_group: f.numeric_group,
+                        manual_groups: f.manual_groups.clone(),
+                        field_caption: cap,
+                    });
                 }
             }
             sort_by.push(by);
@@ -1445,13 +1472,31 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
         let Some(rf) = field_ref(cx, cache, i) else { continue };
         let labels: &[String] = cache.fields.get(i).map(|f| f.labels()).unwrap_or(&[]);
         let selected = page_field_selected(p, pf(i), labels);
-        page_filters.push(PivotFilter { source_col: rf.source_col, selected, hidden: false, date_group: rf.date_group });
+        page_filters.push(PivotFilter {
+            source_col: rf.source_col,
+            selected,
+            hidden: false,
+            date_group: rf.date_group,
+            numeric_group: rf.numeric_group,
+            manual_groups: rf.manual_groups,
+            field_caption: None,
+        });
     }
     let mut axis_filters = Vec::new();
     let (rows, rows_values) = axis(cx, &row_x, &mut axis_filters);
     let (columns, cols_values) = axis(cx, &col_x, &mut axis_filters);
     pt.rows = rows;
     pt.columns = columns;
+    for af in &mut axis_filters {
+        if af.field_caption.is_none()
+            && af.date_group == PivotDateGroup::None
+            && af.numeric_group.is_none()
+            && af.manual_groups.is_empty()
+            && pt.axis().any(|a| same(&a.source_col, &af.source_col) && (!a.manual_groups.is_empty() || a.numeric_group.is_some() || a.date_group != PivotDateGroup::None))
+        {
+            af.field_caption = Some(af.source_col.clone());
+        }
+    }
     // Σ Values: where its `-2` entry is, else `dataOnRows` and `dataPosition`; after the last
     // field by default. In Columns it always comes last, as the column layout puts it there.
     pt.values_on_rows = rows_values.is_some() || (cols_values.is_none() && x.flag("dataOnRows", false));
@@ -1476,13 +1521,27 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
             continue;
         }
         let Some(rf) = field_ref(cx, cache, i) else { continue };
-        if filters.iter().any(|f| same(&f.source_col, &rf.source_col)) {
+        let already = filters.iter().any(|f| {
+            same(&f.source_col, &rf.source_col)
+                && f.date_group == rf.date_group
+                && f.numeric_group == rf.numeric_group
+                && f.manual_groups == rf.manual_groups
+        });
+        if already {
             continue;
         }
         let labels = cache.fields.get(i).map(|f| f.labels().to_vec()).unwrap_or_default();
         let shown =
             items.iter().filter(|it| !it.flag("h", false)).filter_map(|it| it.attr_u32("x").and_then(|k| labels.get(k as usize)).cloned()).collect();
-        filters.push(PivotFilter { source_col: rf.source_col, selected: Some(shown), hidden: true, date_group: rf.date_group });
+        filters.push(PivotFilter {
+            source_col: rf.source_col,
+            selected: Some(shown),
+            hidden: true,
+            date_group: rf.date_group,
+            numeric_group: rf.numeric_group,
+            manual_groups: rf.manual_groups,
+            field_caption: None,
+        });
     }
     pt.filters = filters;
     pt.normalize_filter_groups();
@@ -1512,7 +1571,7 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
                 .any(|e| e.attr("func") == Some("distinctCount"));
             let func = if distinct && func == PivotFunc::Count { PivotFunc::DistinctCount } else { func };
             let ext = exts().filter_map(|e| e.child("dataField")).find_map(|e| e.attr("pivotShowAs").map(str::to_string));
-            let (show_as, base_field, base_item) = parse_data_field_show_as(cx, d, ext.as_deref(), cache, &axis_ix, &pt);
+            let (show_as, base_field, base_item) = parse_data_field_show_as(cx, d, ext.as_deref(), cache, &pfs, &axis_ix, &pt);
             let number_format = pivot_number_format(d, cx);
             let name = d.attr("name").map(str::to_string).unwrap_or_else(|| format!("{} of {}", func_caption(func), f.name));
             if let Some(last) = data_value.last_mut() {

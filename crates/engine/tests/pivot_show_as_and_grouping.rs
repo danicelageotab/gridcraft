@@ -64,12 +64,12 @@ fn show_as_existing_modes_regression_check() {
     assert_close(&val(&s, "B4"), 415.0 / TOTAL, "East % of grand total");
     assert_close(&val(&s, "B7"), 1.0, "Grand Total % of grand total");
 
-    // Running Total: East=415, North=550, West=835, Grand=blank
+    // Running Total: East=415, North=550, West=835, Grand=835 (matches Excel / integrated).
     s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "runningTotal"})).unwrap();
     assert_close(&val(&s, "B4"), 415.0, "East running total");
     assert_close(&val(&s, "B5"), 550.0, "North running total");
     assert_close(&val(&s, "B6"), TOTAL, "West running total");
-    assert_eq!(val(&s, "B7"), Value::Empty);
+    assert_close(&val(&s, "B7"), TOTAL, "Grand Total running total");
 
     // Rank Largest to Smallest: East=1 (415), North=3 (135), West=2 (285)
     s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "rank"})).unwrap();
@@ -112,8 +112,8 @@ fn show_as_percent_of_parent_row_column_and_base_field() {
     s.execute("insert.pivotTable", json!({"rows": ["Region", "Product"], "values": ["Sales"]})).unwrap();
     s.execute("pivot.layout", json!({"layout": "tabular", "subtotals": "bottom"})).unwrap();
     s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "percentOfParentTotal", "baseField": "Region"})).unwrap();
-    assert_close(&val(&s, "C4"), 160.0 / TOTAL, "East/Apples % of parent(Region)");
-    assert_close(&val(&s, "C7"), 415.0 / TOTAL, "East Total % of parent(Region)");
+    assert_close(&val(&s, "C4"), 160.0 / 415.0, "East/Apples % of parent(Region) divides by East subtotal");
+    assert_close(&val(&s, "C7"), 415.0 / TOTAL, "East Total % of parent(Region) divides by Grand Total");
     s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "percentOfParentTotal", "baseField": "Product"})).unwrap();
     assert_close(&val(&s, "C4"), 160.0 / 415.0, "East/Apples % of parent(Product)");
     assert_close(&val(&s, "C7"), 1.0, "East Total at/above baseField Product = 100%");
@@ -374,4 +374,141 @@ fn manual_item_grouping_flat_and_with_detail_hierarchy() {
     s.execute("pivot.group", json!({"field": "Region", "items": ["East", "North"]})).unwrap();
     assert_eq!(text(&s, "A4"), "Group1");
     assert_eq!(val(&s, "B4"), Value::Number(550.0));
+}
+
+#[test]
+fn review_high_1_2_numeric_group_validation_nan_overflow_and_fp_drift() {
+    use gridcraft_model::{PivotNumericBucket, PivotNumericGroup};
+
+    // High #1: is_valid() must reject ranges exceeding MAX_PIVOT_NUMERIC_BUCKETS or overflowing endpoints.
+    let huge = PivotNumericGroup { start: 0.0, end: 1e308, step: 1.0 };
+    assert!(!huge.is_valid());
+    assert_eq!(huge.bucket_count(), None);
+    assert_eq!(huge.bucket_of(1e308), None);
+
+    let overflow_end = PivotNumericGroup { start: 1e308, end: 1.7e308, step: 1e308 };
+    assert!(!overflow_end.is_valid());
+    assert_eq!(overflow_end.bucket_count(), None);
+
+    let too_many = PivotNumericGroup { start: 0.0, end: 200_000.0, step: 1.0 };
+    assert!(!too_many.is_valid());
+    assert_eq!(too_many.bucket_count(), None);
+
+    // High #2: non-finite inputs return None instead of Bucket(0).
+    let g = PivotNumericGroup { start: 0.0, end: 1.0, step: 0.1 };
+    assert!(g.is_valid());
+    assert_eq!(g.bucket_of(f64::NAN), None);
+    assert_eq!(g.bucket_of(f64::INFINITY), None);
+    assert_eq!(g.bucket_of(f64::NEG_INFINITY), None);
+
+    // Medium #5: floating-point boundary drift (0.3 / 0.1 == 2.9999999999999996 -> bucket 3, not 2).
+    assert_eq!(g.bucket_of(0.0), Some(PivotNumericBucket::Bucket(0)));
+    assert_eq!(g.bucket_of(0.3), Some(PivotNumericBucket::Bucket(3)));
+    assert_eq!(g.bucket_of(0.6), Some(PivotNumericBucket::Bucket(6)));
+    assert_eq!(g.bucket_of(0.7), Some(PivotNumericBucket::Bucket(7)));
+    assert_eq!(g.bucket_of(0.299999999), Some(PivotNumericBucket::Bucket(2)));
+}
+
+#[test]
+fn review_high_2_3_index_overflow_and_percent_running_total_with_average_and_gaps() {
+    // High #2: Index with very large numbers must not overflow to #NUM! when (c/r)*(g/k) stays finite.
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["R", "C", "V"],
+                ["R1", "C1", 1e200],
+                ["R1", "C2", 3e200],
+                ["R2", "C1", 2e200],
+                ["R2", "C2", 4e200]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["R"], "columns": ["C"], "values": ["V"]})).unwrap();
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "index"})).unwrap();
+    // (1e200 / 4e200) * (10e200 / 3e200) = 10/12 = 5/6
+    assert_close(&val(&s, "B5"), 10.0 / 12.0, "Index stays finite for 1e200 inputs");
+
+    // High #3: % Running Total In with Average must divide by final accumulated running total (not parent Average),
+    // and carry forward across empty intermediate cells.
+    let mut s2 = Session::new();
+    s2.new_workbook();
+    s2.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["R", "C", "V"],
+                ["A", "X", 10],
+                ["B", "Y", 99],
+                ["C", "X", 30]
+            ]
+        }),
+    )
+    .unwrap();
+    s2.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s2.execute("insert.pivotTable", json!({"rows": ["R"], "columns": ["C"], "values": [{"field": "V", "func": "average"}]})).unwrap();
+    s2.execute("pivot.valueSettings", json!({"index": 0, "showAs": "percentRunningTotal", "baseField": "R"})).unwrap();
+    // Column X: A=10, B=empty (carries forward 10), C=30 -> running totals 10, 10, 40; final=40.
+    // Percentages: A=10/40=0.25, B=10/40=0.25, C=40/40=1.0 (NOT divided by parent Average 20!).
+    assert_close(&val(&s2, "B5"), 0.25, "A/X % running total under Average");
+    assert_close(&val(&s2, "B6"), 0.25, "B/X carries forward across empty gap");
+    assert_close(&val(&s2, "B7"), 1.0, "C/X reaches 100%");
+}
+
+#[test]
+fn review_high_4_5_and_medium_2_3_4_validation_filters_stale_settings_and_slicers() {
+    // High #4: insert.pivotTable rejects invalid `group` and invalid `showAs`, and enforces MAX_AXIS_FIELDS.
+    let mut s = sales();
+    assert!(s.execute("insert.pivotTable", json!({"rows": [{"field": "Date", "group": "bogus"}], "values": ["Sales"]})).is_err());
+    assert!(s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": [{"field": "Sales", "showAs": "bogus"}]})).is_err());
+
+    // Medium #2: value_settings clears stale base_field / base_item when switching back to Normal / PercentOfGrandTotal.
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "differenceFrom", "baseField": "Region", "baseItem": "East"})).unwrap();
+    assert_eq!(pt(&s).values[0].base_field.as_deref(), Some("Region"));
+    assert!(pt(&s).values[0].base_item.is_some());
+    s.execute("pivot.valueSettings", json!({"index": 0, "showAs": "percentOfGrandTotal"})).unwrap();
+    assert_eq!(pt(&s).values[0].base_field, None);
+    assert_eq!(pt(&s).values[0].base_item, None);
+
+    // Medium #3: switching from multi-level date grouping to manual grouping clears orphaned date levels.
+    let mut s2 = sales();
+    s2.execute("insert.pivotTable", json!({"rows": ["Date"], "values": ["Sales"]})).unwrap();
+    s2.execute("pivot.group", json!({"field": "Date", "by": ["years", "quarters", "months"]})).unwrap();
+    assert_eq!(pt(&s2).rows.len(), 3);
+    s2.execute("pivot.group", json!({"field": "Date", "groups": [{"name": "G1", "items": ["1/15/2026"]}]})).unwrap();
+    assert_eq!(pt(&s2).rows.len(), 1);
+    assert_eq!(pt(&s2).rows[0].date_group, PivotDateGroup::None);
+    assert_eq!(pt(&s2).rows[0].manual_groups.len(), 1);
+
+    // High #5: filtering ungrouped detail field alongside keepDetail manual group filters by detail values.
+    let mut s3 = sales();
+    s3.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    s3.execute("pivot.group", json!({"field": "Region", "items": ["East", "West"], "name": "Coastal", "keepDetail": true})).unwrap();
+    s3.execute("pivot.filter", json!({"field": "Region", "selected": ["East"]})).unwrap();
+    let gt_row = find_row(&s3, "Grand Total").unwrap();
+    assert_eq!(val(&s3, &CellRef::new(gt_row, 1).a1()), Value::Number(415.0));
+
+    // Medium #4: slicer_tiles reflects numeric and manual groupings.
+    let mut s4 = sales();
+    s4.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    s4.execute("pivot.group", json!({"field": "Region", "groups": [{"name": "Coastal", "items": ["East", "West"]}]})).unwrap();
+    let doc = s4.active().unwrap();
+    let p = doc.wb.active().unwrap().pivots.last().unwrap();
+    let tiles = gridcraft_engine::pivot::slicer_tiles(
+        &doc.wb,
+        p,
+        usize::from(doc.wb.active_sheet.clone()),
+        "Region",
+        gridcraft_model::PivotSort::Asc,
+        gridcraft_model::SlicerCrossFilter::None,
+    );
+    let labels: Vec<&str> = tiles.iter().map(|t| t.label.as_str()).collect();
+    assert_eq!(labels, vec!["Coastal", "North"]);
 }

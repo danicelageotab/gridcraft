@@ -1,4 +1,4 @@
-use super::items::{Acc, ByValue, FieldGrouping, FieldItems, build_tree, collect_siblings, date_flags, field_grouping, label_passes, selects};
+use super::items::{Acc, ByValue, CompiledGrouping, FieldItems, build_tree, collect_siblings, date_flags, label_passes, selects};
 use super::output::{
     AggMap, CellKind, ColKind, ColSpec, Ctx, Grid, Line, LineKind, Output, RowKind, ValSrc, caption, data_cols_exceed_sheet, flatten_cols,
 };
@@ -79,14 +79,16 @@ struct AggregateInput<'a> {
     src: &'a Source,
     rows: &'a [(usize, &'a PivotField)],
     cols: &'a [(usize, &'a PivotField)],
+    row_groups: &'a [CompiledGrouping<'a>],
+    col_groups: &'a [CompiledGrouping<'a>],
     vals: &'a [(ValSrc, &'a PivotValue)],
     extra: &'a [usize],
-    filters: &'a [(usize, &'a PivotFilter, FieldGrouping<'a>, bool)],
+    filters: &'a [(usize, &'a PivotFilter, CompiledGrouping<'a>, bool)],
     filter_fmts: &'a [NumFmt],
     /// Each filter's selected Unicode-lowercase labels, so each record can probe by key.
     filter_sets: &'a [Option<HashSet<String>>],
     /// Label filters, with the source column, field grouping and number format of their field.
-    label_filters: &'a [(usize, &'a gridcraft_model::PivotLabelFilter, FieldGrouping<'a>, &'a NumFmt)],
+    label_filters: &'a [(usize, &'a gridcraft_model::PivotLabelFilter, CompiledGrouping<'a>, &'a NumFmt)],
     col_collapsed: &'a [HashSet<String>],
     row_fmts: &'a [NumFmt],
     col_fmts: &'a [NumFmt],
@@ -128,13 +130,13 @@ fn aggregate_record(
     for (((c, _, group, _), fmt), selected) in input.filters.iter().zip(input.filter_fmts).zip(input.filter_sets) {
         if let Some(selected) = selected {
             let value = rec.get(*c).unwrap_or(&Value::Empty);
-            if !selects(selected, input.wb, value, *group, fmt.display_code(input.wb.region)) {
+            if !selects(selected, input.wb, value, group, fmt.display_code(input.wb.region)) {
                 return Ok(());
             }
         }
     }
     for (c, filter, group, fmt) in input.label_filters {
-        if !label_passes(filter, input.wb, rec.get(*c).unwrap_or(&Value::Empty), *group, fmt.display_code(input.wb.region)) {
+        if !label_passes(filter, input.wb, rec.get(*c).unwrap_or(&Value::Empty), group, fmt.display_code(input.wb.region)) {
             return Ok(());
         }
     }
@@ -142,28 +144,18 @@ fn aggregate_record(
         return Ok(());
     }
     let mut row_path = Vec::with_capacity(input.rows.len());
-    for ((((column, field), items), fmt), dates) in input.rows.iter().zip(data.row_items.iter_mut()).zip(input.row_fmts).zip(input.row_dates) {
+    for (((((column, _), group), items), fmt), dates) in
+        input.rows.iter().zip(input.row_groups).zip(data.row_items.iter_mut()).zip(input.row_fmts).zip(input.row_dates)
+    {
         let date = dates.get(ri).copied().unwrap_or(false);
-        row_path.push(items.intern(
-            input.wb,
-            rec.get(*column).unwrap_or(&Value::Empty),
-            field_grouping(field),
-            fmt.display_code(input.wb.region),
-            date,
-            ri,
-        ));
+        row_path.push(items.intern(input.wb, rec.get(*column).unwrap_or(&Value::Empty), group, fmt.display_code(input.wb.region), date, ri));
     }
     let mut col_path = Vec::with_capacity(input.cols.len());
-    for ((((column, field), items), fmt), dates) in input.cols.iter().zip(data.col_items.iter_mut()).zip(input.col_fmts).zip(input.col_dates) {
+    for (((((column, _), group), items), fmt), dates) in
+        input.cols.iter().zip(input.col_groups).zip(data.col_items.iter_mut()).zip(input.col_fmts).zip(input.col_dates)
+    {
         let date = dates.get(ri).copied().unwrap_or(false);
-        col_path.push(items.intern(
-            input.wb,
-            rec.get(*column).unwrap_or(&Value::Empty),
-            field_grouping(field),
-            fmt.display_code(input.wb.region),
-            date,
-            ri,
-        ));
+        col_path.push(items.intern(input.wb, rec.get(*column).unwrap_or(&Value::Empty), group, fmt.display_code(input.wb.region), date, ri));
     }
     for row_depth in 0..=row_path.len() {
         for col_depth in 0..=col_path.len() {
@@ -422,25 +414,20 @@ struct ShowEnv<'a> {
     cache: &'a ShowCache,
 }
 
-type ReportFilter<'a> = (usize, &'a PivotFilter, FieldGrouping<'a>, bool);
+type ReportFilter<'a> = (usize, &'a PivotFilter, CompiledGrouping<'a>, bool);
 
-fn report_filters<'a>(pt: &'a PivotTable, src: &Source) -> (Vec<ReportFilter<'a>>, Vec<ReportFilter<'a>>) {
-    let axis_field = |name: &str| pt.rows.iter().chain(pt.columns.iter()).find(|f| f.source_col.eq_ignore_ascii_case(name));
+fn report_filters<'a>(pt: &'a PivotTable, src: &Source) -> (Vec<ReportFilter<'a>>, Vec<(usize, &'a PivotFilter)>) {
     let filters: Vec<_> = pt
         .filters
         .iter()
         .filter_map(|filter| {
             let column = src.col(&filter.source_col)?;
-            let af = axis_field(&filter.source_col);
-            let group = if filter.date_group != PivotDateGroup::None {
-                FieldGrouping::Date(filter.date_group)
-            } else {
-                af.map(field_grouping).unwrap_or_default()
-            };
-            Some((column, filter, group, af.is_none() && !filter.hidden))
+            let on_axis = pt.rows.iter().chain(pt.columns.iter()).any(|f| f.source_col.eq_ignore_ascii_case(&filter.source_col));
+            let group = CompiledGrouping::from_filter(pt, filter);
+            Some((column, filter, group, !on_axis && !filter.hidden))
         })
         .collect();
-    let shown = filters.iter().copied().filter(|filter| filter.3).collect();
+    let shown = filters.iter().filter(|f| f.3).map(|(c, f, _, _)| (*c, *f)).collect();
     (filters, shown)
 }
 
@@ -665,8 +652,10 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
     let field_fmt = |c: usize, f: &PivotField| f.number_format.clone().unwrap_or_else(|| fmt_of(c));
     let row_fmts: Vec<_> = rows.iter().map(|(c, f)| field_fmt(*c, f)).collect();
     let col_fmts: Vec<_> = cols.iter().map(|(c, f)| field_fmt(*c, f)).collect();
-    let row_dates: Vec<Vec<bool>> = rows.iter().map(|(c, f)| date_flags(wb, src, *c, field_grouping(f))).collect();
-    let col_dates: Vec<Vec<bool>> = cols.iter().map(|(c, f)| date_flags(wb, src, *c, field_grouping(f))).collect();
+    let row_groups: Vec<_> = rows.iter().map(|(_, f)| CompiledGrouping::from_field(f)).collect();
+    let col_groups: Vec<_> = cols.iter().map(|(_, f)| CompiledGrouping::from_field(f)).collect();
+    let row_dates: Vec<Vec<bool>> = rows.iter().zip(&row_groups).map(|((c, _), g)| date_flags(wb, src, *c, g)).collect();
+    let col_dates: Vec<Vec<bool>> = cols.iter().zip(&col_groups).map(|((c, _), g)| date_flags(wb, src, *c, g)).collect();
     // A label filter on a field no longer in Rows or Columns filters nothing.
     let label_filters: Vec<_> = pt
         .label_filters
@@ -674,7 +663,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
         .filter_map(|lf| {
             let c = src.col(&lf.source_col)?;
             let ((_, f), fmt) = rows.iter().zip(&row_fmts).chain(cols.iter().zip(&col_fmts)).find(|((fc, _), _)| *fc == c)?;
-            Some((c, lf, field_grouping(f), fmt))
+            Some((c, lf, CompiledGrouping::from_field(f), fmt))
         })
         .collect();
     let base = AggregateInput {
@@ -683,6 +672,8 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
         src,
         rows: &rows,
         cols: &cols,
+        row_groups: &row_groups,
+        col_groups: &col_groups,
         vals: &vals,
         extra: &extra,
         filters: &filters,
@@ -804,7 +795,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
     let mut g = Grid { rows: vec![], kinds: vec![], width };
 
     // ---- report filters
-    for (c, f, _, _) in &shown_filters {
+        for (c, f) in &shown_filters {
         let r = g.push_row(RowKind::Filter)?;
         let name = src.headers.get(*c).cloned().unwrap_or_default();
         let shown = match &f.selected {
@@ -988,17 +979,9 @@ fn fill_line_values(
         let (Some(spec), Some(vi)) = (specs.get(*si), &line_vi) else { continue };
         let Some((_, vdef)) = vals.get(*vi) else { continue };
         let cp = spec.path.as_slice();
-        let Some(raw) = show.lookup.get(rp, cp, *vi) else {
-            // No records: blank, or the "For empty cells show" caption (a number when it
-            // reads as one, as Excel stores `missingCaption="0"`).
-            if let Some(c) = &pt.empty_caption {
-                let v = c.trim().parse::<f64>().ok().filter(|x| x.is_finite()).map(Value::number).unwrap_or_else(|| Value::text(c.as_str()));
-                let fmt = if matches!(v, Value::Number(_)) { data_fmt.get(*vi).cloned().flatten() } else { None };
-                g.set(r, l + j, v, ck, 0, fmt);
-            }
-            continue;
-        };
-        let context = ShowContext {
+        let raw = show.lookup.get(rp, cp, *vi);
+        let has_records = raw.is_some();
+        let make_ctx = || ShowContext {
             row_path: rp,
             col_path: cp,
             value_index: *vi,
@@ -1010,25 +993,51 @@ fn fill_line_values(
             col_siblings: show.col_siblings,
             cache: show.cache,
         };
-        let shown = show_value(vdef, raw, show.lookup, &context);
-        if data.len() >= MAX_INDEXED_CELLS {
-            return Err(format!("A PivotTable report can have at most {MAX_INDEXED_CELLS} value cells."));
-        }
-        let mut items = item_refs(show.row_fields, show.row_items, rp);
-        items.extend(item_refs(show.col_fields, show.col_items, cp));
-        data.push(PivotDataCell {
-            data_field: vdef.name.clone(),
-            source_col: vdef.source_col.clone(),
-            items,
-            row: u32::try_from(r).unwrap_or(u32::MAX),
-            col: u32::try_from(l + j).unwrap_or(u32::MAX),
-        });
-        if let Some(pr) = probe.as_deref_mut() {
-            if pr.at == Some((r, l + j)) {
-                pr.hit = Some((rp.to_vec(), cp.to_vec()));
+        let shown = match raw {
+            Some(raw) => show_value(vdef, raw, show.lookup, &make_ctx()),
+            None if matches!(vdef.show_as, PivotShowAs::RunningTotal | PivotShowAs::PercentRunningTotal) => {
+                let carried = show_value(vdef, Value::Empty, show.lookup, &make_ctx());
+                if matches!(carried, Value::Empty) {
+                    if let Some(c) = &pt.empty_caption {
+                        let v = c.trim().parse::<f64>().ok().filter(|x| x.is_finite()).map(Value::number).unwrap_or_else(|| Value::text(c.as_str()));
+                        let fmt = if matches!(v, Value::Number(_)) { data_fmt.get(*vi).cloned().flatten() } else { None };
+                        g.set(r, l + j, v, ck, 0, fmt);
+                    }
+                    continue;
+                }
+                carried
             }
-            if let Some(cells) = pr.cells.as_mut() {
-                cells.insert((r, l + j));
+            None => {
+                // No records: blank, or the "For empty cells show" caption (a number when it
+                // reads as one, as Excel stores `missingCaption="0"`).
+                if let Some(c) = &pt.empty_caption {
+                    let v = c.trim().parse::<f64>().ok().filter(|x| x.is_finite()).map(Value::number).unwrap_or_else(|| Value::text(c.as_str()));
+                    let fmt = if matches!(v, Value::Number(_)) { data_fmt.get(*vi).cloned().flatten() } else { None };
+                    g.set(r, l + j, v, ck, 0, fmt);
+                }
+                continue;
+            }
+        };
+        if has_records {
+            if data.len() >= MAX_INDEXED_CELLS {
+                return Err(format!("A PivotTable report can have at most {MAX_INDEXED_CELLS} value cells."));
+            }
+            let mut items = item_refs(show.row_fields, show.row_items, rp);
+            items.extend(item_refs(show.col_fields, show.col_items, cp));
+            data.push(PivotDataCell {
+                data_field: vdef.name.clone(),
+                source_col: vdef.source_col.clone(),
+                items,
+                row: u32::try_from(r).unwrap_or(u32::MAX),
+                col: u32::try_from(l + j).unwrap_or(u32::MAX),
+            });
+            if let Some(pr) = probe.as_deref_mut() {
+                if pr.at == Some((r, l + j)) {
+                    pr.hit = Some((rp.to_vec(), cp.to_vec()));
+                }
+                if let Some(cells) = pr.cells.as_mut() {
+                    cells.insert((r, l + j));
+                }
             }
         }
         g.set(r, l + j, shown, ck, 0, data_fmt.get(*vi).cloned().flatten());

@@ -34,6 +34,38 @@ pub(super) fn filter(s: &mut Session, p: &Json) -> Result<Json> {
         Some(_) => return Err(bad(C, "`selected` is a list of item labels or null")),
     };
     update(s, p, |pt, src, _| {
+        if let Some((is_row, pos)) = axis_field_pos(pt, &field) {
+            let af = (if is_row { &pt.rows } else { &pt.columns })[pos].clone();
+            let multi_same = pt.axis().filter(|a| a.source_col.eq_ignore_ascii_case(&af.source_col)).count() > 1;
+            if multi_same || af.numeric_group.is_some() || !af.manual_groups.is_empty() {
+                let cap = multi_same.then(|| af.header().to_string());
+                let target_idx = pt.filters.iter().position(|f| {
+                    f.source_col.eq_ignore_ascii_case(&af.source_col)
+                        && f.date_group == af.date_group
+                        && f.numeric_group == af.numeric_group
+                        && f.manual_groups == af.manual_groups
+                        && f.field_caption.as_deref().map(str::to_ascii_lowercase) == cap.as_deref().map(str::to_ascii_lowercase)
+                });
+                match (target_idx, selected) {
+                    (Some(i), None) => {
+                        pt.filters.remove(i);
+                    }
+                    (Some(i), Some(sel)) => pt.filters[i].selected = Some(sel),
+                    (None, Some(sel)) => pt.filters.push(PivotFilter {
+                        source_col: af.source_col.clone(),
+                        selected: Some(sel),
+                        hidden: false,
+                        date_group: af.date_group,
+                        numeric_group: af.numeric_group,
+                        manual_groups: af.manual_groups.clone(),
+                        field_caption: cap,
+                    }),
+                    (None, None) => {}
+                }
+                pt.normalize_filter_groups();
+                return Ok(json!({"field": af.header()}));
+            }
+        }
         let field = canonical(C, src, &field)?;
         match pt.filters.iter().find(|f| f.source_col.eq_ignore_ascii_case(&field)) {
             Some(f) => {
@@ -381,12 +413,24 @@ fn apply_manual_grouping(
         let detail = PivotField { source_col: source_col.clone(), ..PivotField::default() };
         replace_axis_group(pt, is_row, &source_col, vec![parent, detail])?;
     } else {
-        let axis = if is_row { &mut pt.rows } else { &mut pt.columns };
-        let f = &mut axis[pos];
-        f.date_group = PivotDateGroup::None;
-        f.numeric_group = None;
-        f.manual_groups = resolved_groups;
-        f.collapsed_items.clear();
+        let has_date_siblings = (if is_row { &pt.rows } else { &pt.columns })
+            .iter()
+            .any(|f| f.source_col.eq_ignore_ascii_case(&source_col) && f.date_group != PivotDateGroup::None);
+        if has_date_siblings {
+            let replacement = PivotField {
+                source_col: source_col.clone(),
+                manual_groups: resolved_groups,
+                ..PivotField::default()
+            };
+            replace_axis_group(pt, is_row, &source_col, vec![replacement])?;
+        } else {
+            let axis = if is_row { &mut pt.rows } else { &mut pt.columns };
+            let f = &mut axis[pos];
+            f.date_group = PivotDateGroup::None;
+            f.numeric_group = None;
+            f.manual_groups = resolved_groups;
+            f.collapsed_items.clear();
+        }
     }
     pt.normalize_filter_groups();
     Ok(())

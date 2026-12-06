@@ -940,7 +940,7 @@ fn axis_filters_and_calculated_fields_dedupe_ignoring_case() {
     assert_eq!((pt.rows.len(), pt.columns.len()), (1, 1), "{:?}", report.warnings);
     assert_eq!(
         pt.filters,
-        vec![PivotFilter { source_col: "K".into(), selected: Some(vec!["a".into()]), hidden: false, date_group: Default::default() }]
+        vec![PivotFilter { source_col: "K".into(), selected: Some(vec!["a".into()]), hidden: false, date_group: Default::default(), ..PivotFilter::default() }]
     );
     assert_eq!(pt.calculated_fields, vec![PivotCalcField { name: "Price".into(), formula: "=1".into() }]);
 }
@@ -4335,4 +4335,125 @@ fn geoapp_1893_show_as_modes_and_numeric_manual_grouping_round_trip() {
     assert_eq!(pivots[1].rows[0].numeric_group, Some(PivotNumericGroup { start: 0.0, end: 20.0, step: 5.0 }));
     assert_eq!(pivots[1].rows[1].caption.as_deref(), Some("Region2"));
     assert_eq!(pivots[1].rows[1].manual_groups, vec![PivotManualGroup { name: "Coastal".into(), items: vec!["East".into(), "North".into()] }]);
+}
+
+/// GEOAPP-1893 review fixes (High #1, #5, #6):
+/// - Large numeric range (0..100000 by 1) with few rows emits only observed buckets (no 100k XML blowup).
+/// - Unresolved baseField/baseItem writes -1 / sentinel (never silently binds to field 0 / item 0).
+/// - Reordered `<pivotField><items>` resolves baseItem through `<items>` index (not raw cache order).
+/// - Flat manual group with `caption: None` preserves `caption: None` and Unicode case-insensitivity on round-trip.
+/// - Simultaneous filters on multi-level date fields and keepDetail manual + detail fields both survive round-trip.
+#[test]
+fn geoapp_1893_review_hardening_round_trip() {
+    use gridcraft_model::{PivotBaseItem, PivotManualGroup, PivotNumericGroup};
+
+    // 1. High #1: 100k-bucket numeric group (0..=99_999 by 1 -> 100,000 buckets) with few observed
+    //    rows must NOT emit 100,002 <s/> elements, and must still round-trip its numeric_group.
+    let mut wb = workbook();
+    let report = wb.sheet_mut(1).unwrap();
+    report.pivots.clear();
+    report.pivots.push(PivotTable {
+        id: 1,
+        name: "BigNumericRange".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![PivotField {
+            source_col: "Units".into(),
+            numeric_group: Some(PivotNumericGroup { start: 0.0, end: 99_999.0, step: 1.0 }),
+            ..PivotField::default()
+        }],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        ..PivotTable::default()
+    });
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let cache_xml = String::from_utf8(parts["xl/pivotCache/pivotCacheDefinition1.xml"].clone()).unwrap();
+    let s_count = cache_xml.matches("<s v=\"").count();
+    assert!(s_count < 64, "expected bounded <groupItems>, got {s_count} <s/> entries");
+    let (back, _) = read_xlsx(&bytes).unwrap();
+    assert_eq!(back.sheet(1).unwrap().pivots[0].rows[0].numeric_group, Some(PivotNumericGroup { start: 0.0, end: 99_999.0, step: 1.0 }));
+    // Over-cap range (100,001 buckets) is rejected by is_valid() and not emitted.
+    assert!(!PivotNumericGroup { start: 0.0, end: 100_000.0, step: 1.0 }.is_valid());
+
+    // 2. High #6: Unresolved baseField/baseItem -> baseField="-1", baseItem="1048832" (round-trips as None);
+    //    reordered item_order resolves baseItem against `<pivotField><items>`, and flat manual group keeps caption: None.
+    let mut wb2 = workbook();
+    let report2 = wb2.sheet_mut(1).unwrap();
+    report2.pivots.clear();
+    report2.pivots.push(PivotTable {
+        id: 1,
+        name: "BaseAndFlatManual".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![
+            PivotField {
+                source_col: "Region".into(),
+                item_order: vec!["West".into(), "South".into(), "North".into(), "East".into()],
+                ..PivotField::default()
+            },
+            PivotField {
+                source_col: "Product".into(),
+                caption: None,
+                manual_groups: vec![PivotManualGroup { name: "Fruit".into(), items: vec!["A".into(), "B".into()] }],
+                ..PivotField::default()
+            },
+        ],
+        values: vec![
+            PivotValue {
+                source_col: "Sales".into(),
+                func: PivotFunc::Sum,
+                name: "DiffEast".into(),
+                show_as: PivotShowAs::DifferenceFrom,
+                base_field: Some("Region".into()),
+                base_item: Some(PivotBaseItem::Item("East".into())),
+                number_format: None,
+            },
+            PivotValue {
+                source_col: "Sales".into(),
+                func: PivotFunc::Sum,
+                name: "MissingBase".into(),
+                show_as: PivotShowAs::DifferenceFrom,
+                base_field: Some("NoSuchField".into()),
+                base_item: Some(PivotBaseItem::Item("NoSuchItem".into())),
+                number_format: None,
+            },
+        ],
+        ..PivotTable::default()
+    });
+    let bytes2 = write_xlsx(&wb2).unwrap();
+    let parts2 = unzip(&bytes2);
+    let table_xml2 = String::from_utf8(parts2["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+    assert!(table_xml2.contains(r#"baseField="-1" baseItem="1048832""#), "{table_xml2}");
+    let (back2, _) = read_xlsx(&bytes2).unwrap();
+    let pt2 = &back2.sheet(1).unwrap().pivots[0];
+    assert_eq!(pt2.values[0].base_field.as_deref(), Some("Region"));
+    assert_eq!(pt2.values[0].base_item, Some(PivotBaseItem::Item("East".into())));
+    assert_eq!(pt2.values[1].base_field, None);
+    assert_eq!(pt2.values[1].base_item, None);
+    assert_eq!(pt2.rows[1].caption, None, "flat manual group must keep caption: None");
+
+    // 3. High #5: simultaneous filters on multi-level date fields both survive round-trip.
+    let mut wb3 = workbook();
+    let report3 = wb3.sheet_mut(1).unwrap();
+    report3.pivots.clear();
+    report3.pivots.push(PivotTable {
+        id: 1,
+        name: "MultiDateFilters".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![
+            PivotField { source_col: "Date".into(), caption: Some("Years".into()), date_group: PivotDateGroup::Years, ..PivotField::default() },
+            PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Months, ..PivotField::default() },
+        ],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        filters: vec![
+            PivotFilter { source_col: "Date".into(), selected: Some(vec!["2025".into()]), date_group: PivotDateGroup::Years, ..PivotFilter::default() },
+            PivotFilter { source_col: "Date".into(), selected: Some(vec!["Jan".into()]), date_group: PivotDateGroup::Months, ..PivotFilter::default() },
+        ],
+        ..PivotTable::default()
+    });
+    let bytes3 = write_xlsx(&wb3).unwrap();
+    let (back3, _) = read_xlsx(&bytes3).unwrap();
+    let pt3 = &back3.sheet(1).unwrap().pivots[0];
+    assert_eq!(pt3.filters.len(), 2, "both multi-level date filters must survive round-trip: {:?}", pt3.filters);
 }

@@ -39,17 +39,19 @@ type SliceKey = (bool, usize, Vec<u32>, Vec<u32>, Vec<u32>, usize);
 /// Key inside a per-(is_row, depth) item index: (prefix, suffix, other_path).
 type AxisSlice = (Vec<u32>, Vec<u32>, Vec<u32>);
 type ItemsBySlice = HashMap<AxisSlice, Vec<u32>>;
-type RunningTotals = (HashMap<u32, Result<f64, CellError>>, Result<f64, CellError>);
+type RunningTotals = (Vec<(usize, Value)>, Value);
+type SiblingPositions = HashMap<Vec<u32>, HashMap<u32, usize>>;
+type SliceIndex = (SiblingPositions, ItemsBySlice);
 
 #[derive(Default)]
 pub(super) struct ShowCache {
     /// Sorted unique sibling numbers for rank calculations.
     ranks: RefCell<HashMap<SliceKey, Vec<f64>>>,
-    /// Cumulative running totals and final total for each sibling slice.
+    /// Cumulative running totals (by sibling display position) and final accumulated total for each sibling slice.
     running: RefCell<HashMap<SliceKey, RunningTotals>>,
     /// Per-(is_row, depth) index of present items for each (prefix, suffix, other_path),
-    /// ordered by sibling display order.
-    items_by_slice: RefCell<HashMap<(bool, usize), ItemsBySlice>>,
+    /// ordered by sibling display order, alongside sibling display positions per prefix.
+    items_by_slice: RefCell<HashMap<(bool, usize), SliceIndex>>,
 }
 
 fn number(value: &Option<Value>) -> Option<f64> {
@@ -125,11 +127,11 @@ fn ensure_items_by_slice(lookup: &ValueLookup<'_>, axis: BaseAxis, ctx: &ShowCon
     }
     let (is_row, d) = key;
     let siblings = if is_row { ctx.row_siblings } else { ctx.col_siblings };
-    let mut positions: HashMap<&[u32], HashMap<u32, usize>> = HashMap::new();
+    let mut positions: HashMap<Vec<u32>, HashMap<u32, usize>> = HashMap::new();
     for (parent, items) in siblings {
         if parent.len() == d {
             let map = items.iter().enumerate().rev().map(|(at, item)| (*item, at)).collect();
-            positions.insert(parent.as_slice(), map);
+            positions.insert(parent.clone(), map);
         }
     }
     let mut map: ItemsBySlice = HashMap::new();
@@ -147,7 +149,7 @@ fn ensure_items_by_slice(lookup: &ValueLookup<'_>, axis: BaseAxis, ctx: &ShowCon
             items.dedup();
         }
     }
-    cache.insert(key, map);
+    cache.insert(key, (positions, map));
 }
 
 fn percent_of_parent_total(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, ctx: &ShowContext<'_>) -> Value {
@@ -155,8 +157,10 @@ fn percent_of_parent_total(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_
         return Value::Error(CellError::NA);
     };
     let parent = match axis {
-        BaseAxis::Row(d) if ctx.row_path.len() > d => lookup.get(&ctx.row_path[..d], ctx.col_path, ctx.value_index),
-        BaseAxis::Col(d) if ctx.col_path.len() > d => lookup.get(ctx.row_path, &ctx.col_path[..d], ctx.value_index),
+        BaseAxis::Row(d) if ctx.row_path.len() > d + 1 => lookup.get(&ctx.row_path[..=d], ctx.col_path, ctx.value_index),
+        BaseAxis::Row(d) if ctx.row_path.len() == d + 1 => lookup.get(&ctx.row_path[..d], ctx.col_path, ctx.value_index),
+        BaseAxis::Col(d) if ctx.col_path.len() > d + 1 => lookup.get(ctx.row_path, &ctx.col_path[..=d], ctx.value_index),
+        BaseAxis::Col(d) if ctx.col_path.len() == d + 1 => lookup.get(ctx.row_path, &ctx.col_path[..d], ctx.value_index),
         _ => Some(raw.clone()),
     };
     ratio(raw, parent)
@@ -173,9 +177,15 @@ fn index_value(raw: Value, lookup: &ValueLookup<'_>, ctx: &ShowContext<'_>) -> V
     }
     match (raw, grand, row_total, col_total) {
         (Value::Number(c), Some(Value::Number(g)), Some(Value::Number(r)), Some(Value::Number(k))) => {
-            let denom = r * k;
-            if denom == 0.0 { Value::Error(CellError::Div0) } else { Value::number((c * g) / denom) }
+            if r == 0.0 || k == 0.0 {
+                Value::Error(CellError::Div0)
+            } else {
+                let res = (c / r) * (g / k);
+                let val = if res.is_finite() { res } else { (c / k) * (g / r) };
+                Value::number(val)
+            }
         }
+        (Value::Number(_), _, _, _) => Value::Error(CellError::Div0),
         (v, _, _, _) => v,
     }
 }
@@ -236,7 +246,7 @@ fn difference_from(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, ctx: 
                     Value::number(x - y)
                 }
             }
-            (Value::Number(x), None) => {
+            (Value::Number(x), None | Some(Value::Empty)) => {
                 if as_percent {
                     Value::Error(CellError::Div0)
                 } else {
@@ -255,7 +265,7 @@ fn percent_of_item(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, ctx: 
         BaseLookup::SameItem(v) => ratio(v.clone(), Some(v)),
         BaseLookup::Base(base) => match (raw, base) {
             (Value::Error(e), _) | (_, Some(Value::Error(e))) => Value::Error(e),
-            (Value::Number(_), None | Some(Value::Number(0.0))) => Value::Error(CellError::Div0),
+            (Value::Number(_), None | Some(Value::Empty) | Some(Value::Number(0.0))) => Value::Error(CellError::Div0),
             (Value::Number(x), Some(Value::Number(y))) => Value::number(x / y),
             (v, _) => v,
         },
@@ -267,55 +277,66 @@ fn running_total(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, ctx: &S
         return Value::Error(CellError::NA);
     };
     let Some(AxisParts { prefix, cur, suffix, other }) = axis_parts(axis, ctx) else {
-        return Value::Empty;
+        // Keep Grand Total / above-base-field rows matching `integrated` (`0173a9ba`) & PR #21 for RunningTotal;
+        // `% Running Total In` leaves Grand Total blank.
+        return if as_percent { Value::Empty } else { raw };
     };
-    if !matches!(raw, Value::Number(_)) {
+    if matches!(raw, Value::Error(_)) {
         return raw;
     }
     ensure_items_by_slice(lookup, axis, ctx);
     let (is_row, d) = axis.key();
+    let cur_pos = {
+        let index = ctx.cache.items_by_slice.borrow();
+        let Some((positions, _)) = index.get(&(is_row, d)) else { return Value::Empty };
+        let Some(&pos) = positions.get(prefix).and_then(|p| p.get(&cur)) else { return Value::Empty };
+        pos
+    };
     let slice_key = (is_row, d, prefix.to_vec(), suffix.to_vec(), other.to_vec(), ctx.value_index);
     let mut cache = ctx.cache.running.borrow_mut();
-    let (by_item, all) = cache.entry(slice_key).or_insert_with(|| {
+    let (entries, final_total) = cache.entry(slice_key).or_insert_with(|| {
         let index = ctx.cache.items_by_slice.borrow();
-        let items =
-            index.get(&(is_row, d)).and_then(|m| m.get(&(prefix.to_vec(), suffix.to_vec(), other.to_vec()))).map(Vec::as_slice).unwrap_or(&[]);
+        let Some((positions, by_slice)) = index.get(&(is_row, d)) else {
+            return (Vec::new(), Value::Empty);
+        };
+        let pos_map = positions.get(prefix);
+        let items = by_slice.get(&(prefix.to_vec(), suffix.to_vec(), other.to_vec())).map(Vec::as_slice).unwrap_or(&[]);
         let mut total = 0.0;
+        let mut has_num = false;
         let mut err: Option<CellError> = None;
-        let mut by_item = HashMap::new();
+        let mut entries = Vec::new();
         for &item in items {
+            let Some(&item_pos) = pos_map.and_then(|p| p.get(&item)) else { continue };
             match axis_lookup(lookup, axis, prefix, item, suffix, other, ctx.value_index) {
                 Some(Value::Error(e)) => {
-                    if err.is_none() {
-                        err = Some(e);
-                    }
-                    by_item.entry(item).or_insert(Err(err.unwrap_or(e)));
+                    err = Some(e);
+                    entries.push((item_pos, Value::Error(e)));
+                    break;
                 }
                 Some(Value::Number(v)) => {
-                    if let Some(e) = err {
-                        by_item.entry(item).or_insert(Err(e));
-                    } else {
-                        total += v;
-                        by_item.entry(item).or_insert(Ok(total));
-                    }
+                    has_num = true;
+                    total += v;
+                    entries.push((item_pos, Value::number(total)));
                 }
                 _ => {}
             }
         }
-        (by_item, err.map_or(Ok(total), Err))
+        let final_total = match err {
+            Some(e) => Value::Error(e),
+            None if has_num => Value::number(total),
+            None => Value::Empty,
+        };
+        (entries, final_total)
     });
-    let cum = match by_item.get(&cur).copied().unwrap_or(*all) {
-        Ok(t) => Value::number(t),
-        Err(e) => Value::Error(e),
-    };
+    let idx = entries.partition_point(|(p, _)| *p <= cur_pos);
+    let cum = if idx == 0 { Value::Empty } else { entries[idx - 1].1.clone() };
     if !as_percent {
         return cum;
     }
-    let denom = match *all {
-        Ok(t) => Some(Value::number(t)),
-        Err(e) => Some(Value::Error(e)),
-    };
-    ratio(cum, denom)
+    if matches!(cum, Value::Empty) {
+        return Value::Empty;
+    }
+    ratio(cum, Some(final_total.clone()))
 }
 
 fn ranked_value(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, ctx: &ShowContext<'_>, ascending: bool) -> Value {
@@ -341,15 +362,17 @@ fn ranked_value(def: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, ctx: &Sh
     let mut cache = ctx.cache.ranks.borrow_mut();
     let sorted = cache.entry(slice_key).or_insert_with(|| {
         let index = ctx.cache.items_by_slice.borrow();
-        let items =
-            index.get(&(is_row, d)).and_then(|m| m.get(&(prefix.to_vec(), suffix.to_vec(), other.to_vec()))).map(Vec::as_slice).unwrap_or(&[]);
+        let items = index
+            .get(&(is_row, d))
+            .and_then(|(_, m)| m.get(&(prefix.to_vec(), suffix.to_vec(), other.to_vec())))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut all: Vec<f64> =
             items.iter().filter_map(|&item| number(&axis_lookup(lookup, axis, prefix, item, suffix, other, ctx.value_index))).collect();
         all.sort_by(f64::total_cmp);
         all.dedup();
         all
     });
-    // Excel PivotTable ranks are dense: ties share a rank and the next distinct value takes the
     // next integer (e.g. 5, 4, 3, 3, 4 rank 1, 2, 3, 3, 2 descending; 3, 2, 1, 1, 2 ascending).
     let rank = if ascending { sorted.partition_point(|v| *v < me) + 1 } else { sorted.len() - sorted.partition_point(|v| *v <= me) + 1 };
     Value::number(rank as f64)

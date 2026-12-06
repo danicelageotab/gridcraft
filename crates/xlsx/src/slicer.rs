@@ -419,7 +419,7 @@ pub fn resolve(
             match &selected {
                 Some(sel) => pt.set_filter(&def.source, Some(sel.clone()), group),
                 None => {
-                    pt.filters.push(PivotFilter { source_col: def.source.clone(), selected: None, hidden: true, date_group: group });
+                    pt.filters.push(PivotFilter { source_col: def.source.clone(), selected: None, hidden: true, date_group: group, ..PivotFilter::default() });
                     pt.normalize_filter_groups();
                 }
             }

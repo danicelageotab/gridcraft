@@ -140,27 +140,35 @@ pub(super) fn insert_pivot(s: &mut Session, p: &Json) -> Result<Json> {
                         )?;
                         if matches!(area, "rows" | "columns")
                             && let Some(raw_group) = f.get("group")
-                            && let Some(levels) = date_groups_param(raw_group)
-                            && levels.iter().all(|g| *g != PivotDateGroup::None)
-                            && src.col(n).and_then(|c| src.numeric.get(c).copied()).unwrap_or(false)
+                            && !raw_group.is_null()
                         {
-                            let axis = if area == "rows" { &mut pt.rows } else { &mut pt.columns };
-                            if let Some(pos) = axis.iter().position(|x| x.source_col.eq_ignore_ascii_case(n)) {
-                                let multi = levels.len() > 1;
-                                let total = levels.len();
-                                axis[pos].date_group = levels[0];
-                                if multi {
-                                    axis[pos].caption = Some(date_group_caption(levels[0]).into());
-                                    for (i, level) in levels.into_iter().enumerate().skip(1) {
-                                        axis.insert(
-                                            pos + i,
-                                            PivotField {
-                                                source_col: axis[pos].source_col.clone(),
-                                                caption: if i + 1 < total { Some(date_group_caption(level).into()) } else { None },
-                                                date_group: level,
-                                                ..PivotField::default()
-                                            },
-                                        );
+                            let levels = date_groups_param(raw_group)
+                                .ok_or_else(|| bad("insert.pivotTable", "invalid `group` (expected years, quarters, months, days, none, or an array)"))?;
+                            if levels.iter().all(|g| *g != PivotDateGroup::None)
+                                && src.col(n).and_then(|c| src.numeric.get(c).copied()).unwrap_or(false)
+                            {
+                                let extra_fields = levels.len().saturating_sub(1);
+                                if pt.rows.len() + pt.columns.len() + extra_fields > pv::MAX_AXIS_FIELDS {
+                                    return Err(other(format!("A PivotTable can have at most {} row and column fields.", pv::MAX_AXIS_FIELDS)));
+                                }
+                                let axis = if area == "rows" { &mut pt.rows } else { &mut pt.columns };
+                                if let Some(pos) = axis.iter().position(|x| x.source_col.eq_ignore_ascii_case(n)) {
+                                    let multi = levels.len() > 1;
+                                    let total = levels.len();
+                                    axis[pos].date_group = levels[0];
+                                    if multi {
+                                        axis[pos].caption = Some(date_group_caption(levels[0]).into());
+                                        for (i, level) in levels.into_iter().enumerate().skip(1) {
+                                            axis.insert(
+                                                pos + i,
+                                                PivotField {
+                                                    source_col: axis[pos].source_col.clone(),
+                                                    caption: if i + 1 < total { Some(date_group_caption(level).into()) } else { None },
+                                                    date_group: level,
+                                                    ..PivotField::default()
+                                                },
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -168,14 +176,20 @@ pub(super) fn insert_pivot(s: &mut Session, p: &Json) -> Result<Json> {
                         if area == "values"
                             && let Some(v) = pt.values.last_mut()
                         {
-                            if let Some(sa) = str_param(f, "showAs").and_then(show_as_param) {
-                                v.show_as = sa;
+                            if let Some(raw_sa) = str_param(f, "showAs") {
+                                v.show_as = show_as_param(raw_sa).ok_or_else(|| bad("insert.pivotTable", format!("unknown showAs `{raw_sa}`")))?;
                             }
                             if let Some(bf) = str_param(f, "baseField").map(str::trim).filter(|s| !s.is_empty()) {
                                 v.base_field = Some(bf.to_string());
                             }
                             if let Some(bi) = str_param(f, "baseItem").map(str::trim).filter(|s| !s.is_empty()) {
                                 v.base_item = Some(base_item_param(bi));
+                            }
+                            if !v.show_as.uses_base_field() {
+                                v.base_field = None;
+                            }
+                            if !v.show_as.uses_base_item() {
+                                v.base_item = None;
                             }
                         }
                     }
