@@ -326,7 +326,7 @@ fn write_headers(g: &mut Grid, input: HeaderInput<'_>) -> Result<(), String> {
             if l > 0 && k == 1 {
                 g.set(cap, 0, Value::text(val_name(0)), CellKind::Header, 0, None);
             }
-            let caption = if compact {
+            let caption = if compact || col_fields.len() > 1 {
                 col_caption.unwrap_or("Column Labels").to_string()
             } else {
                 col_fields.first().map(|f| f.header().to_string()).unwrap_or_default()
@@ -548,19 +548,40 @@ fn show_value(definition: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, con
 
 type ReportFilter<'a> = (usize, &'a PivotFilter, PivotDateGroup, bool);
 
-fn report_filters<'a>(pt: &'a PivotTable, src: &Source) -> (Vec<ReportFilter<'a>>, Vec<ReportFilter<'a>>) {
+fn report_filters<'a>(pt: &'a PivotTable, src: &Source) -> Vec<ReportFilter<'a>> {
     let on_axis = |name: &str| pt.rows.iter().chain(pt.columns.iter()).any(|f| f.source_col.eq_ignore_ascii_case(name));
-    let filters: Vec<_> = pt
-        .filters
+    pt.filters
         .iter()
         .filter_map(|filter| {
             let column = src.col(&filter.source_col)?;
             let group = pt.filter_group(filter);
             Some((column, filter, group, !on_axis(&filter.source_col) && !filter.hidden))
         })
-        .collect();
-    let shown = filters.iter().copied().filter(|filter| filter.3).collect();
-    (filters, shown)
+        .collect()
+}
+
+fn report_filter_caption(
+    wb: &Workbook,
+    src: &Source,
+    (col, filter, group, _): ReportFilter<'_>,
+    fmt: &NumFmt,
+    sel: Option<&HashSet<String>>,
+) -> String {
+    match (&filter.selected, sel) {
+        (None, _) => "(All)".to_string(),
+        (Some(v), _) if v.is_empty() => "(None)".to_string(),
+        (Some(v), _) if v.len() == 1 => v.first().cloned().unwrap_or_default(),
+        (Some(v), Some(keys)) if keys.len() == 1 => v.first().cloned().unwrap_or_default(),
+        (Some(_), Some(keys))
+            if !src.rows.is_empty() && {
+                let code = fmt.display_code(wb.region);
+                src.rows.iter().all(|rec| selects(keys, wb, rec.get(col).unwrap_or(&Value::Empty), group, code))
+            } =>
+        {
+            "(All)".to_string()
+        }
+        (Some(_), _) => "(Multiple Items)".to_string(),
+    }
 }
 
 fn values_position(pt: &PivotTable, src: &Source, value_count: usize) -> Option<usize> {
@@ -776,7 +797,8 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
     if vals.len() > MAX_VALUE_FIELDS {
         return Err(format!("A PivotTable can have at most {MAX_VALUE_FIELDS} value fields."));
     }
-    let (filters, shown_filters) = report_filters(pt, src);
+    let filters = report_filters(pt, src);
+    let has_shown_filters = filters.iter().any(|f| f.3);
 
     let k = vals.len();
     let empty = rows.is_empty() && cols.is_empty() && vals.is_empty();
@@ -939,7 +961,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
         row_levels
     };
     let mut width = l + data_cols.len();
-    if !shown_filters.is_empty() {
+    if has_shown_filters {
         width = width.max(2);
     }
     if empty {
@@ -949,18 +971,17 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
     let mut g = Grid { rows: vec![], kinds: vec![], width };
 
     // ---- report filters
-    for (c, f, _, _) in &shown_filters {
+    for ((&rf, fmt), sel) in filters.iter().zip(&filter_fmts).zip(&filter_sets) {
+        if !rf.3 {
+            continue;
+        }
         let r = g.push_row(RowKind::Filter)?;
-        let name = src.headers.get(*c).cloned().unwrap_or_default();
-        let shown = match &f.selected {
-            None => "(All)".to_string(),
-            Some(v) if v.len() == 1 => v.first().cloned().unwrap_or_default(),
-            Some(_) => "(Multiple Items)".to_string(),
-        };
+        let name = src.headers.get(rf.0).cloned().unwrap_or_default();
+        let shown = report_filter_caption(wb, src, rf, fmt, sel.as_ref());
         g.set(r, 0, Value::text(name), CellKind::Filter, 0, None);
         g.set(r, 1, Value::text(shown), CellKind::Filter, 0, None);
     }
-    if !shown_filters.is_empty() {
+    if has_shown_filters {
         g.push_row(RowKind::Blank)?;
     }
     let body_offset = g.rows.len() as u32;

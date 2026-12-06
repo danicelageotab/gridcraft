@@ -88,7 +88,8 @@ fn add_axis_buttons<'a>(sh: &Sheet, pivot: &'a PivotTable, body: u32, col: u32, 
             row_levels
         };
         let cell = CellRef::new(body, col + label_cols);
-        let caption = if compact { pivot.col_header_caption.as_deref().unwrap_or("Column Labels") } else { first.header() };
+        let caption =
+            if compact || pivot.columns.len() > 1 { pivot.col_header_caption.as_deref().unwrap_or("Column Labels") } else { first.header() };
         if has_caption(sh, cell, caption) {
             add(cell, Fields::Axis(&pivot.columns));
         }
@@ -183,6 +184,34 @@ mod tests {
             let f2 = CellRef::parse("F2").unwrap();
             assert!(buttons.contains_key(&f2), "{layout}: Column Labels filter button must sit at F2 (anchor col 0)");
             assert_eq!(buttons[&f2].fields.names().collect::<Vec<_>>(), ["Quarter"]);
+        }
+    }
+
+    #[test]
+    fn outline_and_tabular_multi_column_button_matches_column_labels_cell() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute(
+            "range.setValues",
+            json!({"range": "A1", "values": [
+                ["Region", "Quarter", "Channel", "Sales"], ["East", "Q1", "Web", 2], ["West", "Q2", "Store", 3]
+            ]}),
+        )
+        .unwrap();
+        s.execute(
+            "insert.pivotTable",
+            json!({
+                "source": "Sheet1!A1:D3", "destination": "Sheet1!F2", "rows": ["Region"],
+                "columns": ["Quarter", "Channel"], "values": ["Sales"]
+            }),
+        )
+        .unwrap();
+        for layout in ["outline", "tabular"] {
+            s.execute("pivot.layout", json!({"layout": layout})).unwrap();
+            let sh = s.active().unwrap().wb.active().unwrap();
+            let buttons = on_sheet(sh);
+            let col_btn = buttons.get(&CellRef::parse("G2").unwrap()).expect("Column Labels dropdown button");
+            assert_eq!(col_btn.fields.names().collect::<Vec<_>>(), ["Quarter", "Channel"], "{layout}");
         }
     }
 }
