@@ -2,9 +2,9 @@
 //! multi-filter origin stability, sheet-scoped defined names, sheet copy/delete, table
 //! conversion, cell/column shifts, and PivotChart/slicer lifecycle.
 
-use gridcraft_core::{CellRef, Value};
-use gridcraft_engine::Session;
-use gridcraft_model::{SlicerSource, Workbook};
+use gridcraft_core::{CellRef, RangeRef, Value};
+use gridcraft_engine::{DocState, Session, Trust};
+use gridcraft_model::{Cell, SlicerSource, Workbook};
 use serde_json::{Value as Json, json};
 
 fn run(s: &mut Session, cmd: &str, p: Json) -> Json {
@@ -102,6 +102,83 @@ fn h8_refresh_refuses_formatted_empty_cells_unless_replace_and_refuses_merged_ce
         .unwrap_err()
         .to_string();
     assert!(err.to_ascii_lowercase().contains("merged"), "expected merged-cell refusal, got: {err}");
+}
+
+#[test]
+fn h8_shrunk_report_drops_old_internal_merges_so_regrowth_succeeds() {
+    let mut s = sales_session();
+    run(&mut s, "insert.pivotTable", json!({"source": "A1:D5", "destination": "Sheet1!H3", "rows": ["Region"], "values": ["Sales"]}));
+    let initial_range = s.doc().unwrap().wb.sheet(0).unwrap().pivots[0].last_range.unwrap();
+    assert_eq!(initial_range.a1(), "H3:I6");
+
+    // Simulate an internal merge inside the bottom row of last_range (H6:I6) plus an unrelated
+    // external merge (K10:L11).
+    let internal_merge = RangeRef::parse("H6:I6").unwrap();
+    let external_merge = RangeRef::parse("K10:L11").unwrap();
+    {
+        let sh = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap();
+        sh.merges.push(internal_merge);
+        sh.merges.push(external_merge);
+    }
+
+    // Filter down to a single Region so the report shrinks to H3:I5 (H6:I6 is now in old \ area).
+    run(&mut s, "pivot.filter", json!({"pivot": "PivotTable1", "field": "Region", "selected": ["East"]}));
+    {
+        let sh = s.doc().unwrap().wb.sheet(0).unwrap();
+        assert_eq!(sh.pivots[0].last_range.unwrap().a1(), "H3:I5");
+        assert_eq!(sh.merges, vec![external_merge], "internal merge in old \\ area must be dropped while external merge stays");
+    }
+
+    // Clearing the filter regrows back to H3:I6 without hitting a stale merged-cell error.
+    run(&mut s, "pivot.filter", json!({"pivot": "PivotTable1", "field": "Region", "selected": null}));
+    let wb = &s.doc().unwrap().wb;
+    assert_eq!(wb.sheet(0).unwrap().pivots[0].last_range.unwrap().a1(), "H3:I6");
+    assert_eq!(cell_val(wb, 0, "I6"), Value::number(100.0));
+}
+
+#[test]
+fn h8_refresh_on_open_allows_format_only_cells_but_still_refuses_content() {
+    // 1. Empty last_range (e.g. Google Sheets export) with a format-only styled cell in the area.
+    let mut s = sales_session();
+    run(&mut s, "insert.pivotTable", json!({"source": "A1:D5", "destination": "Sheet1!H3", "rows": ["Region"], "values": ["Sales"]}));
+    let mut wb = Workbook::clone(&s.doc().unwrap().wb);
+    let old = wb.sheet(0).unwrap().pivots[0].last_range.unwrap();
+    wb.sheet_mut(0).unwrap().take_cells(old);
+    wb.sheet_mut(0).unwrap().pivots[0].last_range = None;
+    let mut styled = gridcraft_model::Style::default();
+    styled.font.bold = true;
+    let sid = wb.styles.intern(styled);
+    wb.sheet_mut(0).unwrap().set_cell(CellRef::parse("H5").unwrap(), Cell::styled(Value::Empty, sid));
+
+    let doc = DocState::new(wb, None, "gsheets.xlsx".into(), Trust::FromFile);
+    assert!(doc.open_notices.is_empty(), "format-only cell must not abort refresh_on_open: {:?}", doc.open_notices);
+    assert_eq!(doc.wb.sheet(0).unwrap().pivots[0].last_range.unwrap().a1(), "H3:I6");
+    assert_eq!(cell_val(&doc.wb, 0, "I6"), Value::number(100.0));
+
+    // 2. Expanding refresh_on_load pivot: succeeds over a format-only neighbour cell.
+    let mut s2 = sales_session();
+    run(&mut s2, "insert.pivotTable", json!({"source": "A1:D5", "destination": "Sheet1!H3", "rows": ["Region"], "values": ["Sales"]}));
+    run(&mut s2, "pivot.filter", json!({"pivot": "PivotTable1", "field": "Region", "selected": ["East"]}));
+    run(&mut s2, "home.fillColor", json!({"range": "H6", "color": "#FFEEAA"}));
+    let mut wb_fmt = Workbook::clone(&s2.doc().unwrap().wb);
+    {
+        let pt = &mut wb_fmt.sheet_mut(0).unwrap().pivots[0];
+        pt.set_filter("Region", None, pt.field_group("Region"));
+        pt.import.refresh_on_load = true;
+    }
+    let mut wb_content = wb_fmt.clone();
+    wb_content.sheet_mut(0).unwrap().set_cell(CellRef::parse("H6").unwrap(), Cell::value(Value::text("Keep me")));
+
+    let doc_fmt = DocState::from_saved(wb_fmt, None, "styled.xlsx".into(), Trust::FromFile);
+    assert!(doc_fmt.open_notices.is_empty(), "expanding refresh_on_open over format-only cell must succeed: {:?}", doc_fmt.open_notices);
+    assert_eq!(doc_fmt.wb.sheet(0).unwrap().pivots[0].last_range.unwrap().a1(), "H3:I6");
+    assert_eq!(cell_val(&doc_fmt.wb, 0, "I6"), Value::number(100.0));
+
+    // 3. Expanding refresh_on_load pivot over a cell with actual content still refuses with notice.
+    let doc_content = DocState::from_saved(wb_content, None, "blocked.xlsx".into(), Trust::FromFile);
+    assert_eq!(doc_content.open_notices.len(), 1, "expected refresh_on_open notice when content blocks expansion");
+    assert_eq!(cell_val(&doc_content.wb, 0, "H6"), Value::text("Keep me"));
+    assert_eq!(doc_content.wb.sheet(0).unwrap().pivots[0].last_range.unwrap().a1(), "H3:I5");
 }
 
 // ---------------------------------------------------------------- H9
