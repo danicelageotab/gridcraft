@@ -228,18 +228,98 @@ fn pivot_pane_defer_layout_update_stages_edits_until_update_or_uncheck() {
     assert!(h.query_by_label("Quarter ▾").is_some(), "pane well preview immediately shows the staged chip");
     assert!(!h.get_by_label("Update").accesskit_node().is_disabled(), "Update enables once edits are pending");
 
-    // Click Update to apply all staged edits.
+    // Unrelated cell edits must not wipe staged layout edits.
+    h.state_mut().session.execute("cell.set", json!({"cell": "Z10", "input": "42"})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label("Quarter ▾").is_some(), "unrelated cell edit must preserve staged preview");
+    assert!(!h.get_by_label("Update").accesskit_node().is_disabled(), "Update stays enabled after unrelated cell edit");
+
+    // Stage a second edit, then click Update: both apply as one undo step.
+    click(&mut h, "Add to…: Units");
+    click(&mut h, "Add to Values");
+    let undo_before = h.state().session.active().unwrap().undo.len();
     click(&mut h, "Update");
     assert_eq!(pivot(&h).columns.len(), 1);
     assert_eq!(pivot(&h).columns[0].source_col, "Quarter");
+    assert_eq!(pivot(&h).values.len(), 2);
+    assert_eq!(h.state().session.active().unwrap().undo.len(), undo_before + 1, "flushing multiple staged edits must create one single undo step");
     assert!(h.get_by_label("Update").accesskit_node().is_disabled(), "Update disables after flushing");
 
-    // Stage another edit and uncheck Defer Layout Update: pending edits flush automatically.
+    // One Undo reverts all flushed edits together.
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(pivot(&h).columns.is_empty());
+    assert_eq!(pivot(&h).values.len(), 1);
+
+    // Stage an edit and uncheck Defer Layout Update: pending edits flush automatically.
     click(&mut h, "Add to…: Units");
     click(&mut h, "Add to Values");
     assert_eq!(pivot(&h).values.len(), 1, "still deferred before unchecking");
     click(&mut h, "Defer Layout Update");
     assert_eq!(pivot(&h).values.len(), 2, "unchecking Defer Layout Update flushes staged edits");
+}
+
+#[test]
+fn defer_layout_flush_rolls_back_atomically_on_mid_queue_error() {
+    let mut h = harness(pivot_session());
+    click(&mut h, "Defer Layout Update");
+    click(&mut h, "Add to…: Quarter");
+    click(&mut h, "Add to Column Labels");
+    // Queue an invalid command after a valid one to verify transactional rollback.
+    let base = h.state_mut().session.run("pivot.fields", json!({})).unwrap();
+    h.state_mut().grid.pivot_defer.queue(&base, "pivot.addField", json!({"field": "NoSuchField", "area": "rows"}));
+    let undo_before = h.state().session.active().unwrap().undo.len();
+    click(&mut h, "Update");
+
+    assert!(h.state().message.is_some(), "mid-queue error must alert the user");
+    assert!(pivot(&h).columns.is_empty(), "earlier valid edit must roll back when a later edit fails");
+    assert_eq!(h.state().session.active().unwrap().undo.len(), undo_before, "rolled-back flush must not add an undo step");
+}
+
+#[test]
+fn table_design_jtv_keytip_respects_contextual_gating() {
+    let send_seq = |h: &mut Harness, seq: &str| {
+        let tap = |h: &mut Harness, events: Vec<Event>| {
+            h.input_mut().events.extend(events);
+            h.run_steps(2);
+        };
+        tap(
+            h,
+            vec![
+                Event::Key { key: egui::Key::F10, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                Event::Key { key: egui::Key::F10, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+            ],
+        );
+        for ch in seq.chars() {
+            let key = egui::Key::from_name(&ch.to_string()).expect("sequence letter maps to key");
+            tap(
+                h,
+                vec![
+                    Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                    Event::Text(key.name().to_ascii_lowercase()),
+                    Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+                ],
+            );
+        }
+        h.run_steps(4);
+    };
+
+    // F10, J, T, V outside a table: must not run table.summarizePivot or show an error.
+    let mut h = harness(sales_session());
+    send_seq(&mut h, "JTV");
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "JTV outside a table must be gated without error");
+    assert!(h.state().session.active().unwrap().wb.active().unwrap().pivots.is_empty());
+
+    // Inside a table: F10, J, T, V activates Table Design > Summarize with PivotTable.
+    let mut s = sales_session();
+    s.execute("selection.set", json!({"range": "A1:E4"})).unwrap();
+    s.execute("insert.table", json!({"name": "SalesTbl"})).unwrap();
+    s.execute("selection.set", json!({"cell": "B2"})).unwrap();
+    let mut h = harness(s);
+    send_seq(&mut h, "JTV");
+    let sh = h.state().session.active().unwrap().wb.active().unwrap();
+    assert_eq!(sh.pivots.len(), 1, "JTV inside a table must create a PivotTable");
+    assert_eq!(sh.pivots[0].source, "SalesTbl");
 }
 
 #[test]

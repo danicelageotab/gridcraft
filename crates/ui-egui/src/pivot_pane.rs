@@ -45,7 +45,9 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     let Some((_, base_info)) = app.grid.pivot_fields.clone() else { return };
     let Some(pivot_id) = base_info["id"].as_u64().and_then(|id| u32::try_from(id).ok()) else { return };
     let Some((doc_uid, revision, active_sheet)) = app.session.active().map(|d| (d.uid, d.revision, d.wb.active_sheet())) else { return };
-    app.grid.pivot_defer.sync(doc_uid, revision, pivot_id);
+    if app.grid.pivot_defer.sync(doc_uid, revision, pivot_id, &base_info) {
+        app.toast = Some((lang.tr("Staged PivotTable layout changes were discarded because the PivotTable layout changed.").into(), crate::now_ms()));
+    }
     let info = app.grid.pivot_defer.active_info(&base_info).clone();
     let staged = app.grid.pivot_defer.staged_count();
     let drag_id = egui::Id::unique(("pivot_fields_drag", doc_uid, revision, active_sheet, pivot_id, staged));
@@ -121,6 +123,7 @@ fn field_list(app: &mut SheetApp, ui: &mut Ui, layout: &FieldLayout<'_>, pivot_i
             shown += 1;
             let mut on = f["areas"].as_array().is_some_and(|a| !a.is_empty());
             let numeric = f["numeric"].as_bool().unwrap_or(false);
+            let date = f["date"].as_bool().unwrap_or(false);
             let calculated = f["calculated"].as_bool() == Some(true);
             let r = ui
                 .horizontal(|ui| {
@@ -134,12 +137,8 @@ fn field_list(app: &mut SheetApp, ui: &mut Ui, layout: &FieldLayout<'_>, pivot_i
             layout.drag_list_field(ui, &r, fname, calculated);
             if r.changed() {
                 if on {
-                    dispatch_layout(
-                        app,
-                        info,
-                        "pivot.addField",
-                        json!({"pivot": name, "field": fname, "area": if numeric { "values" } else { "rows" }}),
-                    );
+                    let area = if numeric && !date { "values" } else { "rows" };
+                    dispatch_layout(app, info, "pivot.addField", json!({"pivot": name, "field": fname, "area": area}));
                 } else {
                     dispatch_layout(app, info, "pivot.removeField", json!({"pivot": name, "field": fname}));
                 }

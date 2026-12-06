@@ -98,14 +98,18 @@ fn normalize_formula(formula: &str) -> String {
     if f.starts_with('=') { f.to_string() } else { format!("={f}") }
 }
 
-/// Formats a field name for use inside a calculated-field formula: bare for simple identifiers,
-/// single-quoted (with `'` doubled) otherwise.
+/// Formats a field name for use inside a calculated-field formula: bare for simple unambiguous
+/// identifiers, single-quoted (with `'` doubled) for spaces, punctuation, cell/R1C1 references,
+/// booleans, or Excel built-in function names.
 pub(crate) fn format_field_ref(name: &str) -> String {
     let simple = !name.is_empty()
         && name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
         && name.chars().all(|c| c.is_alphanumeric() || c == '_')
         && !name.eq_ignore_ascii_case("true")
-        && !name.eq_ignore_ascii_case("false");
+        && !name.eq_ignore_ascii_case("false")
+        && gridcraft_engine::core::CellRef::parse(name).is_none()
+        && !gridcraft_engine::core::is_r1c1_name(name)
+        && !gridcraft_engine::functions::is_known_function(name);
     if simple { name.to_string() } else { format!("'{}'", name.replace('\'', "''")) }
 }
 
@@ -343,13 +347,27 @@ mod tests {
     use super::{format_field_ref, insert_field_token};
 
     #[test]
-    fn format_field_ref_quotes_spaces_apostrophes_and_booleans() {
+    fn format_field_ref_quotes_spaces_apostrophes_cell_refs_and_keywords() {
         assert_eq!(format_field_ref("Sales"), "Sales");
+        assert_eq!(format_field_ref("Revenue"), "Revenue");
         assert_eq!(format_field_ref("Unit_Price"), "Unit_Price");
         assert_eq!(format_field_ref("Unit Price"), "'Unit Price'");
         assert_eq!(format_field_ref("O'Brien"), "'O''Brien'");
         assert_eq!(format_field_ref("TRUE"), "'TRUE'");
+        assert_eq!(format_field_ref("FALSE"), "'FALSE'");
         assert_eq!(format_field_ref("2025Sales"), "'2025Sales'");
+        assert_eq!(format_field_ref("Q1"), "'Q1'");
+        assert_eq!(format_field_ref("A1"), "'A1'");
+        assert_eq!(format_field_ref("XFD1048576"), "'XFD1048576'");
+        assert_eq!(format_field_ref("R1C1"), "'R1C1'");
+        assert_eq!(format_field_ref("R"), "'R'");
+        assert_eq!(format_field_ref("C"), "'C'");
+        assert_eq!(format_field_ref("RC"), "'RC'");
+        assert_eq!(format_field_ref("SUM"), "'SUM'");
+        assert_eq!(format_field_ref("sum"), "'sum'");
+        assert_eq!(format_field_ref("Rate"), "'Rate'");
+        assert_eq!(format_field_ref("IF"), "'IF'");
+        assert_eq!(format_field_ref("AVERAGE"), "'AVERAGE'");
     }
 
     #[test]
