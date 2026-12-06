@@ -1,17 +1,17 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use super::create::source_param;
+use super::create::{insert_sheet_before_active, source_param};
 use super::fields::{canonical, shift_values, update};
 use super::params::{group_param, layout_name};
 use super::{
-    Json, PivotDateGroup, PivotField, PivotFilter, PivotLayout, PivotSort, PivotTable, Result, Session, bad, bool_param, edit, find_pivot, json,
-    other, pv, str_param,
+    CellRef, Chart, Json, PivotDateGroup, PivotField, PivotFilter, PivotLayout, PivotSort, PivotTable, RangeRef, Result, Session, Workbook, bad,
+    bool_param, edit, find_pivot, json, other, pv, split_sheet, str_param,
 };
 
 pub(super) fn filter(s: &mut Session, p: &Json) -> Result<Json> {
     const C: &str = "pivot.filter";
     let field = str_param(p, "field").ok_or_else(|| bad(C, "missing `field`"))?.to_string();
-    let selected: Option<Vec<String>> = match p.get("selected") {
+    let explicit_keys: Option<Vec<String>> = match p.get("keys") {
         None | Some(Json::Null) => None,
         Some(Json::Array(a)) => {
             if a.len() > 100_000 {
@@ -19,31 +19,158 @@ pub(super) fn filter(s: &mut Session, p: &Json) -> Result<Json> {
             }
             let v: Vec<String> = a
                 .iter()
-                .map(|x| match x {
-                    Json::String(s) => s.clone(),
-                    Json::Null => "(blank)".into(),
-                    other => other.to_string(),
-                })
-                .collect();
+                .map(|x| x.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| bad(C, "`keys` is a list of item identity strings or null"))?;
             if v.is_empty() {
                 return Err(other("You must select at least one item."));
             }
             Some(v)
         }
+        Some(_) => return Err(bad(C, "`keys` is a list of item identity strings or null")),
+    };
+    enum SelectedEntry {
+        Typed { label: String, key: String, is_number: bool },
+        Label(String),
+    }
+    let mut entries: Vec<SelectedEntry> = Vec::new();
+    let mut has_typed = false;
+    let selected: Option<Vec<String>> = match p.get("selected") {
+        None | Some(Json::Null) => None,
+        Some(Json::Array(a)) => {
+            if a.len() > 100_000 {
+                return Err(bad(C, "too many items"));
+            }
+            let mut labels = Vec::with_capacity(a.len());
+            entries.reserve(a.len());
+            for x in a {
+                match x {
+                    Json::String(s) => {
+                        labels.push(s.clone());
+                        entries.push(SelectedEntry::Label(s.clone()));
+                    }
+                    Json::Null => {
+                        labels.push("(blank)".into());
+                        entries.push(SelectedEntry::Typed { label: "(blank)".into(), key: "\0b".into(), is_number: false });
+                        has_typed = true;
+                    }
+                    Json::Bool(b) => {
+                        let label = if *b { "TRUE" } else { "FALSE" };
+                        let key = if *b { "\0l:TRUE" } else { "\0l:FALSE" };
+                        labels.push(label.into());
+                        entries.push(SelectedEntry::Typed { label: label.into(), key: key.into(), is_number: false });
+                        has_typed = true;
+                    }
+                    Json::Number(num) => {
+                        let label = num.to_string();
+                        labels.push(label.clone());
+                        if let Some(n) = num.as_f64() {
+                            let n = if n == 0.0 { 0.0 } else { n };
+                            entries.push(SelectedEntry::Typed { label, key: format!("\0n:{}", n.to_bits()), is_number: true });
+                            has_typed = true;
+                        } else {
+                            entries.push(SelectedEntry::Label(label));
+                        }
+                    }
+                    other => {
+                        let label = other.to_string();
+                        labels.push(label.clone());
+                        entries.push(SelectedEntry::Label(label));
+                    }
+                }
+            }
+            if labels.is_empty() {
+                return Err(other("You must select at least one item."));
+            }
+            Some(labels)
+        }
         Some(Json::String(s)) => Some(vec![s.clone()]),
         Some(_) => return Err(bad(C, "`selected` is a list of item labels or null")),
     };
-    update(s, p, |pt, src, _| {
+    update(s, p, |pt, src, wb| {
         let field = canonical(C, src, &field)?;
+        let group =
+            pt.filters.iter().find(|f| f.source_col.eq_ignore_ascii_case(&field)).map_or_else(|| pt.implied_group(&field), |f| pt.filter_group(f));
+        let inferred_keys = if explicit_keys.is_none() && has_typed {
+            let numeric_unsupported = group != PivotDateGroup::None
+                && entries.iter().any(|e| {
+                    matches!(
+                        e,
+                        SelectedEntry::Typed { label, is_number: true, .. }
+                            if gridcraft_model::pivot_date_group_key(group, label).is_none()
+                    )
+                });
+            if numeric_unsupported {
+                None
+            } else {
+                let has_label = entries.iter().any(|e| matches!(e, SelectedEntry::Label(_)));
+                let by_label: HashMap<String, Vec<String>> = if has_label {
+                    let items = src.col(&field).map(|c| pv::distinct_items(wb, src, c, group, 100_000)).unwrap_or_default();
+                    let mut map: HashMap<String, Vec<String>> = HashMap::with_capacity(items.len());
+                    for it in items {
+                        map.entry(it.label.to_lowercase()).or_default().push(it.key.clone());
+                        if let Some(raw) = it.raw_key() {
+                            map.entry(raw.to_string()).or_default().push(it.key);
+                        }
+                    }
+                    map
+                } else {
+                    HashMap::new()
+                };
+                let mut resolved = Vec::with_capacity(entries.len());
+                let mut seen = HashSet::with_capacity(entries.len());
+                for entry in &entries {
+                    match entry {
+                        SelectedEntry::Typed { label, key, is_number } => {
+                            let k = if *is_number && group != PivotDateGroup::None {
+                                gridcraft_model::pivot_date_group_key(group, label).unwrap_or_else(|| key.clone())
+                            } else {
+                                key.clone()
+                            };
+                            if seen.insert(k.clone()) {
+                                resolved.push(k);
+                            }
+                        }
+                        SelectedEntry::Label(label) => {
+                            let lower = label.to_lowercase();
+                            if let Some(ks) = by_label.get(&lower) {
+                                for k in ks {
+                                    if seen.insert(k.clone()) {
+                                        resolved.push(k.clone());
+                                    }
+                                }
+                            } else {
+                                let fallback = gridcraft_model::pivot_date_group_key(group, label).unwrap_or_else(|| format!("\0t:{lower}"));
+                                if seen.insert(fallback.clone()) {
+                                    resolved.push(fallback);
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(resolved)
+            }
+        } else {
+            None
+        };
+        let keys = explicit_keys.or(inferred_keys);
+        let selected = match (selected, &keys) {
+            (Some(sel), _) => Some(sel),
+            (None, Some(ks)) => {
+                let items = src.col(&field).map(|c| pv::distinct_items(wb, src, c, group, 100_000)).unwrap_or_default();
+                let by_key: HashMap<&str, &str> = items.iter().map(|it| (it.key.as_str(), it.label.as_str())).collect();
+                Some(ks.iter().map(|k| by_key.get(k.as_str()).copied().unwrap_or(k.as_str()).to_string()).collect())
+            }
+            (None, None) => None,
+        };
         match pt.filters.iter().find(|f| f.source_col.eq_ignore_ascii_case(&field)) {
-            Some(f) => {
-                let group = pt.filter_group(f);
-                pt.set_filter(&field, selected, group);
+            Some(_) => {
+                pt.set_filter_with_keys(&field, selected, keys, group);
             }
             // A field in no area becomes a report filter.
             None => {
                 if let Some(sel) = selected {
-                    pt.filters.push(PivotFilter { source_col: field.clone(), selected: Some(sel), ..PivotFilter::default() });
+                    pt.filters.push(PivotFilter { source_col: field.clone(), selected: Some(sel), selected_keys: keys, ..PivotFilter::default() });
                 }
             }
         }
@@ -105,9 +232,33 @@ pub(super) fn group(s: &mut Session, p: &Json) -> Result<Json> {
                 return Err(other("Cannot group a field that has calculated items."));
             }
         }
+        let (prev, canonical) = {
+            let f = axis_field(C, pt, &field)?;
+            (f.date_group, f.source_col.clone())
+        };
+        let prev_filters: Vec<(usize, PivotDateGroup)> = pt
+            .filters
+            .iter()
+            .enumerate()
+            .filter(|(_, fl)| fl.source_col.eq_ignore_ascii_case(&canonical))
+            .map(|(i, fl)| (i, pt.filter_group(fl)))
+            .collect();
         let f = axis_field(C, pt, &field)?;
         f.date_group = by;
         f.collapsed_items.clear();
+        if prev != by {
+            for (i, fg) in prev_filters {
+                if fg == prev
+                    && let Some(fl) = pt.filters.get_mut(i)
+                {
+                    fl.selected = None;
+                    fl.selected_keys = None;
+                    fl.date_group = by;
+                }
+            }
+            pt.filters.retain(|fl| !(fl.source_col.eq_ignore_ascii_case(&canonical) && fl.selected.is_none() && fl.selected_keys.is_none()));
+            pt.normalize_filter_groups();
+        }
         Ok(json!({}))
     })
 }
@@ -165,6 +316,12 @@ pub(super) fn layout(s: &mut Session, p: &Json) -> Result<Json> {
     update(s, p, |pt, _, _| {
         if let Some(l) = lay {
             pt.layout = l;
+            for f in pt.rows.iter_mut().chain(pt.columns.iter_mut()) {
+                f.layout = None;
+                if l == PivotLayout::Tabular {
+                    f.subtotal_top = None;
+                }
+            }
             if l == PivotLayout::Tabular {
                 pt.subtotals_top = false;
             }
@@ -174,6 +331,9 @@ pub(super) fn layout(s: &mut Session, p: &Json) -> Result<Json> {
             pt.subtotals = on;
             for f in pt.rows.iter_mut().chain(pt.columns.iter_mut()) {
                 f.subtotal = None;
+                if top.is_some() {
+                    f.subtotal_top = None;
+                }
             }
             if let Some(t) = top {
                 pt.subtotals_top = t;
@@ -322,5 +482,160 @@ pub(super) fn delete(s: &mut Session, p: &Json) -> Result<Json> {
         }
         cx.structural = true;
         Ok(json!({}))
+    })
+}
+
+fn retarget_pivot_charts(wb: &mut Workbook, old_sheet: &str, old_name: &str, new_sheet: &str, new_name: &str) {
+    let new_link = pv::chart_link(new_sheet, new_name);
+    for i in 0..wb.sheets.len() {
+        let linked = |c: &Chart| c.pivot.as_deref().is_some_and(|l| pv::links_to(l, old_sheet, old_name));
+        if wb.sheet(i).is_some_and(|sh| sh.charts.iter().any(linked))
+            && let Some(sh) = wb.sheet_mut(i)
+        {
+            for c in sh.charts.iter_mut().filter(|c| linked(c)) {
+                c.pivot = Some(new_link.clone());
+            }
+        }
+    }
+}
+
+pub(super) fn rename(s: &mut Session, p: &Json) -> Result<Json> {
+    const C: &str = "pivot.rename";
+    let (si, pi) = find_pivot(s, p)?;
+    let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?.trim().to_string();
+    if name.is_empty() || name.chars().count() > 255 {
+        return Err(other("The PivotTable name is not valid."));
+    }
+    let (sheet_name, old_name) = {
+        let d = s.doc()?;
+        let sh = d.wb.sheet(si).ok_or_else(|| other("There's no such PivotTable."))?;
+        let pt = sh.pivots.get(pi).ok_or_else(|| other("There's no such PivotTable."))?;
+        if let Some(why) = pt.import.unrefreshable {
+            return Err(other(format!(
+                "PivotTable \"{}\" on sheet \"{}\" can't be renamed here: {}. It keeps the layout Excel saved.",
+                pt.name,
+                sh.name,
+                why.describe()
+            )));
+        }
+        if pt.name == name {
+            return Ok(json!({"name": name, "sheet": sh.name}));
+        }
+        let duplicate =
+            d.wb.sheets
+                .iter()
+                .enumerate()
+                .any(|(i, s)| s.pivots.iter().enumerate().any(|(j, x)| (i, j) != (si, pi) && x.name.eq_ignore_ascii_case(&name)));
+        if duplicate {
+            return Err(other("A PivotTable with that name already exists."));
+        }
+        (sh.name.clone(), pt.name.clone())
+    };
+    edit(s, |cx| {
+        let pt = cx.sheet_mut(si)?.pivots.get_mut(pi).ok_or_else(|| other("There's no such PivotTable."))?;
+        pt.name = name.clone();
+        retarget_pivot_charts(&mut cx.wb, &sheet_name, &old_name, &sheet_name, &name);
+        crate::cmd::slicer::retarget_pivot(&mut cx.wb, &sheet_name, &old_name, &sheet_name, &name);
+        cx.structural = true;
+        Ok(json!({"name": name, "sheet": sheet_name}))
+    })
+}
+
+fn qualify_moved_source(wb: &Workbook, src_si: usize, old_sheet: &str, pt: &mut PivotTable, dest_si: usize) {
+    if pt.cached.is_some() || gridcraft_core::split_sheet(&pt.source).0.is_some() {
+        return;
+    }
+    let raw = pt.source.trim();
+    let is_local_name = wb.names.iter().any(|n| n.scope == Some(src_si) && n.name.eq_ignore_ascii_case(raw));
+    if RangeRef::parse(raw).is_some() || is_local_name {
+        pt.source = format!("{}!{raw}", gridcraft_core::quote_sheet(old_sheet));
+        pt.binding = wb.bind_pivot_source(&pt.source, dest_si);
+    }
+}
+
+fn parse_move_target(wb: &Workbook, si: usize, dest: &str) -> Result<Option<(usize, CellRef)>> {
+    const C: &str = "pivot.move";
+    if dest.eq_ignore_ascii_case("new") || dest.is_empty() {
+        if wb.protected_structure {
+            return Err(other("The workbook is protected and cannot be changed."));
+        }
+        return Ok(None);
+    }
+    let (sh, body) = split_sheet(dest);
+    let target_si = match sh {
+        Some(n) => wb.sheet_index(&n).ok_or_else(|| bad(C, format!("no sheet named `{n}`")))?,
+        None => si,
+    };
+    let at = RangeRef::parse(body).map(|r| r.start).ok_or_else(|| bad(C, format!("not a cell: `{dest}`")))?;
+    Ok(Some((target_si, at)))
+}
+
+pub(super) fn move_pivot(s: &mut Session, p: &Json) -> Result<Json> {
+    const C: &str = "pivot.move";
+    let (si, pi) = find_pivot(s, p)?;
+    let dest = str_param(p, "destination").or_else(|| str_param(p, "location")).ok_or_else(|| bad(C, "missing `destination`"))?.trim().to_string();
+    let replace = bool_param(p, "replace").unwrap_or(false);
+    let (old_sheet, pt_name, target) = {
+        let d = s.doc()?;
+        let sh = d.wb.sheet(si).ok_or_else(|| other("There's no such PivotTable."))?;
+        let pt = sh.pivots.get(pi).ok_or_else(|| other("There's no such PivotTable."))?;
+        if let Some(why) = pt.import.unrefreshable {
+            return Err(other(format!(
+                "PivotTable \"{}\" on sheet \"{}\" can't be moved here: {}. It keeps the layout Excel saved.",
+                pt.name,
+                sh.name,
+                why.describe()
+            )));
+        }
+        let target = parse_move_target(&d.wb, si, &dest)?;
+        if target == Some((si, pt.anchor)) {
+            let area = pt.last_range.unwrap_or_else(|| RangeRef::new(pt.anchor, pt.anchor));
+            return Ok(json!({"name": pt.name, "sheet": sh.name, "anchor": pt.anchor.a1(), "range": area.a1()}));
+        }
+        if let Some((t_si, _)) = target
+            && t_si != si
+            && d.wb.sheet(t_si).is_some_and(|dest_sh| dest_sh.pivots.iter().any(|x| x.name.eq_ignore_ascii_case(&pt.name)))
+        {
+            return Err(other("A PivotTable with that name already exists."));
+        }
+        (sh.name.clone(), pt.name.clone(), target)
+    };
+    edit(s, |cx| {
+        let (src_si, dest_si, anchor) = match target {
+            Some((t_si, at)) => (si, t_si, at),
+            None => {
+                let new_si = insert_sheet_before_active(cx);
+                let shifted_si = if si >= new_si { si + 1 } else { si };
+                (shifted_si, new_si, CellRef::new(2, 0))
+            }
+        };
+        pv::clear_output(&mut cx.wb, src_si, pi);
+        cx.pivot_write_allowed = true;
+        let mut pt = {
+            let sh = cx.sheet_mut(src_si)?;
+            if pi >= sh.pivots.len() {
+                return Err(other("There's no such PivotTable."));
+            }
+            sh.pivots.remove(pi)
+        };
+        if dest_si != src_si {
+            qualify_moved_source(&cx.wb, src_si, &old_sheet, &mut pt, dest_si);
+        }
+        pt.anchor = anchor;
+        pt.last_range = None;
+        let dest_sh = cx.sheet_mut(dest_si)?;
+        dest_sh.pivots.push(pt);
+        let dest_pi = dest_sh.pivots.len() - 1;
+        let dest_sheet = dest_sh.name.clone();
+        if dest_si != src_si {
+            retarget_pivot_charts(&mut cx.wb, &old_sheet, &pt_name, &dest_sheet, &pt_name);
+            crate::cmd::slicer::retarget_pivot(&mut cx.wb, &old_sheet, &pt_name, &dest_sheet, &pt_name);
+        }
+        let area = cx.refresh_pivot_report(dest_si, dest_pi, replace).map_err(other)?;
+        let final_anchor = cx.wb.sheet(dest_si).and_then(|sh| sh.pivots.get(dest_pi)).map_or(anchor, |pt| pt.anchor);
+        cx.wb.set_active_sheet(dest_si);
+        *cx.sel = crate::Selection::at(final_anchor);
+        cx.structural = true;
+        Ok(json!({"name": pt_name, "sheet": dest_sheet, "anchor": final_anchor.a1(), "range": area.a1()}))
     })
 }

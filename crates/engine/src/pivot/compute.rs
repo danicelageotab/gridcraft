@@ -1,4 +1,6 @@
-use super::items::{Acc, ByValue, FieldItems, build_tree, collect_siblings, date_flags, distinct_labels, label_passes, selects};
+use super::items::{
+    Acc, ByValue, FieldItems, FilterSelection, build_tree, collect_siblings, date_flags, distinct_labels, item_label, label_passes, selects,
+};
 use super::output::{
     AggMap, CellKind, ColKind, ColSpec, Ctx, Grid, Line, LineKind, Output, RowKind, ValSrc, caption, data_cols_exceed_sheet, flatten_cols,
 };
@@ -83,8 +85,8 @@ struct AggregateInput<'a> {
     extra: &'a [usize],
     filters: &'a [(usize, &'a PivotFilter, PivotDateGroup, bool)],
     filter_fmts: &'a [NumFmt],
-    /// Each filter's selected Unicode-lowercase labels, so each record can probe by key.
-    filter_sets: &'a [Option<HashSet<String>>],
+    /// Each filter's compiled item selection (typed keys when set, else Unicode-lowercase labels).
+    filter_sets: &'a [Option<FilterSelection>],
     /// Label filters, with the source column, date grouping and number format of their field.
     label_filters: &'a [(usize, &'a gridcraft_model::PivotLabelFilter, PivotDateGroup, &'a NumFmt)],
     col_collapsed: &'a [HashSet<String>],
@@ -622,7 +624,10 @@ impl ValueLookup<'_> {
                         .col(name)
                         .and_then(|column| self.extra.iter().position(|extra_column| *extra_column == column))
                         .and_then(|index| accumulators.get(self.value_count + index))
-                        .map(|acc| acc.result(PivotFunc::Sum))
+                        .map(|acc| match acc.result(PivotFunc::Sum) {
+                            Value::Empty => Value::Number(0.0),
+                            v => v,
+                        })
                         .unwrap_or(Value::Number(0.0))
                 };
                 Some(self.calc.value(self.wb, *index, &sum))
@@ -662,7 +667,7 @@ impl ValueLookup<'_> {
             {
                 let fi = self.row_items.get(d)?;
                 let val = aci.set.value(self.wb, ci_idx, &|ref_name| {
-                    let Some(ref_id) = fi.find(ref_name) else { return Value::Empty };
+                    let Some(ref_id) = fi.find(ref_name, None) else { return Value::Empty };
                     let mut sub = row_path.to_vec();
                     sub[d] = ref_id;
                     self.get_inner(&sub, col_path, value_index, true).unwrap_or(Value::Empty)
@@ -677,7 +682,7 @@ impl ValueLookup<'_> {
             {
                 let fi = self.col_items.get(d)?;
                 let val = aci.set.value(self.wb, ci_idx, &|ref_name| {
-                    let Some(ref_id) = fi.find(ref_name) else { return Value::Empty };
+                    let Some(ref_id) = fi.find(ref_name, None) else { return Value::Empty };
                     let mut sub = col_path.to_vec();
                     sub[d] = ref_id;
                     self.get_inner(row_path, &sub, value_index, include_row_totals).unwrap_or(Value::Empty)
@@ -799,33 +804,40 @@ fn ratio(a: Value, b: Option<Value>) -> Value {
 /// once per displayed value (which rescanned the whole set every time).
 /// `(base axis, prefix before base field, suffix after base field, other-axis path, value index)`.
 type ShowKey = (BaseAxis, Vec<u32>, Vec<u32>, Vec<u32>, usize);
-/// Cumulative values by base-field item, and the total of all of them.
-type RunningTotals = (HashMap<u32, f64>, f64);
+/// Cumulative values sorted by base-field item position.
+type RunningTotals = Vec<(usize, Value)>;
 /// Items at `base_axis` depth that have an aggregate for `(prefix, suffix, other_path)`.
 type ItemsBySlice = HashMap<(Vec<u32>, Vec<u32>, Vec<u32>), Vec<u32>>;
+/// Sibling display positions indexed by `(prefix, item)` for one `BaseAxis`.
+type AxisPositions = HashMap<Vec<u32>, HashMap<u32, usize>>;
 
 #[derive(Default)]
 struct ShowCache {
     /// Ranked values' peer numbers, sorted ascending without repeats.
     ranks: std::cell::RefCell<HashMap<ShowKey, Vec<f64>>>,
-    /// Running totals by base-field item, with the total of all of them.
+    /// Cumulative running totals sorted by base-field item position.
     running: std::cell::RefCell<HashMap<ShowKey, RunningTotals>>,
+    /// Per base axis: sibling display positions by prefix.
+    positions: std::cell::RefCell<HashMap<BaseAxis, AxisPositions>>,
     /// Per base axis: items present for `(prefix, suffix, other_path)` in display order, built
     /// once from the report's aggregates so nested running totals and ranks visit only present
     /// intersections.
     items_by_slice: std::cell::RefCell<HashMap<BaseAxis, ItemsBySlice>>,
 }
 
-fn build_slice_index(axis: BaseAxis, lookup: &ValueLookup<'_>, siblings: &HashMap<Vec<u32>, Vec<u32>>) -> ItemsBySlice {
+fn build_positions(d: usize, siblings: &HashMap<Vec<u32>, Vec<u32>>) -> AxisPositions {
+    siblings
+        .iter()
+        .filter(|(p, _)| p.len() == d)
+        .map(|(p, items)| (p.clone(), items.iter().enumerate().rev().map(|(at, item)| (*item, at)).collect()))
+        .collect()
+}
+
+fn build_slice_index(axis: BaseAxis, lookup: &ValueLookup<'_>, positions: &AxisPositions) -> ItemsBySlice {
     let (on_rows, d) = match axis {
         BaseAxis::Row(d) => (true, d),
         BaseAxis::Col(d) => (false, d),
     };
-    let positions: HashMap<&[u32], HashMap<u32, usize>> = siblings
-        .iter()
-        .filter(|(p, _)| p.len() == d)
-        .map(|(p, items)| (p.as_slice(), items.iter().enumerate().rev().map(|(at, item)| (*item, at)).collect()))
-        .collect();
     let mut map = ItemsBySlice::new();
     for (row, col) in lookup.aggs.keys() {
         let (this, other) = if on_rows { (row, col) } else { (col, row) };
@@ -847,18 +859,22 @@ fn build_slice_index(axis: BaseAxis, lookup: &ValueLookup<'_>, siblings: &HashMa
     map
 }
 
-fn peer_value(axis: BaseAxis, prefix: &[u32], item: u32, suffix: &[u32], other: &[u32], value_index: usize, lookup: &ValueLookup<'_>) -> Option<f64> {
+fn peer_raw(axis: BaseAxis, prefix: &[u32], item: u32, suffix: &[u32], other: &[u32], value_index: usize, lookup: &ValueLookup<'_>) -> Option<Value> {
     let mut path = Vec::with_capacity(prefix.len() + 1 + suffix.len());
     path.extend_from_slice(prefix);
     path.push(item);
     path.extend_from_slice(suffix);
     match axis {
-        BaseAxis::Row(_) => number(&lookup.get(&path, other, value_index)),
-        BaseAxis::Col(_) => number(&lookup.get(other, &path, value_index)),
+        BaseAxis::Row(_) => lookup.get(&path, other, value_index),
+        BaseAxis::Col(_) => lookup.get(other, &path, value_index),
     }
 }
 
-fn running_total(definition: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, context: &ShowContext<'_>) -> Value {
+fn peer_value(axis: BaseAxis, prefix: &[u32], item: u32, suffix: &[u32], other: &[u32], value_index: usize, lookup: &ValueLookup<'_>) -> Option<f64> {
+    number(&peer_raw(axis, prefix, item, suffix, other, value_index, lookup))
+}
+
+fn running_total(definition: &PivotValue, _raw: Value, lookup: &ValueLookup<'_>, context: &ShowContext<'_>) -> Value {
     let axis = match resolve_base_axis(definition.base_field.as_ref(), context.row_fields, context.col_fields) {
         Ok(Some(axis)) => axis,
         Ok(None) => return Value::Empty,
@@ -871,38 +887,53 @@ fn running_total(definition: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, 
     if this_path.len() <= d {
         return Value::Empty;
     }
-    if !matches!(raw, Value::Number(_)) {
-        return raw;
-    }
     let prefix = &this_path[..d];
     let me = this_path[d];
     let suffix = &this_path[d + 1..];
+    let mut pos_cache = context.cache.positions.borrow_mut();
+    let positions = pos_cache.entry(axis).or_insert_with(|| build_positions(d, siblings));
+    let Some(&me_pos) = positions.get(prefix).and_then(|m| m.get(&me)) else {
+        return Value::Empty;
+    };
     let mut cache = context.cache.running.borrow_mut();
-    let (by_item, all) = cache.entry((axis, prefix.to_vec(), suffix.to_vec(), other_path.to_vec(), context.value_index)).or_insert_with(|| {
+    let entries = cache.entry((axis, prefix.to_vec(), suffix.to_vec(), other_path.to_vec(), context.value_index)).or_insert_with(|| {
         let mut total = 0.0;
-        let mut by_item = HashMap::new();
+        let mut entries = Vec::new();
+        let mut step = |item_pos: usize, item: u32| -> bool {
+            match peer_raw(axis, prefix, item, suffix, other_path, context.value_index, lookup) {
+                Some(Value::Number(value)) => {
+                    total += value;
+                    entries.push((item_pos, Value::number(total)));
+                    true
+                }
+                Some(Value::Error(e)) => {
+                    entries.push((item_pos, Value::Error(e)));
+                    false
+                }
+                _ => true,
+            }
+        };
         if suffix.is_empty() || lookup.has_calc_items {
-            for &item in siblings.get(prefix).into_iter().flatten() {
-                let Some(value) = peer_value(axis, prefix, item, suffix, other_path, context.value_index, lookup) else {
-                    continue;
-                };
-                total += value;
-                by_item.entry(item).or_insert(total);
+            for (item_pos, &item) in siblings.get(prefix).into_iter().flatten().enumerate() {
+                if !step(item_pos, item) {
+                    break;
+                }
             }
         } else {
             let mut index = context.cache.items_by_slice.borrow_mut();
-            let by_slice = index.entry(axis).or_insert_with(|| build_slice_index(axis, lookup, siblings));
+            let by_slice = index.entry(axis).or_insert_with(|| build_slice_index(axis, lookup, positions));
+            let pref_pos = positions.get(prefix);
             for &item in by_slice.get(&(prefix.to_vec(), suffix.to_vec(), other_path.to_vec())).into_iter().flatten() {
-                let Some(value) = peer_value(axis, prefix, item, suffix, other_path, context.value_index, lookup) else {
-                    continue;
-                };
-                total += value;
-                by_item.entry(item).or_insert(total);
+                let Some(&item_pos) = pref_pos.and_then(|m| m.get(&item)) else { continue };
+                if !step(item_pos, item) {
+                    break;
+                }
             }
         }
-        (by_item, total)
+        entries
     });
-    Value::number(by_item.get(&me).copied().unwrap_or(*all))
+    let idx = entries.partition_point(|(p, _)| *p <= me_pos);
+    if idx == 0 { Value::Empty } else { entries[idx - 1].1.clone() }
 }
 
 fn ranked_value(definition: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, context: &ShowContext<'_>) -> Value {
@@ -931,8 +962,10 @@ fn ranked_value(definition: &PivotValue, raw: Value, lookup: &ValueLookup<'_>, c
                 .filter_map(|&item| peer_value(axis, prefix, item, suffix, other_path, context.value_index, lookup))
                 .collect()
         } else {
+            let mut pos_cache = context.cache.positions.borrow_mut();
+            let positions = pos_cache.entry(axis).or_insert_with(|| build_positions(d, siblings));
             let mut index = context.cache.items_by_slice.borrow_mut();
-            let by_slice = index.entry(axis).or_insert_with(|| build_slice_index(axis, lookup, siblings));
+            let by_slice = index.entry(axis).or_insert_with(|| build_slice_index(axis, lookup, positions));
             by_slice
                 .get(&(prefix.to_vec(), suffix.to_vec(), other_path.to_vec()))
                 .into_iter()
@@ -980,23 +1013,33 @@ fn report_filter_caption(
     src: &Source,
     (col, filter, group, _): ReportFilter<'_>,
     fmt: &NumFmt,
-    sel: Option<&HashSet<String>>,
+    sel: Option<&FilterSelection>,
 ) -> String {
-    match (&filter.selected, sel) {
-        (None, _) => "(All)".to_string(),
-        (Some(v), _) if v.is_empty() => "(None)".to_string(),
-        (Some(v), _) if v.len() == 1 => v.first().cloned().unwrap_or_default(),
-        (Some(v), Some(keys)) if keys.len() == 1 => v.first().cloned().unwrap_or_default(),
-        (Some(_), Some(keys))
-            if !src.rows.is_empty() && {
-                let code = fmt.display_code(wb.region);
-                src.rows.iter().all(|rec| selects(keys, wb, rec.get(col).unwrap_or(&Value::Empty), group, code))
-            } =>
-        {
-            "(All)".to_string()
-        }
-        (Some(_), _) => "(Multiple Items)".to_string(),
+    let Some(s) = sel else {
+        return "(All)".to_string();
+    };
+    if s.is_empty() {
+        return "(None)".to_string();
     }
+    if s.len() == 1 {
+        if let Some(label) = filter.selected.as_deref().and_then(|v| v.first()) {
+            return label.clone();
+        }
+        let code = fmt.display_code(wb.region);
+        if let Some(label) = src.rows.iter().find_map(|rec| {
+            let v = rec.get(col).unwrap_or(&Value::Empty);
+            selects(s, wb, v, group, code).then(|| item_label(wb, v, group, code))
+        }) {
+            return label;
+        }
+    }
+    if !src.rows.is_empty() {
+        let code = fmt.display_code(wb.region);
+        if src.rows.iter().all(|rec| selects(s, wb, rec.get(col).unwrap_or(&Value::Empty), group, code)) {
+            return "(All)".to_string();
+        }
+    }
+    "(Multiple Items)".to_string()
 }
 
 fn values_position(pt: &PivotTable, src: &Source, value_count: usize) -> Option<usize> {
@@ -1055,7 +1098,10 @@ fn acc_value(input: &AggregateInput<'_>, calc: &CalcSet, accs: &[Acc], vi: usize
                     .col(name)
                     .and_then(|c| input.extra.iter().position(|x| *x == c))
                     .and_then(|j| accs.get(k + j))
-                    .map(|a| a.result(PivotFunc::Sum))
+                    .map(|a| match a.result(PivotFunc::Sum) {
+                        Value::Empty => Value::Number(0.0),
+                        v => v,
+                    })
                     .unwrap_or(Value::Number(0.0))
             };
             Some(calc.value(input.wb, *i, &sum))
@@ -1222,8 +1268,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
 
     // ---- aggregate
     let filter_fmts: Vec<_> = filters.iter().map(|f| fmt_of(f.0)).collect();
-    let filter_sets: Vec<Option<HashSet<String>>> =
-        filters.iter().map(|(_, field, _, _)| field.selected.as_ref().map(|s| s.iter().map(|v| v.to_lowercase()).collect())).collect();
+    let filter_sets: Vec<Option<FilterSelection>> = filters.iter().map(|(_, field, _, _)| FilterSelection::from_filter(field)).collect();
     let col_collapsed: Vec<HashSet<String>> = cols.iter().map(|(_, f)| f.collapsed_items.iter().map(|v| v.to_lowercase()).collect()).collect();
     let field_fmt = |c: usize, f: &PivotField| f.number_format.clone().unwrap_or_else(|| fmt_of(c));
     let row_fmts: Vec<_> = rows.iter().map(|(c, f)| field_fmt(*c, f)).collect();
@@ -1315,7 +1360,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
         let mut path = Vec::new();
         for ((_, o), oi) in others.iter().zip(other_items) {
             let Some(e) = f.sort_scope.iter().find(|e| e.is_of(o)) else { break };
-            match oi.find(&e.item) {
+            match oi.find(&e.item, e.item_key.as_deref()) {
                 Some(i) => path.push(i),
                 None => return Vec::new(),
             }
@@ -1564,6 +1609,14 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
     })
 }
 
+fn write_empty_caption(g: &mut Grid, r: usize, col: usize, ck: CellKind, pt: &PivotTable, data_fmt: &[Option<NumFmt>], vi: usize) {
+    if let Some(c) = &pt.empty_caption {
+        let v = c.trim().parse::<f64>().ok().filter(|x| x.is_finite()).map(Value::number).unwrap_or_else(|| Value::text(c.as_str()));
+        let fmt = if matches!(v, Value::Number(_)) { data_fmt.get(vi).cloned().flatten() } else { None };
+        g.set(r, col, v, ck, 0, fmt);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fill_line_values(
     g: &mut Grid,
@@ -1593,19 +1646,26 @@ fn fill_line_values(
         let (Some(spec), Some(vi)) = (specs.get(*si), &line_vi) else { continue };
         let Some((_, vdef)) = vals.get(*vi) else { continue };
         let cp = spec.path.as_slice();
-        let Some(raw) = lookup.get(rp, cp, *vi) else {
-            // No records: blank, or the "For empty cells show" caption (a number when it
-            // reads as one, as Excel stores `missingCaption="0"`).
-            if let Some(c) = &pt.empty_caption {
-                let v = c.trim().parse::<f64>().ok().filter(|x| x.is_finite()).map(Value::number).unwrap_or_else(|| Value::text(c.as_str()));
-                let fmt = if matches!(v, Value::Number(_)) { data_fmt.get(*vi).cloned().flatten() } else { None };
-                g.set(r, l + j, v, ck, 0, fmt);
-            }
-            continue;
-        };
+        let raw = lookup.get(rp, cp, *vi);
+        let has_records = raw.is_some();
         let context =
             ShowContext { row_path: rp, col_path: cp, value_index: *vi, row_fields, col_fields, row_siblings, col_siblings, cache: show_cache };
-        let shown = show_value(vdef, raw, lookup, &context);
+        let shown = match raw {
+            Some(raw) => show_value(vdef, raw, lookup, &context),
+            None if vdef.show_as == PivotShowAs::RunningTotal && (!rp.is_empty() || !cp.is_empty()) => {
+                match resolve_base_axis(vdef.base_field.as_ref(), row_fields, col_fields) {
+                    Ok(Some(_)) => running_total(vdef, Value::Empty, lookup, &context),
+                    _ => Value::Empty,
+                }
+            }
+            None => Value::Empty,
+        };
+        if !has_records && matches!(shown, Value::Empty) {
+            // No records and no carried-forward value: blank, or the "For empty cells show" caption
+            // (a number when it reads as one, as Excel stores `missingCaption="0"`).
+            write_empty_caption(g, r, l + j, ck, pt, data_fmt, *vi);
+            continue;
+        }
         if data.len() >= MAX_INDEXED_CELLS {
             return Err(format!("A PivotTable report can have at most {MAX_INDEXED_CELLS} value cells."));
         }
@@ -1618,7 +1678,7 @@ fn fill_line_values(
             row: u32::try_from(r).unwrap_or(u32::MAX),
             col: u32::try_from(l + j).unwrap_or(u32::MAX),
         });
-        if let Some(pr) = probe.as_deref_mut() {
+        if has_records && let Some(pr) = probe.as_deref_mut() {
             if pr.at == Some((r, l + j)) {
                 pr.hit = Some((rp.to_vec(), cp.to_vec()));
             }
@@ -1626,7 +1686,11 @@ fn fill_line_values(
                 cells.insert((r, l + j));
             }
         }
-        g.set(r, l + j, shown, ck, 0, data_fmt.get(*vi).cloned().flatten());
+        if matches!(shown, Value::Empty) && pt.empty_caption.is_some() {
+            write_empty_caption(g, r, l + j, ck, pt, data_fmt, *vi);
+        } else {
+            g.set(r, l + j, shown, ck, 0, data_fmt.get(*vi).cloned().flatten());
+        }
     }
     Ok(())
 }

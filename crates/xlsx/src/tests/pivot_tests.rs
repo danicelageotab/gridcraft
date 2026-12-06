@@ -930,10 +930,7 @@ fn axis_filters_and_calculated_fields_dedupe_ignoring_case() {
     let (wb, report) = read_xlsx(&with_pivot(table, Some(cache))).unwrap();
     let pt = &wb.sheet(0).unwrap().pivots[0];
     assert_eq!((pt.rows.len(), pt.columns.len()), (1, 1), "{:?}", report.warnings);
-    assert_eq!(
-        pt.filters,
-        vec![PivotFilter { source_col: "K".into(), selected: Some(vec!["a".into()]), hidden: false, date_group: Default::default() }]
-    );
+    assert_eq!(pt.filters, vec![PivotFilter { source_col: "K".into(), selected: Some(vec!["a".into()]), ..PivotFilter::default() }]);
     assert_eq!(pt.calculated_fields, vec![PivotCalcField { name: "Price".into(), formula: "=1".into() }]);
 }
 
@@ -1032,7 +1029,7 @@ fn values_on_rows_round_trip() {
     let (back, _) = read_xlsx(&bytes).unwrap();
     assert_eq!(back.sheet(1).unwrap().pivots, wb.sheet(1).unwrap().pivots);
 
-    // Σ Values in Columns is written after the last column field, its only place in the layout.
+    // Σ Values in Columns preserves its position among column fields.
     {
         let p = wb.sheet_mut(1).unwrap().pivots.get_mut(1).unwrap();
         p.values_on_rows = false;
@@ -1041,19 +1038,31 @@ fn values_on_rows_round_trip() {
     let bytes = write_xlsx(&wb).unwrap();
     let t2 = String::from_utf8(unzip(&bytes).get("xl/pivotTables/pivotTable2.xml").unwrap().clone()).unwrap();
     assert!(!t2.contains("dataOnRows"), "{t2}");
-    assert_eq!(axis_xs(&t2, "colFields").last(), Some(&-2), "{t2}");
+    assert_eq!(axis_xs(&t2, "colFields").first(), Some(&-2), "{t2}");
     let (back, _) = read_xlsx(&bytes).unwrap();
-    assert_eq!(back.sheet(1).unwrap().pivots[1].values_position, None);
+    assert_eq!(back.sheet(1).unwrap().pivots[1].values_position, Some(0));
 }
 
 #[test]
-fn values_ahead_of_column_fields_read_last() {
+fn values_ahead_of_column_fields_preserve_position() {
     let table = r#"<pivotTableDefinition name="ValuesFirst" cacheId="1"><location ref="C1:F4"/><pivotFields><pivotField axis="axisCol"><items><item x="0"/><item x="1"/><item t="default"/></items></pivotField><pivotField dataField="1"/></pivotFields><colFields count="2"><field x="-2"/><field x="0"/></colFields><dataFields><dataField name="Sum of V" fld="1"/><dataField name="Count of V" fld="1" subtotal="count"/></dataFields></pivotTableDefinition>"#;
-    let (wb, _) = read_xlsx(&with_pivot(table, Some(GOOD_CACHE))).unwrap();
+    let (mut wb, _) = read_xlsx(&with_pivot(table, Some(GOOD_CACHE))).unwrap();
+    {
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.set_cell(CellRef::new(0, 0), Cell::value(Value::text("K")));
+        sh.set_cell(CellRef::new(0, 1), Cell::value(Value::text("V")));
+        sh.set_cell(CellRef::new(1, 0), Cell::value(Value::text("East")));
+        sh.set_cell(CellRef::new(1, 1), Cell::value(Value::Number(10.0)));
+    }
     let pt = &wb.sheet(0).unwrap().pivots[0];
     assert_eq!((pt.columns.len(), pt.values.len()), (1, 2));
     assert!(!pt.values_on_rows);
-    assert_eq!(pt.values_position, None);
+    assert_eq!(pt.values_position, Some(0));
+    let bytes = write_xlsx(&wb).unwrap();
+    let t1 = String::from_utf8(unzip(&bytes).get("xl/pivotTables/pivotTable1.xml").unwrap().clone()).unwrap();
+    assert_eq!(axis_xs(&t1, "colFields"), vec![-2, 0], "{t1}");
+    let (back, _) = read_xlsx(&bytes).unwrap();
+    assert_eq!(back.sheet(0).unwrap().pivots[0].values_position, Some(0));
 }
 
 // As Excel saves them: `rowGrandTotals="0"` drops the Grand Total row under the report (leaving
@@ -4313,9 +4322,27 @@ fn multi_level_date_grouped_filters_round_trip_without_collision() {
     ];
     pt.columns = vec![field("Region")];
     pt.filters = vec![
-        PivotFilter { source_col: "Date".into(), selected: Some(vec!["2024".into()]), hidden: true, date_group: PivotDateGroup::Years },
-        PivotFilter { source_col: "Date".into(), selected: Some(vec!["Jan".into(), "Feb".into()]), hidden: true, date_group: PivotDateGroup::Months },
-        PivotFilter { source_col: "Channel".into(), selected: Some(vec!["Online".into()]), hidden: false, date_group: PivotDateGroup::None },
+        PivotFilter {
+            source_col: "Date".into(),
+            selected: Some(vec!["2024".into()]),
+            selected_keys: None,
+            hidden: true,
+            date_group: PivotDateGroup::Years,
+        },
+        PivotFilter {
+            source_col: "Date".into(),
+            selected: Some(vec!["Jan".into(), "Feb".into()]),
+            selected_keys: None,
+            hidden: true,
+            date_group: PivotDateGroup::Months,
+        },
+        PivotFilter {
+            source_col: "Channel".into(),
+            selected: Some(vec!["Online".into()]),
+            selected_keys: None,
+            hidden: false,
+            date_group: PivotDateGroup::None,
+        },
     ];
 
     let bytes = write_xlsx(&wb).unwrap();
@@ -4664,6 +4691,195 @@ fn pivot_timeline_round_trip_preserves_parts_remaps_ids_and_prunes_on_delete() {
     assert!(!parts3.keys().any(|k| k.starts_with("xl/timelineCaches/")), "timelineCaches should be pruned: {:?}", parts3.keys());
     let out_wb3 = String::from_utf8_lossy(&parts3["xl/workbook.xml"]);
     assert!(!out_wb3.contains("timelineCacheRefs"), "workbook timelineCacheRefs should be pruned: {out_wb3}");
+}
+
+#[test]
+fn typed_filter_identity_round_trips_number_vs_text_and_blank_vs_literal() {
+    let mut wb = Workbook::new();
+    {
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.name = "Data".into();
+        let rows: [[Value; 3]; 4] = [
+            [Value::text("Code"), Value::text("BlankCol"), Value::text("Sales")],
+            [Value::Number(100.0), Value::Empty, Value::Number(10.0)],
+            [Value::text("100"), Value::text("(blank)"), Value::Number(20.0)],
+            [Value::text("Other"), Value::text("Alpha"), Value::Number(5.0)],
+        ];
+        for (r, row) in rows.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                sh.set_cell(CellRef::new(r as u32, c as u32), Cell::value(v.clone()));
+            }
+        }
+    }
+    let num_100_key = gridcraft_model::pivot_item_key(gridcraft_core::DateSystem::default(), &Value::Number(100.0), PivotDateGroup::None);
+    let blank_key = gridcraft_model::pivot_item_key(gridcraft_core::DateSystem::default(), &Value::Empty, PivotDateGroup::None);
+    let pt = PivotTable {
+        name: "TypedFilterPivot".into(),
+        source: "Data!$A$1:$C$4".into(),
+        anchor: at("E1"),
+        rows: vec![field("Code")],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        filters: vec![
+            PivotFilter {
+                source_col: "Code".into(),
+                selected: Some(vec!["100".into()]),
+                selected_keys: Some(vec![num_100_key.clone()]),
+                ..PivotFilter::default()
+            },
+            PivotFilter {
+                source_col: "BlankCol".into(),
+                selected: Some(vec!["(blank)".into()]),
+                selected_keys: Some(vec![blank_key.clone()]),
+                ..PivotFilter::default()
+            },
+        ],
+        ..PivotTable::default()
+    };
+    wb.sheet_mut(0).unwrap().pivots.push(pt);
+
+    let saved = write_xlsx(&wb).unwrap();
+    let (back, report) = read_xlsx(&saved).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let bpt = &back.sheet(0).unwrap().pivots[0];
+    let code_f = bpt.filters.iter().find(|f| f.source_col == "Code").unwrap();
+    assert_eq!(code_f.selected_keys.as_deref(), Some(&[num_100_key][..]));
+    let blank_f = bpt.filters.iter().find(|f| f.source_col == "BlankCol").unwrap();
+    assert_eq!(blank_f.selected_keys.as_deref(), Some(&[blank_key][..]));
+}
+
+#[test]
+fn typed_filter_identity_preserves_keys_for_formatted_number_and_date_vs_text_and_slicer() {
+    let mut wb = Workbook::new();
+    let fmt_two_dec = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new("0.00"));
+    let fmt_date = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new("yyyy-mm-dd"));
+    let fmt_int = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new("0"));
+    let d_jan1 = date(2024, 1, 1);
+    {
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.name = "Data".into();
+        for (c, h) in ["Code", "When", "Score", "Sales"].iter().enumerate() {
+            sh.set_cell(CellRef::new(0, c as u32), Cell::value(Value::text(*h)));
+        }
+        // Row 1: Number(1) formatted "0.00" (raw "1", display "1.00"), Date 2024-01-01, Number(1.0) formatted "0"
+        sh.set_cell(CellRef::new(1, 0), Cell { value: Value::Number(1.0), formula: None, style: fmt_two_dec, rich: Default::default(), py: None });
+        sh.set_cell(CellRef::new(1, 1), Cell { value: Value::Number(d_jan1), formula: None, style: fmt_date, rich: Default::default(), py: None });
+        sh.set_cell(CellRef::new(1, 2), Cell { value: Value::Number(1.0), formula: None, style: fmt_int, rich: Default::default(), py: None });
+        sh.set_cell(CellRef::new(1, 3), Cell::value(Value::Number(10.0)));
+
+        // Row 2: Text("1.00"), Text("2024-01-01"), Number(1.4) formatted "0" (displays "1")
+        sh.set_cell(CellRef::new(2, 0), Cell::value(Value::text("1.00")));
+        sh.set_cell(CellRef::new(2, 1), Cell::value(Value::text("2024-01-01")));
+        sh.set_cell(CellRef::new(2, 2), Cell { value: Value::Number(1.4), formula: None, style: fmt_int, rich: Default::default(), py: None });
+        sh.set_cell(CellRef::new(2, 3), Cell::value(Value::Number(20.0)));
+    }
+    let text_code_key = gridcraft_model::pivot_item_key(gridcraft_core::DateSystem::default(), &Value::text("1.00"), PivotDateGroup::None);
+    let text_date_key = gridcraft_model::pivot_item_key(gridcraft_core::DateSystem::default(), &Value::text("2024-01-01"), PivotDateGroup::None);
+    let score_10_key = gridcraft_model::pivot_item_key(gridcraft_core::DateSystem::default(), &Value::Number(1.0), PivotDateGroup::None);
+
+    let mut report = Sheet::new("Report");
+    report.pivots.push(PivotTable {
+        id: 1,
+        name: "FormattedCollision".into(),
+        source: "Data!$A$1:$D$3".into(),
+        anchor: at("A1"),
+        rows: vec![field("Code")],
+        columns: vec![field("Score")],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        filters: vec![
+            PivotFilter {
+                source_col: "Code".into(),
+                selected: Some(vec!["1.00".into()]),
+                selected_keys: Some(vec![text_code_key.clone()]),
+                ..PivotFilter::default()
+            },
+            PivotFilter {
+                source_col: "When".into(),
+                selected: Some(vec!["2024-01-01".into()]),
+                selected_keys: Some(vec![text_date_key.clone()]),
+                ..PivotFilter::default()
+            },
+            PivotFilter {
+                source_col: "Score".into(),
+                selected: Some(vec!["1".into()]),
+                selected_keys: Some(vec![score_10_key.clone()]),
+                ..PivotFilter::default()
+            },
+        ],
+        ..PivotTable::default()
+    });
+    // Second PivotTable with NO pivot filter on Code; its selection comes purely from the slicer!
+    report.pivots.push(PivotTable {
+        id: 2,
+        name: "SlicerTarget".into(),
+        source: "Data!$A$1:$D$3".into(),
+        anchor: at("H1"),
+        rows: vec![field("Score")],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        filters: vec![PivotFilter {
+            source_col: "Code".into(),
+            selected: Some(vec!["1.00".into()]),
+            selected_keys: Some(vec![text_code_key.clone()]),
+            hidden: true,
+            ..PivotFilter::default()
+        }],
+        ..PivotTable::default()
+    });
+    report.slicers.push(Slicer {
+        id: 1,
+        source: SlicerSource::Pivot {
+            pivots: vec![SlicerPivot { sheet: "Report".into(), name: "SlicerTarget".into(), id: None }],
+            field: "Code".into(),
+            sort: PivotSort::Asc,
+            cross_filter: SlicerCrossFilter::ShowItemsWithDataAtTop,
+            show_missing: true,
+        },
+        caption: "Code".into(),
+        anchor: Anchor { cell: at("N1"), dx: 0.0, dy: 0.0, width: 180.0, height: 240.0, mode: AnchorMode::default() },
+        columns: 1,
+        name: "Code".into(),
+        style: String::new(),
+        row_height: None,
+        imported_cache: Default::default(),
+    });
+    wb.sheets.push(Arc::new(report));
+
+    let saved = write_xlsx(&wb).unwrap();
+    let (back, report) = read_xlsx(&saved).unwrap();
+    assert!(report.warnings.iter().all(|w| !w.contains("slicer") && !w.contains("PivotTable")), "{:?}", report.warnings);
+    let rsh = back.sheet(1).unwrap();
+    let p1 = rsh.pivots.iter().find(|p| p.name == "FormattedCollision").unwrap();
+    assert_eq!(p1.filters.iter().find(|f| f.source_col == "Code").unwrap().selected_keys.as_deref(), Some(&[text_code_key.clone()][..]));
+    assert_eq!(p1.filters.iter().find(|f| f.source_col == "When").unwrap().selected_keys.as_deref(), Some(&[text_date_key][..]));
+    assert_eq!(p1.filters.iter().find(|f| f.source_col == "Score").unwrap().selected_keys.as_deref(), Some(&[score_10_key][..]));
+
+    let p2 = rsh.pivots.iter().find(|p| p.name == "SlicerTarget").unwrap();
+    assert_eq!(p2.filters.iter().find(|f| f.source_col == "Code").unwrap().selected_keys.as_deref(), Some(&[text_code_key.clone()][..]));
+
+    // Also verify the slicer-only path (`slicer::resolve`): strip `h="1"` from SlicerTarget's
+    // pivotTable XML so the selection comes solely from `slicerCache1.xml`.
+    let mut parts = unzip(&saved);
+    for (name, data) in &mut parts {
+        if name.starts_with("xl/pivotTables/pivotTable")
+            && let Ok(xml_str) = String::from_utf8(data.clone())
+            && xml_str.contains("name=\"SlicerTarget\"")
+        {
+            *data = xml_str.replace(" h=\"1\"", "").into_bytes();
+        }
+    }
+    let mut buf = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, data) in &parts {
+            zw.start_file(name, opts).unwrap();
+            std::io::Write::write_all(&mut zw, data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    let (back_slicer, report_slicer) = read_xlsx(&buf).unwrap();
+    assert!(report_slicer.warnings.iter().all(|w| !w.contains("slicer") && !w.contains("PivotTable")), "{:?}", report_slicer.warnings);
+    let p2_slicer = back_slicer.sheet(1).unwrap().pivots.iter().find(|p| p.name == "SlicerTarget").unwrap();
+    assert_eq!(p2_slicer.filters.iter().find(|f| f.source_col == "Code").unwrap().selected_keys.as_deref(), Some(&[text_code_key][..]));
 }
 
 /// GEOAPP-1889: x14 PivotTable slicer lists are regenerated by the slicer writer, so an unknown
@@ -5502,6 +5718,70 @@ fn pivot_timeline_pruned_when_deleted_pivot_replaced_by_new_pivot_with_same_name
     assert!(!wb_xml.contains("timelineCacheRefs") && !wb_xml.contains("timelineCachePivotCaches"), "{wb_xml}");
     let sh_xml = String::from_utf8_lossy(&parts["xl/worksheets/sheet1.xml"]);
     assert!(!sh_xml.contains("timelineRef") && !sh_xml.contains("<drawing "), "{sh_xml}");
+}
+
+/// GEOAPP-1899: per-field `compact`, `outline`, and `subtotalTop` attributes on `<pivotField>`
+/// are preserved on read and emitted per field on save without losing mixed-field layouts.
+#[test]
+fn per_field_layout_and_subtotal_top_round_trip() {
+    let table = r#"<pivotTableDefinition name="MixedLayout" cacheId="1" outline="1" outlineData="1"><location ref="E1:G10"/><pivotFields count="4"><pivotField axis="axisRow" showAll="0"><items count="2"><item x="0"/><item t="default"/></items></pivotField><pivotField axis="axisRow" compact="0" showAll="0" subtotalTop="0"><items count="2"><item x="0"/><item t="default"/></items></pivotField><pivotField axis="axisCol" compact="0" outline="0" showAll="0" defaultSubtotal="0" subtotalTop="0"><items count="2"><item x="0"/><item t="default"/></items></pivotField><pivotField dataField="1" showAll="0"/></pivotFields><rowFields count="2"><field x="0"/><field x="1"/></rowFields><colFields count="1"><field x="2"/></colFields><dataFields count="1"><dataField name="Sum of Sales" fld="3"/></dataFields></pivotTableDefinition>"#;
+    let cache = r#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" recordCount="1"><cacheSource type="worksheet"><worksheetSource ref="A1:D2" sheet="Data"/></cacheSource><cacheFields count="4"><cacheField name="Region"><sharedItems><s v="East"/></sharedItems></cacheField><cacheField name="City"><sharedItems><s v="NYC"/></sharedItems></cacheField><cacheField name="Product"><sharedItems><s v="Apples"/></sharedItems></cacheField><cacheField name="Sales"><sharedItems containsNumber="1"/></cacheField></cacheFields></pivotCacheDefinition>"#;
+    let (mut wb, report) = read_xlsx(&with_pivot(table, Some(cache))).unwrap();
+    assert!(report.warnings.iter().all(|w| !w.to_lowercase().contains("pivot")), "{:?}", report.warnings);
+    {
+        let sh = wb.sheet_mut(0).unwrap();
+        for (c, h) in ["Region", "City", "Product", "Sales"].into_iter().enumerate() {
+            sh.set_cell(CellRef::new(0, c as u32), Cell::value(Value::text(h)));
+        }
+        sh.set_cell(CellRef::new(1, 0), Cell::value(Value::text("East")));
+        sh.set_cell(CellRef::new(1, 1), Cell::value(Value::text("NYC")));
+        sh.set_cell(CellRef::new(1, 2), Cell::value(Value::text("Apples")));
+        sh.set_cell(CellRef::new(1, 3), Cell::value(Value::Number(10.0)));
+    }
+    let pt = &wb.sheet(0).unwrap().pivots[0];
+    assert_eq!(pt.layout, PivotLayout::Compact);
+    assert!(pt.subtotals_top);
+    assert_eq!(pt.rows[0].layout, None);
+    assert_eq!(pt.rows[0].subtotal_top, None);
+    assert_eq!(pt.rows[1].layout, Some(PivotLayout::Outline));
+    assert_eq!(pt.rows[1].subtotal_top, Some(false));
+    assert_eq!(pt.columns[0].layout, Some(PivotLayout::Tabular));
+    assert_eq!(pt.columns[0].subtotal, Some(false));
+    assert_eq!(pt.columns[0].subtotal_top, Some(false));
+
+    let saved = write_xlsx(&wb).unwrap();
+    let (back, _) = read_xlsx(&saved).unwrap();
+    let pt2 = &back.sheet(0).unwrap().pivots[0];
+    assert_eq!(pt2.layout, pt.layout);
+    assert_eq!(pt2.subtotals_top, pt.subtotals_top);
+    assert_eq!(pt2.rows[0].layout, None);
+    assert_eq!(pt2.rows[1].layout, Some(PivotLayout::Outline));
+    assert_eq!(pt2.rows[1].subtotal_top, Some(false));
+    assert_eq!(pt2.columns[0].layout, Some(PivotLayout::Tabular));
+    assert_eq!(pt2.columns[0].subtotal_top, Some(false));
+}
+
+/// GEOAPP-1899: Σ Values (`x="-2"`) positioned between two column fields round-trips cleanly.
+#[test]
+fn values_between_column_fields_round_trips() {
+    let table = r#"<pivotTableDefinition name="MidValues" cacheId="1"><location ref="E1:J6"/><pivotFields count="3"><pivotField axis="axisCol"><items><item x="0"/><item t="default"/></items></pivotField><pivotField axis="axisCol"><items><item x="0"/><item t="default"/></items></pivotField><pivotField dataField="1"/></pivotFields><colFields count="3"><field x="0"/><field x="-2"/><field x="1"/></colFields><dataFields count="2"><dataField name="Sum of V" fld="2"/><dataField name="Count of V" fld="2" subtotal="count"/></dataFields></pivotTableDefinition>"#;
+    let cache = r#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" recordCount="1"><cacheSource type="worksheet"><worksheetSource ref="A1:C2" sheet="Data"/></cacheSource><cacheFields count="3"><cacheField name="A"><sharedItems><s v="x"/></sharedItems></cacheField><cacheField name="B"><sharedItems><s v="y"/></sharedItems></cacheField><cacheField name="V"><sharedItems containsNumber="1"/></cacheField></cacheFields></pivotCacheDefinition>"#;
+    let (mut wb, _) = read_xlsx(&with_pivot(table, Some(cache))).unwrap();
+    {
+        let sh = wb.sheet_mut(0).unwrap();
+        for (c, h) in ["A", "B", "V"].into_iter().enumerate() {
+            sh.set_cell(CellRef::new(0, c as u32), Cell::value(Value::text(h)));
+        }
+        sh.set_cell(CellRef::new(1, 0), Cell::value(Value::text("x")));
+        sh.set_cell(CellRef::new(1, 1), Cell::value(Value::text("y")));
+        sh.set_cell(CellRef::new(1, 2), Cell::value(Value::Number(5.0)));
+    }
+    assert_eq!(wb.sheet(0).unwrap().pivots[0].values_position, Some(1));
+    let saved = write_xlsx(&wb).unwrap();
+    let t1 = String::from_utf8(unzip(&saved)["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+    assert_eq!(axis_xs(&t1, "colFields"), vec![0, -2, 1], "{t1}");
+    let (back, _) = read_xlsx(&saved).unwrap();
+    assert_eq!(back.sheet(0).unwrap().pivots[0].values_position, Some(1));
 }
 
 /// GEOAPP-1897 (M5): explicit base_field on Rank and RunningTotal round-trips through XLSX `<dataField baseField="...">`.

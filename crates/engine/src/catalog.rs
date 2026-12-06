@@ -310,6 +310,8 @@ pub const CATALOG: &[(&str, &str, &str, &str)] = &[
     ("pivot.fieldList", "PivotTable Analyze", "Show", "Field List"),
     ("pivot.refresh", "PivotTable Analyze", "Data", "Refresh"),
     ("pivot.changeSource", "PivotTable Analyze", "Data", "Change Data Source"),
+    ("pivot.rename", "PivotTable Analyze", "PivotTable", "PivotTable Name"),
+    ("pivot.move", "PivotTable Analyze", "Actions", "Move PivotTable"),
     ("pivot.calculatedField", "PivotTable Analyze", "Calculations", "Fields, Items & Sets"),
     ("pivot.grandTotals", "PivotTable Design", "Layout", "Grand Totals"),
     ("pivot.subtotals", "PivotTable Design", "Layout", "Subtotals"),

@@ -32,7 +32,7 @@ use create::{insert_pivot, options, show_details, summarize_table};
 #[cfg(test)]
 use fields::has_connected_slicer;
 use fields::{add_field, calculated_field, calculated_item, fields, list, move_field, remove_field, value_settings};
-use layout::{change_source, collapse, delete, filter, grand_totals, group, layout, refresh, refresh_all, sort};
+use layout::{change_source, collapse, delete, filter, grand_totals, group, layout, move_pivot, refresh, refresh_all, rename, sort};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -233,6 +233,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "{pivot?, enableShowDetails?: bool (Data › Enable show details: off, Show Details and double-clicking a value cell list no records)} → {enableShowDetails}",
             has_doc,
             options
+        ),
+        cmd!(
+            "pivot.rename",
+            "Rename PivotTable",
+            ["PivotTable Analyze", "PivotTable"],
+            None,
+            "{pivot?, name: \"SalesByRegion\"} renames the PivotTable and updates linked PivotCharts and slicers → {name, sheet}",
+            has_doc,
+            rename
+        ),
+        cmd!(
+            "pivot.move",
+            "Move PivotTable",
+            ["PivotTable Analyze", "Actions"],
+            None,
+            "{pivot?, destination: \"new\" | \"Sheet1!H3\" | \"H3\", replace?: bool} moves the PivotTable to a new sheet or cell and updates linked PivotCharts and slicers → {name, sheet, anchor, range}",
+            has_doc,
+            move_pivot
         ),
         cmd!(
             "pivot.delete",
