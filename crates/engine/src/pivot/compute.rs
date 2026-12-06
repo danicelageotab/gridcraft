@@ -470,7 +470,7 @@ fn write_headers(g: &mut Grid, input: HeaderInput<'_>, label_keys: &mut HashMap<
                             if !same {
                                 let Some(item) = col_items.get(fi).and_then(|f| f.get(it)) else { continue };
                                 let fmt = if item.formatted && item.caption.is_none() { col_fmts.get(fi).cloned() } else { None };
-                                let v_name = cvpos.is_some_and(|cp| lv > cp).then(|| vi.map(&val_name)).flatten();
+                                let v_name = cvpos.is_some_and(|cp| lv > cp).then(|| vi.map(val_name)).flatten();
                                 label_keys.insert(
                                     ((first_level + lv) as u32, c as u32),
                                     label_path_key("cl", v_name.as_deref(), col_fields, col_items, &spec.path[..=fi]),
@@ -489,7 +489,7 @@ fn write_headers(g: &mut Grid, input: HeaderInput<'_>, label_keys: &mut HashMap<
                         Some(vi) if k > 1 && !values_above => caption(&label, &val_name(*vi)),
                         _ => caption(&label, "Total"),
                     };
-                    let v_name = vi.filter(|_| k > 1).map(&val_name);
+                    let v_name = vi.filter(|_| k > 1).map(val_name);
                     label_keys
                         .insert(((first_level + lv) as u32, c as u32), label_path_key("cs", v_name.as_deref(), col_fields, col_items, &spec.path));
                     g.set(first_level + lv, c, Value::text(text), CellKind::ColLabel, 0, None);
@@ -499,7 +499,7 @@ fn write_headers(g: &mut Grid, input: HeaderInput<'_>, label_keys: &mut HashMap<
                         Some(vi) if k > 1 => format!("Total {}", val_name(*vi)),
                         _ => grand_caption.to_string(),
                     };
-                    let v_name = vi.filter(|_| k > 1).map(&val_name);
+                    let v_name = vi.filter(|_| k > 1).map(val_name);
                     label_keys.insert((first_level as u32, c as u32), label_path_key("cg", v_name.as_deref(), col_fields, col_items, &[]));
                     g.set(first_level, c, Value::text(text), CellKind::ColLabel, 0, None);
                 }
