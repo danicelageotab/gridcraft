@@ -146,6 +146,10 @@ pub(crate) fn validate_dialog(d: &Dialog) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn is_deferred_pivot_dialog(d: &Dialog) -> bool {
+    matches!(d.name.as_str(), "pivotValueSettings" | "pivotGroup") && d.values.get("deferred").and_then(Json::as_bool) == Some(true)
+}
+
 fn validate_create_pivot(d: &Dialog) -> Result<(), String> {
     let dest_mode = d.values.get("destMode").and_then(Json::as_str).unwrap_or("new");
     if dest_mode == "existing" {
@@ -314,42 +318,79 @@ pub(super) fn recommended_pivots(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut 
 // ------------------------------------------------------------------ Value Field Settings
 
 pub(super) fn open_value_settings(app: &mut SheetApp, params: &Json) -> Option<Dialog> {
-    let Some(pt) = resolve_pivot(app, params) else {
+    let Some(pt_id) = resolve_pivot(app, params).map(|pt| pt.id) else {
         app.message = Some(("Value Field Settings".into(), "Select a cell inside a PivotTable first.".into()));
         return None;
     };
-    if pt.values.is_empty() {
-        app.message = Some(("Value Field Settings".into(), "Add a field to the Values area first.".into()));
-        return None;
-    }
-    let idx = params
-        .get("index")
-        .and_then(Json::as_u64)
-        .and_then(|i| usize::try_from(i).ok())
-        .filter(|&i| i < pt.values.len())
-        .or_else(|| {
-            params.get("field").and_then(Json::as_str).and_then(|name| {
-                pt.values
-                    .iter()
-                    .position(|v| v.name.eq_ignore_ascii_case(name))
-                    .or_else(|| pt.values.iter().position(|v| v.source_col.eq_ignore_ascii_case(name)))
+    let defer = app.grid.pivot_defer.enabled && params.get("deferred").and_then(Json::as_bool).unwrap_or(true);
+    let (idx, source_col, name, func, show_as, num_fmt, calculated) = if defer && let Some(info) = crate::pivot_pane::deferred_info(app, pt_id) {
+        let values = info["values"].as_array().map_or(&[][..], Vec::as_slice);
+        if values.is_empty() {
+            app.message = Some(("Value Field Settings".into(), "Add a field to the Values area first.".into()));
+            return None;
+        }
+        let idx = params
+            .get("index")
+            .and_then(Json::as_u64)
+            .and_then(|i| usize::try_from(i).ok())
+            .filter(|&i| i < values.len())
+            .or_else(|| {
+                params.get("field").and_then(Json::as_str).and_then(|name| {
+                    values
+                        .iter()
+                        .position(|v| v["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+                        .or_else(|| values.iter().position(|v| v["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(name))))
+                })
             })
-        })
-        .unwrap_or(0);
-    let val = &pt.values[idx];
-    let calculated = pt.calculated_fields.iter().any(|c| c.name.eq_ignore_ascii_case(&val.source_col));
-    let func = func_key(val.func);
-    let show_as = show_as_key(val.show_as);
-    let num_fmt = val.number_format.as_ref().map(|f| f.as_str()).unwrap_or("");
+            .unwrap_or(0);
+        let val = &values[idx];
+        let source_col = val["field"].as_str().unwrap_or("").to_string();
+        let name = val["name"].as_str().unwrap_or(&source_col).to_string();
+        let func = val["func"].as_str().unwrap_or("sum").to_string();
+        let show_as = val["showAs"].as_str().unwrap_or("normal").to_string();
+        let num_fmt = val["numberFormat"].as_str().unwrap_or("").to_string();
+        let calculated = info["fields"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|f| f["calculated"].as_bool() == Some(true) && f["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&source_col)));
+        (idx, source_col, name, func, show_as, num_fmt, calculated)
+    } else {
+        let pt = resolve_pivot(app, params)?;
+        if pt.values.is_empty() {
+            app.message = Some(("Value Field Settings".into(), "Add a field to the Values area first.".into()));
+            return None;
+        }
+        let idx = params
+            .get("index")
+            .and_then(Json::as_u64)
+            .and_then(|i| usize::try_from(i).ok())
+            .filter(|&i| i < pt.values.len())
+            .or_else(|| {
+                params.get("field").and_then(Json::as_str).and_then(|name| {
+                    pt.values
+                        .iter()
+                        .position(|v| v.name.eq_ignore_ascii_case(name))
+                        .or_else(|| pt.values.iter().position(|v| v.source_col.eq_ignore_ascii_case(name)))
+                })
+            })
+            .unwrap_or(0);
+        let val = &pt.values[idx];
+        let calculated = pt.calculated_fields.iter().any(|c| c.name.eq_ignore_ascii_case(&val.source_col));
+        let func = func_key(val.func).to_string();
+        let show_as = show_as_key(val.show_as).to_string();
+        let num_fmt = val.number_format.as_ref().map(|f| f.as_str()).unwrap_or("").to_string();
+        (idx, val.source_col.clone(), val.name.clone(), func, show_as, num_fmt, calculated)
+    };
     let mut d = Dialog::custom(
         "pivotValueSettings",
         "Value Field Settings",
         json!({
-            "pivot": pt.id,
+            "pivot": pt_id,
             "index": idx,
-            "sourceField": val.source_col,
-            "name": val.name,
-            "originalName": val.name,
+            "sourceField": source_col,
+            "name": name,
+            "originalName": name,
             "originalFunc": func,
             "func": func,
             "showAs": show_as,
@@ -357,6 +398,9 @@ pub(super) fn open_value_settings(app: &mut SheetApp, params: &Json) -> Option<D
             "calculated": calculated,
         }),
     );
+    if defer {
+        d.values.insert("deferred".into(), json!(true));
+    }
     d.tab = "Summarize Values By".into();
     d.command = Some("pivot.valueSettings");
     Some(d)
@@ -468,23 +512,37 @@ pub(super) fn value_settings(ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bo
 // ------------------------------------------------------------------ Group Field
 
 pub(super) fn open_group(app: &mut SheetApp, params: &Json) -> Option<Dialog> {
-    let Some(pt) = resolve_pivot(app, params) else {
+    let Some(pt_id) = resolve_pivot(app, params).map(|pt| pt.id) else {
         app.message = Some(("Grouping".into(), "Select a cell inside a PivotTable first.".into()));
         return None;
     };
-    let axis: Vec<(&str, PivotDateGroup)> = pt.rows.iter().chain(&pt.columns).map(|f| (f.source_col.as_str(), f.date_group)).collect();
+    let defer = app.grid.pivot_defer.enabled && params.get("deferred").and_then(Json::as_bool).unwrap_or(true);
+    let axis: Vec<(String, String)> = if defer && let Some(info) = crate::pivot_pane::deferred_info(app, pt_id) {
+        ["rows", "columns"]
+            .into_iter()
+            .flat_map(|area| info[area].as_array().into_iter().flatten())
+            .filter_map(|f| {
+                let name = f["field"].as_str()?;
+                let group = f["group"].as_str().unwrap_or("none");
+                Some((name.to_string(), group.to_string()))
+            })
+            .collect()
+    } else {
+        let pt = resolve_pivot(app, params)?;
+        pt.rows.iter().chain(&pt.columns).map(|f| (f.source_col.clone(), group_key(f.date_group).to_string())).collect()
+    };
     if axis.is_empty() {
         app.message = Some(("Grouping".into(), "Add a field to Rows or Columns first.".into()));
         return None;
     }
     let requested = params.get("field").and_then(Json::as_str);
-    let (field, cur_group) = requested.and_then(|name| axis.iter().find(|(f, _)| f.eq_ignore_ascii_case(name)).copied()).unwrap_or(axis[0]);
-    let default_by = match cur_group {
-        PivotDateGroup::None => "months",
-        other => group_key(other),
-    };
-    let field_entries: Vec<Json> = axis.iter().map(|(f, g)| json!({"field": f, "by": group_key(*g)})).collect();
-    let mut d = Dialog::custom("pivotGroup", "Grouping", json!({"pivot": pt.id, "field": field, "by": default_by}));
+    let (field, cur_group) = requested.and_then(|name| axis.iter().find(|(f, _)| f.eq_ignore_ascii_case(name))).unwrap_or(&axis[0]);
+    let default_by = if cur_group == "none" { "months" } else { cur_group.as_str() };
+    let field_entries: Vec<Json> = axis.iter().map(|(f, g)| json!({"field": f, "by": g})).collect();
+    let mut d = Dialog::custom("pivotGroup", "Grouping", json!({"pivot": pt_id, "field": field, "by": default_by}));
+    if defer {
+        d.values.insert("deferred".into(), json!(true));
+    }
     d.result = Some(json!(field_entries));
     d.command = Some("pivot.group");
     Some(d)

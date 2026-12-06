@@ -343,7 +343,8 @@ impl PivotMenuLayout {
         let mut row_header = body;
         if !pt.columns.is_empty() {
             row_header += pt.columns.len() as u32 + u32::from(pt.values.len() > 1 && !on_rows);
-        } else if !compact && (pt.values.len() == 1 && pt.classic_layout || pt.values.len() > 1 && !on_rows && pt.show_values_row) {
+        } else if !compact && pt.show_headers && (pt.values.len() == 1 && pt.classic_layout || pt.values.len() > 1 && !on_rows && pt.show_values_row)
+        {
             row_header += 1;
         }
 
@@ -483,16 +484,19 @@ fn pivot_value_index_at(
     if pt.values.len() == 1 {
         return (!is_grand_label).then_some(0);
     }
-    if let Some(vi) = cell_text_at(sh, at).and_then(|t| match_pivot_value_text(pt, t, lay.is_grand_row || lay.is_subtotal_row || lay.is_grand_col)) {
-        return Some(vi);
-    }
+    let is_col_header = !lay.on_rows && at.col >= lay.area.start.col + lay.label_cols && at.row <= lay.row_header;
     if !lay.on_rows && at.col >= lay.area.start.col + lay.label_cols {
-        let hdr = cell_text_at(sh, CellRef::new(lay.row_header, at.col)).and_then(|t| match_pivot_value_text(pt, t, true)).or_else(|| {
-            lay.is_grand_col.then(|| cell_text_at(sh, CellRef::new(lay.body + 1, at.col)).and_then(|t| match_pivot_value_text(pt, t, true))).flatten()
-        });
-        if hdr.is_some() {
-            return hdr;
+        let start = if pt.columns.is_empty() { lay.row_header } else { lay.body + 1 };
+        for r in (start..=lay.row_header).rev() {
+            if let Some(vi) = cell_text_at(sh, CellRef::new(r, at.col)).and_then(|t| match_pivot_value_text(pt, t, true)) {
+                return Some(vi);
+            }
         }
+    }
+    if let Some(vi) =
+        cell_text_at(sh, at).and_then(|t| match_pivot_value_text(pt, t, lay.is_grand_row || lay.is_subtotal_row || lay.is_grand_col || is_col_header))
+    {
+        return Some(vi);
     }
     if lay.on_rows
         && at.row > lay.row_header
@@ -694,7 +698,7 @@ fn pivot_context_menu(app: &mut SheetApp, ui: &mut egui::Ui, at: Pos2, pv: Pivot
                     submenu_rects.push(rect);
                 }
                 if btn(ui, lang.tr("Value Field Settings…")) {
-                    app.open_dialog("pivotValueSettings", json!({"pivot": pv.pivot_id, "index": vi}));
+                    app.open_dialog("pivotValueSettings", json!({"pivot": pv.pivot_id, "index": vi, "deferred": false}));
                     close = true;
                 }
             }
@@ -723,7 +727,7 @@ fn pivot_context_menu(app: &mut SheetApp, ui: &mut egui::Ui, at: Pos2, pv: Pivot
                     && let Some(field) = &pv.axis_field
                 {
                     if btn(ui, lang.tr("Group…")) {
-                        app.open_dialog("pivotGroup", json!({"pivot": pv.pivot_id, "field": field}));
+                        app.open_dialog("pivotGroup", json!({"pivot": pv.pivot_id, "field": field, "deferred": false}));
                         close = true;
                     }
                     if pv.axis_grouped && btn(ui, lang.tr("Ungroup")) {

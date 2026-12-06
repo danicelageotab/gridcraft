@@ -516,17 +516,21 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
     }
     if confirm && let Some(cmd) = d.command {
         let params = build_params(&d);
-        match app.run(cmd, params) {
-            Ok(r) => {
-                open = false;
-                if d.name == "solver" {
-                    app.open_dialog("solverResults", r);
-                } else if d.name == "openPassword" {
-                    let path = d.values.get("path").and_then(Json::as_str).map(str::to_string);
-                    app.after_open(path.as_deref(), &r);
+        if super::is_deferred_pivot_dialog(&d) && crate::pivot_pane::queue_deferred_command(app, cmd, params.clone()) {
+            open = false;
+        } else {
+            match app.run(cmd, params) {
+                Ok(r) => {
+                    open = false;
+                    if d.name == "solver" {
+                        app.open_dialog("solverResults", r);
+                    } else if d.name == "openPassword" {
+                        let path = d.values.get("path").and_then(Json::as_str).map(str::to_string);
+                        app.after_open(path.as_deref(), &r);
+                    }
                 }
+                Err(e) => command_error(app, &mut d, e),
             }
-            Err(e) => command_error(app, &mut d, e),
         }
     } else if confirm {
         open = false;

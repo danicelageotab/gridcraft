@@ -382,6 +382,9 @@ pub fn handle(app: &mut SheetApp, ctx: &egui::Context, method: &str, p: &Json) -
                     }
                     let params = crate::dialogs::build_params(&d);
                     let home = app.ui_window();
+                    if crate::dialogs::is_deferred_pivot_dialog(&d) && crate::pivot_pane::queue_deferred_command(app, cmd, params.clone()) {
+                        return ok(Json::Null);
+                    }
                     let r = app.run(cmd, params);
                     if r.is_err() {
                         app.return_dialog(home, d);

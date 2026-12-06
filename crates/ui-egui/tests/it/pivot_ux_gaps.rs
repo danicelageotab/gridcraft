@@ -551,3 +551,260 @@ fn create_pivot_validates_blank_existing_location_and_group_dialog_tracks_field_
         "switching Field combo must reflect the selected field's existing grouping"
     );
 }
+
+#[test]
+fn pivot_context_menu_targets_column_subtotal_headers_and_data_with_multiple_values() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["Region", "Year", "Quarter", "Sales", "Units"],
+                ["East", "2025", "Q1", 100, 2],
+                ["East", "2025", "Q2", 200, 4],
+                ["West", "2026", "Q1", 300, 6],
+                ["West", "2026", "Q2", 400, 8]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute(
+        "insert.pivotTable",
+        json!({
+            "source": "Sheet1!A1:E5",
+            "destination": "Sheet1!A8",
+            "rows": ["Region"],
+            "columns": ["Year", "Quarter"],
+            "values": ["Sales", "Units"]
+        }),
+    )
+    .unwrap();
+    let mut h = os_harness(s, egui::os::OperatingSystem::Windows);
+    h.run_steps(4);
+
+    // Locate the "2025 Sum of Units" column subtotal header and the first data cell beneath it.
+    let (sub_hdr_cell, sub_data_cell) = {
+        let sh = h.state().session.active().unwrap().wb.active().unwrap();
+        let area = sh.pivots[0].last_range.unwrap();
+        let hdr = (area.start.row..=area.end.row)
+            .flat_map(|r| (area.start.col..=area.end.col).map(move |c| CellRef::new(r, c)))
+            .find(|&c| matches!(sh.value_ref(c), Some(gridcraft_engine::core::Value::Text(t)) if &**t == "2025 Sum of Units"))
+            .expect("2025 Sum of Units column subtotal header");
+        let data_row = (area.start.row..=area.end.row)
+            .find(|&r| matches!(sh.value_ref(CellRef::new(r, area.start.col)), Some(gridcraft_engine::core::Value::Text(t)) if &**t == "East"))
+            .expect("East data row");
+        (hdr, CellRef::new(data_row, hdr.col))
+    };
+    let pos_of = |h: &Harness<'_, SheetApp>, cell: CellRef| {
+        let sh = h.state().session.active().unwrap().wb.active().unwrap();
+        let geo = h.state().grid.geo.as_ref().unwrap();
+        geo.cell_rect(sh, cell).center()
+    };
+
+    // Right-clicking the "2025 Sum of Units" subtotal header must resolve value_index = Some(1) (Units).
+    let sub_hdr_pos = pos_of(&h, sub_hdr_cell);
+    click_pos(&mut h, sub_hdr_pos, PointerButton::Secondary);
+    assert!(h.state().grid.context_menu.is_some(), "context menu must open on column subtotal header");
+    assert!(h.query_by_label("Value Field Settings…").is_some(), "column subtotal header must offer Value Field Settings…");
+    click_label(&mut h, "Value Field Settings…");
+    {
+        let d = h.state().dialog.as_ref().expect("Value Field Settings dialog must open from column subtotal header");
+        assert_eq!(d.values["index"], json!(1), "subtotal header must target Value #1 (Units), not Value #0");
+        assert_eq!(d.values["sourceField"], json!("Units"));
+    }
+    press_escape(&mut h);
+
+    // Right-clicking a data cell under "2025 Sum of Units" must also target Value #1 (Units), not Value #0 (Sales).
+    let sub_data_pos = pos_of(&h, sub_data_cell);
+    click_pos(&mut h, sub_data_pos, PointerButton::Secondary);
+    assert!(h.state().grid.context_menu.is_some(), "context menu must open on column subtotal data cell");
+    assert!(h.query_by_label_contains("Remove \"Sum of Units\"").is_some(), "column subtotal data cell must target Sum of Units, not Sum of Sales");
+    click_label(&mut h, "Value Field Settings…");
+    {
+        let d = h.state().dialog.as_ref().expect("Value Field Settings dialog must open from column subtotal data cell");
+        assert_eq!(d.values["index"], json!(1), "subtotal data cell must target Value #1 (Units)");
+        assert_eq!(d.values["sourceField"], json!("Units"));
+    }
+}
+
+#[test]
+fn pivot_context_menu_handles_hidden_headers_in_outline_and_classic_layouts() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["Region", "Sales", "Units"],
+                ["East", 100, 2],
+                ["West", 300, 6]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute(
+        "insert.pivotTable",
+        json!({
+            "source": "Sheet1!A1:C3",
+            "destination": "Sheet1!E2",
+            "rows": ["Region"],
+            "values": ["Sales", "Units"]
+        }),
+    )
+    .unwrap();
+    s.execute("pivot.layout", json!({"layout": "outline"})).unwrap();
+    s.execute("pivot.options", json!({"showHeaders": false})).unwrap();
+    let mut h = os_harness(s, egui::os::OperatingSystem::Windows);
+    h.run_steps(4);
+
+    // With show_headers == false, no extra "Values" row is rendered: E2 has value headers ("Sum of Sales" at F2,
+    // "Sum of Units" at G2), and E3 is the first data row ("East", 100 at F3, 2 at G3).
+    let east_pos = cell_center(&h, "E3");
+    click_pos(&mut h, east_pos, PointerButton::Secondary);
+    assert!(h.state().grid.context_menu.is_some(), "context menu must open on first data row label E3");
+    assert!(h.query_by_label("Sort A to Z").is_some(), "first row item must keep Sort actions when show_headers == false");
+    assert!(h.query_by_label_contains("Remove \"Region\"").is_some(), "first row item must target Region when show_headers == false");
+    press_escape(&mut h);
+
+    // Value #1 data cell (G3) must target Sum of Units, not fall back to Value #0 (Sum of Sales).
+    let units_data_pos = cell_center(&h, "G3");
+    click_pos(&mut h, units_data_pos, PointerButton::Secondary);
+    assert!(h.state().grid.context_menu.is_some(), "context menu must open on Value #1 data cell G3");
+    assert!(h.query_by_label_contains("Remove \"Sum of Units\"").is_some(), "Value #1 data cell with show_headers == false must target Sum of Units");
+    press_escape(&mut h);
+
+    // Classic layout with 1 value and show_headers == false: first row item E3 must still offer axis actions.
+    h.state_mut().session.execute("pivot.removeField", json!({"area": "values", "index": 1})).unwrap();
+    h.state_mut().session.execute("pivot.layout", json!({"layout": "tabular"})).unwrap();
+    h.state_mut().session.execute("pivot.options", json!({"classicLayout": true, "showHeaders": false})).unwrap();
+    h.state_mut().after_engine();
+    h.run_steps(4);
+
+    let east_classic_pos = cell_center(&h, "E3");
+    click_pos(&mut h, east_classic_pos, PointerButton::Secondary);
+    assert!(h.state().grid.context_menu.is_some(), "context menu must open on first row item in classic layout");
+    assert!(
+        h.query_by_label_contains("Remove \"Region\"").is_some(),
+        "first row item in classic layout with show_headers == false must target Region"
+    );
+}
+
+#[test]
+fn pivot_pane_value_settings_and_group_dialogs_respect_defer_layout_update() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["OrderDate", "Region", "Sales", "Units"],
+                [45658, "East", 100, 10],
+                [45689, "East", 200, 20],
+                [45720, "West", 300, 30]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute("home.numberFormat", json!({"range": "A2:A4", "code": "yyyy-mm-dd"})).unwrap();
+    s.execute(
+        "insert.pivotTable",
+        json!({
+            "source": "Sheet1!A1:D4",
+            "destination": "Sheet1!F2",
+            "rows": ["Region"],
+            "values": ["Sales"]
+        }),
+    )
+    .unwrap();
+    s.execute("selection.set", json!({"cell": "F2"})).unwrap();
+    let mut h = os_harness(s, egui::os::OperatingSystem::Windows);
+    h.run_steps(4);
+
+    // Turn on Defer Layout Update and stage adding Units (Values) and OrderDate (Rows).
+    click_label(&mut h, "Defer Layout Update");
+    click_label(&mut h, "Add to…: Units");
+    click_label(&mut h, "Add to Values");
+    click_label(&mut h, "Add to…: OrderDate");
+    click_label(&mut h, "Add to Row Labels");
+    {
+        let pt = &h.state().session.active().unwrap().wb.active().unwrap().pivots[0];
+        assert_eq!(pt.values.len(), 1, "live PivotTable must stay unchanged while deferred");
+        assert_eq!(pt.rows.len(), 1, "live PivotTable must stay unchanged while deferred");
+    }
+
+    // Open Value Field Settings… from the staged "Sum of Units ▾" chip menu: must read preview, NOT fall back to Sales (#0).
+    click_label(&mut h, "Sum of Units ▾");
+    click_label(&mut h, "Value Field Settings…");
+    {
+        let d = h.state().dialog.as_ref().expect("Value Field Settings dialog must open on staged chip");
+        assert_eq!(d.name, "pivotValueSettings");
+        assert_eq!(d.values["index"], json!(1), "staged value chip must open at index 1, not fall back to 0");
+        assert_eq!(d.values["sourceField"], json!("Units"));
+        assert_eq!(d.values["name"], json!("Sum of Units"));
+    }
+    {
+        let vals = &mut h.state_mut().dialog.as_mut().unwrap().values;
+        vals.insert("func".into(), json!("average"));
+        vals.insert("showAs".into(), json!("percentOfGrandTotal"));
+        vals.insert("name".into(), json!("Avg Units"));
+        vals.insert("numberFormat".into(), json!("0.00"));
+    }
+    click_ok(&mut h);
+    assert!(h.state().dialog.is_none(), "dialog must close on OK");
+    {
+        let pt = &h.state().session.active().unwrap().wb.active().unwrap().pivots[0];
+        assert_eq!(pt.values.len(), 1, "confirming deferred Value Field Settings must not mutate live PivotTable");
+        assert_eq!(pt.rows.len(), 1, "confirming deferred Value Field Settings must not drop staged row edits");
+    }
+    assert!(h.query_by_label("Avg Units ▾").is_some(), "deferred preview chip must reflect staged custom caption");
+    assert!(h.query_by_label("OrderDate ▾").is_some(), "previously staged row chip must remain intact");
+
+    // Open Group… from the staged "OrderDate ▾" chip menu: must read preview, NOT fall back to Region (axis[0]).
+    click_label(&mut h, "OrderDate ▾");
+    click_label(&mut h, "Group…");
+    {
+        let d = h.state().dialog.as_ref().expect("Group dialog must open on staged chip");
+        assert_eq!(d.name, "pivotGroup");
+        assert_eq!(d.values["field"], json!("OrderDate"), "staged axis chip must target OrderDate, not fall back to Region");
+    }
+    h.state_mut().dialog.as_mut().unwrap().values.insert("by".into(), json!("quarters"));
+    click_ok(&mut h);
+    assert!(h.state().dialog.is_none());
+    {
+        let pt = &h.state().session.active().unwrap().wb.active().unwrap().pivots[0];
+        assert_eq!(pt.rows.len(), 1, "confirming deferred Group dialog must not mutate live PivotTable");
+    }
+    assert!(h.query_by_label("Avg Units ▾").is_some(), "staged value settings must remain intact after Group dialog");
+
+    // Re-opening Group… on OrderDate before Update must show the staged "quarters" grouping from preview.
+    click_label(&mut h, "OrderDate ▾");
+    click_label(&mut h, "Group…");
+    assert_eq!(
+        h.state().dialog.as_ref().unwrap().values["by"],
+        json!("quarters"),
+        "re-opening Group… while deferred must read staged grouping from preview"
+    );
+    press_escape(&mut h);
+
+    // Click Update: all staged edits flush atomically in one undo step.
+    let undo_before = h.state().session.active().unwrap().undo.len();
+    click_label(&mut h, "Update");
+    {
+        let doc = h.state().session.active().unwrap();
+        assert_eq!(doc.undo.len(), undo_before + 1, "flushing deferred batch must produce one undo step");
+        let pt = &doc.wb.active().unwrap().pivots[0];
+        assert_eq!(pt.values.len(), 2);
+        assert_eq!(pt.values[1].source_col, "Units");
+        assert_eq!(pt.values[1].func, PivotFunc::Average);
+        assert_eq!(pt.values[1].show_as, PivotShowAs::PercentOfGrandTotal);
+        assert_eq!(pt.values[1].name, "Avg Units");
+        assert_eq!(pt.values[1].number_format.as_ref().map(|f| f.as_str()), Some("0.00"));
+        assert_eq!(pt.rows.len(), 2);
+        assert_eq!(pt.rows[1].source_col, "OrderDate");
+        assert_eq!(pt.rows[1].date_group, PivotDateGroup::Quarters);
+    }
+}

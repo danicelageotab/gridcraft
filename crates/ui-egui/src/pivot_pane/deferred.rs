@@ -69,6 +69,10 @@ impl DeferredLayout {
         self.preview.as_ref().unwrap_or(base)
     }
 
+    pub(crate) fn preview_for(&self, doc_uid: u64, pivot_id: u32) -> Option<&Json> {
+        (self.enabled && self.target == Some((doc_uid, pivot_id))).then_some(self.preview.as_ref()).flatten()
+    }
+
     /// Stages a layout command and updates the local pane preview without mutating the workbook.
     pub fn queue(&mut self, base: &Json, cmd: &'static str, params: Json) {
         let preview = self.preview.get_or_insert_with(|| base.clone());
@@ -485,18 +489,35 @@ fn preview_move_field(info: &mut Json, params: &Json) {
     place_in_area(info, &src_field, to, None, None, pos);
 }
 
+fn is_auto_value_name(current: &str, cur_func: &str, field: &str) -> bool {
+    let matches_base =
+        |base: &str| current.eq_ignore_ascii_case(base) || current.strip_prefix(base).is_some_and(|r| r.chars().all(|c| c.is_ascii_digit()));
+    let cap = if cur_func == "countNumbers" { "Count" } else { func_caption(cur_func) };
+    matches_base(&format!("{cap} of {field}")) || (cur_func == "countNumbers" && matches_base(&format!("Count Numbers of {field}")))
+}
+
 fn preview_value_settings(info: &mut Json, params: &Json) {
     let Some(index) = params["index"].as_u64().map(|i| i as usize) else { return };
     let Some(values) = info["values"].as_array_mut() else { return };
     let Some(entry) = values.get(index).cloned() else { return };
     let field = entry["field"].as_str().unwrap_or_default().to_string();
+    let cur_func = entry["func"].as_str().unwrap_or("sum");
+    let cur_name = entry["name"].as_str().unwrap_or("");
     let new_func = params["func"].as_str().map(str::to_owned);
     let new_show = params["showAs"].as_str().map(str::to_owned);
-    let next_name = new_func.as_deref().map(|func| {
-        let base = format!("{} of {field}", func_caption(func));
+    let explicit_name = params["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned);
+    let next_name = if let Some(n) = explicit_name {
+        Some(n)
+    } else if let Some(func) = new_func.as_deref()
+        && is_auto_value_name(cur_name, cur_func, &field)
+    {
+        let cap = if func == "countNumbers" { "Count" } else { func_caption(func) };
+        let base = format!("{cap} of {field}");
         let others: Vec<Json> = values.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, v)| v.clone()).collect();
-        unique_value_name(&others, &base)
-    });
+        Some(unique_value_name(&others, &base))
+    } else {
+        None
+    };
     if let Some(slot) = values.get_mut(index) {
         if let Some(func) = new_func {
             slot["func"] = json!(func);
@@ -506,6 +527,12 @@ fn preview_value_settings(info: &mut Json, params: &Json) {
         }
         if let Some(show) = new_show {
             slot["showAs"] = json!(show);
+        }
+        if let Some(fmt) = params.get("numberFormat") {
+            slot["numberFormat"] = match fmt.as_str().map(str::trim) {
+                Some(s) if !s.is_empty() => json!(s),
+                _ => Json::Null,
+            };
         }
     }
 }
@@ -688,5 +715,29 @@ mod tests {
         base["rows"] = json!([]);
         assert!(defer.sync(1, 7, 1, &base), "external layout change must report discard");
         assert!(!defer.has_pending());
+    }
+
+    #[test]
+    fn preview_value_settings_tracks_custom_name_and_number_format() {
+        let base = sample_info();
+        let mut defer = DeferredLayout { enabled: true, ..Default::default() };
+        assert!(!defer.sync(1, 5, 1, &base));
+        defer.queue(
+            &base,
+            "pivot.valueSettings",
+            json!({"pivot": 1, "index": 0, "func": "average", "showAs": "percentOfGrandTotal", "name": "My Avg", "numberFormat": "0.0%"}),
+        );
+        let shown = &defer.active_info(&base)["values"][0];
+        assert_eq!(shown["func"], "average");
+        assert_eq!(shown["showAs"], "percentOfGrandTotal");
+        assert_eq!(shown["name"], "My Avg");
+        assert_eq!(shown["numberFormat"], "0.0%");
+
+        // Re-confirming with the same custom caption (name omitted) must preserve "My Avg" and clear numberFormat on null.
+        defer.queue(&base, "pivot.valueSettings", json!({"pivot": 1, "index": 0, "func": "max", "showAs": "normal", "numberFormat": null}));
+        let shown = &defer.active_info(&base)["values"][0];
+        assert_eq!(shown["func"], "max");
+        assert_eq!(shown["name"], "My Avg", "custom caption must not be overwritten by auto-caption");
+        assert!(shown["numberFormat"].is_null());
     }
 }

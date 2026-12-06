@@ -260,7 +260,7 @@ impl<'a> FieldLayout<'a> {
         }
         ui.separator();
         if ui.button(lang.tr("Value Field Settings…")).clicked() {
-            app.open_dialog("pivotValueSettings", json!({"pivot": self.pivot, "index": index}));
+            app.open_dialog("pivotValueSettings", json!({"pivot": self.pivot, "index": index, "deferred": app.grid.pivot_defer.enabled}));
             ui.close();
         }
         ui.separator();
@@ -288,7 +288,7 @@ impl<'a> FieldLayout<'a> {
             }
         }
         if ui.button(lang.tr("Group…")).clicked() {
-            app.open_dialog("pivotGroup", json!({"pivot": self.pivot, "field": field}));
+            app.open_dialog("pivotGroup", json!({"pivot": self.pivot, "field": field, "deferred": app.grid.pivot_defer.enabled}));
             ui.close();
         }
         ui.separator();
