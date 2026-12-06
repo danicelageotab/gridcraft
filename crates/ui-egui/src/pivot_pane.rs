@@ -68,7 +68,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                 ui.label(egui::RichText::new(lang.tr("Drag fields or use their menus to arrange the report:")).small().color(t.text_dim));
                 layout.show_wells(app, ui);
                 ui.separator();
-                footer_actions(app, ui, &name, lang);
+                footer_actions(app, ui, &name, &info, lang);
                 ui.add_space(4.0);
                 defer_bar(app, ui, lang);
             });
@@ -152,7 +152,7 @@ fn field_list(app: &mut SheetApp, ui: &mut Ui, layout: &FieldLayout<'_>, pivot_i
     });
 }
 
-fn footer_actions(app: &mut SheetApp, ui: &mut Ui, name: &str, lang: i18n::Language) {
+fn footer_actions(app: &mut SheetApp, ui: &mut Ui, name: &str, info: &Json, lang: i18n::Language) {
     ui.horizontal_wrapped(|ui| {
         if ui.button(lang.tr("Refresh")).clicked() {
             app.run_or_alert("pivot.refresh", json!({"pivot": name}));
@@ -160,16 +160,23 @@ fn footer_actions(app: &mut SheetApp, ui: &mut Ui, name: &str, lang: i18n::Langu
         if ui.button(lang.tr("Calculated Field…")).clicked() {
             app.run_or_alert("pivot.calculatedField", json!({"pivot": name}));
         }
+        let current_layout = info["layout"].as_str().unwrap_or("compact");
+        let layout_label = match current_layout {
+            "outline" => "Outline",
+            "tabular" => "Tabular",
+            _ => "Compact",
+        };
         egui::ComboBox::from_id_salt("pv_layout")
-            .selected_text(lang.tr("Report Layout"))
+            .selected_text(lang.tr(layout_label))
             .show_ui(ui, |ui| {
                 for (l, v) in [("Compact", "compact"), ("Outline", "outline"), ("Tabular", "tabular")] {
-                    if ui.button(lang.tr(l)).clicked() {
+                    if ui.selectable_label(current_layout == v, lang.tr(l)).clicked() && current_layout != v {
                         app.run_or_alert("pivot.layout", json!({"pivot": name, "layout": v}));
                     }
                 }
             })
             .response
+            .on_hover_text(lang.tr("Report Layout"))
             .accessible_name(lang.tr("Report Layout"));
     });
 }

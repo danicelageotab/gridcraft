@@ -974,9 +974,10 @@
   {
    "seq": "HTP",
    "kind": "command",
-   "target": "table.style",
+   "target": "pivot.newStyle",
+   "pending": true,
    "excel": "New Pivot Table Style",
-   "note": ""
+   "note": "pending: custom PivotTable style creation is not implemented yet"
   },
   {
    "seq": "HU",

@@ -431,3 +431,91 @@ fn ctrl_shift_right_on_a_whole_column_follows_across_and_keeps_the_rows() {
     assert!(scroll(&h).x > 0.0, "the view follows the extension across");
     assert_eq!(scroll(&h).y, down, "the view stays on the rows it showed");
 }
+
+#[test]
+fn frozen_rows_exceeding_small_viewport_still_scroll_on_second_tab() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let down: Vec<Vec<i64>> = (1..=100).map(|r| vec![r, r * 2, r * 3]).collect();
+    s.execute("range.setValues", json!({"range": "A1", "values": down})).unwrap();
+    s.execute("home.insertSheet", json!({"name": "Report"})).unwrap();
+    s.execute("range.setValues", json!({"range": "A1", "values": down})).unwrap();
+    s.execute("view.freezePanes", json!({"cell": "A13"})).unwrap();
+    s.execute("selection.set", json!({"cell": "C4"})).unwrap();
+    s.execute("sheet.activate", json!({"sheet": 0})).unwrap();
+
+    // Reproduce the compact GeoSuite canvas height from GEOAPP-1846 where 12 frozen rows exceed the grid height.
+    let mut h = crate::common::builder().with_size(egui::vec2(1024.0, 400.0)).build_ui_state(
+        |ui, app: &mut SheetApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        crate::common::app(s),
+    );
+    h.run_steps(4);
+
+    // Switch to the second tab ("Report") whose 12 frozen rows are taller than the grid viewport.
+    h.state_mut().session.execute("sheet.activate", json!({"sheet": "Report"})).unwrap();
+    h.run_steps(4);
+
+    let (cells_h, saved_freeze, active_fr) = {
+        let app = h.state();
+        let sh = app.session.active().unwrap().wb.active().unwrap();
+        let geo = app.grid.geo.as_ref().expect("grid geometry");
+        (geo.cells.height(), sh.freeze, geo.fr)
+    };
+    assert!(cells_h > 40.0 && cells_h < 192.0, "expected grid shorter than 12 frozen rows (192pt), got {cells_h}");
+    assert_eq!(saved_freeze, Some((12, 0)), "workbook freeze setting stays preserved");
+    assert_eq!(active_fr, 0, "oversized frozen rows suspend so the grid can scroll");
+
+    // Arrow Down from C4 must scroll down past row 4 and into row 19.
+    for _ in 0..15 {
+        key(&mut h, Key::ArrowDown, Modifiers::NONE);
+    }
+    assert_eq!(active(&h), CellRef::parse("C19").unwrap());
+    assert!(scroll(&h).y > 0.0, "pressing Down must scroll the second tab");
+    assert!(visible(&h, "C19"), "C19 must be scrolled into view on the second tab");
+
+    // Mouse wheel over the grid must also scroll further down and paint lower rows.
+    let before_wheel = scroll(&h).y;
+    let center = h.state().grid.cells_rect.unwrap().center();
+    h.input_mut().events.push(Event::PointerMoved(center));
+    h.run_steps(2);
+    h.input_mut().events.push(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -120.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    });
+    h.run_steps(10);
+    assert!(scroll(&h).y > before_wheel, "mouse wheel must scroll down on the second tab");
+
+    // The vertical scrollbar track itself must also be active and scrollable.
+    let before_bar = scroll(&h).y;
+    let bar_pos = {
+        let g = h.state().grid.geo.as_ref().unwrap();
+        egui::pos2(g.cells.right() + 4.0, g.cells.center().y)
+    };
+    h.input_mut().events.push(Event::PointerMoved(bar_pos));
+    h.run_steps(2);
+    h.input_mut().events.push(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -120.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    });
+    h.run_steps(10);
+    assert!(scroll(&h).y > before_bar, "vertical scrollbar must be present and scrollable on the second tab");
+
+    // The same sheet in a taller viewport restores its frozen rows automatically.
+    let tall_geo = {
+        let app = h.state();
+        let sh = app.session.active().unwrap().wb.active().unwrap();
+        Geo::new(sh, egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1024.0, 600.0)), egui::Vec2::ZERO)
+    };
+    assert_eq!(tall_geo.fr, 12, "frozen rows resume when the viewport is tall enough");
+    assert!(tall_geo.frozen_h > 0.0);
+}

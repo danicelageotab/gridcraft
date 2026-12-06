@@ -1,5 +1,9 @@
 use super::{Arc, COL_HEADER_H, CellRef, DISPLAY_SCALE, LineIndex, MAX_COLS, MAX_ROWS, Pos2, RangeRef, Rect, Sheet, pos2};
 
+/// Minimum scrolling-pane size in points on each axis so frozen panes leave room for cells and a
+/// draggable scrollbar thumb (24 pt minimum). Shared with freeze-handle dragging.
+pub(super) const MIN_SCROLL_ROOM: f32 = 40.0;
+
 /// Geometry of the grid for one frame (handles zoom and frozen panes).
 #[derive(Clone)]
 pub struct Geo {
@@ -81,9 +85,9 @@ impl Geo {
         let last_row = ri.at((scroll.y + rect.height() / z) as f64 + 200.0) + 1;
         let digits = (last_row as f32).log10().floor() as i32 + 1;
         let header_w = if sh.show_headings { ((digits.max(2) as f32 * 7.0 + 14.0) * zoom.max(0.75)).round() } else { 0.0 };
-        let (fr, fc) = sh.freeze.unwrap_or((0, 0));
-        let frozen_w = (ci.start(fc) as f32) * z;
-        let frozen_h = (ri.start(fr) as f32) * z;
+        let (fr_saved, fc_saved) = sh.freeze.unwrap_or((0, 0));
+        let raw_frozen_w = (ci.start(fc_saved) as f32) * z;
+        let raw_frozen_h = (ri.start(fr_saved) as f32) * z;
         let row_outline = lines.row_outline.clone();
         let col_outline = lines.col_outline.clone();
         // Show Outline Symbols off: no bands (the outline's hidden lines stay hidden).
@@ -98,6 +102,18 @@ impl Geo {
             band_w = band_w.max(crate::outline::lane(zoom) + 3.0);
         }
         let cells = Rect::from_min_max(pos2(rect.left() + band_w + header_w, rect.top() + band_h + header_h), rect.max);
+        // When a small viewport or high zoom leaves less than `MIN_SCROLL_ROOM` on an axis,
+        // suspend freezing on that axis for this frame without mutating `sh.freeze`.
+        let (fr, frozen_h) = if fr_saved > 0 && raw_frozen_h.is_finite() && cells.height() - raw_frozen_h >= MIN_SCROLL_ROOM {
+            (fr_saved, raw_frozen_h)
+        } else {
+            (0, 0.0)
+        };
+        let (fc, frozen_w) = if fc_saved > 0 && raw_frozen_w.is_finite() && cells.width() - raw_frozen_w >= MIN_SCROLL_ROOM {
+            (fc_saved, raw_frozen_w)
+        } else {
+            (0, 0.0)
+        };
         Geo {
             rect,
             cells,
@@ -334,5 +350,37 @@ mod tests {
         let scrolled = Geo::new(&sh, rect, vec2(content, 0.0));
         assert_eq!(scrolled.x(&sh, last), scrolled.cells.left());
         assert!(scrolled.x(&sh, MAX_COLS).is_finite());
+    }
+
+    #[test]
+    fn oversized_frozen_panes_suspend_per_axis_without_losing_sheet_freeze() {
+        let mut sh = Sheet::new("Report");
+        sh.freeze = Some((12, 4));
+
+        // Short but wide viewport: 12 frozen rows (~192 pt) don't fit, 4 frozen cols (~205 pt) do.
+        let short_wide = Geo::new(&sh, Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 140.0)), vec2(0.0, 0.0));
+        assert_eq!(short_wide.fr, 0);
+        assert_eq!(short_wide.frozen_h, 0.0);
+        assert_eq!(short_wide.fc, 4);
+        assert!(short_wide.frozen_w > 0.0);
+
+        // Narrow but tall viewport: 4 frozen cols (~205 pt) don't fit, 12 frozen rows (~192 pt) do.
+        let narrow_tall = Geo::new(&sh, Rect::from_min_size(pos2(0.0, 0.0), vec2(220.0, 600.0)), vec2(0.0, 0.0));
+        assert_eq!(narrow_tall.fr, 12);
+        assert!(narrow_tall.frozen_h > 0.0);
+        assert_eq!(narrow_tall.fc, 0);
+        assert_eq!(narrow_tall.frozen_w, 0.0);
+
+        // Barely taller than frozen rows but below MIN_SCROLL_ROOM: still suspends vertical freeze.
+        let tight_h = short_wide.header_h + narrow_tall.frozen_h + MIN_SCROLL_ROOM - 10.0;
+        let tight = Geo::new(&sh, Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, tight_h)), vec2(0.0, 0.0));
+        assert_eq!(tight.fr, 0);
+        assert_eq!(tight.frozen_h, 0.0);
+
+        // Roomy viewport: both axes remain frozen and sh.freeze is untouched.
+        let roomy = Geo::new(&sh, Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 600.0)), vec2(0.0, 0.0));
+        assert_eq!(roomy.fr, 12);
+        assert_eq!(roomy.fc, 4);
+        assert_eq!(sh.freeze, Some((12, 4)));
     }
 }

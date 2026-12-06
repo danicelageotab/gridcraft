@@ -142,38 +142,38 @@ pub const SEQUENCES: &[(&str, Entry)] = &[
     ("HSU", Entry::Finish(Action::Command("data.sort"))), // Excel: Custom Sort
     ("HT", Entry::Continue),  // Excel: Format as Table; group level:
     ("HTN", Entry::Finish(Action::Command("table.style"))), // Excel: New Table Style
-    ("HTP", Entry::Finish(Action::Command("table.style"))), // Excel: New Pivot Table Style
-    ("HU", Entry::Continue),  // Excel: AutoSum; group level:
+    ("HTP", Entry::Finish(Action::Pending("pivot.newStyle"))), // pending; Excel: New Pivot Table Style; pending: custom PivotTable style creation is not implemented yet
+    ("HU", Entry::Continue),                                   // Excel: AutoSum; group level:
     ("HUA", Entry::Finish(Action::Command("formulas.autoSum"))), // Excel: Auto Average; AutoSum: Average (variant TBD)
     ("HUC", Entry::Finish(Action::Command("formulas.autoSum"))), // Excel: Auto Count Numbers; AutoSum: Count (variant TBD)
     ("HUI", Entry::Finish(Action::Command("formulas.autoSum"))), // Excel: Auto Min; AutoSum: Min (variant TBD)
     ("HUM", Entry::Finish(Action::Command("formulas.autoSum"))), // Excel: Auto Max; AutoSum: Max (variant TBD)
-    ("HV", Entry::Continue),  // Excel: Paste; group level:
-    ("HVP", Entry::Finish(Action::Command("edit.paste"))), // Excel: Paste
-    ("HW", Entry::Continue),  // Excel: Wrap Text Menu; group level: containment(Wrap Text)
-    ("HWW", Entry::Finish(Action::Command("home.wrapText"))), // Excel: Wrap Text
-    ("HX", Entry::Finish(Action::Command("edit.cut"))), // Excel: Cut
-    ("NBU", Entry::Finish(Action::Command("insert.button"))), // Excel: Button (Form Control)
+    ("HV", Entry::Continue),                                   // Excel: Paste; group level:
+    ("HVP", Entry::Finish(Action::Command("edit.paste"))),     // Excel: Paste
+    ("HW", Entry::Continue),                                   // Excel: Wrap Text Menu; group level: containment(Wrap Text)
+    ("HWW", Entry::Finish(Action::Command("home.wrapText"))),  // Excel: Wrap Text
+    ("HX", Entry::Finish(Action::Command("edit.cut"))),        // Excel: Cut
+    ("NBU", Entry::Finish(Action::Command("insert.button"))),  // Excel: Button (Form Control)
     ("NC1", Entry::Finish(Action::Control("insert.chart.column"))), // Excel: Column Chart; Column chart (kind TBD)
     ("NC2", Entry::Finish(Action::Command("review.newComment"))), // Excel: New Comment
-    ("NCM", Entry::Finish(Action::Dialog("comment"))), // Excel: Excel: New Comment (modern)
+    ("NCM", Entry::Finish(Action::Dialog("comment"))),         // Excel: Excel: New Comment (modern)
     ("NCB", Entry::Finish(Action::Command("insert.checkbox"))), // Excel: Checkbox
     ("ND", Entry::Finish(Action::Control("insert.chart.scatter"))), // Excel: Scatter Chart; Scatter (kind TBD)
-    ("NE", Entry::Finish(Action::Dialog("equation"))), // Excel: Equation; the Equation split button's main half opens the editor
-    ("NF", Entry::Continue),  // Excel: Online Pictures; group level: containment(Picture)
-    ("NFP", Entry::Continue), // Excel: From Picture Menu; group level: containment(Picture)
+    ("NE", Entry::Finish(Action::Dialog("equation"))),         // Excel: Equation; the Equation split button's main half opens the editor
+    ("NF", Entry::Continue),                                   // Excel: Online Pictures; group level: containment(Picture)
+    ("NFP", Entry::Continue),                                  // Excel: From Picture Menu; group level: containment(Picture)
     ("NFPF", Entry::Finish(Action::Command("insert.picture"))), // Excel: Picture From File; containment(Picture)
-    ("NH1", Entry::Finish(Action::Dialog("headerFooter"))), // Excel: Header & Footer
+    ("NH1", Entry::Finish(Action::Dialog("headerFooter"))),    // Excel: Header & Footer
     ("NHF", Entry::Finish(Action::Command("pageLayout.headerFooter"))), // Excel: Header & Footer
     ("NHI", Entry::Finish(Action::Control("insert.chart.hierarchy"))), // Excel: Hierarchy Chart; Hierarchy (kind TBD)
-    ("NI1", Entry::Finish(Action::Command("insert.chart"))), // Excel: Waterfall Chart; Waterfall (kind TBD)
-    ("NI2", Entry::Finish(Action::Dialog("insertLink"))), // Excel: Link
-    ("NJ", Entry::Finish(Action::Pending("insert.object"))), // pending; Excel: Object; insert.object missing; reserved until the command lands
+    ("NI1", Entry::Finish(Action::Command("insert.chart"))),   // Excel: Waterfall Chart; Waterfall (kind TBD)
+    ("NI2", Entry::Finish(Action::Dialog("insertLink"))),      // Excel: Link
+    ("NJ", Entry::Finish(Action::Pending("insert.object"))),   // pending; Excel: Object; insert.object missing; reserved until the command lands
     ("NM1T", Entry::Finish(Action::Command("insert.picture"))), // Excel: SmartArt Picture; containment(Picture)
-    ("NM2", Entry::Finish(Action::Command("insert.chart"))), // Excel: Map Chart; Map (kind TBD)
+    ("NM2", Entry::Finish(Action::Command("insert.chart"))),   // Excel: Map Chart; Map (kind TBD)
     ("NN1", Entry::Finish(Action::Control("insert.chart.line"))), // Excel: Line Chart; Line chart (kind TBD)
-    ("NNS", Entry::Finish(Action::Command("insert.icons"))), // Excel: Icons
-    ("NP", Entry::Continue),  // Excel: Picture; group level:
+    ("NNS", Entry::Finish(Action::Command("insert.icons"))),   // Excel: Icons
+    ("NP", Entry::Continue),                                   // Excel: Picture; group level:
     ("NPB", Entry::Finish(Action::Command("insert.picture"))), // Excel: Picture from File; containment(Picture)
     ("NPF", Entry::Finish(Action::Command("insert.picture"))), // Excel: Place in Cell; Picture in cell (source TBD)
     ("NPI", Entry::Finish(Action::Command("insert.picture"))), // Excel: Place in Cell Menu; Picture in cell (source TBD)
@@ -183,10 +183,10 @@ pub const SEQUENCES: &[(&str, Entry)] = &[
     ("NSA", Entry::Finish(Action::Control("insert.chart.statistic"))), // Excel: Statistical Chart; Statistical chart (kind TBD)
     ("NSB", Entry::Finish(Action::Command("insert.spinButton"))), // Excel: Spin Button (Form Control)
     ("NSC", Entry::Finish(Action::Pending("insert.screenshot"))), // pending; Excel: Screenshot Menu; Screenshot; reserved until the command lands
-    ("NSD", Entry::Finish(Action::Command("insert.chart"))), // Excel: Combo Chart; Combo (kind TBD)
-    ("NSF", Entry::Finish(Action::Control("insert.slicer"))), // Excel: Slicer; Opens the PivotTable field picker when a report cell is selected
-    ("NSH", Entry::Finish(Action::Command("insert.shape"))), // Excel: Shapes
-    ("NSL", Entry::Finish(Action::Command("insert.slider"))), // Excel: Scroll Bar (Form Control)
+    ("NSD", Entry::Finish(Action::Command("insert.chart"))),   // Excel: Combo Chart; Combo (kind TBD)
+    ("NSF", Entry::Finish(Action::Control("insert.slicer"))),  // Excel: Slicer; Opens the PivotTable field picker when a report cell is selected
+    ("NSH", Entry::Finish(Action::Command("insert.shape"))),   // Excel: Shapes
+    ("NSL", Entry::Finish(Action::Command("insert.slider"))),  // Excel: Scroll Bar (Form Control)
     ("NSP", Entry::Finish(Action::Command("insert.recommendedPivotTables"))), // Excel: Recommended PivotTables
     ("NST", Entry::Finish(Action::Pending("insert.timeline"))), // pending; Excel: Timeline; insert.timeline missing (gap #8); reserved until the command lands
     ("NSZ", Entry::Finish(Action::Command("insert.pivotChart"))), // Excel: PivotChart; PivotChart; reserved until the command lands
