@@ -2548,7 +2548,7 @@
   },
   {
    "seq": "JTV",
-   "kind": "command",
+   "kind": "control",
    "target": "table.summarizePivot",
    "excel": "Table: Summarize with PivotTable",
    "note": "containment(Summarize with PivotTable)"
