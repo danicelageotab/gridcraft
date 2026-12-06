@@ -27,6 +27,15 @@ fn from_clipboard_params(d: &Dialog) -> Json {
     json!({"text": d.values.get("text"), "delimiter": delimiter, "at": d.values.get("at")})
 }
 
+fn pivot_options_params(d: &Dialog, v: &mut Json) {
+    let show_err = d.values.get("showErrorValues").and_then(Json::as_bool).unwrap_or(false);
+    if !show_err {
+        v["forErrorValuesShow"] = Json::Null;
+    } else if v.get("forErrorValuesShow").is_none_or(Json::is_null) {
+        v["forErrorValuesShow"] = json!("");
+    }
+}
+
 /// Builds the command params from form values for dialogs that need translation.
 /// The parameters OK sends to the dialog's command: its field values, reshaped per dialog.
 /// Unchanged hyperlink display text is omitted so its number or formula stays intact.
@@ -45,14 +54,7 @@ pub(crate) fn build_params(d: &Dialog) -> Json {
         }
         // An empty Change Data Source box is not a request to use the current selection.
         "pivotChangeSource" if v["source"].as_str().is_some_and(|source| source.trim().is_empty()) => v["source"] = Json::Null,
-        "pivotOptions" => {
-            let show_err = d.values.get("showErrorValues").and_then(Json::as_bool).unwrap_or(false);
-            if !show_err {
-                v["forErrorValuesShow"] = Json::Null;
-            } else if v.get("forErrorValuesShow").is_none_or(Json::is_null) {
-                v["forErrorValuesShow"] = json!("");
-            }
-        }
+        "pivotOptions" => pivot_options_params(d, &mut v),
         "advancedFilter" => {
             if let Some(m) = v.as_object_mut() {
                 m.remove("action");

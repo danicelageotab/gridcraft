@@ -3824,8 +3824,8 @@ fn preserve_formatting_ignores_imported_baked_styles_and_tracks_user_overrides_s
     {
         let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
         let si = wb.active_sheet();
-        let mut baked = gridcraft_model::Style::default();
-        baked.fill = gridcraft_model::Fill::solid(gridcraft_model::Color::Rgb(0xFF_00_55_AA));
+        let mut baked =
+            gridcraft_model::Style { fill: gridcraft_model::Fill::solid(gridcraft_model::Color::Rgb(0xFF_00_55_AA)), ..Default::default() };
         baked.font.bold = true;
         let sid = wb.styles.intern(baked);
         let sh = wb.sheet_mut(si).unwrap();
