@@ -50,7 +50,7 @@ pub fn pivot_edit_message(sheet: &gridcraft_model::Sheet, range: RangeRef) -> Op
 }
 
 fn pivot_report_ranges(sheet: &gridcraft_model::Sheet) -> impl Iterator<Item = RangeRef> + '_ {
-    sheet.pivots.iter().filter_map(|pt| pt.last_range)
+    sheet.pivots.iter().map(|pt| pt.last_range.unwrap_or_else(|| RangeRef::cell(pt.anchor)))
 }
 
 pub(super) fn check_pivot_footprint(sheet: &gridcraft_model::Sheet, hit: impl FnMut(RangeRef) -> bool) -> Result<()> {

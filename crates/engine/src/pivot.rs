@@ -30,7 +30,7 @@ mod style;
 
 #[cfg(test)]
 pub use cached::SCENARIO_REFRESH;
-pub use charts::{chart_link, chart_series, clear_output, links_to, parse_chart_link};
+pub use charts::{chart_link, chart_series, clear_output, detach_charts, links_to, parse_chart_link};
 use compute::compute_from;
 pub use compute::{NOT_A_VALUE_CELL, detail_cells, detail_records};
 pub use items::{SlicerTile, distinct_labels, func_caption, item_label, slicer_tiles};
@@ -338,7 +338,8 @@ pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace
     let h = out.height().max(1);
     let w = out.width.max(1);
     let k = out.body_offset;
-    let origin_row = if pt.anchor.row >= k { pt.anchor.row - k } else { pt.anchor.row };
+    let origin_row = pt.anchor.row.saturating_sub(k);
+    let body_row = origin_row.saturating_add(k);
     let origin = CellRef::new(origin_row, pt.anchor.col);
     let end_row = origin.row as u64 + h as u64 - 1;
     let end_col = origin.col as u64 + w as u64 - 1;
@@ -366,9 +367,12 @@ pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace
     if sh.tables.iter().any(|t| t.range.intersects(&area)) {
         return Err("A PivotTable report cannot overlap a table.".into());
     }
+    if sh.merges.iter().any(|m| !m.is_single() && m.intersects(&area) && !pt.last_range.is_some_and(|r| r.contains_range(m))) {
+        return Err("A PivotTable report cannot overlap merged cells.".into());
+    }
     if !replace {
         for (c, cell) in sh.cells.iter_range(area) {
-            if cell.has_content() && !pt.last_range.is_some_and(|r| r.contains(c)) {
+            if !cell.is_redundant(sh.inherited_style_id(c)) && !pt.last_range.is_some_and(|r| r.contains(c)) {
                 return Err(format!(
                     "There's already data in {}!{}. Do you want to replace it? (Run again with replace: true to overwrite.)",
                     quote_sheet(&sh.name),
@@ -439,6 +443,7 @@ pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace
         shm.take_cells(old);
     }
     shm.take_cells(area);
+    shm.merges.retain(|m| !m.intersects(&area));
     for (c, cell) in cells {
         shm.set_cell(c, cell);
     }
@@ -449,6 +454,7 @@ pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace
     }
     let style_layout = style_layout_from_output(origin, area, k, &out);
     if let Some(p) = shm.pivots.get_mut(idx) {
+        p.anchor.row = body_row;
         p.last_range = Some(area);
         p.style_grid = PivotStyleGrid(Some(std::sync::Arc::new(style_layout)));
         if src.at == SourceAt::Ranges

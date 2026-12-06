@@ -384,6 +384,91 @@ pub fn clear_output(wb: &mut Workbook, sheet: usize, idx: usize) {
     }
 }
 
+/// Formats resolved numeric series points as an Excel array constant (`{1,2,#N/A}`).
+fn num_array_literal(vals: &[Option<f64>]) -> String {
+    if vals.is_empty() {
+        return String::new();
+    }
+    let items: Vec<String> = vals
+        .iter()
+        .map(|v| v.filter(|n| n.is_finite()).map(super::number_to_text).unwrap_or_else(|| "#N/A".into()))
+        .collect();
+    format!("{{{}}}", items.join(","))
+}
+
+/// Formats resolved category labels as an Excel string array constant (`{"East","West"}`).
+fn str_array_literal(cats: &[String]) -> String {
+    let items: Vec<String> = cats.iter().map(|s| format!("\"{}\"", s.replace('"', "\"\""))).collect();
+    format!("{{{}}}", items.join(","))
+}
+
+/// Freezes a PivotChart's series data into literal array constants so detaching it from a deleted
+/// PivotTable or deleted sheet leaves a working ordinary chart instead of blanking it.
+fn freeze_chart_series(ch: &Chart, resolved: &gridcraft_chart::ChartData) -> Vec<Series> {
+    ch.series
+        .iter()
+        .enumerate()
+        .map(|(i, se)| {
+            let mut frozen = se.clone();
+            if let Some(rs) = resolved.series.get(i) {
+                frozen.values = num_array_literal(&rs.values);
+                if frozen.categories.is_some() {
+                    frozen.categories = if let Some(xs) = rs.x.as_deref() {
+                        (!xs.is_empty()).then(|| num_array_literal(xs))
+                    } else if !resolved.categories.is_empty() {
+                        Some(str_array_literal(&resolved.categories))
+                    } else {
+                        None
+                    };
+                }
+                if frozen.bubble_sizes.is_some() {
+                    frozen.bubble_sizes = rs.sizes.as_deref().filter(|s| !s.is_empty()).map(num_array_literal);
+                }
+                if let Some(raw_name) = frozen.name.as_deref()
+                    && !raw_name.trim().starts_with('"')
+                    && !rs.name.is_empty()
+                {
+                    frozen.name = Some(format!("\"{}\"", rs.name.replace('"', "\"\"")));
+                }
+                if frozen.number_format.is_none() && rs.number_format != "General" {
+                    frozen.number_format = Some(rs.number_format.clone());
+                }
+            }
+            frozen
+        })
+        .collect()
+}
+
+/// Detaches PivotCharts linked to `sheet` (all PivotTables on `sheet` when `pivot` is `None`, or
+/// only `pivot` when `Some`), freezing their resolved series data before the report cells go away.
+pub fn detach_charts(wb: &mut Workbook, sheet: &str, pivot: Option<&str>, skip_sheet: Option<usize>) {
+    let matches_link = |c: &Chart| {
+        c.pivot.as_deref().and_then(parse_chart_link).is_some_and(|(s, p)| {
+            s.eq_ignore_ascii_case(sheet) && pivot.is_none_or(|name| p.eq_ignore_ascii_case(name))
+        })
+    };
+    let mut updates: Vec<(usize, usize, Vec<Series>)> = Vec::new();
+    for (si, sh) in wb.sheets.iter().enumerate() {
+        if skip_sheet == Some(si) {
+            continue;
+        }
+        for (ci, c) in sh.charts.iter().enumerate() {
+            if matches_link(c) {
+                let resolved = gridcraft_chart::resolve(wb, si, c);
+                updates.push((si, ci, freeze_chart_series(c, &resolved)));
+            }
+        }
+    }
+    for (si, ci, series) in updates {
+        if let Some(ch) = wb.sheet_mut(si).and_then(|sh| sh.charts.get_mut(ci)) {
+            ch.series = series;
+            ch.source = None;
+            ch.pivot = None;
+            ch.pivot_label_formats.clear();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
