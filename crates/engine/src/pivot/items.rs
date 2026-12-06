@@ -124,11 +124,12 @@ impl FieldItems {
         i
     }
     /// Interns a calculated item label (text item) if not already present, returning its item id.
-    pub(super) fn intern_calc_item(&mut self, name: &str, first: usize) -> u32 {
+    /// Refuses any name that already exists (by Unicode case-insensitive match or intern key).
+    pub(super) fn intern_calc_item(&mut self, name: &str, first: usize) -> Option<u32> {
         let lower = name.to_lowercase();
         let key = format!("t{lower}");
-        if let Some(i) = self.index.get(&key) {
-            return *i;
+        if self.index.contains_key(&key) || self.find(name).is_some() {
+            return None;
         }
         let i = self.items.len() as u32;
         self.items.push(Item {
@@ -143,7 +144,7 @@ impl FieldItems {
             rank: None,
         });
         self.index.insert(key, i);
-        i
+        Some(i)
     }
     pub(super) fn get(&self, i: u32) -> Option<&Item> {
         self.items.get(i as usize)

@@ -30,7 +30,7 @@ pub enum PivotSort {
 }
 
 /// Grouping of a date field (values are date serials).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PivotDateGroup {
     #[default]
     None,
@@ -50,6 +50,10 @@ impl PivotDateGroup {
             PivotDateGroup::Years => 3,
             PivotDateGroup::None => 4,
         }
+    }
+
+    pub fn is_none(&self) -> bool {
+        *self == PivotDateGroup::None
     }
 }
 
@@ -147,6 +151,16 @@ pub enum PivotShowAs {
     Rank,
 }
 
+/// Reference field of a Show-Values-As calculation (`<dataField baseField>`).
+/// Keeps source column and date grouping together so multi-level date fields stay distinct.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PivotBaseField {
+    pub source_col: String,
+    #[serde(skip_serializing_if = "PivotDateGroup::is_none")]
+    pub date_group: PivotDateGroup,
+}
+
 /// A field in the Values area.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -156,12 +170,11 @@ pub struct PivotValue {
     /// Caption, e.g. "Sum of Sales".
     pub name: String,
     pub show_as: PivotShowAs,
-    /// Base field for Show Values As modes that need one (`RunningTotal`, `Rank`): the source
-    /// column (or axis caption / date-group name) of a Rows or Columns field. `None` defaults to
-    /// the first row field, or the first column field when there are no row fields.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_field: Option<String>,
     pub number_format: Option<NumFmt>,
+    /// Explicit base field for Show-Values-As calculations (`<dataField baseField>`).
+    /// `None` uses the default base field (first axis field for `RunningTotal`/`Rank`, else `-1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_field: Option<PivotBaseField>,
 }
 
 /// A report filter (or, for a field also in Rows/Columns, its hidden-items filter).

@@ -321,20 +321,26 @@ pub struct CalcItemSet {
 
 impl CalcItemSet {
     pub fn new(pt: &PivotTable, field: &str, source_items: &[String]) -> CalcItemSet {
+        let field_lower = field.trim().to_lowercase();
+        let source_lower: std::collections::HashSet<String> = source_items.iter().map(|s| s.trim().to_lowercase()).collect();
         let mut names: Vec<String> = Vec::new();
+        let mut names_lower: Vec<String> = Vec::new();
         let mut formulas: Vec<&str> = Vec::new();
-        for c in pt.calculated_items.iter().filter(|c| c.field.eq_ignore_ascii_case(field.trim())) {
+        for c in pt.calculated_items.iter().filter(|c| c.field.trim().to_lowercase() == field_lower) {
             if names.len() >= MAX_CALC_FIELDS {
                 break;
             }
-            if !names.iter().any(|n| n.eq_ignore_ascii_case(&c.name)) {
-                names.push(c.name.clone());
-                formulas.push(&c.formula);
+            let lower = c.name.trim().to_lowercase();
+            if lower.is_empty() || source_lower.contains(&lower) || names_lower.contains(&lower) {
+                continue;
             }
+            names.push(c.name.clone());
+            names_lower.push(lower);
+            formulas.push(&c.formula);
         }
         let lookup = |n: &str| -> Option<String> {
-            let n = n.trim();
-            source_items.iter().chain(names.iter()).find(|h| h.trim().eq_ignore_ascii_case(n)).cloned()
+            let lower = n.trim().to_lowercase();
+            source_items.iter().chain(names.iter()).find(|h| h.trim().to_lowercase() == lower).cloned()
         };
         let compiled = formulas.into_iter().map(|f| compile(f, &lookup)).collect();
         CalcItemSet { names, compiled }
@@ -349,7 +355,8 @@ impl CalcItemSet {
     }
 
     pub fn index(&self, name: &str) -> Option<usize> {
-        self.names.iter().position(|n| n.eq_ignore_ascii_case(name.trim()))
+        let lower = name.trim().to_lowercase();
+        self.names.iter().position(|n| n.trim().to_lowercase() == lower)
     }
 
     pub fn error(&self, i: usize) -> Option<&str> {
@@ -523,5 +530,14 @@ mod tests {
         assert_eq!(set.value(&wb, set.index("Margin").unwrap(), &item_val), Value::Number(130.0));
         assert!(set.is_cyclic(set.index("LoopA").unwrap()));
         assert_eq!(set.value(&wb, set.index("LoopA").unwrap(), &item_val), Value::Error(CellError::Ref));
+    }
+
+    #[test]
+    fn calculated_item_set_rejects_unicode_case_collision_with_source() {
+        let mut pt = PivotTable::default();
+        pt.calculated_items.push(gridcraft_model::PivotCalcItem { field: "City".into(), name: "école".into(), formula: "=ÉCOLE*2".into() });
+        let source_items = vec!["ÉCOLE".to_string(), "Paris".to_string()];
+        let set = CalcItemSet::new(&pt, "City", &source_items);
+        assert!(set.is_empty(), "Unicode-case colliding calculated item must be skipped");
     }
 }

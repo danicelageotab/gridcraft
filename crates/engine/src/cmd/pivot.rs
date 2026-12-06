@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use gridcraft_core::{CellRef, RangeRef};
 use gridcraft_model::{
-    Anchor, Cell, Chart, ChartKind, LegendPos, NumFmt, PivotCalcField, PivotCalcItem, PivotDateGroup, PivotField, PivotFilter, PivotFunc,
-    PivotLayout, PivotShowAs, PivotSort, PivotTable, PivotValue, Sheet, SlicerSource, StyleId, Workbook,
+    Anchor, Cell, Chart, ChartKind, LegendPos, NumFmt, PivotBaseField, PivotCalcField, PivotCalcItem, PivotDateGroup, PivotField, PivotFilter,
+    PivotFunc, PivotLayout, PivotShowAs, PivotSort, PivotTable, PivotValue, Sheet, SlicerSource, StyleId, Workbook,
 };
 use serde_json::{Value as Json, json};
 
