@@ -5,39 +5,53 @@ use gridcraft_engine::model::{PivotDateGroup, PivotFunc, PivotShowAs, PivotTable
 use serde_json::{Value as Json, json};
 
 use super::ref_edit::{RefLabel, ref_edit};
-use super::show::ok_cancel;
+use super::show::{ok_cancel, ok_cancel_enabled};
 use super::{Dialog, SheetApp, vec2};
 use crate::i18n;
 
-/// All 12 engine aggregation functions for PivotTable values, in Excel order.
-pub(crate) const VALUE_FUNCS: [(&str, &str, &str); 12] = [
-    ("sum", "Sum", "Sum"),
-    ("count", "Count", "Count"),
-    ("average", "Average", "Average"),
-    ("max", "Max", "Max"),
-    ("min", "Min", "Min"),
-    ("product", "Product", "Product"),
-    ("countNumbers", "Count Numbers", "Count"),
-    ("stdDev", "StdDev", "StdDev"),
-    ("stdDevP", "StdDevp", "StdDevp"),
-    ("var", "Var", "Var"),
-    ("varP", "Varp", "Varp"),
-    ("distinctCount", "Distinct Count", "Distinct Count"),
-];
+/// Engine command key, UI label, and default auto-caption prefix for a [`PivotFunc`].
+/// Exhaustive match ensures any engine variant added to `PivotFunc` is handled here.
+pub(crate) fn value_func_info(f: PivotFunc) -> (&'static str, &'static str, &'static str) {
+    match f {
+        PivotFunc::Sum => ("sum", "Sum", "Sum"),
+        PivotFunc::Count => ("count", "Count", "Count"),
+        PivotFunc::Average => ("average", "Average", "Average"),
+        PivotFunc::Max => ("max", "Max", "Max"),
+        PivotFunc::Min => ("min", "Min", "Min"),
+        PivotFunc::Product => ("product", "Product", "Product"),
+        PivotFunc::CountNumbers => ("countNumbers", "Count Numbers", "Count"),
+        PivotFunc::StdDev => ("stdDev", "StdDev", "StdDev"),
+        PivotFunc::StdDevP => ("stdDevP", "StdDevp", "StdDevp"),
+        PivotFunc::Var => ("var", "Var", "Var"),
+        PivotFunc::VarP => ("varP", "Varp", "Varp"),
+        PivotFunc::DistinctCount => ("distinctCount", "Distinct Count", "Distinct Count"),
+    }
+}
 
-/// All 6 engine "Show Values As" calculations.
-pub(crate) const SHOW_AS_MODES: [(&str, &str); 6] = [
-    ("normal", "No Calculation"),
-    ("percentOfGrandTotal", "% of Grand Total"),
-    ("percentOfColumnTotal", "% of Column Total"),
-    ("percentOfRowTotal", "% of Row Total"),
-    ("runningTotal", "Running Total"),
-    ("rank", "Rank"),
-];
+/// Engine command key and UI label for a [`PivotShowAs`] calculation.
+/// Exhaustive match ensures any engine variant added to `PivotShowAs` is handled here.
+pub(crate) fn show_as_info(s: PivotShowAs) -> (&'static str, &'static str) {
+    match s {
+        PivotShowAs::Normal => ("normal", "No Calculation"),
+        PivotShowAs::PercentOfGrandTotal => ("percentOfGrandTotal", "% of Grand Total"),
+        PivotShowAs::PercentOfColumnTotal => ("percentOfColumnTotal", "% of Column Total"),
+        PivotShowAs::PercentOfRowTotal => ("percentOfRowTotal", "% of Row Total"),
+        PivotShowAs::RunningTotal => ("runningTotal", "Running Total"),
+        PivotShowAs::Rank => ("rank", "Rank"),
+    }
+}
 
-/// All 5 date-grouping options accepted by `pivot.group`.
-pub(crate) const GROUP_BY_OPTIONS: [(&str, &str); 5] =
-    [("days", "Days"), ("months", "Months"), ("quarters", "Quarters"), ("years", "Years"), ("none", "Ungroup")];
+/// Engine command key and UI label for a [`PivotDateGroup`] option.
+/// Exhaustive match ensures any engine variant added to `PivotDateGroup` is handled here.
+pub(crate) fn date_group_info(g: PivotDateGroup) -> (&'static str, &'static str) {
+    match g {
+        PivotDateGroup::Days => ("days", "Days"),
+        PivotDateGroup::Months => ("months", "Months"),
+        PivotDateGroup::Quarters => ("quarters", "Quarters"),
+        PivotDateGroup::Years => ("years", "Years"),
+        PivotDateGroup::None => ("none", "Ungroup"),
+    }
+}
 
 const NUMBER_FORMAT_PRESETS: [(&str, &str); 9] = [
     ("", "Automatic (Default)"),
@@ -52,47 +66,20 @@ const NUMBER_FORMAT_PRESETS: [(&str, &str); 9] = [
 ];
 
 fn func_key(f: PivotFunc) -> &'static str {
-    match f {
-        PivotFunc::Sum => "sum",
-        PivotFunc::Count => "count",
-        PivotFunc::Average => "average",
-        PivotFunc::Max => "max",
-        PivotFunc::Min => "min",
-        PivotFunc::Product => "product",
-        PivotFunc::CountNumbers => "countNumbers",
-        PivotFunc::DistinctCount => "distinctCount",
-        PivotFunc::StdDev => "stdDev",
-        PivotFunc::StdDevP => "stdDevP",
-        PivotFunc::Var => "var",
-        PivotFunc::VarP => "varP",
-    }
+    value_func_info(f).0
 }
 
 fn func_caption_for_key(key: &str) -> &'static str {
-    VALUE_FUNCS.iter().find(|(k, _, _)| *k == key).map_or("Sum", |(_, _, cap)| *cap)
+    PivotFunc::ALL.iter().map(|f| value_func_info(*f)).find(|(k, _, _)| *k == key).map_or("Sum", |(_, _, cap)| cap)
 }
 
 fn show_as_key(s: PivotShowAs) -> &'static str {
-    match s {
-        PivotShowAs::Normal => "normal",
-        PivotShowAs::PercentOfGrandTotal => "percentOfGrandTotal",
-        PivotShowAs::PercentOfColumnTotal => "percentOfColumnTotal",
-        PivotShowAs::PercentOfRowTotal => "percentOfRowTotal",
-        PivotShowAs::RunningTotal => "runningTotal",
-        PivotShowAs::Rank => "rank",
-    }
+    show_as_info(s).0
 }
 
 fn group_key(g: PivotDateGroup) -> &'static str {
-    match g {
-        PivotDateGroup::None => "none",
-        PivotDateGroup::Years => "years",
-        PivotDateGroup::Quarters => "quarters",
-        PivotDateGroup::Months => "months",
-        PivotDateGroup::Days => "days",
-    }
+    date_group_info(g).0
 }
-
 fn is_auto_caption(current: &str, func_k: &str, source_col: &str) -> bool {
     let base = format!("{} of {source_col}", func_caption_for_key(func_k));
     let matches_base = |b: &str| {
@@ -152,16 +139,32 @@ pub(super) fn open_create_pivot(app: &SheetApp, params: &Json) -> Option<Dialog>
     Some(d)
 }
 
+pub(crate) fn validate_dialog(d: &Dialog) -> Result<(), String> {
+    if d.name == "createPivotTable" {
+        return validate_create_pivot(d);
+    }
+    Ok(())
+}
+
+fn validate_create_pivot(d: &Dialog) -> Result<(), String> {
+    let dest_mode = d.values.get("destMode").and_then(Json::as_str).unwrap_or("new");
+    if dest_mode == "existing" {
+        let loc = d.values.get("location").and_then(Json::as_str).unwrap_or("").trim();
+        if loc.is_empty() {
+            return Err("Enter a destination cell reference (e.g. Sheet1!$G$2).".into());
+        }
+        let cell_part = loc.rsplit_once('!').map_or(loc, |(_, b)| b);
+        if RangeRef::parse(cell_part).is_none() {
+            return Err("Enter a valid cell reference (e.g. Sheet1!$G$2).".into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn build_create_pivot_params(d: &Dialog) -> Json {
     let source = d.values.get("source").and_then(Json::as_str).unwrap_or("").trim();
     let dest_mode = d.values.get("destMode").and_then(Json::as_str).unwrap_or("new");
-    let destination = if dest_mode == "existing" {
-        let loc = d.values.get("location").and_then(Json::as_str).unwrap_or("").trim();
-        // A blank Existing Worksheet location must fail validation rather than silently making a new sheet.
-        if loc.is_empty() { "!" } else { loc }
-    } else {
-        "new"
-    };
+    let destination = if dest_mode == "existing" { d.values.get("location").and_then(Json::as_str).unwrap_or("").trim() } else { "new" };
     json!({"source": source, "destination": destination})
 }
 
@@ -195,13 +198,11 @@ pub(super) fn create_pivot(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
             });
         });
     });
-    if mode == "existing" {
-        let loc = d.values.get("location").and_then(Json::as_str).unwrap_or("").trim();
-        if !loc.is_empty() && RangeRef::parse(loc.rsplit_once('!').map_or(loc, |(_, b)| b)).is_none() {
-            ui.label(egui::RichText::new(lang.tr("Enter a valid cell reference (e.g. Sheet1!$G$2).")).small().color(ui.visuals().error_fg_color));
-        }
+    let validation_err = validate_create_pivot(d).err();
+    if let Some(msg) = &validation_err {
+        ui.label(egui::RichText::new(lang.tr(msg)).small().color(ui.visuals().error_fg_color));
     }
-    ok_cancel(ui, confirm, open);
+    ok_cancel_enabled(ui, confirm, open, validation_err.is_none());
 }
 
 // ------------------------------------------------------------------ Recommended PivotTables
@@ -416,7 +417,8 @@ pub(super) fn value_settings(ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bo
         ui.label(lang.tr("Show values as:"));
         let cur = d.values.get("showAs").and_then(Json::as_str).unwrap_or("normal").to_string();
         egui::ScrollArea::vertical().id_salt("pv_show_as_list").max_height(180.0).show(ui, |ui| {
-            for (key, label) in SHOW_AS_MODES {
+            for mode in PivotShowAs::ALL {
+                let (key, label) = show_as_info(*mode);
                 if ui.selectable_label(cur == key, lang.tr(label)).clicked() {
                     d.values.insert("showAs".into(), json!(key));
                 }
@@ -426,7 +428,8 @@ pub(super) fn value_settings(ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bo
         ui.label(lang.tr("Summarize value field by:"));
         let cur = d.values.get("func").and_then(Json::as_str).unwrap_or("sum").to_string();
         egui::ScrollArea::vertical().id_salt("pv_func_list").max_height(180.0).show(ui, |ui| {
-            for (key, label, cap) in VALUE_FUNCS {
+            for f in PivotFunc::ALL {
+                let (key, label, cap) = value_func_info(*f);
                 if calculated && key == "distinctCount" {
                     continue;
                 }
@@ -480,9 +483,9 @@ pub(super) fn open_group(app: &mut SheetApp, params: &Json) -> Option<Dialog> {
         PivotDateGroup::None => "months",
         other => group_key(other),
     };
-    let field_names: Vec<String> = axis.iter().map(|(f, _)| (*f).to_string()).collect();
+    let field_entries: Vec<Json> = axis.iter().map(|(f, g)| json!({"field": f, "by": group_key(*g)})).collect();
     let mut d = Dialog::custom("pivotGroup", "Grouping", json!({"pivot": pt.id, "field": field, "by": default_by}));
-    d.result = Some(json!(field_names));
+    d.result = Some(json!(field_entries));
     d.command = Some("pivot.group");
     Some(d)
 }
@@ -497,16 +500,28 @@ pub(super) fn build_group_params(d: &Dialog) -> Json {
 
 pub(super) fn group(ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bool, open: &mut bool) {
     let lang = i18n::current(ui.ctx());
-    let fields: Vec<String> =
-        d.result.as_ref().and_then(Json::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+    let fields: Vec<(String, String)> = d
+        .result
+        .as_ref()
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            let f = v.get("field").and_then(Json::as_str)?;
+            let by = v.get("by").and_then(Json::as_str).unwrap_or("none");
+            Some((f.to_string(), by.to_string()))
+        })
+        .collect();
     let cur_field = d.values.get("field").and_then(Json::as_str).unwrap_or("").to_string();
     ui.horizontal(|ui| {
         ui.label(lang.tr("Field:"));
         if fields.len() > 1 {
             egui::ComboBox::from_id_salt("pv_group_field").selected_text(&cur_field).show_ui(ui, |ui| {
-                for f in &fields {
+                for (f, existing_by) in &fields {
                     if ui.selectable_label(cur_field == *f, f).clicked() {
                         d.values.insert("field".into(), json!(f));
+                        let next_by = if existing_by == "none" { "months" } else { existing_by.as_str() };
+                        d.values.insert("by".into(), json!(next_by));
                     }
                 }
             });
@@ -517,7 +532,8 @@ pub(super) fn group(ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bool, open:
     ui.add_space(6.0);
     ui.label(lang.tr("By:"));
     let cur_by = d.values.get("by").and_then(Json::as_str).unwrap_or("months").to_string();
-    for (key, label) in GROUP_BY_OPTIONS {
+    for g in PivotDateGroup::ALL {
+        let (key, label) = date_group_info(*g);
         if ui.radio(cur_by == key, lang.tr(label)).clicked() {
             d.values.insert("by".into(), json!(key));
         }

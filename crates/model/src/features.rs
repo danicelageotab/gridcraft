@@ -14,7 +14,8 @@ pub use pivot::{
     PivotCachedSource, PivotCalcField, PivotColRole, PivotConsolidation, PivotCustomStyle, PivotDataCell, PivotDateGroup, PivotField, PivotFilter,
     PivotFunc, PivotImport, PivotIndexError, PivotIndexer, PivotItemRef, PivotLabelFilter, PivotLabelOp, PivotLayout, PivotLookup, PivotRangeSet,
     PivotRowRole, PivotScopeItem, PivotSharedItems, PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions,
-    PivotTable, PivotUnrefreshable, PivotValue, PivotValueFilter, PivotValueOp, SourceBinding, WorksheetSourceAttrs, X14CacheId, pivot_key,
+    PivotTable, PivotToggle, PivotToggles, PivotUnrefreshable, PivotValue, PivotValueFilter, PivotValueOp, SourceBinding, WorksheetSourceAttrs,
+    X14CacheId, pivot_key,
 };
 pub use print::{EditRange, HfPage, LineInfo, Orientation, PageOrder, PrintSettings, SheetProtection, password_hash};
 

@@ -45,8 +45,6 @@ type DetailsCache = ((u64, u64, usize, usize), Option<std::collections::HashSet<
 type SlicerTilesCache = (Option<Weak<Workbook>>, HashMap<(usize, u32), Vec<SlicerTile>>);
 /// Cached fill-menu trend entries (label, mode), keyed by (doc uid, revision, sheet, source, dragged range).
 pub type FillTrendsCache = ((u64, u64, usize, RangeRef, RangeRef), Vec<(&'static str, &'static str)>);
-/// Cached in-grid PivotTable `+/-` expand/collapse toggles, keyed by (doc uid, revision, sheet).
-pub(crate) type PivotTogglesCache = ((u64, u64, usize), Arc<HashMap<CellRef, pivot_buttons::ToggleButton>>);
 
 mod active_row;
 pub use active_row::active_row_band;
@@ -404,9 +402,6 @@ pub struct GridState {
     /// the whole report. `None` when the report can't be computed or is out of date: every cell
     /// of it offers Show Details, and running it says why.
     pub show_details_cells: Option<DetailsCache>,
-    /// In-grid PivotTable expand/collapse `+/-` buttons on the active sheet, cached per
-    /// (doc uid, revision, sheet) so painting and hit-testing do not recompute reports each frame.
-    pub(crate) pivot_toggles: Option<PivotTogglesCache>,
     pub header_menu: Option<(Pos2, bool)>,
     /// Quick Analysis button and popup (Ctrl+Q).
     pub quick_analysis: crate::quick_analysis::State,

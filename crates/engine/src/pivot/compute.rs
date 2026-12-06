@@ -1,14 +1,13 @@
 use super::items::{Acc, ByValue, FieldItems, build_tree, collect_siblings, date_flags, is_collapsed, label_passes, selects};
 use super::output::{
-    AggMap, CellKind, ColKind, ColSpec, Ctx, Grid, Line, LineKind, Output, PivotToggle, RowKind, ValSrc, caption, data_cols_exceed_sheet,
-    flatten_cols,
+    AggMap, CellKind, ColKind, ColSpec, Ctx, Grid, Line, LineKind, Output, RowKind, ValSrc, caption, data_cols_exceed_sheet, flatten_cols,
 };
 use gridcraft_model::PivotValueFilter;
 
 use super::{
     CalcSet, CellError, CellRef, HashMap, HashSet, MAX_AXIS_FIELDS, MAX_COLS, MAX_INDEXED_CELLS, MAX_VALUE_FIELDS, NumFmt, PivotDataCell,
-    PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotItemRef, PivotLayout, PivotShowAs, PivotTable, PivotValue, Source, Value, Workbook,
-    read_pivot_source,
+    PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotItemRef, PivotLayout, PivotShowAs, PivotTable, PivotToggle, PivotValue, Source, Value,
+    Workbook, read_pivot_source,
 };
 
 /// Why Show Details turns a cell down when it isn't a value cell of a PivotTable (the front end
@@ -40,19 +39,6 @@ pub fn detail_cells(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Resul
     let out = compute_from(wb, pt, &src, Some(&mut probe))?;
     check_current(wb, pt, pivot_sheet, &out)?;
     Ok(probe.cells.unwrap_or_default().into_iter().map(|(r, c)| (r as u32, c as u32)).collect())
-}
-
-/// Expandable/collapsible parent item cells of a PivotTable report (offsets relative to
-/// `pt.last_range.start`). Empty when the report has no multi-level row or column fields, or
-/// when the sheet report's dimensions no longer match the computed report.
-pub fn report_toggles(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Result<Vec<PivotToggle>, String> {
-    if pt.rows.len() <= 1 && pt.columns.len() <= 1 {
-        return Ok(Vec::new());
-    }
-    let src = read_pivot_source(wb, pt, pivot_sheet)?;
-    let out = compute_from(wb, pt, &src, None)?;
-    let same_size = pt.last_range.is_some_and(|r| r.height() == out.height().max(1) && r.width() == out.width.max(1));
-    Ok(if same_size { out.toggles } else { Vec::new() })
 }
 
 /// An error when the report on the sheet is not what `out` computes. Excel reads its PivotTable

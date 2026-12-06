@@ -1,11 +1,10 @@
-//! Integration tests for PivotTable `report_toggles` across Compact, Outline, and Tabular layouts.
+//! Integration tests for PivotTable stored `toggles` across Compact, Outline, and Tabular layouts.
 
 use gridcraft_engine::Session;
-use gridcraft_engine::pivot::report_toggles;
 use serde_json::json;
 
 #[test]
-fn report_toggles_locate_row_and_column_parents_across_layouts() {
+fn render_report_stores_toggles_for_row_and_column_parents_across_layouts() {
     let mut s = Session::new();
     s.new_workbook();
     s.execute(
@@ -37,9 +36,8 @@ fn report_toggles_locate_row_and_column_parents_across_layouts() {
     for layout in ["compact", "outline", "tabular"] {
         s.execute("pivot.layout", json!({"layout": layout})).unwrap();
         let d = s.active().unwrap();
-        let si = d.wb.active_sheet();
         let pt = &d.wb.active().unwrap().pivots[0];
-        let toggles = report_toggles(&d.wb, pt, si).unwrap();
+        let toggles = pt.toggles.as_slice();
         assert!(toggles.iter().any(|t| t.field == "Region" && t.item == "East" && !t.collapsed), "{layout}: missing East toggle");
         assert!(toggles.iter().any(|t| t.field == "Region" && t.item == "West" && !t.collapsed), "{layout}: missing West toggle");
         assert!(toggles.iter().any(|t| t.field == "Year" && t.item == "2025" && !t.collapsed), "{layout}: missing 2025 toggle");
@@ -51,17 +49,24 @@ fn report_toggles_locate_row_and_column_parents_across_layouts() {
     // Collapse East and verify its toggle flips to collapsed = true, then expand it back.
     s.execute("pivot.layout", json!({"layout": "compact"})).unwrap();
     s.execute("pivot.collapse", json!({"field": "Region", "items": ["East"], "collapse": true})).unwrap();
-    let d = s.active().unwrap();
-    let si = d.wb.active_sheet();
-    let pt = &d.wb.active().unwrap().pivots[0];
-    let toggles = report_toggles(&d.wb, pt, si).unwrap();
-    let east = toggles.iter().find(|t| t.field == "Region" && t.item == "East").unwrap();
+    let pt = &s.active().unwrap().wb.active().unwrap().pivots[0];
+    let east = pt.toggles.as_slice().iter().find(|t| t.field == "Region" && t.item == "East").unwrap();
     assert!(east.collapsed, "collapsed parent must keep its + toggle");
+
     s.execute("pivot.collapse", json!({"field": "Region", "items": ["East"], "collapse": false})).unwrap();
-    let d = s.active().unwrap();
-    let si = d.wb.active_sheet();
-    let pt = &d.wb.active().unwrap().pivots[0];
-    let toggles = report_toggles(&d.wb, pt, si).unwrap();
-    let east = toggles.iter().find(|t| t.field == "Region" && t.item == "East").unwrap();
+    let pt = &s.active().unwrap().wb.active().unwrap().pivots[0];
+    let east = pt.toggles.as_slice().iter().find(|t| t.field == "Region" && t.item == "East").unwrap();
     assert!(!east.collapsed, "re-expanded parent must flip back to - toggle");
+
+    // Unrefreshed same-size source edit must NOT mutate stored toggles until refresh.
+    let before = pt.toggles.as_slice().to_vec();
+    s.execute("range.setValues", json!({"range": "A2:A3", "values": [["North"], ["North"]]})).unwrap();
+    let pt_unrefreshed = &s.active().unwrap().wb.active().unwrap().pivots[0];
+    assert_eq!(pt_unrefreshed.toggles.as_slice(), before.as_slice(), "unrefreshed source edit must keep stored report toggles");
+
+    // After refresh, stored toggles update to reflect North instead of East.
+    s.execute("pivot.refresh", json!({})).unwrap();
+    let pt_refreshed = &s.active().unwrap().wb.active().unwrap().pivots[0];
+    assert!(pt_refreshed.toggles.as_slice().iter().any(|t| t.field == "Region" && t.item == "North"));
+    assert!(pt_refreshed.toggles.as_slice().iter().all(|t| t.item != "East"));
 }

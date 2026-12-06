@@ -508,6 +508,10 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
         app.message = Some((d.title.clone(), crate::clean_error(&e)));
         confirm = false;
     }
+    if confirm && let Err(e) = super::validate_dialog(&d) {
+        app.message = Some((d.title.clone(), e));
+        confirm = false;
+    }
     if confirm && let Some(cmd) = d.command {
         let params = build_params(&d);
         match app.run(cmd, params) {

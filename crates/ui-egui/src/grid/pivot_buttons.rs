@@ -1,11 +1,10 @@
 //! Hit targets for the filter and expand/collapse controls on a rendered PivotTable report.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use gridcraft_engine::model::{PivotField, PivotLayout, PivotTable};
 
-use super::{CellRef, Geo, Rect, Sheet, SheetApp, Value, Workbook, pos2, vec2};
+use super::{CellRef, Geo, Rect, Sheet, Value, Workbook, pos2, vec2};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Fields<'a> {
@@ -29,18 +28,18 @@ pub(crate) struct Button<'a> {
     pub(super) active: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ToggleButton {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ToggleButton<'a> {
     pub(crate) pivot: u32,
-    pub(crate) field: String,
-    pub(crate) item: String,
+    pub(crate) field: &'a str,
+    pub(crate) item: &'a str,
     pub(crate) collapsed: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Buttons<'a> {
     pub(crate) filters: HashMap<CellRef, Button<'a>>,
-    pub(crate) toggles: Option<Arc<HashMap<CellRef, ToggleButton>>>,
+    pub(crate) toggles: HashMap<CellRef, ToggleButton<'a>>,
 }
 
 impl<'a> Buttons<'a> {
@@ -52,49 +51,45 @@ impl<'a> Buttons<'a> {
         self.filters.contains_key(cell)
     }
 
-    pub(crate) fn toggle(&self, cell: &CellRef) -> Option<&ToggleButton> {
-        self.toggles.as_deref().and_then(|m| m.get(cell))
+    pub(crate) fn toggle(&self, cell: &CellRef) -> Option<&ToggleButton<'a>> {
+        self.toggles.get(cell)
     }
 
-    pub(crate) fn toggles_iter(&self) -> impl Iterator<Item = (&CellRef, &ToggleButton)> {
-        self.toggles.as_deref().into_iter().flat_map(|m| m.iter())
+    pub(crate) fn toggles_iter(&self) -> impl Iterator<Item = (&CellRef, &ToggleButton<'a>)> {
+        self.toggles.iter()
     }
 }
 
-/// Computes (or reuses cached) in-grid `+/-` expand/collapse toggle buttons for the active sheet.
-pub(crate) fn toggles_for_sheet(app: &mut SheetApp) -> Option<Arc<HashMap<CellRef, ToggleButton>>> {
-    let d = app.session.active()?;
-    let si = d.wb.active_sheet();
-    let sh = d.wb.active()?;
-    if sh.pivots.is_empty() {
-        return None;
-    }
-    let key = (d.uid, d.revision, si);
-    if let Some((k, cached)) = &app.grid.pivot_toggles
-        && *k == key
-    {
-        return Some(Arc::clone(cached));
-    }
-    let mut map = HashMap::new();
-    for pt in &sh.pivots {
-        let Some(area) = pt.last_range else { continue };
-        let Ok(toggles) = gridcraft_engine::pivot::report_toggles(&d.wb, pt, si) else { continue };
-        for t in toggles {
-            let cell = CellRef::new(area.start.row + t.row, area.start.col + t.col);
-            if area.contains(cell) {
-                map.insert(cell, ToggleButton { pivot: pt.id, field: t.field, item: t.item, collapsed: t.collapsed });
-            }
+/// Looks up an in-grid `+/-` expand/collapse toggle at `cell` directly from stored PivotTable
+/// report metadata (populated during `render_report`), without recomputing on the paint path.
+pub(crate) fn toggle_at<'a>(sh: &'a Sheet, cell: CellRef) -> Option<ToggleButton<'a>> {
+    for pivot in &sh.pivots {
+        let Some(area) = pivot.last_range else { continue };
+        if !area.contains(cell) {
+            continue;
+        }
+        let dr = cell.row - area.start.row;
+        let dc = cell.col - area.start.col;
+        if let Some(t) = pivot.toggles.as_slice().iter().find(|t| t.row == dr && t.col == dc) {
+            return Some(ToggleButton { pivot: pivot.id, field: &t.field, item: &t.item, collapsed: t.collapsed });
         }
     }
-    let arc = Arc::new(map);
-    app.grid.pivot_toggles = Some((key, Arc::clone(&arc)));
-    Some(arc)
+    None
 }
 
-pub(crate) fn on_sheet<'a>(sh: &'a Sheet, toggles: Option<Arc<HashMap<CellRef, ToggleButton>>>) -> Buttons<'a> {
+pub(crate) fn on_sheet<'a>(sh: &'a Sheet) -> Buttons<'a> {
     let mut filters = HashMap::new();
+    let mut toggles = HashMap::new();
     for pivot in &sh.pivots {
         add_buttons(sh, pivot, &mut filters);
+        if let Some(area) = pivot.last_range {
+            for t in pivot.toggles.as_slice() {
+                let cell = CellRef::new(area.start.row + t.row, area.start.col + t.col);
+                if area.contains(cell) {
+                    toggles.insert(cell, ToggleButton { pivot: pivot.id, field: &t.field, item: &t.item, collapsed: t.collapsed });
+                }
+            }
+        }
     }
     Buttons { filters, toggles }
 }
@@ -227,7 +222,7 @@ mod tests {
         wb.sheet_mut(0).unwrap().pivots[0].filters.iter_mut().find(|f| f.source_col == "Café").unwrap().source_col = "CAFÉ".into();
         let sh = s.active().unwrap().wb.active().unwrap();
         let geo = Geo::new(sh, Rect::from_min_max(pos2(0.0, 0.0), pos2(900.0, 500.0)), Vec2::ZERO);
-        let buttons = on_sheet(sh, None);
+        let buttons = on_sheet(sh);
         for (at, field, active) in [("G2", "CAFÉ", false), ("G4", "Quarter", true), ("F5", "Region", false)] {
             let cell = CellRef::parse(at).unwrap();
             let b = &buttons.filters[&cell];

@@ -13,8 +13,8 @@ pub use gridcraft_core::quote_sheet;
 use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, number_to_text, split_sheet};
 use gridcraft_model::{
     Cell, Chart, Color, HAlign, NumFmt, PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotIndexError, PivotItemRef,
-    PivotLayout, PivotLookup, PivotRowRole, PivotShowAs, PivotSort, PivotSource, PivotStyleGrid, PivotStyleLayout, PivotTable, PivotValue, Series,
-    SlicerCrossFilter, Style, StyleId, Workbook,
+    PivotLayout, PivotLookup, PivotRowRole, PivotShowAs, PivotSort, PivotSource, PivotStyleGrid, PivotStyleLayout, PivotTable, PivotToggle,
+    PivotToggles, PivotValue, Series, SlicerCrossFilter, Style, StyleId, Workbook,
 };
 
 use crate::pivot_calc::CalcSet;
@@ -32,12 +32,12 @@ mod style;
 pub use cached::SCENARIO_REFRESH;
 pub use charts::{chart_link, chart_series, clear_output, links_to, parse_chart_link};
 use compute::compute_from;
-pub use compute::{NOT_A_VALUE_CELL, detail_cells, detail_records, report_toggles};
+pub use compute::{NOT_A_VALUE_CELL, detail_cells, detail_records};
 pub use items::{SlicerTile, distinct_labels, func_caption, item_label, slicer_tiles};
 use output::cell_style;
 #[cfg(test)]
 use output::data_cols_exceed_sheet;
-pub use output::{CellKind, OutCell, Output, PivotToggle, RowKind};
+pub use output::{CellKind, OutCell, Output, RowKind};
 pub use style::{BuiltinPivotLook, builtin_look, parse_pivot_style_name, pivot_cell_style};
 /// Largest source block read (cells).
 pub const MAX_SOURCE_CELLS: u64 = 10_000_000;
@@ -463,6 +463,7 @@ pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace
         let index = PivotLookup::default();
         index.set_cells(out.data);
         p.data_index = index;
+        p.toggles = if out.toggles.is_empty() { PivotToggles::default() } else { PivotToggles(Some(std::sync::Arc::new(out.toggles))) };
     }
     Ok(area)
 }

@@ -1,5 +1,8 @@
 use super::items::{Acc, FieldItems, Node, is_collapsed};
-use super::{Color, HAlign, HashMap, MAX_COLS, MAX_OUTPUT_CELLS, MAX_ROWS, NumFmt, PivotDataCell, PivotField, PivotLayout, PivotTable, Style, Value};
+use super::{
+    Color, HAlign, HashMap, MAX_COLS, MAX_OUTPUT_CELLS, MAX_ROWS, NumFmt, PivotDataCell, PivotField, PivotLayout, PivotTable, PivotToggle, Style,
+    Value,
+};
 
 // ---------------------------------------------------------------- output
 
@@ -42,17 +45,6 @@ impl OutCell {
     fn empty() -> OutCell {
         OutCell { value: Value::Empty, kind: CellKind::Empty, indent: 0, num_fmt: None }
     }
-}
-
-/// An expandable/collapsible parent item cell in a computed PivotTable report (offsets relative
-/// to `pt.last_range.start`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PivotToggle {
-    pub row: u32,
-    pub col: u32,
-    pub field: String,
-    pub item: String,
-    pub collapsed: bool,
 }
 
 /// `(col, source_col, item_label, collapsed)` attached to a [`Line`].

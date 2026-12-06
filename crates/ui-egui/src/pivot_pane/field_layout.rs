@@ -223,26 +223,33 @@ impl<'a> FieldLayout<'a> {
 
     fn value_menu(&self, app: &mut SheetApp, ui: &mut Ui, index: usize, calculated: bool) {
         let lang = i18n::current(ui.ctx());
-        egui::ScrollArea::vertical().id_salt(("pv_val_menu", index)).max_height(320.0).show(ui, |ui| {
-            for (func, label, _) in crate::dialogs::VALUE_FUNCS {
-                if calculated && func == "distinctCount" {
-                    continue;
-                }
-                let text = format!("Summarize by {label}");
-                if ui.button(lang.tr(&text)).clicked() {
-                    app.run_or_alert("pivot.valueSettings", json!({"pivot": self.pivot, "index": index, "func": func}));
-                    ui.close();
-                }
+        for (func, label) in [
+            ("sum", "Summarize by Sum"),
+            ("count", "Summarize by Count"),
+            ("distinctCount", "Summarize by Distinct Count"),
+            ("average", "Summarize by Average"),
+            ("max", "Summarize by Max"),
+            ("min", "Summarize by Min"),
+        ] {
+            if calculated && func == "distinctCount" {
+                continue;
             }
-            ui.separator();
-            for (show, label) in crate::dialogs::SHOW_AS_MODES {
-                let text = format!("Show as {label}");
-                if ui.button(lang.tr(&text)).clicked() {
-                    app.run_or_alert("pivot.valueSettings", json!({"pivot": self.pivot, "index": index, "showAs": show}));
-                    ui.close();
-                }
+            if ui.button(lang.tr(label)).clicked() {
+                app.run_or_alert("pivot.valueSettings", json!({"pivot": self.pivot, "index": index, "func": func}));
+                ui.close();
             }
-        });
+        }
+        for (show, label) in [
+            ("normal", "Show as No Calculation"),
+            ("percentOfGrandTotal", "Show as % of Grand Total"),
+            ("runningTotal", "Show as Running Total"),
+            ("rank", "Show as Rank"),
+        ] {
+            if ui.button(lang.tr(label)).clicked() {
+                app.run_or_alert("pivot.valueSettings", json!({"pivot": self.pivot, "index": index, "showAs": show}));
+                ui.close();
+            }
+        }
         ui.separator();
         if ui.button(lang.tr("Value Field Settings…")).clicked() {
             app.open_dialog("pivotValueSettings", json!({"pivot": self.pivot, "index": index}));

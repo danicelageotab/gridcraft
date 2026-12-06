@@ -165,10 +165,11 @@ impl SheetApp {
         if id == "insert.recommendedPivotTables" && params.get("apply").is_none_or(Json::is_null) {
             return self.open_dialog("recommendedPivotTables", params);
         }
-        if id == "pivot.valueSettings" && ["func", "showAs", "name", "numberFormat"].iter().all(|k| params.get(*k).is_none_or(Json::is_null)) {
+        if id == "pivot.valueSettings" && ["func", "showAs", "name", "numberFormat", "baseField", "baseItem"].iter().all(|k| params.get(*k).is_none())
+        {
             return self.open_dialog("pivotValueSettings", params);
         }
-        if id == "pivot.group" && params.get("by").is_none_or(Json::is_null) {
+        if id == "pivot.group" && ["by", "start", "end", "step", "groups", "items", "ungroup"].iter().all(|k| params.get(*k).is_none()) {
             return self.open_dialog("pivotGroup", params);
         }
         // Switch Windows with no window named (key tip, command search) opens the View tab's

@@ -115,9 +115,8 @@ fn hover_cursor(app: &SheetApp, ctx: &egui::Context, resp: &egui::Response, poin
         && idle
         && app.dialog.is_none()
         && let Some(wb) = app.session.active().map(|d| &d.wb)
-        && let Some((_, toggles)) = &app.grid.pivot_toggles
         && let c = geo.cell_at(sh, p)
-        && toggles.contains_key(&c)
+        && super::pivot_buttons::toggle_at(sh, c).is_some()
         && super::pivot_buttons::toggle_rect(geo, sh, wb, c).is_some_and(|r| r.contains(p))
     {
         ctx.set_cursor_icon(CursorIcon::PointingHand);
