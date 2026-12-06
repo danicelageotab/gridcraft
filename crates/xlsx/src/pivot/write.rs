@@ -2119,11 +2119,10 @@ fn table_xml(pt: &PivotTable, name: &str, cache_id: u32, c: &Cache, axis_map: &[
     let loc = RangeRef::new(a, CellRef::new(end.row.max(a.row), end.col.max(a.col)));
     let k = vals.len();
     // Σ Values (two or more value fields): its index among the written fields of its axis.
-    let (row_map, _) = axis_map.split_at(pt.rows.len().min(axis_map.len()));
+    let (row_map, col_map) = axis_map.split_at(pt.rows.len().min(axis_map.len()));
     let values_at = |map: &[Option<usize>], n: usize| pt.values_position.map_or(n, |p| map.iter().take(p).filter(|x| x.is_some()).count());
     let row_values = (k > 1 && pt.values_on_rows).then(|| values_at(row_map, row_idx.len()));
-    // In Columns Σ Values comes after the last field: the column layout doesn't place it elsewhere.
-    let col_values = (k > 1 && !pt.values_on_rows).then_some(col_idx.len());
+    let col_values = (k > 1 && !pt.values_on_rows).then(|| values_at(col_map, col_idx.len()));
     // The engine shows the Values row and the classic caption row only with field headers on.
     let values_row =
         col_idx.is_empty() && !compact && pt.show_headers && ((col_values.is_some() && pt.show_values_row) || (k == 1 && pt.classic_layout));
@@ -2419,12 +2418,13 @@ fn write_pivot_fields(
         if f.formula.is_some() {
             s.push_str(" dragToRow=\"0\" dragToCol=\"0\" dragToPage=\"0\"");
         }
-        match pt.layout {
+        let af = field_at(i);
+        let layout = af.and_then(|f| f.layout).unwrap_or(pt.layout);
+        match layout {
             PivotLayout::Compact => {}
             PivotLayout::Outline => s.push_str(" compact=\"0\""),
             PivotLayout::Tabular => s.push_str(" compact=\"0\" outline=\"0\""),
         }
-        let af = field_at(i);
         if f.group.is_some() {
             s.push_str(" numFmtId=\"14\"");
         } else if let Some(id) = af.and_then(|f| f.number_format.as_ref()).and_then(fmt_id) {
@@ -2477,7 +2477,8 @@ fn write_pivot_fields(
         if !subtotals {
             s.push_str(" defaultSubtotal=\"0\"");
         }
-        if !pt.subtotals_top {
+        let subtotals_top = af.and_then(|f| f.subtotal_top).unwrap_or(pt.subtotals_top);
+        if !subtotals_top {
             s.push_str(" subtotalTop=\"0\"");
         }
         if axis.is_some() || ((f.itemized || f.group.is_some()) && (hidden.contains_key(&i) || c.slicer_fields.contains(&i))) {

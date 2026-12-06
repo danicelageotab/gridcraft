@@ -3553,6 +3553,236 @@ fn outline_and_tabular_multi_column_fields_use_column_labels_caption() {
     assert_eq!(text(&s, "B3"), "Region");
 }
 
+// ---------------------------------------------------------------- GEOAPP-1899
+
+#[test]
+fn calculated_field_rejects_all_non_sum_functions() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.calculatedField", json!({"name": "Price", "formula": "= Sales / Units"})).unwrap();
+    let before = s.doc().unwrap().wb.clone();
+    for func in ["average", "count", "countNumbers", "max", "min", "product", "distinctCount", "stdDev", "stdDevP", "var", "varP"] {
+        let err = s.execute("pivot.valueSettings", json!({"field": "Price", "func": func})).unwrap_err();
+        assert!(err.to_string().contains("Sum") || err.to_string().contains("Distinct Count"), "valueSettings({func}): {err}");
+        assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().wb, &before), "rejected valueSettings({func}) mutated workbook");
+        let err = s.execute("pivot.addField", json!({"field": "Price", "area": "values", "func": func})).unwrap_err();
+        assert!(err.to_string().contains("Sum") || err.to_string().contains("Distinct Count"), "addField({func}): {err}");
+        assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().wb, &before), "rejected addField({func}) mutated workbook");
+    }
+    s.execute("pivot.valueSettings", json!({"field": "Price", "func": "sum"})).unwrap();
+    s.execute("pivot.addField", json!({"field": "Price", "area": "values", "func": "sum"})).unwrap();
+    assert_eq!(pt(&s).values.iter().filter(|v| v.source_col == "Price").count(), 2);
+}
+
+#[test]
+fn pivot_group_clears_stale_item_filters_when_granularity_changes() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({"range": "A1", "values": [
+            ["Date", "Sales"],
+            [45292, 100],
+            [45323, 200],
+            [45383, 300]
+        ]}),
+    )
+    .unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Date"], "values": ["Sales"]})).unwrap();
+    // Filter to a single ungrouped day label, then group by months: stale day filter must clear.
+    let day = text(&s, "A4");
+    s.execute("pivot.filter", json!({"field": "Date", "selected": [day]})).unwrap();
+    assert_eq!(pt(&s).filters.len(), 1);
+    s.execute("pivot.group", json!({"field": "Date", "by": "months"})).unwrap();
+    assert!(pt(&s).filters.is_empty(), "stale hidden day filter should be dropped");
+    assert!(pt(&s).last_range.unwrap().height() > 2, "report should show all months after grouping");
+
+    // Filter to a single month; re-grouping with the same granularity keeps the filter.
+    let month = text(&s, "A4");
+    s.execute("pivot.filter", json!({"field": "Date", "selected": [month]})).unwrap();
+    s.execute("pivot.group", json!({"field": "Date", "by": "months"})).unwrap();
+    assert_eq!(pt(&s).filters.len(), 1, "no-op group preserves active filter");
+
+    // Changing from months to quarters clears the stale month filter.
+    s.execute("pivot.group", json!({"field": "Date", "by": "quarters"})).unwrap();
+    assert!(pt(&s).filters.is_empty(), "stale month filter should be dropped on quarter grouping");
+    assert_eq!(val(&s, "B6"), Value::Number(600.0));
+}
+
+#[test]
+fn insert_pivot_and_show_details_undo_restores_sheet_selections() {
+    let mut s = sales();
+    s.execute("home.insertSheet", json!({"name": "Extra"})).unwrap();
+    s.execute("selection.set", json!({"range": "D7"})).unwrap();
+    s.execute("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
+    s.execute("selection.set", json!({"range": "B2"})).unwrap();
+    let before_sels = s.doc().unwrap().sheet_selections.clone();
+    assert_eq!(before_sels.len(), s.doc().unwrap().wb.sheets.len());
+
+    s.execute("insert.pivotTable", json!({"source": "Sheet1!A1:E13", "rows": ["Region"], "values": ["Sales"]})).unwrap();
+    assert_eq!(s.doc().unwrap().sheet_selections.len(), s.doc().unwrap().wb.sheets.len());
+
+    // Show Details on East's value cell (B4) inserts another new sheet.
+    s.execute("pivot.showDetails", json!({"cell": "B4"})).unwrap();
+    assert_eq!(s.doc().unwrap().sheet_selections.len(), s.doc().unwrap().wb.sheets.len());
+    assert_eq!(s.doc().unwrap().wb.sheets.len(), 4);
+
+    // Undo Show Details and Undo Insert PivotTable: sheet_selections stays aligned and restored.
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.sheets.len(), 3);
+    assert_eq!(s.doc().unwrap().sheet_selections.len(), 3);
+
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.sheets.len(), 2);
+    assert_eq!(s.doc().unwrap().sheet_selections.len(), 2);
+    assert_eq!(s.doc().unwrap().sheet_selections, before_sels);
+
+    // Redo both keeps sheet_selections aligned.
+    s.execute("edit.redo", json!({"steps": 2})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.sheets.len(), 4);
+    assert_eq!(s.doc().unwrap().sheet_selections.len(), 4);
+}
+
+#[test]
+fn pivot_rename_validates_updates_links_and_undoes() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"source": "A1:E13", "destination": "F1", "rows": ["Region"], "values": ["Sales"]})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A1:E13", "destination": "J1", "name": "OtherPT", "rows": ["Product"], "values": ["Sales"]}))
+        .unwrap();
+    s.execute("selection.set", json!({"range": "F1"})).unwrap();
+    s.execute("insert.pivotChart", json!({"type": "column"})).unwrap();
+    s.execute("insert.slicer", json!({"field": "Region"})).unwrap();
+    let orig_name = s.doc().unwrap().wb.active().unwrap().pivots[0].name.clone();
+
+    // Validation: empty, duplicate (case-insensitive), and no-op rename.
+    assert!(s.execute("pivot.rename", json!({"pivot": orig_name, "name": "   "})).is_err());
+    assert!(s.execute("pivot.rename", json!({"pivot": orig_name, "name": "otherpt"})).is_err());
+    let rev_before = s.doc().unwrap().revision;
+    s.execute("pivot.rename", json!({"pivot": orig_name, "name": orig_name})).unwrap();
+    assert_eq!(s.doc().unwrap().revision, rev_before, "no-op rename makes no undo step");
+
+    // Rename updates PivotTable, linked PivotChart, and linked slicer, and undoes cleanly.
+    let res = s.execute("pivot.rename", json!({"pivot": orig_name, "name": "SalesByRegion"})).unwrap();
+    assert_eq!(res["name"], "SalesByRegion");
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert_eq!(sh.pivots[0].name, "SalesByRegion");
+    assert!(sh.charts[0].pivot.as_deref().unwrap().contains("SalesByRegion"));
+    assert!(matches!(&sh.slicers[0].source, gridcraft_model::SlicerSource::Pivot { pivots, .. } if pivots[0].name == "SalesByRegion"));
+
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.active().unwrap().pivots[0].name, orig_name);
+
+    // Unrefreshable PivotTable rejects rename.
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap().pivots[1].import.unrefreshable =
+        Some(gridcraft_model::PivotUnrefreshable::CalculatedItems);
+    assert!(s.execute("pivot.rename", json!({"pivot": "OtherPT", "name": "Blocked"})).is_err());
+}
+
+#[test]
+fn pivot_move_updates_links_qualifies_source_and_undoes() {
+    let mut s = sales();
+    s.execute(
+        "insert.pivotTable",
+        json!({"source": "A1:E13", "destination": "F1", "name": "SalesByRegion", "rows": ["Region"], "values": ["Sales"]}),
+    )
+    .unwrap();
+    s.execute("insert.pivotChart", json!({"type": "column"})).unwrap();
+    s.execute("insert.slicer", json!({"field": "Region"})).unwrap();
+
+    // Same-sheet overlapping shift without replace succeeds (old output cleared before collision check).
+    s.execute("pivot.move", json!({"destination": "F2"})).unwrap();
+    assert_eq!(pt(&s).anchor, CellRef::new(1, 5));
+    assert_eq!(val(&s, "F1"), Value::Empty, "old anchor cell cleared");
+    assert_eq!(text(&s, "F2"), "Row Labels");
+
+    // Collision with an occupied cell fails atomically without losing the old report.
+    s.execute("cell.set", json!({"cell": "K2", "input": "keep"})).unwrap();
+    assert!(s.execute("pivot.move", json!({"pivot": "SalesByRegion", "destination": "K2"})).is_err());
+    assert_eq!(pt(&s).anchor, CellRef::new(1, 5));
+    assert_eq!(text(&s, "F2"), "Row Labels");
+    assert_eq!(text(&s, "K2"), "keep");
+
+    // Move to a new sheet qualifies unqualified source `A1:E13` -> `Sheet1!A1:E13` and retargets chart & slicer.
+    let sels_before_move = s.doc().unwrap().sheet_selections.clone();
+    let moved = s.execute("pivot.move", json!({"pivot": "SalesByRegion", "destination": "new"})).unwrap();
+    assert_eq!(moved["sheet"].as_str(), Some("Sheet2"));
+    assert_eq!(s.doc().unwrap().sheet_selections.len(), s.doc().unwrap().wb.sheets.len());
+    assert_eq!(pt(&s).anchor, CellRef::new(2, 0));
+    assert!(pt(&s).source.contains("Sheet1!"), "unqualified source must be qualified: {}", pt(&s).source);
+    assert_eq!(val(&s, "B7"), Value::Number(TOTAL));
+    let sheet1 = s.doc().unwrap().wb.sheet(1).unwrap();
+    assert!(sheet1.charts[0].pivot.as_deref().unwrap().starts_with("Sheet2!"));
+    assert!(matches!(&sheet1.slicers[0].source, gridcraft_model::SlicerSource::Pivot { pivots, .. } if pivots[0].sheet == "Sheet2"));
+
+    // Undo move restores original sheet, cells, links, and sheet_selections.
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.sheets.len(), 1);
+    assert_eq!(s.doc().unwrap().sheet_selections, sels_before_move);
+    assert_eq!(pt(&s).anchor, CellRef::new(1, 5));
+    assert_eq!(text(&s, "F2"), "Row Labels");
+    // Unrefreshable PivotTable rejects move.
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap().pivots[0].import.unrefreshable =
+        Some(gridcraft_model::PivotUnrefreshable::CalculatedItems);
+    assert!(s.execute("pivot.move", json!({"destination": "M1"})).is_err());
+}
+
+#[test]
+fn pivot_move_rejects_destination_sheet_name_collision_and_selects_post_refresh_anchor() {
+    let mut s = sales();
+    s.execute(
+        "insert.pivotTable",
+        json!({"source": "A1:E13", "destination": "F1", "name": "DupPT", "rows": ["Region"], "values": ["Sales"], "filters": ["Product"]}),
+    )
+    .unwrap();
+    s.execute("home.insertSheet", json!({"name": "Dest"})).unwrap();
+    s.execute(
+        "insert.pivotTable",
+        json!({"source": "Sheet1!A1:E13", "destination": "Dest!A3", "name": "OtherPT", "rows": ["Product"], "values": ["Sales"]}),
+    )
+    .unwrap();
+    // Simulate an imported Excel workbook where two sheets share a PivotTable name (case-insensitively).
+    let dest_si = s.doc().unwrap().wb.sheet_index("Dest").unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(dest_si).unwrap().pivots[0].name = "duppt".into();
+
+    // Moving Sheet1's DupPT onto Dest must be rejected without mutating either sheet.
+    s.execute("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
+    let before = s.doc().unwrap().wb.clone();
+    let err = s.execute("pivot.move", json!({"pivot": "DupPT", "destination": "Dest!H3"})).unwrap_err();
+    assert!(err.to_string().contains("already exists"), "{err}");
+    assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().wb, &before));
+
+    // Moving to a non-colliding sheet succeeds and returns/selects the post-refresh pt.anchor.
+    s.execute("home.insertSheet", json!({"name": "Clean"})).unwrap();
+    s.execute("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
+    let moved = s.execute("pivot.move", json!({"pivot": "DupPT", "destination": "Clean!B1"})).unwrap();
+    let actual_anchor = pt(&s).anchor;
+    assert_eq!(moved["anchor"].as_str(), Some(actual_anchor.a1().as_str()));
+    assert_eq!(s.doc().unwrap().selection.active, actual_anchor);
+    assert_eq!(s.doc().unwrap().selection.anchor, actual_anchor);
+}
+
+#[test]
+fn per_field_subtotal_top_renders_per_field_and_clears_on_layout() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region", "Product"], "values": ["Sales"]})).unwrap();
+    // Outer field (Region) uses bottom subtotals while table default is top.
+    edit_pt(&mut s, |p| {
+        p.subtotals = true;
+        p.subtotals_top = true;
+        p.rows[0].subtotal_top = Some(false);
+    });
+    // East row (A4) has no value on the header row; subtotal row sits below its children.
+    assert_eq!(text(&s, "A4"), "East");
+    assert_eq!(val(&s, "B4"), Value::Empty);
+    assert_eq!(text(&s, "A8"), "East Total");
+    assert_eq!(val(&s, "B8"), Value::Number(415.0));
+
+    // Applying table-level subtotals: "top" clears per-field subtotal_top overrides.
+    s.execute("pivot.layout", json!({"subtotals": "top"})).unwrap();
+    assert_eq!(pt(&s).rows[0].subtotal_top, None);
+    assert_eq!(val(&s, "B4"), Value::Number(415.0));
+}
+
 #[test]
 fn sort_z_to_a_keeps_blank_last() {
     let mut s = Session::new();

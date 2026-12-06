@@ -1029,7 +1029,7 @@ fn values_on_rows_round_trip() {
     let (back, _) = read_xlsx(&bytes).unwrap();
     assert_eq!(back.sheet(1).unwrap().pivots, wb.sheet(1).unwrap().pivots);
 
-    // Σ Values in Columns is written after the last column field, its only place in the layout.
+    // Σ Values in Columns preserves its position among column fields.
     {
         let p = wb.sheet_mut(1).unwrap().pivots.get_mut(1).unwrap();
         p.values_on_rows = false;
@@ -1038,19 +1038,31 @@ fn values_on_rows_round_trip() {
     let bytes = write_xlsx(&wb).unwrap();
     let t2 = String::from_utf8(unzip(&bytes).get("xl/pivotTables/pivotTable2.xml").unwrap().clone()).unwrap();
     assert!(!t2.contains("dataOnRows"), "{t2}");
-    assert_eq!(axis_xs(&t2, "colFields").last(), Some(&-2), "{t2}");
+    assert_eq!(axis_xs(&t2, "colFields").first(), Some(&-2), "{t2}");
     let (back, _) = read_xlsx(&bytes).unwrap();
-    assert_eq!(back.sheet(1).unwrap().pivots[1].values_position, None);
+    assert_eq!(back.sheet(1).unwrap().pivots[1].values_position, Some(0));
 }
 
 #[test]
-fn values_ahead_of_column_fields_read_last() {
+fn values_ahead_of_column_fields_preserve_position() {
     let table = r#"<pivotTableDefinition name="ValuesFirst" cacheId="1"><location ref="C1:F4"/><pivotFields><pivotField axis="axisCol"><items><item x="0"/><item x="1"/><item t="default"/></items></pivotField><pivotField dataField="1"/></pivotFields><colFields count="2"><field x="-2"/><field x="0"/></colFields><dataFields><dataField name="Sum of V" fld="1"/><dataField name="Count of V" fld="1" subtotal="count"/></dataFields></pivotTableDefinition>"#;
-    let (wb, _) = read_xlsx(&with_pivot(table, Some(GOOD_CACHE))).unwrap();
+    let (mut wb, _) = read_xlsx(&with_pivot(table, Some(GOOD_CACHE))).unwrap();
+    {
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.set_cell(CellRef::new(0, 0), Cell::value(Value::text("K")));
+        sh.set_cell(CellRef::new(0, 1), Cell::value(Value::text("V")));
+        sh.set_cell(CellRef::new(1, 0), Cell::value(Value::text("East")));
+        sh.set_cell(CellRef::new(1, 1), Cell::value(Value::Number(10.0)));
+    }
     let pt = &wb.sheet(0).unwrap().pivots[0];
     assert_eq!((pt.columns.len(), pt.values.len()), (1, 2));
     assert!(!pt.values_on_rows);
-    assert_eq!(pt.values_position, None);
+    assert_eq!(pt.values_position, Some(0));
+    let bytes = write_xlsx(&wb).unwrap();
+    let t1 = String::from_utf8(unzip(&bytes).get("xl/pivotTables/pivotTable1.xml").unwrap().clone()).unwrap();
+    assert_eq!(axis_xs(&t1, "colFields"), vec![-2, 0], "{t1}");
+    let (back, _) = read_xlsx(&bytes).unwrap();
+    assert_eq!(back.sheet(0).unwrap().pivots[0].values_position, Some(0));
 }
 
 // As Excel saves them: `rowGrandTotals="0"` drops the Grand Total row under the report (leaving
@@ -4547,6 +4559,70 @@ fn pivot_slicer_lists_warn_only_for_unmodelled_extensions() {
             );
         }
     }
+}
+
+/// GEOAPP-1899: per-field `compact`, `outline`, and `subtotalTop` attributes on `<pivotField>`
+/// are preserved on read and emitted per field on save without losing mixed-field layouts.
+#[test]
+fn per_field_layout_and_subtotal_top_round_trip() {
+    let table = r#"<pivotTableDefinition name="MixedLayout" cacheId="1" outline="1" outlineData="1"><location ref="E1:G10"/><pivotFields count="4"><pivotField axis="axisRow" showAll="0"><items count="2"><item x="0"/><item t="default"/></items></pivotField><pivotField axis="axisRow" compact="0" showAll="0" subtotalTop="0"><items count="2"><item x="0"/><item t="default"/></items></pivotField><pivotField axis="axisCol" compact="0" outline="0" showAll="0" defaultSubtotal="0" subtotalTop="0"><items count="2"><item x="0"/><item t="default"/></items></pivotField><pivotField dataField="1" showAll="0"/></pivotFields><rowFields count="2"><field x="0"/><field x="1"/></rowFields><colFields count="1"><field x="2"/></colFields><dataFields count="1"><dataField name="Sum of Sales" fld="3"/></dataFields></pivotTableDefinition>"#;
+    let cache = r#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" recordCount="1"><cacheSource type="worksheet"><worksheetSource ref="A1:D2" sheet="Data"/></cacheSource><cacheFields count="4"><cacheField name="Region"><sharedItems><s v="East"/></sharedItems></cacheField><cacheField name="City"><sharedItems><s v="NYC"/></sharedItems></cacheField><cacheField name="Product"><sharedItems><s v="Apples"/></sharedItems></cacheField><cacheField name="Sales"><sharedItems containsNumber="1"/></cacheField></cacheFields></pivotCacheDefinition>"#;
+    let (mut wb, report) = read_xlsx(&with_pivot(table, Some(cache))).unwrap();
+    assert!(report.warnings.iter().all(|w| !w.to_lowercase().contains("pivot")), "{:?}", report.warnings);
+    {
+        let sh = wb.sheet_mut(0).unwrap();
+        for (c, h) in ["Region", "City", "Product", "Sales"].into_iter().enumerate() {
+            sh.set_cell(CellRef::new(0, c as u32), Cell::value(Value::text(h)));
+        }
+        sh.set_cell(CellRef::new(1, 0), Cell::value(Value::text("East")));
+        sh.set_cell(CellRef::new(1, 1), Cell::value(Value::text("NYC")));
+        sh.set_cell(CellRef::new(1, 2), Cell::value(Value::text("Apples")));
+        sh.set_cell(CellRef::new(1, 3), Cell::value(Value::Number(10.0)));
+    }
+    let pt = &wb.sheet(0).unwrap().pivots[0];
+    assert_eq!(pt.layout, PivotLayout::Compact);
+    assert!(pt.subtotals_top);
+    assert_eq!(pt.rows[0].layout, None);
+    assert_eq!(pt.rows[0].subtotal_top, None);
+    assert_eq!(pt.rows[1].layout, Some(PivotLayout::Outline));
+    assert_eq!(pt.rows[1].subtotal_top, Some(false));
+    assert_eq!(pt.columns[0].layout, Some(PivotLayout::Tabular));
+    assert_eq!(pt.columns[0].subtotal, Some(false));
+    assert_eq!(pt.columns[0].subtotal_top, Some(false));
+
+    let saved = write_xlsx(&wb).unwrap();
+    let (back, _) = read_xlsx(&saved).unwrap();
+    let pt2 = &back.sheet(0).unwrap().pivots[0];
+    assert_eq!(pt2.layout, pt.layout);
+    assert_eq!(pt2.subtotals_top, pt.subtotals_top);
+    assert_eq!(pt2.rows[0].layout, None);
+    assert_eq!(pt2.rows[1].layout, Some(PivotLayout::Outline));
+    assert_eq!(pt2.rows[1].subtotal_top, Some(false));
+    assert_eq!(pt2.columns[0].layout, Some(PivotLayout::Tabular));
+    assert_eq!(pt2.columns[0].subtotal_top, Some(false));
+}
+
+/// GEOAPP-1899: Σ Values (`x="-2"`) positioned between two column fields round-trips cleanly.
+#[test]
+fn values_between_column_fields_round_trips() {
+    let table = r#"<pivotTableDefinition name="MidValues" cacheId="1"><location ref="E1:J6"/><pivotFields count="3"><pivotField axis="axisCol"><items><item x="0"/><item t="default"/></items></pivotField><pivotField axis="axisCol"><items><item x="0"/><item t="default"/></items></pivotField><pivotField dataField="1"/></pivotFields><colFields count="3"><field x="0"/><field x="-2"/><field x="1"/></colFields><dataFields count="2"><dataField name="Sum of V" fld="2"/><dataField name="Count of V" fld="2" subtotal="count"/></dataFields></pivotTableDefinition>"#;
+    let cache = r#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" recordCount="1"><cacheSource type="worksheet"><worksheetSource ref="A1:C2" sheet="Data"/></cacheSource><cacheFields count="3"><cacheField name="A"><sharedItems><s v="x"/></sharedItems></cacheField><cacheField name="B"><sharedItems><s v="y"/></sharedItems></cacheField><cacheField name="V"><sharedItems containsNumber="1"/></cacheField></cacheFields></pivotCacheDefinition>"#;
+    let (mut wb, _) = read_xlsx(&with_pivot(table, Some(cache))).unwrap();
+    {
+        let sh = wb.sheet_mut(0).unwrap();
+        for (c, h) in ["A", "B", "V"].into_iter().enumerate() {
+            sh.set_cell(CellRef::new(0, c as u32), Cell::value(Value::text(h)));
+        }
+        sh.set_cell(CellRef::new(1, 0), Cell::value(Value::text("x")));
+        sh.set_cell(CellRef::new(1, 1), Cell::value(Value::text("y")));
+        sh.set_cell(CellRef::new(1, 2), Cell::value(Value::Number(5.0)));
+    }
+    assert_eq!(wb.sheet(0).unwrap().pivots[0].values_position, Some(1));
+    let saved = write_xlsx(&wb).unwrap();
+    let t1 = String::from_utf8(unzip(&saved)["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+    assert_eq!(axis_xs(&t1, "colFields"), vec![0, -2, 1], "{t1}");
+    let (back, _) = read_xlsx(&saved).unwrap();
+    assert_eq!(back.sheet(0).unwrap().pivots[0].values_position, Some(1));
 }
 
 /// GEOAPP-1897 (M5): explicit base_field on Rank and RunningTotal round-trips through XLSX `<dataField baseField="...">`.

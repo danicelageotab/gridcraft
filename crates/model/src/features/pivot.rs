@@ -183,6 +183,12 @@ pub struct PivotField {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub item_caption_keys: Vec<(String, String)>,
     pub subtotal: Option<bool>,
+    /// Report layout of this field (`compact`/`outline` on `<pivotField>`); `None` = the table's `layout`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<PivotLayout>,
+    /// Subtotals at the top of each group for this field (`subtotalTop`); `None` = the table's `subtotals_top`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtotal_top: Option<bool>,
     /// Repeat the item labels on every row (Outline/Tabular, Repeat Item Labels).
     pub repeat_labels: bool,
     /// Number format of the item labels (Field Settings > Number Format); `None` = the source
@@ -442,8 +448,8 @@ pub struct PivotTable {
     /// The Σ Values pseudo-field (it exists with two or more value fields) sits in Rows rather
     /// than Columns (Excel's "values on rows").
     pub values_on_rows: bool,
-    /// Position of Σ Values among the row fields (`None` = after the last). Only used with
-    /// `values_on_rows`: in Columns Σ Values always comes after the last column field.
+    /// Position of Σ Values among its axis's fields (Rows when `values_on_rows`, else Columns;
+    /// `None` = after the last field).
     pub values_position: Option<usize>,
     /// Imported pivot-cache group id, so PivotTables that intentionally used separate caches for
     /// the same source keep separate caches on save.
