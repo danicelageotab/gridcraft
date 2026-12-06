@@ -930,10 +930,7 @@ fn axis_filters_and_calculated_fields_dedupe_ignoring_case() {
     let (wb, report) = read_xlsx(&with_pivot(table, Some(cache))).unwrap();
     let pt = &wb.sheet(0).unwrap().pivots[0];
     assert_eq!((pt.rows.len(), pt.columns.len()), (1, 1), "{:?}", report.warnings);
-    assert_eq!(
-        pt.filters,
-        vec![PivotFilter { source_col: "K".into(), selected: Some(vec!["a".into()]), hidden: false, date_group: Default::default() }]
-    );
+    assert_eq!(pt.filters, vec![PivotFilter { source_col: "K".into(), selected: Some(vec!["a".into()]), ..PivotFilter::default() }]);
     assert_eq!(pt.calculated_fields, vec![PivotCalcField { name: "Price".into(), formula: "=1".into() }]);
 }
 
@@ -4413,6 +4410,195 @@ fn location_first_header_row_never_exceeds_first_data_row_when_headers_hidden() 
     });
     let t2 = &with_col["xl/pivotTables/pivotTable1.xml"];
     assert!(t2.contains("firstHeaderRow=\"0\" firstDataRow=\"1\""), "{t2}");
+}
+
+#[test]
+fn typed_filter_identity_round_trips_number_vs_text_and_blank_vs_literal() {
+    let mut wb = Workbook::new();
+    {
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.name = "Data".into();
+        let rows: [[Value; 3]; 4] = [
+            [Value::text("Code"), Value::text("BlankCol"), Value::text("Sales")],
+            [Value::Number(100.0), Value::Empty, Value::Number(10.0)],
+            [Value::text("100"), Value::text("(blank)"), Value::Number(20.0)],
+            [Value::text("Other"), Value::text("Alpha"), Value::Number(5.0)],
+        ];
+        for (r, row) in rows.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                sh.set_cell(CellRef::new(r as u32, c as u32), Cell::value(v.clone()));
+            }
+        }
+    }
+    let num_100_key = gridcraft_model::pivot_item_key(gridcraft_core::DateSystem::default(), &Value::Number(100.0), PivotDateGroup::None);
+    let blank_key = gridcraft_model::pivot_item_key(gridcraft_core::DateSystem::default(), &Value::Empty, PivotDateGroup::None);
+    let pt = PivotTable {
+        name: "TypedFilterPivot".into(),
+        source: "Data!$A$1:$C$4".into(),
+        anchor: at("E1"),
+        rows: vec![field("Code")],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        filters: vec![
+            PivotFilter {
+                source_col: "Code".into(),
+                selected: Some(vec!["100".into()]),
+                selected_keys: Some(vec![num_100_key.clone()]),
+                ..PivotFilter::default()
+            },
+            PivotFilter {
+                source_col: "BlankCol".into(),
+                selected: Some(vec!["(blank)".into()]),
+                selected_keys: Some(vec![blank_key.clone()]),
+                ..PivotFilter::default()
+            },
+        ],
+        ..PivotTable::default()
+    };
+    wb.sheet_mut(0).unwrap().pivots.push(pt);
+
+    let saved = write_xlsx(&wb).unwrap();
+    let (back, report) = read_xlsx(&saved).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let bpt = &back.sheet(0).unwrap().pivots[0];
+    let code_f = bpt.filters.iter().find(|f| f.source_col == "Code").unwrap();
+    assert_eq!(code_f.selected_keys.as_deref(), Some(&[num_100_key][..]));
+    let blank_f = bpt.filters.iter().find(|f| f.source_col == "BlankCol").unwrap();
+    assert_eq!(blank_f.selected_keys.as_deref(), Some(&[blank_key][..]));
+}
+
+#[test]
+fn typed_filter_identity_preserves_keys_for_formatted_number_and_date_vs_text_and_slicer() {
+    let mut wb = Workbook::new();
+    let fmt_two_dec = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new("0.00"));
+    let fmt_date = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new("yyyy-mm-dd"));
+    let fmt_int = wb.styles.derive(StyleId::DEFAULT, |s| s.num_fmt = NumFmt::new("0"));
+    let d_jan1 = date(2024, 1, 1);
+    {
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.name = "Data".into();
+        for (c, h) in ["Code", "When", "Score", "Sales"].iter().enumerate() {
+            sh.set_cell(CellRef::new(0, c as u32), Cell::value(Value::text(*h)));
+        }
+        // Row 1: Number(1) formatted "0.00" (raw "1", display "1.00"), Date 2024-01-01, Number(1.0) formatted "0"
+        sh.set_cell(CellRef::new(1, 0), Cell { value: Value::Number(1.0), formula: None, style: fmt_two_dec, rich: Default::default(), py: None });
+        sh.set_cell(CellRef::new(1, 1), Cell { value: Value::Number(d_jan1), formula: None, style: fmt_date, rich: Default::default(), py: None });
+        sh.set_cell(CellRef::new(1, 2), Cell { value: Value::Number(1.0), formula: None, style: fmt_int, rich: Default::default(), py: None });
+        sh.set_cell(CellRef::new(1, 3), Cell::value(Value::Number(10.0)));
+
+        // Row 2: Text("1.00"), Text("2024-01-01"), Number(1.4) formatted "0" (displays "1")
+        sh.set_cell(CellRef::new(2, 0), Cell::value(Value::text("1.00")));
+        sh.set_cell(CellRef::new(2, 1), Cell::value(Value::text("2024-01-01")));
+        sh.set_cell(CellRef::new(2, 2), Cell { value: Value::Number(1.4), formula: None, style: fmt_int, rich: Default::default(), py: None });
+        sh.set_cell(CellRef::new(2, 3), Cell::value(Value::Number(20.0)));
+    }
+    let text_code_key = gridcraft_model::pivot_item_key(gridcraft_core::DateSystem::default(), &Value::text("1.00"), PivotDateGroup::None);
+    let text_date_key = gridcraft_model::pivot_item_key(gridcraft_core::DateSystem::default(), &Value::text("2024-01-01"), PivotDateGroup::None);
+    let score_10_key = gridcraft_model::pivot_item_key(gridcraft_core::DateSystem::default(), &Value::Number(1.0), PivotDateGroup::None);
+
+    let mut report = Sheet::new("Report");
+    report.pivots.push(PivotTable {
+        id: 1,
+        name: "FormattedCollision".into(),
+        source: "Data!$A$1:$D$3".into(),
+        anchor: at("A1"),
+        rows: vec![field("Code")],
+        columns: vec![field("Score")],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        filters: vec![
+            PivotFilter {
+                source_col: "Code".into(),
+                selected: Some(vec!["1.00".into()]),
+                selected_keys: Some(vec![text_code_key.clone()]),
+                ..PivotFilter::default()
+            },
+            PivotFilter {
+                source_col: "When".into(),
+                selected: Some(vec!["2024-01-01".into()]),
+                selected_keys: Some(vec![text_date_key.clone()]),
+                ..PivotFilter::default()
+            },
+            PivotFilter {
+                source_col: "Score".into(),
+                selected: Some(vec!["1".into()]),
+                selected_keys: Some(vec![score_10_key.clone()]),
+                ..PivotFilter::default()
+            },
+        ],
+        ..PivotTable::default()
+    });
+    // Second PivotTable with NO pivot filter on Code; its selection comes purely from the slicer!
+    report.pivots.push(PivotTable {
+        id: 2,
+        name: "SlicerTarget".into(),
+        source: "Data!$A$1:$D$3".into(),
+        anchor: at("H1"),
+        rows: vec![field("Score")],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        filters: vec![PivotFilter {
+            source_col: "Code".into(),
+            selected: Some(vec!["1.00".into()]),
+            selected_keys: Some(vec![text_code_key.clone()]),
+            hidden: true,
+            ..PivotFilter::default()
+        }],
+        ..PivotTable::default()
+    });
+    report.slicers.push(Slicer {
+        id: 1,
+        source: SlicerSource::Pivot {
+            pivots: vec![SlicerPivot { sheet: "Report".into(), name: "SlicerTarget".into(), id: None }],
+            field: "Code".into(),
+            sort: PivotSort::Asc,
+            cross_filter: SlicerCrossFilter::ShowItemsWithDataAtTop,
+            show_missing: true,
+        },
+        caption: "Code".into(),
+        anchor: Anchor { cell: at("N1"), dx: 0.0, dy: 0.0, width: 180.0, height: 240.0, mode: AnchorMode::default() },
+        columns: 1,
+        name: "Code".into(),
+        style: String::new(),
+        row_height: None,
+        imported_cache: Default::default(),
+    });
+    wb.sheets.push(Arc::new(report));
+
+    let saved = write_xlsx(&wb).unwrap();
+    let (back, report) = read_xlsx(&saved).unwrap();
+    assert!(report.warnings.iter().all(|w| !w.contains("slicer") && !w.contains("PivotTable")), "{:?}", report.warnings);
+    let rsh = back.sheet(1).unwrap();
+    let p1 = rsh.pivots.iter().find(|p| p.name == "FormattedCollision").unwrap();
+    assert_eq!(p1.filters.iter().find(|f| f.source_col == "Code").unwrap().selected_keys.as_deref(), Some(&[text_code_key.clone()][..]));
+    assert_eq!(p1.filters.iter().find(|f| f.source_col == "When").unwrap().selected_keys.as_deref(), Some(&[text_date_key][..]));
+    assert_eq!(p1.filters.iter().find(|f| f.source_col == "Score").unwrap().selected_keys.as_deref(), Some(&[score_10_key][..]));
+
+    let p2 = rsh.pivots.iter().find(|p| p.name == "SlicerTarget").unwrap();
+    assert_eq!(p2.filters.iter().find(|f| f.source_col == "Code").unwrap().selected_keys.as_deref(), Some(&[text_code_key.clone()][..]));
+
+    // Also verify the slicer-only path (`slicer::resolve`): strip `h="1"` from SlicerTarget's
+    // pivotTable XML so the selection comes solely from `slicerCache1.xml`.
+    let mut parts = unzip(&saved);
+    for (name, data) in &mut parts {
+        if name.starts_with("xl/pivotTables/pivotTable")
+            && let Ok(xml_str) = String::from_utf8(data.clone())
+            && xml_str.contains("name=\"SlicerTarget\"")
+        {
+            *data = xml_str.replace(" h=\"1\"", "").into_bytes();
+        }
+    }
+    let mut buf = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, data) in &parts {
+            zw.start_file(name, opts).unwrap();
+            std::io::Write::write_all(&mut zw, data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    let (back_slicer, report_slicer) = read_xlsx(&buf).unwrap();
+    assert!(report_slicer.warnings.iter().all(|w| !w.contains("slicer") && !w.contains("PivotTable")), "{:?}", report_slicer.warnings);
+    let p2_slicer = back_slicer.sheet(1).unwrap().pivots.iter().find(|p| p.name == "SlicerTarget").unwrap();
+    assert_eq!(p2_slicer.filters.iter().find(|f| f.source_col == "Code").unwrap().selected_keys.as_deref(), Some(&[text_code_key][..]));
 }
 
 /// GEOAPP-1889: x14 PivotTable slicer lists are regenerated by the slicer writer, so an unknown
