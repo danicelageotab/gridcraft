@@ -293,7 +293,7 @@ fn draw_area_frame(ctx: &mut Ctx, chart: &Chart, data: &ChartData, w: f32, h: f3
                     .and_then(|c| c.resolve(&Theme::default()))
                     .map(|[r, g, b]| ([r, g, b, 0xFF], st.line_width.filter(|w| w.is_finite() && *w > 0.0).unwrap_or(0.75)))
             })
-            .or(Some((GRID, 1.0)))
+            .or_else(|| Some((GRID, st.line_width.filter(|w| w.is_finite() && *w > 0.0).unwrap_or(1.0))))
     };
     if bg.is_some() || border.is_some() {
         ctx.out.push(Prim::Rect { x: 0.0, y: 0.0, w, h, fill: bg, stroke: border, radius: 0.0 });

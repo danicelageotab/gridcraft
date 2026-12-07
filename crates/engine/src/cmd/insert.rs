@@ -118,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Chart Properties",
             ["Chart Design"],
             None,
-            "{chart?: id, type?, subtype?, title?, legend?: none|bottom|top|left|right, dataLabels?, gridlines?, dataTable?: bool, dataTableKeys?: bool, dataTableHorizontalBorder?: bool, dataTableVerticalBorder?: bool, dataTableOutline?: bool (data tables: column/bar/line/area and compatible combo charts), quartiles?: exclusive|inclusive, style?, holeSize?, firstSliceAngle?, xTitle?, yTitle?, at?, width?, height?, dx?, dy?}",
+            "{chart?: id, type?, subtype?, title?, legend?: none|bottom|top|left|right, dataLabels?, gridlines?, dataTable?: bool, dataTableKeys?: bool, dataTableHorizontalBorder?: bool, dataTableVerticalBorder?: bool, dataTableOutline?: bool (data tables: column/bar/line/area and compatible combo charts), quartiles?: exclusive|inclusive, style?, holeSize?, firstSliceAngle?, xTitle?, yTitle?, at?, width?, height?, dx?, dy?, fill?: auto|none|#RRGGBB, border?: auto|none|#RRGGBB, borderWidth?: number|null}",
             has_doc,
             chart_set
         ),
@@ -479,6 +479,61 @@ mod tests {
         assert!(s.active().unwrap().wb.active().unwrap().charts[0].data_table.is_none());
         s.execute("edit.undo", json!({})).unwrap();
         assert!(s.active().unwrap().wb.active().unwrap().charts[0].data_table.is_some());
+    }
+
+    #[test]
+    fn chart_area_fill_and_border_commands_validate_update_and_undo() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [["Q", "Sales"], ["Q1", 10], ["Q2", 20]]})).unwrap();
+        let id = s.execute("insert.chart", json!({"range": "A1:B3", "type": "column"})).unwrap()["chart"].as_u64().unwrap() as u32;
+        let style = |s: &Session| s.active().unwrap().wb.active().unwrap().charts[0].area_style.clone();
+
+        assert!(style(&s).is_default());
+        s.execute("chart.set", json!({"chart": id, "border": "none"})).unwrap();
+        assert!(style(&s).no_line);
+        assert!(!style(&s).no_fill);
+
+        s.execute("chart.set", json!({"chart": id, "fill": "none"})).unwrap();
+        assert!(style(&s).no_fill && style(&s).no_line);
+
+        s.execute("chart.set", json!({"chart": id, "fill": "#EEF5FF", "border": "#112233", "borderWidth": 2.5})).unwrap();
+        assert_eq!(style(&s).fill, Some(Color::Rgb(0xEEF5FF)));
+        assert!(!style(&s).no_fill);
+        assert_eq!(style(&s).line_color, Some(Color::Rgb(0x112233)));
+        assert_eq!(style(&s).line_width, Some(2.5));
+        assert!(!style(&s).no_line);
+
+        // Undo restores no_fill + no_line; redo brings back the explicit style.
+        s.execute("edit.undo", json!({})).unwrap();
+        assert!(style(&s).no_fill && style(&s).no_line);
+        s.execute("edit.redo", json!({})).unwrap();
+        assert_eq!(style(&s).line_color, Some(Color::Rgb(0x112233)));
+
+        // Automatic resets fill and border cleanly.
+        s.execute("chart.set", json!({"chart": id, "fill": "auto", "border": "auto"})).unwrap();
+        assert!(style(&s).is_default());
+
+        // Setting borderWidth re-enables a border that was turned off, clamped to 0.25..=20.0.
+        s.execute("chart.set", json!({"chart": id, "border": "none"})).unwrap();
+        s.execute("chart.set", json!({"chart": id, "borderWidth": 50.0})).unwrap();
+        assert!(!style(&s).no_line);
+        assert_eq!(style(&s).line_width, Some(20.0));
+
+        // Invalid values fail atomically without modifying other chart fields or undo history.
+        let before = s.active().unwrap().wb.clone();
+        let history = s.execute("history.list", json!({})).unwrap();
+        for bad_params in [
+            json!({"chart": id, "fill": "bogus", "title": "Changed"}),
+            json!({"chart": id, "border": 123, "title": "Changed"}),
+            json!({"chart": id, "borderWidth": 0, "title": "Changed"}),
+            json!({"chart": id, "borderWidth": -1.5, "title": "Changed"}),
+            json!({"chart": id, "borderWidth": "wide", "title": "Changed"}),
+        ] {
+            assert!(s.execute("chart.set", bad_params).is_err());
+            assert_eq!(s.active().unwrap().wb, before);
+            assert_eq!(s.execute("history.list", json!({})).unwrap(), history);
+        }
     }
 
     #[test]

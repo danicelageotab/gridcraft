@@ -453,9 +453,11 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
             continue;
         }
         let start = p.add(egui::Shape::Noop);
-        // Soft shadow + white card, unless the chart area explicitly has noFill (transparent).
+        // Soft shadow + white card, unless the chart area explicitly has noFill (transparent) or noLine (borderless).
         if !ch.area_style.no_fill {
-            p.rect_filled(r.translate(vec2(0.0, 1.5)), 2.0, Color32::from_black_alpha(18));
+            if !ch.area_style.no_line {
+                p.rect_filled(r.translate(vec2(0.0, 1.5)), 2.0, Color32::from_black_alpha(18));
+            }
             p.rect_filled(r, 0.0, Tokens::get(p.ctx()).grid_bg);
         }
         let prims = chart_prims(app, p, geo.z, wb, si, ci, ch);

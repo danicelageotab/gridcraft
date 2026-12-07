@@ -1814,7 +1814,7 @@ fn dlbls_full(dl: &DataLabels, fallback_fmt: Option<&str>) -> String {
     out
 }
 
-fn area_style_xml(st: &ChartAreaStyle, wb: &Workbook) -> String {
+pub(crate) fn area_style_sp_pr(st: &ChartAreaStyle, wb: &Workbook, tag: &str) -> String {
     if st.is_default() {
         return String::new();
     }
@@ -1824,17 +1824,23 @@ fn area_style_xml(st: &ChartAreaStyle, wb: &Workbook) -> String {
     } else if let Some(c) = st.fill.as_ref().and_then(|c| srgb(c, &wb.theme)) {
         let _ = write!(inner, "<a:solidFill>{c}</a:solidFill>");
     }
+    let w_attr = st
+        .line_width
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .map(|w| format!(" w=\"{}\"", (f64::from(w) * EMU_PER_PT).round().clamp(0.0, 20_116_800.0) as i64))
+        .unwrap_or_default();
     if st.no_line {
         inner.push_str("<a:ln><a:noFill/></a:ln>");
     } else if let Some(c) = st.line_color.as_ref().and_then(|c| srgb(c, &wb.theme)) {
-        let w_attr = st
-            .line_width
-            .filter(|w| w.is_finite())
-            .map(|w| format!(" w=\"{}\"", (f64::from(w) * EMU_PER_PT).round().clamp(0.0, 20_116_800.0) as i64))
-            .unwrap_or_default();
         let _ = write!(inner, "<a:ln{w_attr}><a:solidFill>{c}</a:solidFill></a:ln>");
+    } else if !w_attr.is_empty() {
+        let _ = write!(inner, "<a:ln{w_attr}/>");
     }
-    if inner.is_empty() { String::new() } else { format!("<c:spPr>{inner}</c:spPr>") }
+    if inner.is_empty() { String::new() } else { format!("<{tag}>{inner}</{tag}>") }
+}
+
+fn area_style_xml(st: &ChartAreaStyle, wb: &Workbook) -> String {
+    area_style_sp_pr(st, wb, "c:spPr")
 }
 
 /// Group `g` of `series`, each drawn as its kind in `kinds` (by series index).
