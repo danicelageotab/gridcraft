@@ -339,20 +339,59 @@ fn rotated_bounds(r: Rect, deg: f32) -> Rect {
     ])
 }
 
+/// Unturned logical drawing box of `sp`: quarter-turned grouped shapes store their axis-swapped
+/// `leaf_box` in `sp.anchor`, so unswap width and height about the centre before rotating.
+fn shape_draw_rect(geo: &Geo, sh: &Sheet, sp: &gridcraft_engine::model::Shape) -> Rect {
+    let r = anchor_rect(geo, sh, &sp.anchor);
+    let rot = if sp.rotation.is_finite() { sp.rotation } else { 0.0 };
+    if rot != 0.0 && sh.grouped_member_swaps_axes(DrawingRef::Shape(sp.id)) { swap_rect_about_center(r) } else { r }
+}
+
+/// Unturned logical drawing box of `im`: quarter-turned grouped pictures store their axis-swapped
+/// `leaf_box` in `im.anchor`, so unswap width and height about the centre before rotating.
+fn image_draw_rect(geo: &Geo, sh: &Sheet, im: &gridcraft_engine::model::Image) -> Rect {
+    let r = anchor_rect(geo, sh, &im.anchor);
+    let rot = if im.rotation.is_finite() { im.rotation } else { 0.0 };
+    if rot != 0.0 && sh.grouped_member_swaps_axes(DrawingRef::Image(im.id)) { swap_rect_about_center(r) } else { r }
+}
+
 /// Draw a textured quad for `r` turned `deg` degrees clockwise about its centre.
 fn paint_rotated_image(p: &Painter, tex: egui::TextureId, r: Rect, deg: f32) {
     let c = r.center();
     let mut mesh = egui::Mesh::with_texture(tex);
-    for (pt, uv) in [
-        (r.left_top(), pos2(0.0, 0.0)),
-        (r.right_top(), pos2(1.0, 0.0)),
-        (r.right_bottom(), pos2(1.0, 1.0)),
-        (r.left_bottom(), pos2(0.0, 1.0)),
-    ] {
+    for (pt, uv) in
+        [(r.left_top(), pos2(0.0, 0.0)), (r.right_top(), pos2(1.0, 0.0)), (r.right_bottom(), pos2(1.0, 1.0)), (r.left_bottom(), pos2(0.0, 1.0))]
+    {
         mesh.vertices.push(egui::epaint::Vertex { pos: crate::frame::turn(pt, c, deg), uv, color: Color32::WHITE });
     }
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     p.add(egui::Shape::mesh(mesh));
+}
+
+/// Paint every visible floating picture on `sh`, turning rotated ones about their unturned centre.
+fn paint_floating_images(p: &Painter, geo: &Geo, sh: &Sheet, doc: u64, mut done: impl FnMut(egui::layers::ShapeIdx, Rect)) {
+    for im in &sh.images {
+        let r = anchor_rect(geo, sh, &im.anchor);
+        let rot = if im.rotation.is_finite() { im.rotation } else { 0.0 };
+        let draw_r = image_draw_rect(geo, sh, im);
+        if !rotated_bounds(draw_r, rot).intersects(p.clip_rect()) {
+            continue;
+        }
+        let start = p.add(egui::Shape::Noop);
+        if let Some(tex) = crate::floating_pictures::texture(p.ctx(), doc, im, draw_r) {
+            if rot != 0.0 {
+                paint_rotated_image(p, tex.id(), draw_r, rot);
+            } else {
+                p.image(tex.id(), draw_r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+        } else {
+            p.rect_filled(draw_r, 0.0, Tokens::get(p.ctx()).sheet_track);
+            if rot != 0.0 {
+                turn_painted(p, start, draw_r.center(), rot);
+            }
+        }
+        done(start, r);
+    }
 }
 
 /// The shapes one floating object painted (indices into the painter's layer) and its logical
@@ -399,7 +438,7 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
     for sp in &sh.shapes {
         let r = anchor_rect(geo, sh, &sp.anchor);
         let rot = if sp.rotation.is_finite() { sp.rotation } else { 0.0 };
-        let draw_r = if rot != 0.0 && sh.grouped_member_swaps_axes(DrawingRef::Shape(sp.id)) { swap_rect_about_center(r) } else { r };
+        let draw_r = shape_draw_rect(geo, sh, sp);
         if !rotated_bounds(draw_r, rot).intersects(p.clip_rect()) {
             continue;
         }
@@ -429,13 +468,19 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
                 p.add(PathShape::convex_polygon(pts, fill, Stroke::new(1.0, line)));
             }
             ShapeKind::Triangle => {
-                p.add(PathShape::convex_polygon(vec![pos2(draw_r.center().x, draw_r.top()), draw_r.right_bottom(), draw_r.left_bottom()], fill, Stroke::new(1.0, line)));
+                p.add(PathShape::convex_polygon(
+                    vec![pos2(draw_r.center().x, draw_r.top()), draw_r.right_bottom(), draw_r.left_bottom()],
+                    fill,
+                    Stroke::new(1.0, line),
+                ));
             }
             ShapeKind::Ink => {
                 let pt = gridcraft_engine::cmd::draw::ink_width(sp);
                 let w = pt * geo.z;
-                let pts: Vec<Pos2> =
-                    gridcraft_engine::cmd::draw::ink_points(sp).iter().map(|q| pos2(draw_r.left() + q[0] * geo.z, draw_r.top() + q[1] * geo.z)).collect();
+                let pts: Vec<Pos2> = gridcraft_engine::cmd::draw::ink_points(sp)
+                    .iter()
+                    .map(|q| pos2(draw_r.left() + q[0] * geo.z, draw_r.top() + q[1] * geo.z))
+                    .collect();
                 if pts.len() >= 2 {
                     let col = ink_color(line, pt);
                     p.add(PathShape::line(pts, PathStroke::new(w, col)));
@@ -471,28 +516,7 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
         }
         done(start, r);
     }
-    for im in &sh.images {
-        let r = anchor_rect(geo, sh, &im.anchor);
-        let rot = if im.rotation.is_finite() { im.rotation } else { 0.0 };
-        let draw_r = if rot != 0.0 && sh.grouped_member_swaps_axes(DrawingRef::Image(im.id)) { swap_rect_about_center(r) } else { r };
-        if !rotated_bounds(draw_r, rot).intersects(p.clip_rect()) {
-            continue;
-        }
-        let start = p.add(egui::Shape::Noop);
-        if let Some(tex) = crate::floating_pictures::texture(p.ctx(), doc, im, draw_r) {
-            if rot != 0.0 {
-                paint_rotated_image(p, tex.id(), draw_r, rot);
-            } else {
-                p.image(tex.id(), draw_r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-            }
-        } else {
-            p.rect_filled(draw_r, 0.0, Tokens::get(p.ctx()).sheet_track);
-            if rot != 0.0 {
-                turn_painted(p, start, draw_r.center(), rot);
-            }
-        }
-        done(start, r);
-    }
+    paint_floating_images(p, geo, sh, doc, &mut done);
     for (ci, ch) in sh.charts.iter().enumerate() {
         let r = anchor_rect(geo, sh, &ch.anchor);
         if !r.intersects(p.clip_rect()) {
@@ -528,12 +552,13 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
     // right-to-left sheet.
     if let Some(o) = app.selected_object
         && let Some(r) = object_rect(geo, sh, o)
-        && r.intersects(p.clip_rect())
     {
-        let start = p.add(egui::Shape::Noop);
         let (deg, rotates, resizes) = frame_of(sh, o);
-        crate::frame::paint(p, r, deg, rotates, resizes);
-        done(start, r);
+        if rotated_bounds(r, deg).intersects(p.clip_rect()) {
+            let start = p.add(egui::Shape::Noop);
+            crate::frame::paint(p, r, deg, rotates, resizes);
+            done(start, r);
+        }
     }
 
     painted
@@ -750,7 +775,11 @@ pub fn chart_data_handle(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Opti
 
 /// Where object `o` sits on the sheet (logical coordinates), when it exists on `sh`.
 pub fn object_rect(geo: &Geo, sh: &Sheet, o: ObjRef) -> Option<Rect> {
-    sh.object_anchor(o).map(|a| anchor_rect(geo, sh, &a))
+    match o.kind {
+        ObjKind::Shape | ObjKind::Equation => sh.shapes.iter().find(|s| s.id == o.id).map(|s| shape_draw_rect(geo, sh, s)),
+        ObjKind::Image => sh.images.iter().find(|im| im.id == o.id).map(|im| image_draw_rect(geo, sh, im)),
+        _ => sh.object_anchor(o).map(|a| anchor_rect(geo, sh, &a)),
+    }
 }
 
 /// Resize handle (0..8) of the selected floating object under `p`, or `None`.
@@ -802,20 +831,18 @@ pub fn hit_object(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(Obj
         }
     }
     for im in sh.images.iter().rev() {
-        let r = anchor_rect(geo, sh, &im.anchor);
         let rot = if im.rotation.is_finite() { im.rotation } else { 0.0 };
-        let draw_r = if rot != 0.0 && sh.grouped_member_swaps_axes(DrawingRef::Image(im.id)) { swap_rect_about_center(r) } else { r };
+        let draw_r = image_draw_rect(geo, sh, im);
         if draw_r.contains(crate::frame::turn(p, draw_r.center(), -rot)) {
-            return Some((ObjRef::new(ObjKind::Image, im.id), r));
+            return Some((ObjRef::new(ObjKind::Image, im.id), draw_r));
         }
     }
     for s in sh.shapes.iter().rev() {
-        let r = anchor_rect(geo, sh, &s.anchor);
         let rot = if s.rotation.is_finite() { s.rotation } else { 0.0 };
-        let draw_r = if rot != 0.0 && sh.grouped_member_swaps_axes(DrawingRef::Shape(s.id)) { swap_rect_about_center(r) } else { r };
+        let draw_r = shape_draw_rect(geo, sh, s);
         if draw_r.expand(3.0).contains(crate::frame::turn(p, draw_r.center(), -rot)) {
             let kind = if s.kind == ShapeKind::Equation { ObjKind::Equation } else { ObjKind::Shape };
-            return Some((ObjRef::new(kind, s.id), r));
+            return Some((ObjRef::new(kind, s.id), draw_r));
         }
     }
     None
@@ -1045,7 +1072,14 @@ pub(crate) mod tests {
             sh.shapes.push(Shape {
                 id: 10,
                 kind: ShapeKind::TextBox,
-                anchor: Anchor { cell: gridcraft_engine::core::CellRef::new(0, 0), dx: 100.0, dy: 40.0, width: 27.0, height: 145.0, mode: Default::default() },
+                anchor: Anchor {
+                    cell: gridcraft_engine::core::CellRef::new(0, 0),
+                    dx: 100.0,
+                    dy: 40.0,
+                    width: 27.0,
+                    height: 145.0,
+                    mode: Default::default(),
+                },
                 fill: Color::Rgb(0xDDEEFF),
                 line: Color::Rgb(0x112233),
                 text: "Vertical label".into(),
@@ -1056,7 +1090,14 @@ pub(crate) mod tests {
             // Grouped Picture turned 90 deg: stored anchor is the turned 30 x 120 box at (200, 40).
             sh.images.push(Image {
                 id: 11,
-                anchor: Anchor { cell: gridcraft_engine::core::CellRef::new(0, 0), dx: 200.0, dy: 40.0, width: 30.0, height: 120.0, mode: Default::default() },
+                anchor: Anchor {
+                    cell: gridcraft_engine::core::CellRef::new(0, 0),
+                    dx: 200.0,
+                    dy: 40.0,
+                    width: 30.0,
+                    height: 120.0,
+                    mode: Default::default(),
+                },
                 data: png.into(),
                 mime: "image/png".into(),
                 alt: "Rotated".into(),
@@ -1065,7 +1106,14 @@ pub(crate) mod tests {
             sh.groups.push(DrawingGroup {
                 id: 12,
                 name: "G".into(),
-                anchor: Anchor { cell: gridcraft_engine::core::CellRef::new(0, 0), dx: 100.0, dy: 40.0, width: 130.0, height: 145.0, mode: Default::default() },
+                anchor: Anchor {
+                    cell: gridcraft_engine::core::CellRef::new(0, 0),
+                    dx: 100.0,
+                    dy: 40.0,
+                    width: 130.0,
+                    height: 145.0,
+                    mode: Default::default(),
+                },
                 child_offset: (0, 0),
                 child_extent: (1, 1),
                 flip: (false, false),
@@ -1089,6 +1137,20 @@ pub(crate) mod tests {
         assert_eq!(hit_object(&app, &geo, sh, pos2(ir.center().x, ir.top() + 10.0)).map(|(o, _)| o.id), Some(11));
         assert_eq!(hit_object(&app, &geo, sh, pos2(ir.center().x, ir.bottom() - 10.0)).map(|(o, _)| o.id), Some(11));
         assert_eq!(hit_object(&app, &geo, sh, pos2(ir.left() - 30.0, ir.center().y)), None);
+        // Selection frame & handles use the unswapped box so rotating by `frame_of` lands on `sr`/`ir`.
+        let so = ObjRef::new(ObjKind::Shape, 10);
+        let s_obj_r = object_rect(&geo, sh, so).unwrap();
+        assert_eq!(s_obj_r.center(), sr.center());
+        assert_eq!(s_obj_r.size(), vec2(sr.height(), sr.width()));
+        app.selected_object = Some(so);
+        assert!(selected_handle(&app, &geo, sh, sr.left_top()).is_some(), "expected corner handle at turned top-left {sr:?}");
+        let io = ObjRef::new(ObjKind::Image, 11);
+        let i_obj_r = object_rect(&geo, sh, io).unwrap();
+        assert_eq!(i_obj_r.center(), ir.center());
+        assert_eq!(i_obj_r.size(), vec2(ir.height(), ir.width()));
+        app.selected_object = Some(io);
+        assert!(selected_handle(&app, &geo, sh, ir.left_top()).is_some(), "expected corner handle at turned top-left {ir:?}");
+        app.selected_object = None;
         // Paint and inspect the visual bounding boxes of the painted shape & picture.
         let ctx = egui::Context::default();
         ctx.set_fonts(theme::pinned_font_definitions());

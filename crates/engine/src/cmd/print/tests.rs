@@ -2368,13 +2368,7 @@ fn rotated_and_grouped_quarter_turned_images_and_shapes_print_rotated() {
     assert!(text.contains("/Subtype /Image"), "expected image XObject");
     // At 90 deg CW: cm matrix has a=0, b=-w, c=h, d=0 (non-zero off-diagonals instead of `w 0 0 h`).
     let cm_line = text.lines().find(|l| l.contains(" cm /Im1 Do Q")).expect("image draw operator");
-    let nums: Vec<f32> = cm_line
-        .strip_prefix("q ")
-        .unwrap()
-        .split_whitespace()
-        .take(6)
-        .map(|t| t.parse::<f32>().unwrap())
-        .collect();
+    let nums: Vec<f32> = cm_line.strip_prefix("q ").unwrap().split_whitespace().take(6).map(|t| t.parse::<f32>().unwrap()).collect();
     assert!(nums[0].abs() < 0.01 && nums[3].abs() < 0.01, "expected 90-deg rotated cm, got {cm_line}");
     assert!(nums[1] < -50.0 && nums[2] > 20.0, "expected unswapped w>h rotated 90 deg (b=-w, c=h), got {cm_line}");
 }

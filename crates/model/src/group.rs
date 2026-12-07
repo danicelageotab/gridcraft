@@ -91,9 +91,10 @@ pub struct DrawingGroup {
     #[serde(default, skip_serializing_if = "is_default")]
     pub rotation: i64,
     /// The rotations (`a:xfrm rot`) of the charts, pictures and shapes in the group that have
-    /// one, kept for saving. They are drawn unrotated: in their own box, or, turned about a
-    /// quarter (45°–135° or 225°–315°), in that box swapped about its centre, as Excel measures
-    /// them when it sizes a group.
+    /// one, kept for saving. Group layout stores quarter-turned members (45°–135° or 225°–315°)
+    /// in their axis-swapped box about the centre, as Excel measures them when sizing a group;
+    /// shapes (other than Ink/Equation) and pictures swap that box back before rotating, while
+    /// other member kinds are drawn unrotated in that box.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_rotations: Vec<(DrawingRef, i64)>,
     /// The source transform and member coordinates, when imported from DrawingML. This is

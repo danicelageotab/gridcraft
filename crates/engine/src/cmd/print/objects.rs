@@ -206,11 +206,7 @@ pub(super) fn draw_objects(pg: &mut Page, wb: &Workbook, si: usize, sh: &Sheet, 
         if !visible(r) {
             continue;
         }
-        let mut box_rect = place(r);
-        if shp.rotation.is_finite() && shp.rotation != 0.0 && sh.grouped_member_swaps_axes(gridcraft_model::DrawingRef::Shape(shp.id)) {
-            box_rect = swap_box(box_rect);
-        }
-        let (x, y, w, h) = box_rect;
+        let (x, y, w, h) = place(r);
         if shp.kind == ShapeKind::Equation {
             let ink = rgb_of(shp.line, wb).unwrap_or([0, 0, 0]);
             match shp.math.get(&shp.text) {
@@ -230,7 +226,13 @@ pub(super) fn draw_objects(pg: &mut Page, wb: &Workbook, si: usize, sh: &Sheet, 
             }
             continue;
         }
-        draw_shape(pg, wb, shp, b, (x, y, w, h));
+        let box_rect = if shp.rotation.is_finite() && shp.rotation != 0.0 && sh.grouped_member_swaps_axes(gridcraft_model::DrawingRef::Shape(shp.id))
+        {
+            swap_box((x, y, w, h))
+        } else {
+            (x, y, w, h)
+        };
+        draw_shape(pg, wb, shp, b, box_rect);
     }
     for (imi, im) in sh.images.iter().enumerate() {
         let r = anchor_printed_rect(b, sh, &im.anchor);

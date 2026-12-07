@@ -1810,11 +1810,7 @@ fn a_member_turned_a_quarter_is_placed_at_its_turned_box_and_keeps_its_rotation(
     // T's turned box: child x -304800 + (1381125 - 257175) / 2 = 257175 (27 px), 27 × 145 px.
     assert!(near_box(shape_box(s, "T"), (27.0, 21.0, 27.0, 145.0)), "{:?}", shape_box(s, "T"));
     // Rotated shapes in a group are drawn rotated, so no warning is emitted.
-    assert!(
-        rep.warnings.iter().all(|w| !w.contains("rotated")),
-        "unexpected rotation warning: {:?}",
-        rep.warnings
-    );
+    assert!(rep.warnings.iter().all(|w| !w.contains("rotated")), "unexpected rotation warning: {:?}", rep.warnings);
     let t_shape = s.shapes.iter().find(|sh| sh.text == "T").unwrap();
     assert_eq!(t_shape.rotation, 270.0);
     assert!(s.grouped_member_swaps_axes(DrawingRef::Shape(t_shape.id)));
