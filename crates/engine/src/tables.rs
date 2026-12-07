@@ -470,9 +470,8 @@ pub(crate) fn auto_expand_tables(cx: &mut crate::cmd::Ctx) {
     let mut changed = cx.changed.clone();
     changed.sort_unstable();
     changed.dedup();
-    // Multi-cell legacy arrays per sheet, found once and only when a table may grow: a table can't
-    // hold one (as `insert.table` refuses), so it doesn't grow over one.
-    let mut arrays: std::collections::HashMap<usize, Vec<RangeRef>> = std::collections::HashMap::new();
+    // Formula blocks per sheet, found once and only if a table might grow into one.
+    let mut formula_blocks: std::collections::HashMap<usize, Vec<RangeRef>> = std::collections::HashMap::new();
 
     // Rows first, in row order, so each row of a pasted block meets the table already grown by the
     // rows above it, whichever of its cells hold something; then columns, in column order, so a
@@ -483,12 +482,17 @@ pub(crate) fn auto_expand_tables(cx: &mut crate::cmd::Ctx) {
         } else {
             changed.sort_unstable_by_key(|&(si, c)| (si, c.col, c.row));
         }
-        expand_pass(cx, &changed, rows, &mut arrays);
+        expand_pass(cx, &changed, rows, &mut formula_blocks);
     }
 }
 
 /// One pass of [`auto_expand_tables`] over the entered cells: growing tables down (`rows`) or right.
-fn expand_pass(cx: &mut crate::cmd::Ctx, changed: &[(usize, CellRef)], rows: bool, arrays: &mut std::collections::HashMap<usize, Vec<RangeRef>>) {
+fn expand_pass(
+    cx: &mut crate::cmd::Ctx,
+    changed: &[(usize, CellRef)],
+    rows: bool,
+    formula_blocks: &mut std::collections::HashMap<usize, Vec<RangeRef>>,
+) {
     for &(si, c) in changed {
         let is_empty = match cx.wb.sheet(si) {
             Some(sh) => sh.cell(c).is_none_or(|cell| cell.value.is_empty() && cell.formula.is_none()),
@@ -523,7 +527,7 @@ fn expand_pass(cx: &mut crate::cmd::Ctx, changed: &[(usize, CellRef)], rows: boo
             // A neighboring entry still succeeds when only the proposed expansion hits a report.
             if crate::cmd::edit::pivot_edit_message(sh, new_range).is_some()
                 || sh.tables.iter().enumerate().any(|(oi, other)| oi != ti && other.range.intersects(&new_range))
-                || arrays.entry(si).or_insert_with(|| multi_cell_arrays(sh)).iter().any(|r| r.intersects(&new_range))
+                || formula_blocks.entry(si).or_insert_with(|| formula_growth_obstructions(sh)).iter().any(|r| r.intersects(&new_range))
             {
                 continue;
             }
@@ -741,9 +745,15 @@ fn unique_column_name(columns: &[TableColumn], wanted: &str) -> String {
     (2..=columns.len().saturating_add(2)).map(|n| format!("{wanted}{n}")).find(|n| free(n)).unwrap_or_default()
 }
 
-/// The ranges of the sheet's multi-cell legacy array formulas.
-fn multi_cell_arrays(sh: &gridcraft_model::Sheet) -> Vec<RangeRef> {
-    sh.cells.iter().filter_map(|(_, x)| x.formula.as_ref().and_then(|f| f.array)).filter(|a| !a.is_single()).collect()
+/// What-If Data Tables and multi-cell legacy arrays cannot become part of an Excel table.
+fn formula_growth_obstructions(sh: &gridcraft_model::Sheet) -> Vec<RangeRef> {
+    sh.cells
+        .iter()
+        .filter_map(|(_, x)| {
+            let f = x.formula.as_ref()?;
+            f.data_table().map(|table| table.range).or_else(|| f.array.filter(|a| !a.is_single()))
+        })
+        .collect()
 }
 
 #[cfg(test)]

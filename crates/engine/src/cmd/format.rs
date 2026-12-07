@@ -655,7 +655,11 @@ fn merge(s: &mut Session, p: &Json, how: &str) -> Result<Json> {
         return Err(EngineError::Other("You can't merge cells in a table.".into()));
     }
     if how != "unmerge" {
-        super::edit::check_pivot_writes(s.doc()?.wb.sheet(sheet), ranges.iter().copied())?;
+        let d = s.doc()?;
+        if ranges.iter().any(|r| !r.is_single() && (how != "across" || r.width() > 1) && d.calc.data_table_intersects(sheet, *r)) {
+            return Err(EngineError::Other("You can't merge cells in a What-If Data Table.".into()));
+        }
+        super::edit::check_pivot_writes(d.wb.sheet(sheet), ranges.iter().copied())?;
     }
     edit(s, |cx| {
         let mut touched = Vec::new();

@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::data_table::{Layout, Scenario, TABLE_DEPTH, TableWork, Tables};
 use super::graph::{HashMap, HashSet, Key};
 use super::{Evaluator, Host, OneCellReading, Workbook, reads_linked, stack_position};
@@ -21,6 +23,7 @@ const MAX_SCENARIO_PASSES: usize = 8;
 
 /// A block's fold by last row, or `None` when it can't be summed from constants.
 type BlockSums = std::collections::BTreeMap<u32, Option<RangeSum>>;
+type ScenarioSpillAreas = BTreeMap<Key, Option<RangeRef>>;
 
 /// Maximum cells in a single range array kept in [`PassHost::range_cache`], and total cells cached
 /// across all ranges before the cache is evicted to bound pass memory.
@@ -135,6 +138,9 @@ pub(super) struct PassHost<'a> {
     scenario_reads: std::collections::BTreeMap<usize, RangeRef>,
     /// Spill anchors whose reevaluation found a cycle through a learned child.
     scenario_cyclic_spills: HashSet<Key>,
+    /// Actual scenario ranges (or no spill) for overlapping standing formula spills.
+    scenario_spill_areas: Option<&'a ScenarioSpillAreas>,
+    scenario_spill_probes: BTreeSet<Key>,
 }
 
 impl<'a> PassHost<'a> {
@@ -198,6 +204,8 @@ impl<'a> PassHost<'a> {
             scenario_layout: None,
             scenario_reads: Default::default(),
             scenario_cyclic_spills: HashSet::default(),
+            scenario_spill_areas: None,
+            scenario_spill_probes: BTreeSet::new(),
         }
     }
 
@@ -260,16 +268,49 @@ impl<'a> PassHost<'a> {
         value
     }
 
+    fn standing_scenario_spill_blocks(&mut self, (sheet, anchor): Key, range: RangeRef) -> bool {
+        let Some(saved) = self.scenario_spills() else { return false };
+        if !saved.intersects(sheet, range) {
+            return false;
+        }
+        let mut hits = Vec::new();
+        saved.meeting(sheet, range, &mut hits);
+        let mut blocked = false;
+        for other in hits.into_iter().filter(|&other| other != anchor) {
+            let key = (sheet, other);
+            let Some(shared) = saved.area(sheet, other).and_then(|(old, _)| old.intersection(&range)) else { continue };
+            // The standing spill has priority on the cells it already holds, but only if
+            // recomputing it under these inputs still occupies those cells.
+            self.scenario_spill_probes.insert(key);
+            blocked |= match self.scenario_spill_areas.and_then(|areas| areas.get(&key)) {
+                Some(actual) => actual.is_some_and(|area| area.intersects(&shared)),
+                None => true,
+            };
+        }
+        blocked
+    }
+
+    fn resolve_scenario_spill_probes(&mut self, areas: &mut ScenarioSpillAreas) {
+        while let Some(key) = self.scenario_spill_probes.pop_first() {
+            if areas.contains_key(&key) {
+                continue;
+            }
+            self.calculate(key);
+            areas.insert(key, self.spill_index.area(key.0, key.1).filter(|(_, empty)| !empty).map(|(range, _)| range));
+        }
+    }
+
     /// A spill grows down and right. Check only formula anchors northwest of the reads, and
     /// only scan the new part of that window when probing an anchor leads to further reads.
-    fn discover_scenario_spills(&mut self, work: &TableWork<'_>) -> Vec<(Key, RangeRef)> {
-        if self.scenario_reads.is_empty() {
-            return Vec::new();
-        }
-        let Some(candidates) = work.spill_candidates() else { return Vec::new() };
-        let mut reads = std::collections::BTreeMap::<usize, RangeRef>::new();
+    fn discover_scenario_spills(&mut self, work: &TableWork<'_>, areas: &mut ScenarioSpillAreas) -> Vec<(Key, RangeRef)> {
+        let mut reads = BTreeMap::<usize, RangeRef>::new();
         let wb = self.wb;
-        while !self.scenario_reads.is_empty() {
+        while !self.scenario_reads.is_empty() || !self.scenario_spill_probes.is_empty() {
+            self.resolve_scenario_spill_probes(areas);
+            if self.scenario_reads.is_empty() {
+                continue;
+            }
+            let Some(candidates) = work.spill_candidates() else { return Vec::new() };
             for (sheet, range) in std::mem::take(&mut self.scenario_reads) {
                 let Some(sh) = wb.sheet(sheet) else { continue };
                 let prior = reads.get(&sheet).copied();
@@ -360,8 +401,9 @@ fn spill_hits_overlap(index: &SpillIndex, sheet: usize, hits: &[CellRef], range:
 /// overlaps merged cells, holds other cells, or the spill of another formula that outranks it on
 /// a cell they share (see `Standing`; unless that formula is recalculated in this pass, and so
 /// may spill elsewhere now). A spill it outranks gives way to it when written back.
-fn spill_blocked(host: &PassHost<'_>, (sheet, anchor): Key, a: &Array) -> bool {
-    let Some(sh) = host.wb.sheet(sheet) else { return false };
+fn spill_blocked(host: &mut PassHost<'_>, (sheet, anchor): Key, a: &Array) -> bool {
+    let wb = host.wb;
+    let Some(sh) = wb.sheet(sheet) else { return false };
     let end =
         CellRef::new(anchor.row.saturating_add((a.rows as u32).saturating_sub(1)), anchor.col.saturating_add((a.cols as u32).saturating_sub(1)));
     let range = RangeRef::new(anchor, end);
@@ -376,6 +418,7 @@ fn spill_blocked(host: &PassHost<'_>, (sheet, anchor): Key, a: &Array) -> bool {
                     && r.contains(c)
                     && !host.exprs.contains_key(&(sheet, *o))
                     && !host.python.contains_key(&(sheet, *o))
+                    && (host.scenario.is_none() || sh.cell(*o).is_none_or(|cell| cell.formula.is_none()))
                     && standing.outranks_at(((sheet, *o), Some(*r)), ((sheet, anchor), own.copied()), c)
             })
     };
@@ -387,6 +430,7 @@ fn spill_blocked(host: &PassHost<'_>, (sheet, anchor): Key, a: &Array) -> bool {
         || (a.data.len() > 1 && sh.tables.iter().any(|t| t.range.contains(anchor)))
         || sh.cells.iter_range(range).any(|(c, cell)| c != anchor && (!cell.value.is_empty() || cell.formula.is_some()))
         || sh.spill.range(range.start..=range.end).any(|(c, _)| range.contains(*c) && spilled_over(*c))
+        || (a.data.len() > 1 && host.standing_scenario_spill_blocks((sheet, anchor), range))
 }
 
 /// Whether `arr`, anchored at `anchor`, would spill exactly what the sheet already holds over
@@ -505,6 +549,7 @@ impl PassHost<'_> {
         let scope = Scenario { parent: self.scenario, active_tables: &self.active_tables, stack_top, depth, inputs };
         let mut learned = Vec::new();
         let mut layout = SpillIndex::default();
+        let mut spill_areas = ScenarioSpillAreas::new();
         let initial_rng = *self.rng;
         let header_cycles = work.cycles.get();
         let mut value = Value::Error(CellError::Calc);
@@ -517,14 +562,16 @@ impl PassHost<'_> {
             child.table_work = Some(work);
             child.scenario = Some(&scope);
             child.scenario_layout = Some(&layout);
+            child.scenario_spill_areas = Some(&spill_areas);
             child.calculate(source);
             let result = child.cell_value(source.0, source.1);
             let result_rng = *child.rng;
             let result_cycles = work.cycles.get();
             // Probe only after the source finishes. A possible anchor is not a dependency; its
             // errors and volatility must not leak unless a subsequent read uses its actual spill.
-            let discovered = child.discover_scenario_spills(work);
-            if discovered == learned && work.remaining.get() != 0 {
+            let mut actual_areas = ScenarioSpillAreas::new();
+            let discovered = child.discover_scenario_spills(work, &mut actual_areas);
+            if discovered == learned && actual_areas == spill_areas && work.remaining.get() != 0 {
                 work.cycles.set(result_cycles);
                 *self.rng = result_rng;
                 value = result;
@@ -541,6 +588,7 @@ impl PassHost<'_> {
                 layout.insert_rect(k, range, false);
             }
             learned = discovered;
+            spill_areas = actual_areas;
         }
         if cycles != work.cycles.get() {
             self.table_cycle(owner)

@@ -162,6 +162,29 @@ fn data_table_reads_spill_children_created_by_the_substitution() {
 }
 
 #[test]
+fn data_table_recomputes_formulas_whose_live_spills_obstruct_a_scenario() {
+    let mut t = T::new();
+    t.set("A1", "1");
+    t.set("F2", "=IF(A1=3,0,SEQUENCE(1,3))");
+    t.set("G1", "=SEQUENCE(A1)");
+    t.set("B2", "=G3");
+    t.set("B3", "=G1");
+    t.set("C1", "3");
+    t.set("D1", "4");
+    install_data_table(&mut t, data_table("C2:D3", true, "A1", None));
+
+    let check = |t: &T| {
+        assert_eq!([t.num("C2"), t.num("C3"), t.num("D2")], [3.0, 1.0, 0.0]);
+        assert_eq!(t.get("D3"), Value::Error(CellError::Spill));
+        assert_eq!([t.num("A1"), t.num("G2"), t.num("H2")], [1.0, 2.0, 3.0]);
+        assert_eq!(t.get("G3"), Value::Empty);
+    };
+    check(&t);
+    t.calc.recalc_all(&mut t.wb);
+    check(&t);
+}
+
+#[test]
 fn data_table_sums_a_range_entirely_beyond_a_spills_live_end() {
     let mut t = T::new();
     t.set("A1", "2");

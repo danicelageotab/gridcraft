@@ -390,6 +390,47 @@ fn sort_and_excel_table_creation_cannot_move_or_overwrite_data_table_results() {
 }
 
 #[test]
+fn remove_duplicates_cannot_compact_live_data_table_results() {
+    let mut s = two_variable_table();
+    s.execute("range.setValues", json!({"range": "F4", "values": [[1, 2]]})).unwrap();
+    assert!(s.execute("data.removeDuplicates", json!({"range": "F4:G7", "header": false})).is_err());
+    s.execute("cell.set", json!({"cell": "E7", "input": "3"})).unwrap();
+    assert!(s.execute("data.removeDuplicates", json!({"range": "F6:G7", "header": false})).is_err());
+    assert_eq!(table(&s, "F6").range.a1(), "F6:G7");
+    assert_eq!(n(&s, "G7"), 23.0);
+}
+
+#[test]
+fn merges_cannot_cover_even_blank_data_table_results() {
+    let mut s = two_variable_table();
+    for cmd in ["home.mergeCells", "home.mergeCenter", "home.mergeAcross"] {
+        assert!(s.execute(cmd, json!({"range": "G6:H6"})).is_err());
+    }
+    s.execute("home.mergeCells", json!({"range": "J6:K6"})).unwrap();
+    s.execute("edit.copy", json!({"range": "J6:K6"})).unwrap();
+    s.execute("edit.pasteSpecial", json!({"at": "G6", "what": "formats"})).unwrap();
+    assert!(s.doc().unwrap().wb.active().unwrap().merge_at(CellRef::parse("G6").unwrap()).is_none());
+
+    let mut uncached = self::s();
+    uncached.execute("formulas.calculationOptions", json!({"mode": "automaticExceptTables"})).unwrap();
+    uncached.execute("data.dataTable", json!({"range": "E5:G7", "rowInput": "B2", "columnInput": "C3"})).unwrap();
+    assert!(uncached.execute("home.mergeCells", json!({"range": "F6:G7"})).is_err());
+    assert_eq!(table(&uncached, "F6").range.a1(), "F6:G7");
+}
+
+#[test]
+fn neighboring_entries_do_not_grow_excel_tables_over_live_data_tables() {
+    for (range, cell, result, expected) in [("E4:G5", "E6", "F6", 15.0), ("D4:E7", "F5", "F6", 53.0)] {
+        let mut s = two_variable_table();
+        s.execute("insert.table", json!({"range": range, "header": true})).unwrap();
+        s.execute("cell.set", json!({"cell": cell, "input": "5"})).unwrap();
+        assert_eq!(s.doc().unwrap().wb.active().unwrap().tables[0].range.a1(), range);
+        assert_eq!(table(&s, "F6").range.a1(), "F6:G7");
+        assert_eq!(n(&s, result), expected);
+    }
+}
+
+#[test]
 fn excel_table_growth_cannot_replace_data_table_results() {
     let mut s = two_variable_table();
     s.execute("insert.table", json!({"range": "F4:G5", "header": true, "name": "Adjacent"})).unwrap();

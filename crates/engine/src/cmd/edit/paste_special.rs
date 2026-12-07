@@ -107,7 +107,7 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
     // at all, after their source was gone, so it is refused here, before anything changes, and the
     // cut stays pending.
     let cut_move = clip.cut && same_doc;
-    let has_data_tables = cut_move && d.calc.has_data_tables();
+    let has_data_tables = d.calc.has_data_tables();
     if cut_move {
         // A report may have been created or grown into the pending cut since Cut was pressed.
         check_pivot_writes(d.wb.sheet(clip.sheet), [src])?;
@@ -562,7 +562,10 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
                     let nm = RangeRef::new(a, b);
                     let sh = cx.sheet_mut(dest_sheet)?;
                     // Paste the styles but not the merge if it would cover a table or report.
-                    if sh.tables.iter().any(|t| t.range.intersects(&nm)) || super::pivot_edit_message(sh, nm).is_some() {
+                    if sh.tables.iter().any(|t| t.range.intersects(&nm))
+                        || super::pivot_edit_message(sh, nm).is_some()
+                        || (has_data_tables && sh.cells.iter().filter_map(|(_, c)| c.formula.as_ref()?.data_table()).any(|t| nm.intersects(&t.range)))
+                    {
                         continue;
                     }
                     sh.merges.retain(|x| !x.intersects(&nm));

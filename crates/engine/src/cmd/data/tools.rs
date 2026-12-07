@@ -33,7 +33,11 @@ pub(super) fn remove_duplicates(s: &mut Session, p: &Json) -> Result<Json> {
     }
     let start = r.start.row + header as u32;
     if start <= r.end.row {
-        super::super::edit::check_pivot_writes(Some(sh), [RangeRef::new(CellRef::new(start, r.start.col), r.end)])?;
+        let body = RangeRef::new(CellRef::new(start, r.start.col), r.end);
+        if d.calc.data_table_intersects(sheet, body) {
+            return Err(EngineError::Other(crate::cmd::whatif::DATA_TABLE_EDIT_ERROR.into()));
+        }
+        super::super::edit::check_pivot_writes(Some(sh), [body])?;
     }
     let mut removed = 0;
     edit(s, |cx| {
