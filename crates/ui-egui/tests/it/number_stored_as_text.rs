@@ -42,3 +42,35 @@ fn text_that_is_not_a_number_gets_no_button() {
     let h = harness("B3");
     assert!(h.query_by_label("Error checking options").is_none());
 }
+
+#[test]
+fn pivot_table_percent_text_cell_gets_no_warning_button() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Asset", "RawRisk"], ["Truck 1", 0.1772]]})).unwrap();
+    s.execute("cell.set", json!({"cell": "C1", "input": "Collision risk"})).unwrap();
+    s.execute("cell.set", json!({"cell": "C2", "input": "=TEXT(B2,\"#,##0.00%\")"})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A1:C2", "destination": "E1", "rows": ["Asset", "Collision risk"], "layout": "tabular"}))
+        .unwrap();
+    let pct_cell = {
+        let d = s.doc().unwrap();
+        let sh = d.wb.active().unwrap();
+        let report = sh.pivots[0].last_range.expect("pivot rendered");
+        sh.cells
+            .iter_range(report)
+            .find(|(_, cell)| cell.value == gridcraft_engine::core::Value::text("17.72%"))
+            .map(|(c, _)| c.a1())
+            .expect("pivot percent text cell")
+    };
+    s.execute("selection.set", json!({"cell": pct_cell})).unwrap();
+    let mut h = crate::common::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(
+        |ui, app: &mut SheetApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        crate::common::app(s),
+    );
+    h.run_steps(4);
+    assert!(h.query_by_label("Error checking options").is_none(), "PivotTable cells must not show the Number Stored as Text button");
+}
