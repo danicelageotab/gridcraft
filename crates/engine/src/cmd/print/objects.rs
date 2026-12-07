@@ -206,6 +206,7 @@ pub(super) fn draw_objects(pg: &mut Page, wb: &Workbook, si: usize, sh: &Sheet, 
             continue;
         }
         let (x, y, w, h) = place(r);
+        let (x, y, w, h) = if sh.shape_anchor_swaps_axes(shp.id) { (x + (w - h) / 2.0, y + (h - w) / 2.0, h, w) } else { (x, y, w, h) };
         if shp.kind == ShapeKind::Equation {
             let ink = rgb_of(shp.line, wb).unwrap_or([0, 0, 0]);
             match shp.math.get(&shp.text) {

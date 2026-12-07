@@ -362,10 +362,11 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
     // The grid paints the active workbook: its pictures are cached under it.
     let doc = app.session.active().map_or(0, |d| d.uid);
     for sp in &sh.shapes {
-        let r = anchor_rect(geo, sh, &sp.anchor);
-        if !r.intersects(p.clip_rect()) {
+        let vis = anchor_rect(geo, sh, &sp.anchor);
+        if !vis.intersects(p.clip_rect()) {
             continue;
         }
+        let r = shape_rect(geo, sh, sp);
         let start = p.add(egui::Shape::Noop);
         let mut label = true;
         let fill = sp.fill.resolve(&wb.theme).map(theme::color32).unwrap_or(Color32::TRANSPARENT);
@@ -432,7 +433,7 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
         if sp.rotation != 0.0 {
             turn_painted(p, start, r.center(), sp.rotation);
         }
-        done(start, r);
+        done(start, vis);
     }
     for im in &sh.images {
         let r = anchor_rect(geo, sh, &im.anchor);
@@ -695,9 +696,20 @@ pub fn chart_data_handle(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Opti
         .map(|(h, _)| (id, data.values, h))
 }
 
+/// The unturned drawing box of `sp` in logical coordinates. Group members whose own rotation is
+/// in a quarter-turn range store their axis-swapped `leaf_box` in `sp.anchor`, so swap width and
+/// height back around the centre before drawing, hit-testing or framing with `sp.rotation`.
+fn shape_rect(geo: &Geo, sh: &Sheet, sp: &gridcraft_engine::model::Shape) -> Rect {
+    let r = anchor_rect(geo, sh, &sp.anchor);
+    if sh.shape_anchor_swaps_axes(sp.id) { Rect::from_center_size(r.center(), vec2(r.height(), r.width())) } else { r }
+}
+
 /// Where object `o` sits on the sheet (logical coordinates), when it exists on `sh`.
 pub fn object_rect(geo: &Geo, sh: &Sheet, o: ObjRef) -> Option<Rect> {
-    sh.object_anchor(o).map(|a| anchor_rect(geo, sh, &a))
+    match o.kind {
+        ObjKind::Shape | ObjKind::Equation => sh.shapes.iter().find(|s| s.id == o.id).map(|s| shape_rect(geo, sh, s)),
+        _ => sh.object_anchor(o).map(|a| anchor_rect(geo, sh, &a)),
+    }
 }
 
 /// Resize handle (0..8) of the selected floating object under `p`, or `None`.
@@ -755,7 +767,7 @@ pub fn hit_object(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(Obj
         }
     }
     for s in sh.shapes.iter().rev() {
-        let r = anchor_rect(geo, sh, &s.anchor);
+        let r = shape_rect(geo, sh, s);
         if r.expand(3.0).contains(crate::frame::turn(p, r.center(), -s.rotation)) {
             let kind = if s.kind == ShapeKind::Equation { ObjKind::Equation } else { ObjKind::Shape };
             return Some((ObjRef::new(kind, s.id), r));
@@ -971,5 +983,64 @@ pub(crate) mod tests {
         assert_eq!(shape_default_text_color(&sp, &wb), Color32::WHITE);
         sp.fill = Color::Auto;
         assert_eq!(shape_default_text_color(&sp, &wb), Color32::BLACK);
+    }
+
+    #[test]
+    fn grouped_quarter_turned_shape_unswaps_for_layout_and_hit_test() {
+        use gridcraft_engine::core::CellRef;
+        use gridcraft_engine::model::{AnchorMode, Color, DrawingGroup, DrawingRef, Shape, ShapeFormat, ShapeKind, ShapeTextAlign, ShapeTextAnchor};
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+        {
+            let d = app.session.doc_mut().unwrap();
+            let sh = std::sync::Arc::make_mut(&mut d.wb).sheet_mut(0).unwrap();
+            // Turned 28×140 visual box at (100, 100), rotated 270° inside a group.
+            let anchor = Anchor { cell: CellRef::new(0, 0), dx: 100.0, dy: 100.0, width: 28.0, height: 140.0, mode: AnchorMode::MoveAndSize };
+            sh.shapes.push(Shape {
+                id: 1,
+                kind: ShapeKind::TextBox,
+                anchor,
+                fill: Color::Auto,
+                line: Color::Auto,
+                text: "Event Count".into(),
+                format: ShapeFormat {
+                    font_size: Some(9.0),
+                    align: Some(ShapeTextAlign::Center),
+                    anchor: Some(ShapeTextAnchor::Middle),
+                    no_line: true,
+                    ..Default::default()
+                },
+                rotation: 270.0,
+                math: Default::default(),
+            });
+            sh.groups.push(DrawingGroup {
+                id: 2,
+                name: "Group 1".into(),
+                anchor,
+                child_offset: (0, 0),
+                child_extent: (0, 0),
+                rotation: 0,
+                flip: (false, false),
+                member_rotations: vec![(DrawingRef::Shape(1), 16_200_000)],
+                file: None,
+                members: vec![DrawingRef::Shape(1)],
+            });
+        }
+        let wb = app.session.active().unwrap().wb.clone();
+        let sh = wb.active().unwrap();
+        let geo = Geo::new(sh, Rect::from_min_max(pos2(0.0, 0.0), pos2(600.0, 600.0)), egui::Vec2::ZERO);
+        let sp = &sh.shapes[0];
+        let vis = anchor_rect(&geo, sh, &sp.anchor);
+        let r = shape_rect(&geo, sh, sp);
+        // Center stays put; width and height unswap from the narrow vertical visual box to the wide unturned box.
+        assert_eq!(r.center(), vis.center());
+        assert_eq!(r.size(), vec2(vis.height(), vis.width()));
+        assert!((r.width() / r.height() - 5.0).abs() < 1e-4);
+        // Hit-test hits inside the vertical visual strip and misses to the side where an
+        // unrotated wide box would reach.
+        let reach = vis.height() * 0.4;
+        assert!(hit_object(&app, &geo, sh, vis.center() + vec2(0.0, -reach)).is_some());
+        assert!(hit_object(&app, &geo, sh, vis.center() + vec2(-reach, 0.0)).is_none());
     }
 }

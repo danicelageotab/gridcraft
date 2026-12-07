@@ -439,6 +439,7 @@ fn sample() -> Workbook {
         pivot: None,
         axis_number_formats: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
     };
@@ -3150,6 +3151,7 @@ fn issue_778_xlsx_xml_import_save_reopen_roundtrip() {
         pivot: None,
         axis_number_formats: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
     });

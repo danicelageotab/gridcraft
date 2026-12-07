@@ -244,6 +244,7 @@ fn a_renamed_pivot_table_a_pivot_chart_names_is_not_kept() {
         pivot: Some("Data!P1".into()),
         axis_number_formats: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
     });

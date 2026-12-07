@@ -319,6 +319,7 @@ fn many_points_with_max_dpt_styles_uses_logarithmic_lookup() {
         pivot: None,
         axis_number_formats: Default::default(),
         pivot_label_formats: vec![],
+        pivot_series_styles: vec![],
         area_style: Default::default(),
         user_shapes: vec![],
     };

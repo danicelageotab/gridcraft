@@ -62,6 +62,7 @@ fn chart(kind: ChartKind) -> Chart {
         pivot: None,
         axis_number_formats: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
     }
@@ -2947,4 +2948,43 @@ fn narrow_style_9_bars_retain_visible_fill() {
         assert_eq!(narrow_bars.len(), count, "Direct unmerged path must emit all {count} bars individually for {kind:?}");
         assert!(narrow_bars.iter().all(Option::is_none), "Narrow style 9 bars must omit the 1 px white outline: {narrow_bars:?}");
     }
+}
+
+#[test]
+fn whitespace_only_titles_reserve_margin_without_drawing_text() {
+    let data = ChartData {
+        categories: vec!["A".into(), "B".into()],
+        palette: vec![],
+        series: vec![series("S1", &[10.0, 20.0], [0x93, 0xC8, 0x3D, 0xFF], ChartKind::ColumnClustered)],
+        ..ChartData::default()
+    };
+    let mut plain = chart(ChartKind::ColumnClustered);
+    plain.title = Some(String::new());
+    plain.x_title = None;
+    plain.y_title = None;
+    plain.legend = LegendPos::None;
+
+    let mut spaced = plain.clone();
+    spaced.title = Some(" ".into());
+    spaced.y_title = Some(" ".into());
+
+    let plot_origin = |c: &Chart| {
+        let bars: Vec<(f32, f32)> = render(c, &data, 400.0, 260.0, &ApproxMeasure)
+            .into_iter()
+            .filter_map(|p| match p {
+                Prim::Rect { x, y, fill: Some([0x93, 0xC8, 0x3D, 0xFF]), .. } => Some((x, y)),
+                _ => None,
+            })
+            .collect();
+        let min_x = bars.iter().map(|b| b.0).fold(f32::INFINITY, f32::min);
+        let min_y = bars.iter().map(|b| b.1).fold(f32::INFINITY, f32::min);
+        (min_x, min_y)
+    };
+    let (px, py) = plot_origin(&plain);
+    let (sx, sy) = plot_origin(&spaced);
+    assert!(sx > px + 10.0, "whitespace y_title should shift plot right: plain={px}, spaced={sx}");
+    assert!(sy > py + 10.0, "whitespace chart title should shift plot down: plain={py}, spaced={sy}");
+    let blank_text =
+        render(&spaced, &data, 400.0, 260.0, &ApproxMeasure).into_iter().any(|p| matches!(p, Prim::Text { text, .. } if text.trim().is_empty()));
+    assert!(!blank_text, "whitespace-only titles must not emit blank text primitives");
 }

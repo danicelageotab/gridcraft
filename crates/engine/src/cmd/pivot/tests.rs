@@ -1191,6 +1191,45 @@ fn pivot_chart_label_formats_forget_captions_after_a_fallback() {
 }
 
 #[test]
+fn pivot_chart_series_styles_follow_their_items_across_filters() {
+    use gridcraft_model::{Color, DataLabelPos, DataLabels};
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Product"], "values": ["Sales"]})).unwrap();
+    s.execute("insert.pivotChart", json!({"pivot": "B5"})).unwrap();
+    let colors = [Color::Rgb(0x93C83D), Color::Rgb(0xEA184D), Color::Rgb(0x2B7DE9)];
+    {
+        let d = s.doc_mut().unwrap();
+        let si = d.wb.active_sheet();
+        let ch = std::sync::Arc::make_mut(&mut d.wb).sheet_mut(si).unwrap().charts.last_mut().unwrap();
+        for (x, &c) in ch.series.iter_mut().zip(&colors) {
+            x.color = Some(c);
+            x.line_color = Some(c);
+            x.data_labels = Some(DataLabels { show_val: true, pos: DataLabelPos::InsideEnd, ..Default::default() });
+        }
+    }
+    // Hiding Apples drops its series; Pears and Plums must keep their own colors (not shift).
+    s.execute("pivot.filter", json!({"field": "Product", "selected": ["Pears", "Plums"]})).unwrap();
+    let after_hide: Vec<_> = pivot_chart(&s).series.iter().map(|x| x.color).collect();
+    assert_eq!(after_hide, [Some(colors[1]), Some(colors[2])]);
+    // Unhiding Apples restores its green color.
+    s.execute("pivot.filter", json!({"field": "Product", "selected": null})).unwrap();
+    let restored: Vec<_> = pivot_chart(&s).series.iter().map(|x| (x.color, x.line_color, x.data_labels.as_ref().map(|d| d.pos))).collect();
+    assert_eq!(
+        restored,
+        [
+            (Some(colors[0]), Some(colors[0]), Some(DataLabelPos::InsideEnd)),
+            (Some(colors[1]), Some(colors[1]), Some(DataLabelPos::InsideEnd)),
+            (Some(colors[2]), Some(colors[2]), Some(DataLabelPos::InsideEnd)),
+        ]
+    );
+    // Detaching clears the remembered pivot styles while keeping the frozen series colors.
+    s.execute("pivot.delete", json!({})).unwrap();
+    let ch = pivot_chart(&s);
+    assert!(ch.pivot_series_styles.is_empty());
+    assert_eq!(ch.series.iter().map(|x| x.color).collect::<Vec<_>>(), colors.map(Some));
+}
+
+#[test]
 fn pivot_chart_errors() {
     let mut s = sales();
     // No PivotTable yet.

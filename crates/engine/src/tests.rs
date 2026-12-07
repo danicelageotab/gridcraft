@@ -9574,6 +9574,7 @@ fn a_multi_level_pivot_chart_draws_one_label_per_point_after_saves() {
         hole_size: 50,
         axis_number_formats: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
     });

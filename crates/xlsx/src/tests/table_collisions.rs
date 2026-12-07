@@ -333,6 +333,7 @@ fn direct_model_repairs_formula_objects_without_rewriting_literals() -> Result<(
         pivot: None,
         axis_number_formats: Default::default(),
         pivot_label_formats: vec![],
+        pivot_series_styles: vec![],
         area_style: Default::default(),
         user_shapes: Default::default(),
     });
@@ -548,6 +549,7 @@ fn chart(id: u32, kind: ChartKind, series: Series) -> Chart {
         pivot: None,
         axis_number_formats: Default::default(),
         pivot_label_formats: vec![],
+        pivot_series_styles: vec![],
         area_style: Default::default(),
         user_shapes: Default::default(),
     }
