@@ -159,6 +159,84 @@ fn the_macros_dialog_lists_scripts_and_the_vba_project_beside_macros() {
 }
 
 #[test]
+fn a_files_vba_macros_are_listed_and_edit_shows_their_code_read_only() {
+    // GEOAPP-1969: a .xlsm's macros were only "a VBA project", with no way to see them.
+    let mut s = Session::new();
+    s.new_workbook();
+    let mut wb = gridcraft_engine::model::Workbook::new();
+    let module1 = b"Attribute VB_Name = \"Module1\"\r\nSub Idle_Trend()\r\n    Range(\"A1\").Value = \"Idle\"\r\nEnd Sub\r\n";
+    wb.vba_project = Some(std::sync::Arc::new(gridcraft_xlsx::testing::vba_project(
+        1252,
+        &[
+            ("Module1", "Module", module1),
+            ("Sheet1", "Document", b"Sub OnSheet()\r\nEnd Sub\r\n"),
+            ("Class1", "Class", b"Sub InClass()\r\nEnd Sub\r\n"),
+        ],
+    )));
+    s.active_mut().unwrap().wb = std::sync::Arc::new(wb);
+    let app = SheetApp::new(s, Default::default());
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(gridcraft_ui_egui::framework::install_headless)
+        .with_size(egui::vec2(1280.0, 800.0))
+        .build_ui_state(
+            |ui, app: &mut SheetApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    h.state_mut().open_dialog("macros", json!({}));
+    h.run_steps(3);
+    // The workbook's macros are its VBA ones: the dialog opens on the first, and lists a
+    // sheet's macros by sheet, as Excel does; a class's are not macros.
+    let values = h.state().dialog.as_ref().unwrap().values.clone();
+    assert_eq!((values["name"].clone(), values["kind"].clone()), (json!("Idle_Trend"), json!("vba")));
+    assert!(h.query_by_label("Idle_Trend    (VBA)").is_some());
+    assert!(h.query_by_label("Sheet1.OnSheet    (VBA)").is_some());
+    assert!(h.query_by_label_contains("InClass").is_none());
+    assert!(h.query_by_label_contains("VBA macro in Module1").is_some(), "the description says where it is");
+    // VBA never runs here: Run (and Delete) are off, Edit is on.
+    assert!(h.get_all_by_label("Run").last().unwrap().accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Edit").accesskit_node().is_disabled());
+    h.check_accessibility();
+    h.get_by_label("Edit").click();
+    h.run_steps(3);
+    assert_eq!(dialog_name(&h).as_deref(), Some("vbaCode"));
+    assert_eq!(h.state().dialog.as_ref().unwrap().values["module"], json!("Module1"));
+    assert!(h.query_by_label_contains("Read-only").is_some());
+    h.check_accessibility();
+    // The code is shown without the hidden Attribute lines, and the text can't be changed.
+    let code = |h: &Harness| {
+        let d = h.state().dialog.as_ref().unwrap();
+        let module = d.values["module"].as_str().unwrap().to_string();
+        d.result.as_ref().unwrap()["modules"].as_array().unwrap().iter().find(|m| m["name"] == module).unwrap()["code"].clone()
+    };
+    assert_eq!(code(&h), json!("Sub Idle_Trend()\n    Range(\"A1\").Value = \"Idle\"\nEnd Sub\n"));
+    assert_eq!(value(&h, "A1"), Value::Empty, "nothing ran");
+    h.get_by_label("VBA code").click();
+    h.run_steps(2);
+    h.input_mut().events.push(Event::Text("zzz".into()));
+    h.run_steps(2);
+    assert_eq!(dialog_name(&h).as_deref(), Some("vbaCode"));
+    assert_eq!(code(&h), json!("Sub Idle_Trend()\n    Range(\"A1\").Value = \"Idle\"\nEnd Sub\n"));
+    // Another module, then Close.
+    h.get_by_label("Sheet1\nMicrosoft Excel Object").click();
+    h.run_steps(2);
+    assert_eq!(code(&h), json!("Sub OnSheet()\nEnd Sub\n"));
+    h.get_by_label("Close").click();
+    h.run_steps(2);
+    assert!(h.state().dialog.is_none());
+    // The Macros dialog's View Code opens it too.
+    h.state_mut().open_dialog("macros", json!({}));
+    h.run_steps(3);
+    h.get_by_label("View Code…").click();
+    h.run_steps(3);
+    assert_eq!(dialog_name(&h).as_deref(), Some("vbaCode"));
+}
+
+#[test]
 fn options_set_a_shortcut_that_runs_the_macro() {
     let mut h = harness("Home");
     save(

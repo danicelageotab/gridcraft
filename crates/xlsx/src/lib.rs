@@ -48,6 +48,7 @@ mod tables;
 pub mod testing;
 mod theme;
 mod threaded;
+mod vba;
 mod write;
 mod xls;
 mod xls_pivot;
@@ -69,6 +70,7 @@ pub use passthrough::{
     chart_drawing_parents, place_after_open_sizing, rebase_links, rename_kept_chart_refs, rename_kept_pivot_sources, rewrite_kept_names,
 };
 pub use tables::file_function_name;
+pub use vba::{VbaMacro, VbaModule, VbaModuleKind, read_vba_project};
 pub use xls::{read_xls, read_xls_with};
 pub use xlsb::read_xlsb;
 

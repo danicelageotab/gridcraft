@@ -1,13 +1,14 @@
-//! Automate › Macros in the window: recording (with "Recording · 7 steps" and Stop in the status
+//! Automate > Macros in the window: recording (with "Recording · 7 steps" and Stop in the status
 //! bar), running a macro and answering its questions (approve it, make room for its output), the
-//! Macros dialog (macros, Automate scripts and a file's VBA project), Macro Options, the Record
-//! Macro dialog and macro shortcuts (Ctrl+Shift+letter, ⌘⇧letter on a Mac). Everything goes
-//! through the `macro.*` and `automate.*` commands.
+//! Macros dialog (macros, Automate scripts and a file's VBA macros), the VBA Code viewer, Macro
+//! Options, the Record Macro dialog and macro shortcuts (Ctrl+Shift+letter, ⌘⇧letter on a Mac).
+//! Everything goes through the `macro.*` and `automate.*` commands.
 
 use egui::{Sense, Ui, vec2};
 use serde_json::{Value as Json, json};
 
 use crate::SheetApp;
+use crate::code_editor::{self, Lang};
 use crate::dialogs::Dialog;
 use crate::theme::{self, Tokens};
 
@@ -309,6 +310,8 @@ pub enum Kind {
     Macro,
     /// An Automate script (`automate.*`).
     Script,
+    /// A macro of the file's VBA project: its code can be read (Edit), never run.
+    Vba,
 }
 
 impl Kind {
@@ -316,6 +319,15 @@ impl Kind {
         match self {
             Kind::Macro => "macro",
             Kind::Script => "script",
+            Kind::Vba => "vba",
+        }
+    }
+
+    fn from_key(key: Option<&str>) -> Kind {
+        match key {
+            Some("script") => Kind::Script,
+            Some("vba") => Kind::Vba,
+            _ => Kind::Macro,
         }
     }
 }
@@ -328,10 +340,13 @@ pub struct Entry {
     pub description: String,
     pub shortcut: Option<String>,
     pub steps: u64,
+    /// A VBA macro's module and the line of the module's code it starts on.
+    pub vba: Option<(String, u64)>,
 }
 
 /// The Macros dialog's rows: the workbook's macros, then its Automate scripts (from
-/// `view.macros`, kept in the dialog's result), and whether the file carries a VBA project.
+/// `view.macros`, kept in the dialog's result), then the macros of its VBA project (from
+/// `macro.vba`, kept as the dialog's `vba`); and whether the file carries a VBA project.
 pub fn entries(app: &SheetApp, d: &Dialog) -> (Vec<Entry>, bool) {
     let mut out: Vec<Entry> = app
         .session
@@ -346,6 +361,7 @@ pub fn entries(app: &SheetApp, d: &Dialog) -> (Vec<Entry>, bool) {
                     description: m.description.clone(),
                     shortcut: m.shortcut.clone(),
                     steps: m.step_count() as u64,
+                    vba: None,
                 })
                 .collect()
         })
@@ -358,20 +374,55 @@ pub fn entries(app: &SheetApp, d: &Dialog) -> (Vec<Entry>, bool) {
         }
         let Some(name) = it.get("name").and_then(Json::as_str) else { continue };
         let steps = it.get("steps").and_then(Json::as_u64).unwrap_or(0);
-        out.push(Entry { name: name.to_string(), kind: Kind::Script, description: String::new(), shortcut: None, steps });
+        out.push(Entry { name: name.to_string(), kind: Kind::Script, description: String::new(), shortcut: None, steps, vba: None });
     }
+    out.extend(vba_entries(d.values.get("vba")));
     (out, vba)
 }
 
+/// The macros of a `macro.vba` result as Macros dialog rows. As in Excel, a macro of a sheet's or
+/// the workbook's module goes by `Module.Name`.
+fn vba_entries(vba: Option<&Json>) -> Vec<Entry> {
+    let mut out = Vec::new();
+    for m in vba.and_then(|v| v["modules"].as_array()).into_iter().flatten() {
+        let module = m["name"].as_str().unwrap_or_default();
+        let document = m["kind"].as_str() == Some("document");
+        for x in m["macros"].as_array().into_iter().flatten() {
+            let Some(name) = x["name"].as_str() else { continue };
+            out.push(Entry {
+                name: if document { format!("{module}.{name}") } else { name.to_string() },
+                kind: Kind::Vba,
+                description: format!("VBA macro in {module}. GridCraft shows its code (Edit) but does not run it."),
+                shortcut: None,
+                steps: 0,
+                vba: Some((module.to_string(), x["line"].as_u64().unwrap_or(0))),
+            });
+        }
+    }
+    out
+}
+
 /// The Macros dialog (View › Macros, Automate › Macros, Alt+F8). Its result holds `view.macros`
-/// (the Automate scripts and a file's VBA project), as before macros existed.
+/// (the Automate scripts and a file's VBA project), as before macros existed; with a VBA project,
+/// its `vba` value holds `macro.vba` (read once: the project doesn't change while it is open).
 pub fn open_dialog(app: &mut SheetApp, params: &Json) -> Dialog {
     let names = macro_list(app);
     let first = app.macros.recent.iter().find(|r| names.iter().any(|(n, ..)| n.eq_ignore_ascii_case(r))).cloned();
-    let name = params["name"].as_str().map(str::to_string).or(first).or_else(|| names.first().map(|m| m.0.clone())).unwrap_or_default();
     let doc = app.session.active().map_or(0, |d| d.uid);
-    let mut d = Dialog::custom("macros", "Macros", json!({"name": name, "kind": "macro", "doc": doc}));
-    d.result = app.session.run("view.macros", json!({})).ok();
+    let scripts = app.session.run("view.macros", json!({})).ok();
+    let has_vba = scripts.as_ref().and_then(Json::as_array).is_some_and(|items| items.iter().any(|it| it["kind"].as_str() == Some("vba")));
+    let vba = if has_vba { app.session.run("macro.vba", json!({})).ok() } else { None };
+    // A workbook whose only macros are VBA ones opens on the first of them.
+    let first_vba = vba_entries(vba.as_ref()).into_iter().next().map(|e| e.name);
+    let (name, kind) = match params["name"].as_str().map(str::to_string).or(first).or_else(|| names.first().map(|m| m.0.clone())) {
+        Some(name) => (name, Kind::Macro),
+        None => first_vba.map_or((String::new(), Kind::Macro), |n| (n, Kind::Vba)),
+    };
+    let mut d = Dialog::custom("macros", "Macros", json!({"name": name, "kind": kind.key(), "doc": doc}));
+    d.result = scripts;
+    if let Some(vba) = vba {
+        d.values.insert("vba".into(), vba);
+    }
     d
 }
 
@@ -413,7 +464,7 @@ pub fn macros_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
     }
     let (list, vba) = entries(app, d);
     let mut name = d.values.get("name").and_then(Json::as_str).unwrap_or("").to_string();
-    let mut kind = if d.values.get("kind").and_then(Json::as_str) == Some("script") { Kind::Script } else { Kind::Macro };
+    let mut kind = Kind::from_key(d.values.get("kind").and_then(Json::as_str));
     let t = Tokens::get(ui.ctx());
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
@@ -433,6 +484,7 @@ pub fn macros_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
                             (Kind::Macro, Some(k)) => format!("{}    {k}", e.name),
                             (Kind::Macro, None) => e.name.clone(),
                             (Kind::Script, _) => format!("{}    (script, {} step{})", e.name, e.steps, if e.steps == 1 { "" } else { "s" }),
+                            (Kind::Vba, _) => format!("{}    (VBA)", e.name),
                         };
                         let selected = e.kind == kind && e.name.eq_ignore_ascii_case(name.trim());
                         let r = ui.add(egui::Button::selectable(selected, label).min_size(vec2(322.0, 20.0)));
@@ -454,8 +506,14 @@ pub fn macros_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
             let target = name.trim().to_string();
             let found = list.iter().find(|e| e.kind == kind && e.name.eq_ignore_ascii_case(&target)).cloned();
             let is_macro = found.as_ref().is_some_and(|e| e.kind == Kind::Macro);
-            if ui.add_enabled(found.is_some(), egui::Button::new("Run").min_size(w)).clicked()
-                && let Some(e) = &found
+            let is_vba = found.as_ref().is_some_and(|e| e.kind == Kind::Vba);
+            // GridCraft's own macros and scripts run; a VBA macro's code can only be read.
+            let runnable = found.as_ref().filter(|e| e.kind != Kind::Vba);
+            if ui
+                .add_enabled(runnable.is_some(), egui::Button::new("Run").min_size(w))
+                .on_disabled_hover_text(if is_vba { "GridCraft does not run VBA macros. Edit shows the code." } else { "" })
+                .clicked()
+                && let Some(e) = runnable
             {
                 *open = false;
                 run_entry(app, e);
@@ -468,21 +526,29 @@ pub fn macros_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
                 *open = false;
                 app.open_dialog("macroEditor", json!({"macro": target, "debug": true}));
             }
-            if ui.add_enabled(is_macro, egui::Button::new("Edit").min_size(w)).clicked() {
+            if ui
+                .add_enabled(is_macro || is_vba, egui::Button::new("Edit").min_size(w))
+                .on_hover_text(if is_vba { "Show the macro's VBA code (read-only)" } else { "Open the macro in the step editor" })
+                .clicked()
+            {
                 *open = false;
-                app.open_dialog("macroEditor", json!({"macro": target}));
+                match &found {
+                    Some(e) if e.kind == Kind::Vba => run_entry(app, e),
+                    _ => app.open_dialog("macroEditor", json!({"macro": target})),
+                }
             }
             let free = !target.is_empty() && !list.iter().any(|e| e.kind == Kind::Macro && e.name.eq_ignore_ascii_case(&target));
             if ui.add_enabled(free, egui::Button::new("Create").min_size(w)).on_hover_text("Write a new macro with this name").clicked() {
                 *open = false;
                 app.open_dialog("macroEditor", json!({"new": target}));
             }
-            if ui.add_enabled(found.is_some(), egui::Button::new("Delete").min_size(w)).clicked()
-                && let Some(e) = &found
+            if ui.add_enabled(runnable.is_some(), egui::Button::new("Delete").min_size(w)).clicked()
+                && let Some(e) = runnable
             {
-                let (title, command, what) = match e.kind {
-                    Kind::Macro => ("Delete Macro", "macro.delete", "macro"),
-                    Kind::Script => ("Delete Script", "automate.deleteScript", "script"),
+                let (title, command, what) = if e.kind == Kind::Script {
+                    ("Delete Script", "automate.deleteScript", "script")
+                } else {
+                    ("Delete Macro", "macro.delete", "macro")
                 };
                 app.macros.question = Some(Question {
                     doc: app.session.active().map_or(0, |d| d.uid),
@@ -513,22 +579,164 @@ pub fn macros_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
     ui.label(egui::RichText::new(if desc.is_empty() { " ".to_string() } else { desc }).color(t.text_dim));
     if vba {
         ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new("This workbook also has a VBA project. GridCraft keeps it when you save but does not run it.").color(t.text_dim),
-        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(
+                    "This workbook also has a VBA project. GridCraft keeps it when you save and shows its code, but does not run it.",
+                )
+                .color(t.text_dim),
+            );
+            if ui.link("View Code…").clicked() {
+                *open = false;
+                app.open_dialog("vbaCode", json!({}));
+            }
+        });
     }
     d.values.insert("name".into(), json!(name));
     d.values.insert("kind".into(), json!(kind.key()));
 }
 
-/// Runs a row of the Macros dialog: a macro on the selection, or an Automate script.
+/// Runs a row of the Macros dialog: a macro on the selection, or an Automate script. A VBA macro
+/// is never run: its code opens in the VBA Code viewer instead.
 fn run_entry(app: &mut SheetApp, e: &Entry) {
     match e.kind {
         Kind::Macro => run_macro(app, &e.name),
         Kind::Script => {
             call(app, "Run Script", "automate.runScript", json!({"name": e.name}));
         }
+        Kind::Vba => {
+            let (module, line) = e.vba.clone().unwrap_or_default();
+            app.open_dialog("vbaCode", json!({"module": module, "line": line}));
+        }
     }
+}
+
+// ---------------------------------------------------------------- VBA Code
+
+/// The VBA Code viewer: a file's VBA project, module by module, read-only (Edit on a VBA macro in
+/// the Macros dialog, or its View Code link). `module` is the module shown first (else the first
+/// with a macro) and `line` the line of its code scrolled to. Its result holds `macro.vba`.
+pub fn open_vba_code(app: &mut SheetApp, params: &Json) -> Dialog {
+    let doc = app.session.active().map_or(0, |d| d.uid);
+    let result = app.session.run("macro.vba", json!({})).unwrap_or_else(|e| json!({"modules": [], "error": e}));
+    let modules = result["modules"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let module = params["module"]
+        .as_str()
+        .or_else(|| {
+            let with_macro = modules.iter().find(|m| m["macros"].as_array().is_some_and(|x| !x.is_empty()));
+            with_macro.or(modules.first()).and_then(|m| m["name"].as_str())
+        })
+        .unwrap_or_default()
+        .to_string();
+    let line = params["line"].as_u64().unwrap_or(0);
+    let mut d = Dialog::custom("vbaCode", "VBA Code", json!({"doc": doc, "module": module, "line": line, "scroll": true}));
+    d.result = Some(result);
+    d
+}
+
+/// What the VBA editor's Project window calls a module of a `macro.vba` result.
+fn module_kind_label(kind: Option<&str>) -> &'static str {
+    match kind {
+        Some("document") => "Microsoft Excel Object",
+        Some("class") => "Class Module",
+        Some("form") => "Form",
+        _ => "Module",
+    }
+}
+
+/// The VBA Code viewer's body: the modules on the left, the chosen one's code on the right
+/// (selectable and copyable, not editable), and Close.
+pub fn vba_code_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut bool) {
+    // Like the Macros dialog, it shows the workbook it opened on, and closes when another one
+    // becomes active.
+    let active = app.session.active().map(|doc| doc.uid);
+    if d.values.get("doc").and_then(Json::as_u64).is_some_and(|doc| Some(doc) != active) {
+        *open = false;
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let modules: &[Json] = d.result.as_ref().and_then(|r| r["modules"].as_array()).map_or(&[], Vec::as_slice);
+    let mut current = d.values.get("module").and_then(Json::as_str).unwrap_or("").to_string();
+    let mut line = d.values.get("line").and_then(Json::as_u64).unwrap_or(0);
+    let mut scroll = d.values.get("scroll").and_then(Json::as_bool) == Some(true);
+    ui.label(
+        egui::RichText::new("Read-only. GridCraft keeps this VBA project when you save but does not run it; to change the code, use Excel.")
+            .color(t.text_dim),
+    );
+    ui.add_space(6.0);
+    if let Some(e) = d.result.as_ref().and_then(|r| r["error"].as_str()) {
+        ui.colored_label(t.danger, format!("The VBA project can't be read: {e}"));
+    }
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(190.0);
+            ui.label("Modules");
+            egui::Frame::NONE.fill(t.input_bg).stroke(egui::Stroke::new(1.0, t.input_border)).inner_margin(2.0).show(ui, |ui| {
+                ui.set_min_size(vec2(186.0, 380.0));
+                egui::ScrollArea::vertical().id_salt("vba_modules").max_height(380.0).show(ui, |ui| {
+                    for m in modules {
+                        let name = m["name"].as_str().unwrap_or("");
+                        let label = format!("{name}\n{}", module_kind_label(m["kind"].as_str()));
+                        if ui.add(egui::Button::selectable(name == current, label).min_size(vec2(182.0, 20.0))).clicked() && name != current {
+                            current = name.to_string();
+                            line = 0;
+                            scroll = true;
+                        }
+                    }
+                });
+            });
+        });
+        ui.vertical(|ui| {
+            ui.set_min_width(520.0);
+            let Some(m) = modules.iter().find(|m| m["name"].as_str() == Some(current.as_str())) else {
+                ui.label(egui::RichText::new("This VBA project has no modules to show.").italics().color(t.text_dim));
+                return;
+            };
+            ui.label(egui::RichText::new(format!("{current} ({})", module_kind_label(m["kind"].as_str()))).strong());
+            if let Some(e) = m["error"].as_str() {
+                ui.colored_label(t.danger, format!("This module's code can't be read: {e}"));
+                return;
+            }
+            let font = code_editor::font();
+            let row_h = ui.ctx().fonts_mut(|f| f.row_height(&font));
+            let (plain, syntax) = (t.text, t.syntax);
+            // Code lines don't wrap: the area scrolls sideways instead, as in the VBA editor.
+            let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+                let job = code_editor::layout_job(buf.as_str(), Lang::Vba, &code_editor::font(), plain, &syntax, f32::INFINITY);
+                ui.fonts_mut(|f| f.layout_job(job))
+            };
+            let mut code = m["code"].as_str().unwrap_or("");
+            egui::Frame::NONE.fill(t.input_bg).stroke(egui::Stroke::new(1.0, t.input_border)).inner_margin(4.0).show(ui, |ui| {
+                let mut area = egui::ScrollArea::both().id_salt(("vba_code", current.as_str())).max_height(372.0).auto_shrink([false, false]);
+                if scroll {
+                    area = area.vertical_scroll_offset(line as f32 * row_h);
+                }
+                area.show(ui, |ui| {
+                    // A `&str` buffer: the text can be selected and copied, never changed.
+                    ui.add(
+                        egui::TextEdit::multiline(&mut code)
+                            .id_salt("vba_code_text")
+                            .font(font.clone())
+                            .code_editor()
+                            .frame(egui::Frame::NONE)
+                            .desired_width(f32::INFINITY)
+                            .layouter(&mut layouter),
+                    )
+                    .accessible_name("VBA code");
+                });
+            });
+            scroll = false;
+        });
+    });
+    ui.add_space(6.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if ui.button("Close").clicked() {
+            *open = false;
+        }
+    });
+    d.values.insert("module".into(), json!(current));
+    d.values.insert("line".into(), json!(line));
+    d.values.insert("scroll".into(), json!(scroll));
 }
 
 /// Macro Options: the shortcut letter and the description of the selected macro.
