@@ -311,6 +311,7 @@ struct PivotMenuCtx {
     toggle: Option<(String, String, bool)>,
     value_index: Option<usize>,
     value_calculated: bool,
+    value_has_base_item: bool,
     remove_target: Option<(String, &'static str, Option<usize>)>,
     show_details: bool,
     field_list_shown: bool,
@@ -450,19 +451,32 @@ fn match_pivot_value_text(pt: &gridcraft_engine::model::PivotTable, txt: &str, a
     best.map(|(i, _)| i)
 }
 
+fn find_axis_field_pos(pt: &gridcraft_engine::model::PivotTable, name: &str) -> Option<(&'static str, usize)> {
+    let find_tier = |pred: fn(&gridcraft_engine::model::PivotField, &str) -> bool| {
+        pt.rows
+            .iter()
+            .position(|f| pred(f, name))
+            .map(|i| ("rows", i))
+            .or_else(|| pt.columns.iter().position(|f| pred(f, name)).map(|i| ("columns", i)))
+    };
+    find_tier(|f, n| f.caption.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(n)))
+        .or_else(|| find_tier(|f, n| f.caption.is_none() && f.source_col.eq_ignore_ascii_case(n)))
+        .or_else(|| find_tier(|f, n| f.source_col.eq_ignore_ascii_case(n)))
+}
+
 fn pivot_axis_at_cell(
     sh: &Sheet,
     wb: &gridcraft_engine::model::Workbook,
     pt: &gridcraft_engine::model::PivotTable,
     lay: &PivotMenuLayout,
     at: CellRef,
-) -> Option<(String, &'static str)> {
+) -> Option<(String, &'static str, usize)> {
     let row_header_row = (pt.show_headers && lay.first_data_row > lay.body).then(|| lay.first_data_row - 1);
     if !lay.is_grand_row && (at.row >= lay.first_data_row || Some(at.row) == row_header_row) {
         if lay.compact {
             if at.col == lay.area.start.col && !pt.rows.is_empty() {
                 if Some(at.row) == row_header_row {
-                    return Some((pt.rows[0].source_col.clone(), "rows"));
+                    return Some((pt.rows[0].header().to_string(), "rows", 0));
                 }
                 let indent = wb.styles.get(sh.style_id(at)).align.indent as usize;
                 let field_idx = if lay.on_rows {
@@ -480,15 +494,17 @@ fn pivot_axis_at_cell(
                 } else {
                     Some(indent)
                 };
-                if let Some(f) = field_idx.and_then(|i| pt.rows.get(i)) {
-                    return Some((f.source_col.clone(), "rows"));
+                if let Some(i) = field_idx
+                    && let Some(f) = pt.rows.get(i)
+                {
+                    return Some((f.header().to_string(), "rows", i));
                 }
             }
         } else {
             for (i, f) in pt.rows.iter().enumerate() {
                 let col = lay.area.start.col + i as u32 + u32::from(lay.on_rows && i >= lay.values_at);
                 if at.col == col {
-                    return Some((f.source_col.clone(), "rows"));
+                    return Some((f.header().to_string(), "rows", i));
                 }
             }
         }
@@ -497,7 +513,7 @@ fn pivot_axis_at_cell(
     // and column levels (including `Σ Values` at `col_values_at`) starting at `col_first_level`.
     if !lay.is_grand_col && !pt.columns.is_empty() && at.col >= lay.area.start.col + lay.label_cols {
         if pt.show_headers && at.row == lay.body {
-            return Some((pt.columns[0].source_col.clone(), "columns"));
+            return Some((pt.columns[0].header().to_string(), "columns", 0));
         }
         let col_levels = pt.columns.len() + usize::from(lay.col_values_at.is_some());
         if at.row >= lay.col_first_level && at.row < lay.col_first_level + col_levels as u32 {
@@ -506,7 +522,7 @@ fn pivot_axis_at_cell(
                 return None;
             }
             let fi = if lay.col_values_at.is_some_and(|p| lv > p) { lv - 1 } else { lv };
-            return pt.columns.get(fi).map(|f| (f.source_col.clone(), "columns"));
+            return pt.columns.get(fi).map(|f| (f.header().to_string(), "columns", fi));
         }
     }
     None
@@ -607,7 +623,7 @@ fn pivot_row_value_ancestor(
 }
 
 fn pivot_menu_context(app: &mut SheetApp, ctx: &egui::Context) -> Option<PivotMenuCtx> {
-    use gridcraft_engine::model::PivotDateGroup;
+    use gridcraft_engine::model::PivotField;
 
     let show_details = show_details_offered(app);
     let field_list_shown = crate::ribbon::field_list_enabled(app, ctx);
@@ -619,22 +635,20 @@ fn pivot_menu_context(app: &mut SheetApp, ctx: &egui::Context) -> Option<PivotMe
     let lay = PivotMenuLayout::for_cell(sh, pt, area, at);
     let toggle = super::pivot_buttons::toggle_at(sh, at).filter(|t| t.pivot == pt.id).map(|t| (t.field.to_string(), t.item.to_string(), t.collapsed));
 
-    let mut axis_field = toggle.as_ref().map(|(f, _, _)| f.clone());
-    let mut axis_area: Option<&'static str> = toggle.as_ref().and_then(|(f, _, _)| {
-        if pt.rows.iter().any(|r| r.source_col.eq_ignore_ascii_case(f)) {
-            Some("rows")
-        } else if pt.columns.iter().any(|c| c.source_col.eq_ignore_ascii_case(f)) {
-            Some("columns")
+    let cell_axis = pivot_axis_at_cell(sh, &d.wb, pt, &lay, at);
+    let (mut axis_field, mut axis_area, mut axis_index) = if let Some((tf, _, _)) = &toggle {
+        if let Some((_, a, i)) = cell_axis.as_ref().filter(|(f, _, _)| f.eq_ignore_ascii_case(tf)) {
+            (Some(tf.clone()), Some(*a), Some(*i))
+        } else if let Some((a, i)) = find_axis_field_pos(pt, tf) {
+            (Some(tf.clone()), Some(a), Some(i))
         } else {
-            None
+            (Some(tf.clone()), None, None)
         }
-    });
-    if axis_field.is_none()
-        && let Some((f, a)) = pivot_axis_at_cell(sh, &d.wb, pt, &lay, at)
-    {
-        axis_field = Some(f);
-        axis_area = Some(a);
-    }
+    } else if let Some((f, a, i)) = cell_axis {
+        (Some(f), Some(a), Some(i))
+    } else {
+        (None, None, None)
+    };
 
     let value_index = pivot_value_index_at(sh, &d.wb, pt, &lay, at, show_details);
     let is_data_cell = at.row >= lay.first_data_row && at.col >= area.start.col + lay.label_cols;
@@ -646,29 +660,35 @@ fn pivot_menu_context(app: &mut SheetApp, ctx: &egui::Context) -> Option<PivotMe
     let direct_axis = axis_field.is_some();
     if axis_field.is_none() && is_data_cell && !is_grand_row && !is_grand_col {
         if let Some(f) = pt.rows.first() {
-            axis_field = Some(f.source_col.clone());
+            axis_field = Some(f.header().to_string());
             axis_area = Some("rows");
+            axis_index = Some(0);
         } else if let Some(f) = pt.columns.first() {
-            axis_field = Some(f.source_col.clone());
+            axis_field = Some(f.header().to_string());
             axis_area = Some("columns");
+            axis_index = Some(0);
         }
     }
 
-    let axis_grouped = direct_axis
-        && axis_field.as_deref().is_some_and(|name| {
-            pt.rows.iter().chain(&pt.columns).any(|f| f.source_col.eq_ignore_ascii_case(name) && f.date_group != PivotDateGroup::None)
-        });
+    let target_axis_field = match (axis_area, axis_index) {
+        (Some("rows"), Some(i)) => pt.rows.get(i),
+        (Some("columns"), Some(i)) => pt.columns.get(i),
+        _ => None,
+    };
+    let axis_grouped = direct_axis && target_axis_field.is_some_and(PivotField::is_grouped);
     let can_expand_field = direct_axis
-        && axis_field.as_deref().is_some_and(|name| {
-            pt.rows.iter().position(|f| f.source_col.eq_ignore_ascii_case(name)).is_some_and(|i| i + 1 < pt.rows.len())
-                || pt.columns.iter().position(|f| f.source_col.eq_ignore_ascii_case(name)).is_some_and(|i| i + 1 < pt.columns.len())
-        });
+        && match (axis_area, axis_index) {
+            (Some("rows"), Some(i)) => i + 1 < pt.rows.len(),
+            (Some("columns"), Some(i)) => i + 1 < pt.columns.len(),
+            _ => false,
+        };
     let value_calculated = value_index.is_some_and(|vi| {
         let src = &pt.values[vi].source_col;
         pt.calculated_fields.iter().any(|c| c.name.eq_ignore_ascii_case(src))
     });
+    let value_has_base_item = value_index.is_some_and(|vi| pt.values[vi].base_item.is_some());
     let remove_target = if direct_axis && let (Some(f), Some(area)) = (&axis_field, axis_area) {
-        Some((f.clone(), area, None))
+        Some((f.clone(), area, axis_index))
     } else if !is_grand_label {
         value_index.map(|vi| (pt.values[vi].name.clone(), "values", Some(vi)))
     } else {
@@ -684,6 +704,7 @@ fn pivot_menu_context(app: &mut SheetApp, ctx: &egui::Context) -> Option<PivotMe
         toggle,
         value_index,
         value_calculated,
+        value_has_base_item,
         remove_target,
         show_details,
         field_list_shown,
@@ -744,7 +765,11 @@ fn pivot_context_menu(app: &mut SheetApp, ui: &mut egui::Ui, at: Pos2, pv: Pivot
                     for mode in gridcraft_engine::model::PivotShowAs::ALL {
                         let (show, label) = crate::dialogs::show_as_info(*mode);
                         if ui.button(lang.tr(label)).clicked() {
-                            app.run_or_alert("pivot.valueSettings", json!({"pivot": pv.pivot_id, "index": vi, "showAs": show}));
+                            let mut params = json!({"pivot": pv.pivot_id, "index": vi, "showAs": show});
+                            if mode.uses_base_item() && !pv.value_has_base_item {
+                                params["baseItem"] = json!("(previous)");
+                            }
+                            app.run_or_alert("pivot.valueSettings", params);
                             ui.close();
                             close = true;
                         }

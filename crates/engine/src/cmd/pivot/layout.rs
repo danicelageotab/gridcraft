@@ -589,10 +589,13 @@ fn apply_manual_grouping(
         } else {
             let axis = if is_row { &mut pt.rows } else { &mut pt.columns };
             let f = &mut axis[pos];
+            // Re-applying the same groups (Grouping dialog OK) keeps the collapsed groups.
+            if f.date_group != PivotDateGroup::None || f.numeric_group.is_some() || f.manual_groups != resolved_groups {
+                f.collapsed_items.clear();
+            }
             f.date_group = PivotDateGroup::None;
             f.numeric_group = None;
             f.manual_groups = resolved_groups;
-            f.collapsed_items.clear();
         }
     }
     pt.normalize_filter_groups();

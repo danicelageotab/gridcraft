@@ -100,6 +100,7 @@ mod paste_special_dialog;
 mod pivot_field_placement;
 mod pivot_filter_ui;
 mod pivot_pane;
+mod pivot_r7_review;
 mod pivot_show_details;
 mod pivot_show_details_menu;
 mod pivot_ui_polish;

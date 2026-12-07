@@ -6801,3 +6801,94 @@ fn geoapp_1893_r6_m1_group_base_field_database_first_and_non_database_terminal()
         "Years derived from database Date must stop at Date, not walk past it to Region"
     );
 }
+
+/// Neon R7 M3: `Date/Years` rows + a `Date` slicer filtered to `2024` + an unplaced finer
+/// `Date/Months` value `base_field`: the slicer's base cache field stays grouped by years (so the
+/// slicer filter survives), Months is a derived `databaseField="0"` field the data field points
+/// at, and `can_share` agrees with the cache this writes.
+#[test]
+fn geoapp_1893_r7_m3_slicer_date_level_keeps_base_field_and_finer_base_field_is_derived() {
+    use gridcraft_model::{PivotBaseField, PivotBaseItem, Slicer, SlicerCrossFilter, SlicerPivot, SlicerSource};
+
+    let months_val = PivotValue {
+        source_col: "Sales".into(),
+        func: PivotFunc::Sum,
+        name: "Vs Prev Month".into(),
+        show_as: PivotShowAs::DifferenceFrom,
+        base_field: Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Months }),
+        base_item: Some(PivotBaseItem::Previous),
+        ..PivotValue::default()
+    };
+    let years_rows = || vec![PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Years, ..PivotField::default() }];
+    let year_filter =
+        PivotFilter { source_col: "Date".into(), selected: Some(vec!["2024".into()]), date_group: PivotDateGroup::Years, ..PivotFilter::default() };
+    let mut wb = workbook();
+    let report = wb.sheet_mut(1).unwrap();
+    report.pivots.clear();
+    report.pivots.push(PivotTable {
+        id: 1,
+        name: "YearsWithMonthsBase".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: years_rows(),
+        values: vec![months_val.clone()],
+        filters: vec![year_filter.clone()],
+        ..PivotTable::default()
+    });
+    report.slicers.push(Slicer {
+        id: 1,
+        source: SlicerSource::Pivot {
+            pivots: vec![SlicerPivot { sheet: "Report".into(), name: "YearsWithMonthsBase".into(), id: None }],
+            field: "Date".into(),
+            sort: PivotSort::Asc,
+            cross_filter: SlicerCrossFilter::ShowItemsWithDataAtTop,
+            show_missing: true,
+        },
+        caption: "Date".into(),
+        anchor: Anchor { cell: at("H1"), dx: 0.0, dy: 0.0, width: 180.0, height: 240.0, mode: AnchorMode::default() },
+        columns: 1,
+        name: "Date".into(),
+        style: String::new(),
+        row_height: None,
+        imported_cache: Default::default(),
+    });
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let cache = String::from_utf8(parts["xl/pivotCache/pivotCacheDefinition1.xml"].clone()).unwrap();
+    let date_field = cache.split("<cacheField ").find(|f| f.starts_with(r#"name="Date""#)).unwrap();
+    assert!(date_field.contains(r#"groupBy="years""#), "the slicer's base field keeps the axis level: {cache}");
+    assert!(cache.contains(r#"<cacheField name="Months" numFmtId="14" databaseField="0">"#), "{cache}");
+    assert!(cache.contains(r#"groupBy="months""#), "{cache}");
+
+    let (back1, rep1) = read_xlsx(&bytes).unwrap();
+    assert!(rep1.warnings.iter().all(|w| !w.to_lowercase().contains("slicer") && !w.to_lowercase().contains("pivot")), "{:?}", rep1.warnings);
+    let (back2, rep2) = read_xlsx(&write_xlsx(&back1).unwrap()).unwrap();
+    assert!(rep2.warnings.iter().all(|w| !w.to_lowercase().contains("slicer") && !w.to_lowercase().contains("pivot")), "{:?}", rep2.warnings);
+    for (pass, wb_b) in [("pass1", &back1), ("pass2", &back2)] {
+        let sh = wb_b.sheet(1).unwrap();
+        assert_eq!(sh.slicers.len(), 1, "{pass}");
+        let pt = &sh.pivots[0];
+        assert_eq!(pt.rows[0].date_group, PivotDateGroup::Years, "{pass}");
+        let f = pt.filters.iter().find(|f| f.source_col == "Date").unwrap_or_else(|| panic!("{pass}: slicer filter lost: {:?}", pt.filters));
+        assert_eq!(f.selected.as_deref(), Some(&["2024".to_string()][..]), "{pass}: slicer filter must survive");
+        assert_eq!(pt.values[0].base_field, Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Months }), "{pass}");
+        assert_eq!(pt.values[0].base_item, Some(PivotBaseItem::Previous), "{pass}");
+    }
+
+    // can_share: a second Date/Years table sharing the slicer agrees on the base level (Years)
+    // whether or not it names the finer base field; a Date/Months table doesn't.
+    let slicer_fields = ["Date".to_string()];
+    let mut wb_cs = wb.clone();
+    let mut second = wb_cs.sheet(1).unwrap().pivots[0].clone();
+    second.id = 2;
+    second.name = "YearsOnly".into();
+    second.anchor = at("A20");
+    second.values = vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }];
+    wb_cs.sheet_mut(1).unwrap().pivots.push(second);
+    assert!(crate::pivot::can_share(&wb_cs, &wb_cs, &[(1, 0), (1, 1)], &slicer_fields), "both tables group the slicer column by years");
+    let pt2 = &mut wb_cs.sheet_mut(1).unwrap().pivots[1];
+    pt2.rows = vec![PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Months, ..PivotField::default() }];
+    pt2.filters.clear();
+    assert!(!crate::pivot::can_share(&wb_cs, &wb_cs, &[(1, 0), (1, 1)], &slicer_fields), "Years vs Months base levels must not share");
+}

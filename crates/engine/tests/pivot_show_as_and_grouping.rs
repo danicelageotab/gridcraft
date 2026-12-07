@@ -734,3 +734,47 @@ fn review_r4_m1_and_m2_captioned_layout_props_and_multi_same_typed_filter() {
     let gt_row = find_row(&m, "Grand Total").unwrap();
     assert_eq!(val(&m, &CellRef::new(gt_row, 1).a1()), Value::Number(30.0));
 }
+
+/// Neon R7 H1: stored `+/-` toggles name the axis level by its header, so toggling a multi-level
+/// date level (`Years`/`Quarters`/`Date`) or a `keepDetail` manual group (`Region2`/`Region`)
+/// collapses that level and not the first field sharing its source column. R7 M2: re-applying a
+/// manual grouping unchanged (Grouping dialog OK) keeps its collapsed groups.
+#[test]
+fn review_r7_h1_toggles_name_grouped_levels_and_m2_reapplied_groups_keep_collapse() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Date"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.group", json!({"field": "Date", "by": ["years", "quarters", "months"]})).unwrap();
+    let p = pt(&s);
+    let headers: Vec<&str> = p.rows.iter().map(|f| f.header()).collect();
+    assert_eq!(headers, ["Years", "Quarters", "Date"]);
+    let toggles = p.toggles.as_slice().to_vec();
+    assert!(toggles.iter().any(|t| t.field == "Years"), "{toggles:?}");
+    assert!(toggles.iter().any(|t| t.field == "Quarters"), "{toggles:?}");
+    assert!(toggles.iter().all(|t| t.field != "Date"), "the innermost level has no toggle and no toggle names the source column: {toggles:?}");
+    let q = toggles.iter().find(|t| t.field == "Quarters").unwrap().clone();
+    s.execute("pivot.collapse", json!({"field": q.field, "items": [q.item], "collapse": true})).unwrap();
+    let p = pt(&s);
+    assert_eq!(p.rows[1].collapsed_items, vec![q.item.clone()], "the Quarters toggle collapses the Quarters level");
+    assert!(p.rows[0].collapsed_items.is_empty() && p.rows[2].collapsed_items.is_empty(), "other levels untouched: {:?}", p.rows);
+
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.group", json!({"field": "Region", "groups": [{"name": "Coastal", "items": ["East", "West"]}], "keepDetail": true})).unwrap();
+    let p = pt(&s);
+    let headers: Vec<&str> = p.rows.iter().map(|f| f.header()).collect();
+    assert_eq!(headers, ["Region2", "Region"]);
+    let coastal = p.toggles.as_slice().iter().find(|t| t.item == "Coastal").unwrap().clone();
+    assert_eq!(coastal.field, "Region2", "the manual group level's toggle names its caption");
+    s.execute("pivot.collapse", json!({"field": coastal.field, "items": [coastal.item], "collapse": true})).unwrap();
+    let p = pt(&s);
+    assert_eq!(p.rows[0].collapsed_items, ["Coastal"]);
+    assert!(p.rows[1].collapsed_items.is_empty(), "the detail level must not take the group's collapse");
+
+    s.execute("pivot.group", json!({"field": "Region2", "groups": [{"name": "Coastal", "items": ["East", "West"]}]})).unwrap();
+    let p = pt(&s);
+    assert_eq!(p.rows.len(), 2, "re-applying the groups keeps the detail level");
+    assert_eq!(p.rows[0].caption.as_deref(), Some("Region2"));
+    assert_eq!(p.rows[0].collapsed_items, ["Coastal"], "unchanged groups keep their collapse");
+    s.execute("pivot.group", json!({"field": "Region2", "groups": [{"name": "Coastal", "items": ["East"]}]})).unwrap();
+    assert!(pt(&s).rows[0].collapsed_items.is_empty(), "changed groups drop stale collapse");
+}

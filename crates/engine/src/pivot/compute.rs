@@ -484,7 +484,7 @@ fn write_headers(
                                         toggles.push(PivotToggle {
                                             row: (first_level + lv) as u32,
                                             col: c as u32,
-                                            field: field.source_col.clone(),
+                                            field: field.header().to_string(),
                                             item: item.label.clone(),
                                             collapsed,
                                         });

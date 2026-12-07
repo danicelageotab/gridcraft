@@ -1510,19 +1510,21 @@ pub(crate) fn can_share(wb: &Workbook, catalog: &Workbook, members: &[(usize, us
     // The base grouping a table gives a column: `None` if any usage requires the base column to
     // stay non-date-grouped (ungrouped/numeric/manual/calculated-item, or a slicer without any
     // axis/filter date grouping), else the finest date grouping across axes, filters, and
-    // `values[*].base_field`.
+    // `values[*].base_field`; for a slicer column, across the axes and filters only (finer
+    // `base_field` levels are derived fields, as [`build_cache`] writes them).
     let base = |pt: &PivotTable, col: &str| -> Option<PivotDateGroup> {
+        let finer = |g: PivotDateGroup, cur: Option<PivotDateGroup>| Some(cur.map_or(g, |c| if g.coarseness() < c.coarseness() { g } else { c }));
         let mut has_none = false;
-        let mut axis_or_filter_date = false;
         let mut finest: Option<PivotDateGroup> = None;
+        let mut finest_axis_or_filter: Option<PivotDateGroup> = None;
         let mut push = |g: PivotDateGroup, from_axis_or_filter: bool| {
             if g == PivotDateGroup::None {
                 has_none = true;
             } else {
                 if from_axis_or_filter {
-                    axis_or_filter_date = true;
+                    finest_axis_or_filter = finer(g, finest_axis_or_filter);
                 }
-                finest = Some(finest.map_or(g, |cur| if g.coarseness() < cur.coarseness() { g } else { cur }));
+                finest = finer(g, finest);
             }
         };
         for f in pt.rows.iter().chain(pt.columns.iter()).filter(|f| same(&f.source_col, col)) {
@@ -1537,8 +1539,11 @@ pub(crate) fn can_share(wb: &Workbook, catalog: &Workbook, members: &[(usize, us
         if pt.calculated_items.iter().any(|ci| same(&ci.field, col)) {
             has_none = true;
         }
-        if !axis_or_filter_date && slicer_fields.iter().any(|f| same(f, col)) {
-            has_none = true;
+        if slicer_fields.iter().any(|f| same(f, col)) {
+            if finest_axis_or_filter.is_none() {
+                has_none = true;
+            }
+            finest = finest_axis_or_filter;
         }
         if has_none { Some(PivotDateGroup::None) } else { finest }
     };
@@ -1729,16 +1734,24 @@ fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)
     // finest grouping and coarser ones become extra (non-database) fields chained through `par`,
     // unless the base column must remain non-date-grouped (ungrouped/numeric/manual/calc-item, or
     // a slicer-filtered column with no axis/filter date grouping), in which case all date levels
-    // are emitted as derived `databaseField="0"` cacheFields referencing the base column.
-    let used: Vec<(&str, PivotDateGroup)> = tables
-        .iter()
-        .flat_map(|(pt, _)| {
-            let axis = pt.rows.iter().chain(pt.columns.iter()).map(|f| (f.source_col.as_str(), f.date_group));
-            let filters = pt.filters.iter().map(|f| (f.source_col.as_str(), pt.filter_group(f)));
-            let base_fields = pt.values.iter().filter_map(|v| v.base_field.as_ref().map(|bf| (bf.source_col.as_str(), bf.date_group)));
-            axis.chain(filters).chain(base_fields)
-        })
-        .collect();
+    // are emitted as derived `databaseField="0"` cacheFields referencing the base column. A slicer
+    // filters the base field's own items, so a slicer column the axes or filters date-group keeps
+    // their finest level; a finer level only a `base_field` names is derived instead.
+    let mut used: Vec<(&str, PivotDateGroup)> = Vec::new();
+    let mut derived: Vec<(&str, PivotDateGroup)> = Vec::new();
+    for (pt, _) in tables {
+        used.extend(pt.rows.iter().chain(pt.columns.iter()).map(|f| (f.source_col.as_str(), f.date_group)));
+        used.extend(pt.filters.iter().map(|f| (f.source_col.as_str(), pt.filter_group(f))));
+        for bf in pt.values.iter().filter_map(|v| v.base_field.as_ref()) {
+            let below_slicer_level = bf.date_group != PivotDateGroup::None
+                && slicer_date_level(tables, slicer_fields, &bf.source_col).is_some_and(|lvl| bf.date_group.coarseness() < lvl.coarseness());
+            if below_slicer_level {
+                derived.push((bf.source_col.as_str(), bf.date_group));
+            } else {
+                used.push((bf.source_col.as_str(), bf.date_group));
+            }
+        }
+    }
     let has_axis_or_filter_date = |col: &str| {
         tables.iter().any(|(pt, _)| {
             pt.rows.iter().chain(pt.columns.iter()).any(|f| same(&f.source_col, col) && f.date_group != PivotDateGroup::None)
@@ -1750,7 +1763,7 @@ fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)
         .flat_map(|(pt, _)| pt.calculated_items.iter().map(|ci| ci.field.as_str()))
         .chain(slicer_fields.iter().map(String::as_str).filter(|col| !has_axis_or_filter_date(col)))
         .collect();
-    apply_date_groupings(&mut fields, &used, &keep_base_ungrouped, wb.date_system);
+    apply_date_groupings(&mut fields, &used, &keep_base_ungrouped, &derived, wb.date_system);
     apply_numeric_groupings(&mut fields, tables);
     let (mut axis_maps, pending_manual) = collect_axis_maps(&mut fields, tables);
     let slicer_idx: Vec<usize> = slicer_fields.iter().filter_map(|n| find(&fields, n)).collect();
@@ -2630,7 +2643,59 @@ fn write_filters(s: &mut String, pt: &PivotTable, axis_map: &[Option<usize>], va
     }
 }
 
-fn apply_date_groupings(fields: &mut Vec<CField>, used: &[(&str, PivotDateGroup)], keep_base_ungrouped: &[&str], date_system: DateSystem) {
+/// The finest date level the axes or filters of `tables` group slicer column `col` by; `None`
+/// when `col` isn't in `slicer_fields` or isn't date-grouped there.
+fn slicer_date_level(tables: &[(&PivotTable, usize)], slicer_fields: &[String], col: &str) -> Option<PivotDateGroup> {
+    if !slicer_fields.iter().any(|s| same(s, col)) {
+        return None;
+    }
+    let mut finest: Option<PivotDateGroup> = None;
+    for (pt, _) in tables {
+        let axis = pt.rows.iter().chain(pt.columns.iter()).filter(|f| same(&f.source_col, col)).map(|f| f.date_group);
+        let filters = pt.filters.iter().filter(|f| same(&f.source_col, col)).map(|f| pt.filter_group(f));
+        for g in axis.chain(filters).filter(|g| *g != PivotDateGroup::None) {
+            if finest.is_none_or(|cur| g.coarseness() < cur.coarseness()) {
+                finest = Some(g);
+            }
+        }
+    }
+    finest
+}
+
+/// Appends a derived (`databaseField="0"`) date level of base column `b`, uniquely named after
+/// its grouping; returns its index.
+fn push_derived_date_field(fields: &mut Vec<CField>, b: usize, by: PivotDateGroup, date_system: DateSystem) -> usize {
+    let st = &fields[b].stats;
+    let (start, end) = (st.min.floor(), st.max.floor() + 1.0);
+    let caption = group_caption(by);
+    let mut name = caption.to_string();
+    let mut i = 2;
+    while fields.iter().any(|f| same(&f.name, &name)) {
+        name = format!("{caption}{i}");
+        i += 1;
+    }
+    fields.push(CField {
+        name,
+        col: None,
+        stats: Stats::default(),
+        items: vec![],
+        index: HashMap::new(),
+        itemized: false,
+        group: Some(Group { kind: GroupKind::Date { by, start, end }, base: b, par: None, items: group_items(date_system, by, start, end) }),
+        formula: None,
+    });
+    fields.len() - 1
+}
+
+/// Date-groups the cache fields: `used` levels chain from the base column (see [`build_cache`]),
+/// `derived` levels are standalone derived fields off it.
+fn apply_date_groupings(
+    fields: &mut Vec<CField>,
+    used: &[(&str, PivotDateGroup)],
+    keep_base_ungrouped: &[&str],
+    derived: &[(&str, PivotDateGroup)],
+    date_system: DateSystem,
+) {
     let find = |fields: &[CField], name: &str| fields.iter().position(|f| f.col.is_some() && same(&f.name, name));
     let groupable = |f: &CField| {
         let s = &f.stats;
@@ -2670,48 +2735,32 @@ fn apply_date_groupings(fields: &mut Vec<CField>, used: &[(&str, PivotDateGroup)
     }
     for (b, list) in groupings.iter_mut() {
         list.sort_by_key(|g| g.coarseness());
-        let st = &fields[*b].stats;
-        let (start, end) = (st.min.floor(), st.max.floor() + 1.0);
-        let make = |by: PivotDateGroup| Group {
-            kind: GroupKind::Date { by, start, end },
-            base: *b,
-            par: None,
-            items: group_items(date_system, by, start, end),
-        };
         let keep_base = keep_ungrouped.contains(b);
         let mut prev: Option<usize> = None;
         for (k, by) in list.iter().enumerate() {
             if k == 0 && !keep_base {
-                if let Some(f) = fields.get_mut(*b) {
-                    f.group = Some(make(*by));
-                }
+                let st = &fields[*b].stats;
+                let (start, end) = (st.min.floor(), st.max.floor() + 1.0);
+                let group =
+                    Group { kind: GroupKind::Date { by: *by, start, end }, base: *b, par: None, items: group_items(date_system, *by, start, end) };
+                fields[*b].group = Some(group);
                 prev = Some(*b);
                 continue;
             }
-            let new = fields.len();
-            let caption = group_caption(*by);
-            let mut n = caption.to_string();
-            let mut i = 2;
-            while fields.iter().any(|f| same(&f.name, &n)) {
-                n = format!("{caption}{i}");
-                i += 1;
-            }
+            let new = push_derived_date_field(fields, *b, *by, date_system);
             if let Some(p) = prev
                 && let Some(g) = fields.get_mut(p).and_then(|f| f.group.as_mut())
             {
                 g.par = Some(new);
             }
-            fields.push(CField {
-                name: n,
-                col: None,
-                stats: Stats::default(),
-                items: vec![],
-                index: HashMap::new(),
-                itemized: false,
-                group: Some(make(*by)),
-                formula: None,
-            });
             prev = Some(new);
+        }
+    }
+    for &(col, by) in derived {
+        let Some(b) = find(fields, col) else { continue };
+        let present = fields.iter().any(|f| f.group.as_ref().is_some_and(|g| g.base == b) && f.date_group() == Some(by));
+        if !present && fields.get(b).is_some_and(groupable) {
+            push_derived_date_field(fields, b, by, date_system);
         }
     }
 }

@@ -1183,6 +1183,8 @@ impl Eq for PivotStyleGrid {}
 pub struct PivotToggle {
     pub row: u32,
     pub col: u32,
+    /// The axis field's header (caption, else source column) so multi-level date and manual
+    /// group levels sharing one source column resolve to the toggled level.
     pub field: String,
     pub item: String,
     pub collapsed: bool,

@@ -229,15 +229,16 @@ impl<'a> FieldLayout<'a> {
     }
 
     fn value_menu(&self, app: &mut SheetApp, ui: &mut Ui, index: usize, calculated: bool) {
-        let lang = i18n::current(ui.ctx());
-        for (func, label) in [
+        const TOP_FUNCS: [(&str, &str); 6] = [
             ("sum", "Summarize by Sum"),
             ("count", "Summarize by Count"),
             ("distinctCount", "Summarize by Distinct Count"),
             ("average", "Summarize by Average"),
             ("max", "Summarize by Max"),
             ("min", "Summarize by Min"),
-        ] {
+        ];
+        let lang = i18n::current(ui.ctx());
+        for (func, label) in TOP_FUNCS {
             if calculated && func == "distinctCount" {
                 continue;
             }
@@ -246,6 +247,19 @@ impl<'a> FieldLayout<'a> {
                 ui.close();
             }
         }
+        // Every other summary function, as Value Field Settings lists them.
+        ui.menu_button(lang.tr("More Summarize By"), |ui| {
+            for f in gridcraft_engine::model::PivotFunc::ALL {
+                let (func, label, _) = crate::dialogs::value_func_info(*f);
+                if TOP_FUNCS.iter().any(|(top, _)| *top == func) {
+                    continue;
+                }
+                if ui.button(lang.tr(label)).clicked() {
+                    self.dispatch(app, "pivot.valueSettings", json!({"pivot": self.pivot, "index": index, "func": func}));
+                    ui.close();
+                }
+            }
+        });
         for (show, label) in [
             ("normal", "Show as No Calculation"),
             ("percentOfGrandTotal", "Show as % of Grand Total"),

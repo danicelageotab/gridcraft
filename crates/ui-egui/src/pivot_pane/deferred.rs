@@ -1,6 +1,9 @@
 //! Staged layout edits for the PivotTable Fields pane when "Defer Layout Update" is checked.
 
+use gridcraft_engine::model::{PivotBaseField, PivotDateGroup};
 use serde_json::{Value as Json, json};
+
+use crate::dialogs::{date_group_from_key, date_group_info, date_levels, show_as_from_key};
 
 use crate::SheetApp;
 
@@ -346,13 +349,19 @@ fn find_axis_entry(arr: &[Json], field: &str) -> Option<usize> {
         .or_else(|| arr.iter().position(|e| e["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(field))))
 }
 
-fn axis_entry_mut<'a>(info: &'a mut Json, field: &str) -> Option<&'a mut Json> {
+/// The `(area, index)` of the Rows/Columns entry `field` names, resolved like the engine: a
+/// caption first, then an uncaptioned source column, then any source column.
+fn axis_entry_pos(info: &Json, field: &str) -> Option<(&'static str, usize)> {
     let find_tier = |pred: fn(&Json, &str) -> bool| -> Option<(&'static str, usize)> {
         ["rows", "columns"].into_iter().find_map(|area| info[area].as_array()?.iter().position(|e| pred(e, field)).map(|i| (area, i)))
     };
-    let (area, i) = find_tier(|e, name| e["caption"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(name)))
+    find_tier(|e, name| e["caption"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(name)))
         .or_else(|| find_tier(|e, name| e["caption"].as_str().is_none() && e["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(name))))
-        .or_else(|| find_tier(|e, name| e["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(name))))?;
+        .or_else(|| find_tier(|e, name| e["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(name))))
+}
+
+fn axis_entry_mut<'a>(info: &'a mut Json, field: &str) -> Option<&'a mut Json> {
+    let (area, i) = axis_entry_pos(info, field)?;
     info[area].as_array_mut()?.get_mut(i)
 }
 
@@ -513,8 +522,77 @@ fn is_auto_value_name(current: &str, cur_func: &str, field: &str) -> bool {
     matches_base(&format!("{cap} of {field}")) || (cur_func == "countNumbers" && matches_base(&format!("Count Numbers of {field}")))
 }
 
+/// The stored `baseField` (a serialized [`PivotBaseField`]) for a `pivot.valueSettings`
+/// `baseField` param, resolved against the previewed axes as the engine resolves it.
+fn preview_base_field(info: &Json, v: &Json) -> Json {
+    let axis: Vec<&Json> = ["rows", "columns"].into_iter().flat_map(|a| info[a].as_array().into_iter().flatten()).collect();
+    let group = |e: &Json| e["group"].as_str().and_then(date_group_from_key).unwrap_or_default();
+    let header = |e: &Json| e["caption"].as_str().or_else(|| e["field"].as_str()).unwrap_or_default().to_string();
+    let source = |e: &Json| e["field"].as_str().unwrap_or_default().to_string();
+    let canonical = |name: &str| {
+        info["fields"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f["name"].as_str())
+            .find(|n| n.eq_ignore_ascii_case(name))
+            .unwrap_or(name)
+            .to_string()
+    };
+    let bf = match v {
+        Json::String(s) if !s.trim().is_empty() => {
+            let name = s.trim();
+            let is = |e: &Json, by_header: bool| if by_header { header(e) } else { source(e) }.eq_ignore_ascii_case(name);
+            let hit = axis
+                .iter()
+                .find(|e| is(e, true) && group(e) == PivotDateGroup::None)
+                .or_else(|| axis.iter().find(|e| is(e, true)))
+                .or_else(|| axis.iter().find(|e| is(e, false) && group(e) == PivotDateGroup::None))
+                .or_else(|| axis.iter().find(|e| is(e, false)));
+            match hit {
+                Some(e) => {
+                    let dg = group(e);
+                    let shared = axis.iter().filter(|o| source(o).eq_ignore_ascii_case(&source(e)) && group(o) == dg).count() > 1;
+                    let source_col = if dg == PivotDateGroup::None && shared && e["caption"].is_string() { header(e) } else { source(e) };
+                    PivotBaseField { source_col, date_group: dg }
+                }
+                None => PivotBaseField { source_col: canonical(name), date_group: PivotDateGroup::None },
+            }
+        }
+        Json::Object(o) => {
+            let Some(raw) = o.get("field").or_else(|| o.get("source_col")).and_then(Json::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                return Json::Null;
+            };
+            let date_group = o
+                .get("dateGroup")
+                .or_else(|| o.get("date_group"))
+                .or_else(|| o.get("group"))
+                .and_then(Json::as_str)
+                .and_then(date_group_from_key)
+                .unwrap_or_default();
+            let source_col = axis.iter().find(|e| source(e).eq_ignore_ascii_case(raw)).map_or_else(|| canonical(raw), |e| source(e));
+            PivotBaseField { source_col, date_group }
+        }
+        _ => return Json::Null,
+    };
+    serde_json::to_value(bf).unwrap_or(Json::Null)
+}
+
+/// The stored `baseItem` for a `pivot.valueSettings` `baseItem` param.
+fn preview_base_item(v: &Json) -> Json {
+    match v.as_str() {
+        Some(s) if !s.trim().is_empty() => match s.trim().to_ascii_lowercase().as_str() {
+            "(previous)" => json!("(previous)"),
+            "(next)" => json!("(next)"),
+            _ => json!(s),
+        },
+        _ => Json::Null,
+    }
+}
+
 fn preview_value_settings(info: &mut Json, params: &Json) {
     let Some(index) = params["index"].as_u64().map(|i| i as usize) else { return };
+    let base_field = params.get("baseField").map(|v| preview_base_field(info, v));
     let Some(values) = info["values"].as_array_mut() else { return };
     let Some(entry) = values.get(index).cloned() else { return };
     let field = entry["field"].as_str().unwrap_or_default().to_string();
@@ -545,12 +623,85 @@ fn preview_value_settings(info: &mut Json, params: &Json) {
         if let Some(show) = new_show {
             slot["showAs"] = json!(show);
         }
+        if let Some(bf) = base_field {
+            slot["baseField"] = bf;
+        }
+        if let Some(bi) = params.get("baseItem") {
+            slot["baseItem"] = preview_base_item(bi);
+        }
+        // Modes without a base field or item drop them, as the engine does.
+        let mode = show_as_from_key(slot["showAs"].as_str().unwrap_or("normal"));
+        if !mode.uses_base_field() {
+            slot["baseField"] = Json::Null;
+        }
+        if !mode.uses_base_item() {
+            slot["baseItem"] = Json::Null;
+        }
         if let Some(fmt) = params.get("numberFormat") {
             slot["numberFormat"] = match fmt.as_str().map(str::trim) {
                 Some(s) if !s.is_empty() => json!(s),
                 _ => Json::Null,
             };
         }
+    }
+}
+
+/// Previews `pivot.group` as the engine applies it: the levels sharing the field's source column
+/// are replaced, where the first of them stood, by one numeric-range level, one ungrouped level,
+/// or one level per date grouping (`by` a key or an array of keys). Manual groups name item
+/// labels the preview can't resolve and are left for the engine.
+fn preview_group(info: &mut Json, params: &Json) {
+    let Some(field) = params["field"].as_str() else { return };
+    if params.get("groups").is_some() || params.get("items").is_some() {
+        return;
+    }
+    let Some((area, pos)) = axis_entry_pos(info, field) else { return };
+    let values_here = info["valuesOnRows"].as_bool().unwrap_or(false) == (area == "rows");
+    let values_position = info["valuesPosition"].as_u64().map(|p| p as usize);
+    let Some(arr) = info[area].as_array_mut() else { return };
+    let template = arr[pos].clone();
+    let source = template["field"].as_str().unwrap_or_default().to_string();
+    let same = |e: &Json| e["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(&source));
+    let fresh = |caption: Json, group: &str, numeric: Json| {
+        json!({
+            "field": source, "caption": caption, "sort": template["sort"], "sortBy": null, "group": group,
+            "numericGroup": numeric, "manualGroups": [], "numberFormat": null, "collapsed": [], "subtotal": null,
+            "repeatLabels": false, "insertBlankRow": false,
+        })
+    };
+    let numeric = ["start", "end", "step"].iter().any(|k| params.get(*k).is_some()) || params["by"].is_number();
+    let ungroup = params["by"].as_str().and_then(date_group_from_key) == Some(PivotDateGroup::None);
+    let replacement: Vec<Json> = if numeric {
+        let step = params.get("step").unwrap_or(&params["by"]);
+        vec![fresh(template["caption"].clone(), "none", json!({"start": params["start"], "end": params["end"], "step": step}))]
+    } else if ungroup {
+        let single = arr.iter().filter(|e| same(e)).count() == 1;
+        let caption = if single && template["manualGroups"].as_array().is_none_or(Vec::is_empty) { template["caption"].clone() } else { Json::Null };
+        vec![fresh(caption, "none", Json::Null)]
+    } else {
+        let by = params.get("by").cloned().unwrap_or_else(|| json!("months"));
+        let Some(levels) = date_levels(&by).filter(|l| !l.is_empty()) else { return };
+        let last = levels.len() - 1;
+        levels
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                let (key, label) = date_group_info(*g);
+                fresh(if i < last { json!(label) } else { Json::Null }, key, Json::Null)
+            })
+            .collect()
+    };
+    let first = arr.iter().position(same).unwrap_or(pos);
+    let kept = arr.iter().filter(|e| !same(e)).count();
+    let new_values_position = values_position.and_then(|vp| {
+        let kept_before = arr.iter().take(vp).filter(|e| !same(e)).count();
+        let at = if vp <= first { kept_before } else { kept_before + replacement.len() };
+        (at < kept + replacement.len()).then_some(at)
+    });
+    arr.retain(|e| !same(e));
+    arr.splice(first..first, replacement);
+    if values_here && values_position.is_some() {
+        info["valuesPosition"] = new_values_position.map_or(Json::Null, |p| json!(p));
     }
 }
 
@@ -645,7 +796,7 @@ fn apply_preview(info: &mut Json, cmd: &str, params: &Json) {
         "pivot.moveField" => preview_move_field(info, params),
         "pivot.valueSettings" => preview_value_settings(info, params),
         "pivot.sort" => preview_axis_prop(info, params, "sort", "order"),
-        "pivot.group" => preview_axis_prop(info, params, "group", "by"),
+        "pivot.group" => preview_group(info, params),
         "pivot.subtotals" => preview_subtotals(info, params),
         _ => return,
     }
