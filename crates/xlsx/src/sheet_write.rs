@@ -233,7 +233,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
             let filter = table_filter(sheet, t);
             let xml = table_xml(t, cols, name, &filter, bound.as_ref(), query.is_some(), out);
             if query.is_some() || bound.as_ref().is_some_and(TableBinding::has_query) {
-                out.kept.written_query_tables.insert((si, t.id), t.range);
+                out.kept.written_query_tables.insert((si, t.uid.get()), t.range);
             }
             out.slicers.table_written((si, *ti), out.table_id, cols, |i| table_column_id(bound.as_ref(), i));
             let path = format!("xl/tables/table{n}.xml");

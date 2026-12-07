@@ -198,9 +198,8 @@ pub struct PreservedTableColumn {
 /// the table's columns that those parts refer to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreservedTable {
-    /// The table's `id` in the model (`Table::id`), which is not the `id` its file gave it: the
-    /// model numbers its tables itself.
-    pub id: u32,
+    /// `Table::uid.get()`: the runtime definition identity, never reused by a replacement table.
+    pub uid: u64,
     /// The query part's name for the sheet-local external data range.
     pub query_name: Option<String>,
     /// The table's original range, so a matching query output name can follow a resize.

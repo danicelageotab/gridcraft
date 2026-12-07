@@ -73,7 +73,7 @@ impl<'a> SheetKept<'a> {
 
     /// The parts behind a table that still exists under the same model identity.
     pub fn table_binding(&self, model: &Table, cols: &[String]) -> Option<TableBinding<'a>> {
-        let table = self.p?.tables.iter().find(|t| t.id == model.id)?;
+        let table = self.p?.tables.iter().find(|t| t.uid == model.uid.get())?;
         let editable = model.query_table.is_some();
         let original = match_columns(&table.columns, model, cols)?;
         // Opaque parts may name a column by its original ID. The editable case can renumber

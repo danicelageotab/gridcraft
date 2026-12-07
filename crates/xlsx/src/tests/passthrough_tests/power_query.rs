@@ -103,6 +103,7 @@ fn excel_query_follows_its_table_and_sheet_through_rename_and_reorder() {
     let (mut wb, _) = read_xlsx(LOADED).unwrap();
     let mut plain = wb.sheets[0].tables[0].clone();
     plain.id += 1;
+    plain.uid = Default::default();
     plain.name = "UnrelatedTable".into();
     plain.range = RangeRef::parse("E1:F3").unwrap();
     plain.query_table = None;
@@ -165,6 +166,30 @@ fn removing_the_output_table_or_sheet_keeps_the_workbook_queries() {
             assert!(output_name(u).is_none());
         });
     }
+}
+
+#[test]
+fn a_replacement_table_does_not_take_the_deleted_tables_query() {
+    let source = Unpacked::new(LOADED);
+    let (mut wb, _) = read_xlsx(LOADED).unwrap();
+    let mut replacement = wb.sheet_mut(0).unwrap().tables.pop().unwrap();
+    assert_eq!(wb.next_object_id(), replacement.id, "the object number is reusable");
+    replacement.uid = Default::default();
+    replacement.table_type = None;
+    replacement.connection_id = None;
+    replacement.query_table = None;
+    for col in &mut replacement.columns {
+        col.query_field_id = None;
+    }
+    wb.sheet_mut(0).unwrap().tables.push(replacement);
+    save_twice(wb, |u| {
+        assert_workbook_query(u, &source, true);
+        let (path, table) = table_link(u, "Sheet1", "Loaded");
+        assert_eq!(table.attr("tableType"), None);
+        assert!(u.rels(&path).is_empty());
+        assert!(!u.parts.keys().any(|p| p.starts_with("xl/queryTables/")));
+        assert!(output_name(u).is_none());
+    });
 }
 
 #[test]

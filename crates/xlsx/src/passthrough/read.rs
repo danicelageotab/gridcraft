@@ -1352,7 +1352,7 @@ impl KeptReader {
         if children.is_empty() && !is_query {
             return None;
         }
-        let mut table = PreservedTable { id: model.id, range: model.range, ..Default::default() };
+        let mut table = PreservedTable { uid: model.uid.get(), range: model.range, ..Default::default() };
         let mut seen = HashSet::new();
         let mut has_query = false;
         // Keep the query first, before any optional attachments consume the part budget.

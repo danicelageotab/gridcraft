@@ -887,7 +887,7 @@ fn query_result_formula(wb: &Workbook, n: &gridcraft_model::DefinedName, out: &O
     let sheet = wb.sheets.get(si)?;
     let kept = sheet.preserved.as_deref()?;
     let table = kept.tables.iter().find(|t| t.query_name.as_ref().is_some_and(|name| gridcraft_formula::same_name(name, &n.name)))?;
-    let Some(range) = out.kept.written_query_tables.get(&(si, table.id)) else { return Some(None) };
+    let Some(range) = out.kept.written_query_tables.get(&(si, table.uid)) else { return Some(None) };
     if *range == table.range {
         return None;
     }
