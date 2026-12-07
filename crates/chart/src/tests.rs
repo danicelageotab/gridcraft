@@ -3007,38 +3007,26 @@ fn render_with_regions_exposes_hit_targets_and_element_styles() {
 
     // Title text carries its explicit font, size, bold, italic, underline, colour, and Left alignment.
     let title_prim = rendered.prims.iter().find(|p| matches!(p, Prim::Text { text, .. } if text == "Quarterly Revenue")).expect("title text prim");
-    match title_prim {
-        Prim::Text { x, size, color, bold, italic, underline, font, align, .. } => {
-            assert_eq!(font.as_deref(), Some("Arial"));
-            assert!((*size - 18.0).abs() < 0.01);
-            assert!(*bold && *italic && *underline);
-            assert_eq!(*color, [0xCC, 0x22, 0x33, 0xFF]);
-            assert_eq!(*align, HAlign::Left);
-            assert!(*x < 100.0, "left-aligned title should sit near left margin, got x={x}");
-        }
-        _ => unreachable!(),
-    }
+    let Prim::Text { x, size, color, bold, italic, underline, font, align, .. } = title_prim else { panic!("title is a text prim") };
+    assert_eq!(font.as_deref(), Some("Arial"));
+    assert!((*size - 18.0).abs() < 0.01);
+    assert!(*bold && *italic && *underline);
+    assert_eq!(*color, [0xCC, 0x22, 0x33, 0xFF]);
+    assert_eq!(*align, HAlign::Left);
+    assert!(*x < 100.0, "left-aligned title should sit near left margin, got x={x}");
 
     // Legend inherits ChartArea font ("Georgia") while using its own size, italic, and colour.
     let legend_prim = rendered.prims.iter().find(|p| matches!(p, Prim::Text { text, .. } if text == "North")).expect("legend text prim");
-    match legend_prim {
-        Prim::Text { size, color, italic, font, .. } => {
-            assert_eq!(font.as_deref(), Some("Georgia"));
-            assert!((*size - 11.0).abs() < 0.01);
-            assert!(*italic);
-            assert_eq!(*color, [0x11, 0x55, 0x99, 0xFF]);
-        }
-        _ => unreachable!(),
-    }
+    let Prim::Text { size, color, italic, font, .. } = legend_prim else { panic!("legend entry is a text prim") };
+    assert_eq!(font.as_deref(), Some("Georgia"));
+    assert!((*size - 11.0).abs() < 0.01);
+    assert!(*italic);
+    assert_eq!(*color, [0x11, 0x55, 0x99, 0xFF]);
 
     // X-axis tick label uses bold + 10pt + inherited Georgia font.
     let x_tick = rendered.prims.iter().find(|p| matches!(p, Prim::Text { text, .. } if text == "Q1")).expect("x-axis tick prim");
-    match x_tick {
-        Prim::Text { size, bold, font, .. } => {
-            assert_eq!(font.as_deref(), Some("Georgia"));
-            assert!((*size - 10.0).abs() < 0.01);
-            assert!(*bold);
-        }
-        _ => unreachable!(),
-    }
+    let Prim::Text { size, bold, font, .. } = x_tick else { panic!("x-axis tick is a text prim") };
+    assert_eq!(font.as_deref(), Some("Georgia"));
+    assert!((*size - 10.0).abs() < 0.01);
+    assert!(*bold);
 }

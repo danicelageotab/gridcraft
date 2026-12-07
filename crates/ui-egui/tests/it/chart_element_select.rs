@@ -109,16 +109,12 @@ fn clicking_chart_elements_selects_and_formats_them_via_home_ribbon_and_pane() {
         let data = gridcraft_chart::resolve(&d.wb, si, ch);
         let prims = gridcraft_chart::render(ch, &data, ch.anchor.width, ch.anchor.height, &ApproxMeasure);
         let title_prim = prims.iter().find(|p| matches!(p, Prim::Text { text, .. } if text == "Sales Overview")).unwrap();
-        match title_prim {
-            Prim::Text { font, size, italic, underline, color, align, .. } => {
-                assert_eq!(font.as_deref(), Some("Georgia"));
-                assert!((*size - 20.0).abs() < 0.01);
-                assert!(*italic && *underline);
-                assert_eq!(*color, [0xCC, 0x22, 0x33, 0xFF]);
-                assert_eq!(*align, HAlign::Left);
-            }
-            _ => unreachable!(),
-        }
+        let Prim::Text { font, size, italic, underline, color, align, .. } = title_prim else { panic!("title is a text prim") };
+        assert_eq!(font.as_deref(), Some("Georgia"));
+        assert!((*size - 20.0).abs() < 0.01);
+        assert!(*italic && *underline);
+        assert_eq!(*color, [0xCC, 0x22, 0x33, 0xFF]);
+        assert_eq!(*align, HAlign::Left);
     }
 
     // Format Chart pane header reflects the selected sub-element.

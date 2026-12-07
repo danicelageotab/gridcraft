@@ -1063,7 +1063,7 @@ pub(super) fn object_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
                 }
                 items.push(("-".into(), ""));
             }
-            items.push((if kind == "chart" { "Delete Chart" } else { "Delete" }.into(), "object.delete"));
+            items.push(("Delete".into(), "object.delete"));
             if kind == "chart" {
                 items.extend([("-".into(), ""), ("Select Data…".into(), "ui:selectData"), ("Format Chart Area…".into(), "ui:formatChartArea")]);
             }

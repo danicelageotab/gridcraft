@@ -139,6 +139,16 @@ impl BarSink {
     fn pos(&self, c: f32) -> f32 {
         if self.horizontal { c + self.nslots * self.bw / 2.0 - (self.k + 1.0) * self.bw } else { c - self.nslots * self.bw / 2.0 + self.k * self.bw }
     }
+    fn push_region(&self, ctx: &mut Ctx, series_idx: usize, c: f32, lo: f32, len: f32) {
+        let pos = self.pos(c);
+        let w = self.bw.max(4.0);
+        let l = len.max(4.0);
+        if self.horizontal {
+            ctx.push_region(ChartElement::Series(series_idx), lo, pos, l, w);
+        } else {
+            ctx.push_region(ChartElement::Series(series_idx), pos, lo, w, l);
+        }
+    }
     /// This series' strip of a pixel column (offset, length) when the columns hold several
     /// clustered series, in the direction the slots run.
     fn band(&self) -> Option<(f32, f32)> {
@@ -271,18 +281,6 @@ fn draw_bar_label(ctx: &mut Ctx, bl: &BarLabelCtx, text: &str) {
     let align = (st.align.unwrap_or(default_h), st.valign.unwrap_or(default_v));
     ctx.text_styled(x, y, text, &st, color, align);
     ctx.push_text_region(ChartElement::DataLabels(bl.series_idx), x, y, text, &st, align);
-}
-
-fn push_bar_region(ctx: &mut Ctx, series_idx: usize, horizontal: bool, c: f32, lo: f32, len: f32, bw: f32, nslots: f32, k: f32) {
-    let w = bw.max(4.0);
-    let l = len.max(4.0);
-    if horizontal {
-        let y = c + nslots * bw / 2.0 - (k + 1.0) * bw;
-        ctx.push_region(ChartElement::Series(series_idx), lo, y, l, w);
-    } else {
-        let x = c - nslots * bw / 2.0 + k * bw;
-        ctx.push_region(ChartElement::Series(series_idx), x, lo, w, l);
-    }
 }
 
 fn push_point_regions(ctx: &mut Ctx, series_idx: usize, pts: &[Option<[f32; 2]>]) {
@@ -563,7 +561,7 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
                         let fill = style.0;
                         sink.bar(ctx, cull, c, lo, len, style);
                         if j % region_step == 0 {
-                            push_bar_region(ctx, i, horizontal, c, lo, len, bw, nslots, k);
+                            sink.push_region(ctx, i, c, lo, len);
                         }
                         if labels_on
                             && let Some(v) = s.values.get(j).copied().flatten()
