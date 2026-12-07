@@ -481,7 +481,7 @@ fn is_root(owner: Owner, r: &PreservedRel) -> bool {
     !REWRITTEN.contains(&k.as_str())
         && match owner {
             Owner::Package => true,
-            Owner::Workbook => !listed(WORKBOOK_ELEMENT_KINDS),
+            Owner::Workbook => k != "connections" && !listed(WORKBOOK_ELEMENT_KINDS),
             Owner::Sheet => sheet_element(r).is_none() && !listed(SHEET_WRITTEN),
         }
 }

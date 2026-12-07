@@ -167,6 +167,7 @@ fn a_table_header_keeps_runs_that_spell_its_column_name() {
         formula: None,
         unique_name: None,
         query_field_id: None,
+        query_source_id: None,
         xml: None,
     };
     // A header cell is saved with its column's name, here the cell's own text.

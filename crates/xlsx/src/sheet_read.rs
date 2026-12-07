@@ -1442,7 +1442,7 @@ mod tests {
     }
 
     fn read_test_sheet(cx: &mut Ctx<'_>) -> Result<(Sheet, crate::controls::ReadControls), IoError> {
-        let mut kept = crate::passthrough::KeptReader::new(cx, &crate::xml::El::default());
+        let mut kept = crate::passthrough::KeptReader::new(cx, &crate::xml::El::default(), "xl/workbook.xml");
         read_sheet(cx, &mut kept, "xl/worksheets/sheet1.xml", "Data")
     }
 

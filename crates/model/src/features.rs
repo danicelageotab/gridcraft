@@ -69,6 +69,10 @@ pub struct TableColumn {
     /// the column; inserted columns have none.
     #[serde(default)]
     pub query_field_id: Option<u32>,
+    /// Original XLSX column ID, scoped to the preserved query. It follows the column even
+    /// without a forward query field ID and is never assigned to a newly inserted column.
+    #[serde(skip)]
+    pub query_source_id: Option<u32>,
     /// Binding to an element of an XML map. It moves with the column and goes when the column is
     /// deleted; inserted columns are unmapped.
     #[serde(default)]

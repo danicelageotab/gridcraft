@@ -4034,6 +4034,7 @@ fn subtotal_skips_filtered_rows() {
             formula: None,
             unique_name: None,
             query_field_id: None,
+            query_source_id: None,
             xml: None,
         }],
         style: String::new(),
@@ -6315,6 +6316,7 @@ fn vlookup_hlookup_and_lookup_do_not_trigger_false_circular_refs_across_unused_c
                 formula: None,
                 unique_name: None,
                 query_field_id: None,
+                query_source_id: None,
                 xml: None,
             })
             .collect(),

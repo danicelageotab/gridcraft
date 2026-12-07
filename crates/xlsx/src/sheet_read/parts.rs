@@ -44,7 +44,8 @@ pub(super) fn from_craft_table(cx: &mut Ctx<'_>, t: &craft_xlsx::Table) -> (Tabl
                 totals_label,
                 formula: c.calculated_formula.as_ref().map(|(f, _)| from_file(f.trim())),
                 unique_name: c.unique_name.clone(),
-                query_field_id: c.query_table_field_id,
+                query_field_id: None,
+                query_source_id: None,
                 xml,
             }
         })

@@ -1,5 +1,5 @@
 use gridcraft_core::{CellRef, RangeRef, Value};
-use gridcraft_model::Workbook;
+use gridcraft_model::{TableColumn, Workbook};
 
 use super::*;
 
@@ -110,6 +110,7 @@ fn excel_query_follows_its_table_and_sheet_through_rename_and_reorder() {
     plain.table_type = None;
     for col in &mut plain.columns {
         col.query_field_id = None;
+        col.query_source_id = None;
     }
     wb.sheet_mut(0).unwrap().tables.insert(0, plain);
     wb.rename_table(0, 1, "RenamedOutput");
@@ -221,6 +222,37 @@ fn pack(u: &Unpacked) -> Vec<u8> {
     make_zip(&u.parts.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect::<Vec<_>>())
 }
 
+#[test]
+fn a_query_cannot_outlive_its_connections_under_the_kept_byte_limit() {
+    let mut source = Unpacked::new(LOADED);
+    let connections = "xl/connections.xml";
+    let padded = source.text(connections).replace("</connections>", &format!("<!--{}--></connections>", " ".repeat(2048)));
+    let connection_bytes = padded.len();
+    source.parts.insert(connections.into(), padded.into_bytes());
+    let table = source.text(TABLE).replace(" tableType=\"queryTable\"", " tableType=\"queryTable\" connectionId=\"1\"");
+    source.parts.insert(TABLE.into(), table.into_bytes());
+    let bytes = pack(&source);
+    // The query could fit on its own, but with either side of the dependency missing, only the
+    // plain output table should be emitted.
+    for budget in [connection_bytes - 1, connection_bytes] {
+        let (wb, report) = crate::passthrough::KEPT_TOTAL_FOR_TEST.with(|limit| {
+            let prior = limit.replace(budget);
+            let read = read_xlsx(&bytes);
+            limit.set(prior);
+            read.unwrap()
+        });
+        assert!(report.warnings.iter().any(|w| w.contains("kept as a plain table")), "{:?}", report.warnings);
+        save_twice(wb, |u| {
+            u.assert_valid();
+            let (path, table) = table_link(u, "Sheet1", "Loaded");
+            assert_eq!(table.attr("tableType"), None);
+            assert_eq!(table.attr("connectionId"), None);
+            assert!(u.rels(&path).is_empty());
+            assert_eq!(u.rels(WORKBOOK).iter().any(|r| r.1.ends_with("/connections")), budget == connection_bytes);
+        });
+    }
+}
+
 fn utf16(xml: &str) -> Vec<u8> {
     [0xff, 0xfe].into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect()
 }
@@ -286,16 +318,18 @@ fn an_unreadable_sibling_does_not_drop_a_utf16_query_and_its_own_relationships()
 
 #[test]
 fn a_renumbered_query_keeps_reverse_only_fields_clipped_fields_and_extension_attributes() {
-    let mut source = Unpacked::new(LOADED);
+    let mut source = reverse_only_query();
     let table = source
         .text(TABLE)
         .replace("id=\"3\" xr3:", "id=\"1\" xr3:")
         .replace("id=\"4\" xr3:", "id=\"2\" xr3:")
-        .replace(" queryTableFieldId=\"2\"", "")
         .replace(" mc:Ignorable=\"xr xr3\"", " xmlns:p=\"urn:vendor\" mc:Ignorable=\"xr xr3 p\" p:source=\"a &amp; b\"")
         .replace("<tableColumns count=\"2\">", "<tableColumns count=\"2\"><p:tableColumn p:note=\"foreign\"/>")
         .replace(" tableType=\"queryTable\"", " tableType=\"queryTable\" connectionId=\"1\"");
     source.parts.insert(TABLE.into(), table.into_bytes());
+    let original_table = craft_xml::parse(&source.parts[TABLE]).unwrap();
+    let original_columns = original_table.child("tableColumns").unwrap();
+    let original_b_uid = original_columns.children("tableColumn").nth(1).unwrap().attr("xr3:uid").unwrap();
     let query = source
         .text(QUERY)
         .replace("UTF-8", "UTF-16")
@@ -305,6 +339,7 @@ fn a_renumbered_query_keeps_reverse_only_fields_clipped_fields_and_extension_att
         .replace("</queryTableFields>", "<queryTableField id=\"7\" name=\"Hidden\" clipped=\"1\"/></queryTableFields>");
     source.parts.insert(QUERY.into(), utf16(&query));
     let (mut wb, _) = read_xlsx(&pack(&source)).unwrap();
+    wb.sheet_mut(0).unwrap().tables[0].columns[1].name = "Renamed".into();
     wb.sheet_mut(0).unwrap().tables[0].columns.swap(0, 1);
     save_twice(wb, |u| {
         let (table_path, table) = table_link(u, "Sheet1", "Loaded");
@@ -312,10 +347,13 @@ fn a_renumbered_query_keeps_reverse_only_fields_clipped_fields_and_extension_att
         assert_eq!(table.attr("connectionId"), Some("1"));
         assert_eq!(table.attr("xmlns:p"), Some("urn:vendor"));
         assert_eq!(table.attr("p:source"), Some("a & b"));
-        let columns =
-            table.child("tableColumns").unwrap().children("tableColumn").map(|c| (c.attr("name"), c.attr("queryTableFieldId"))).collect::<Vec<_>>();
-        assert_eq!(columns, [(Some("B"), None), (Some("A"), Some("1"))]);
-        assert!(table.child("tableColumns").unwrap().children("tableColumn").all(|c| c.attr("xr3:uid").is_some() && c.attr("p:note").is_none()));
+        let columns = table.child("tableColumns").unwrap().children("tableColumn").collect::<Vec<_>>();
+        assert_eq!(columns[0].attr("name"), Some("Renamed"));
+        assert_eq!(columns[0].attr("queryTableFieldId"), None);
+        assert_eq!(columns[0].attr("xr3:uid"), Some(original_b_uid));
+        assert_eq!(columns[1].attr("name"), Some("A"));
+        assert_eq!(columns[1].attr("queryTableFieldId"), Some("1"));
+        assert!(columns.iter().all(|c| c.attr("xr3:uid").is_some() && c.attr("p:note").is_none()));
         let query_path = target(u, &table_path, "queryTable");
         let text = u.text(&query_path);
         assert!(text.contains("encoding=\"UTF-8\""));
@@ -328,4 +366,45 @@ fn a_renumbered_query_keeps_reverse_only_fields_clipped_fields_and_extension_att
         assert_eq!(ids, [(Some(1), Some(2), false), (Some(2), Some(1), false), (Some(7), None, true)]);
         assert_workbook_query(u, &source, true);
     });
+}
+
+fn reverse_only_query() -> Unpacked {
+    let mut source = Unpacked::new(LOADED);
+    let table = source.text(TABLE).replace(" queryTableFieldId=\"2\"", "");
+    source.parts.insert(TABLE.into(), table.into_bytes());
+    source
+}
+
+#[test]
+fn a_replacement_column_does_not_inherit_a_reverse_only_field_or_uid() {
+    let source = reverse_only_query();
+    let bytes = pack(&source);
+    for name in ["B", "Replacement"] {
+        let (mut wb, _) = read_xlsx(&bytes).unwrap();
+        let table = &mut wb.sheet_mut(0).unwrap().tables[0];
+        table.columns[1] = TableColumn {
+            name: name.into(),
+            totals: Default::default(),
+            totals_label: None,
+            formula: None,
+            unique_name: None,
+            query_field_id: None,
+            query_source_id: None,
+            xml: None,
+        };
+        save_twice(wb, |u| {
+            u.assert_valid();
+            let (path, table) = table_link(u, "Sheet1", "Loaded");
+            let columns = table.child("tableColumns").unwrap();
+            let replacement = columns.children("tableColumn").nth(1).unwrap();
+            assert_eq!(replacement.attr("name"), Some(name));
+            assert_eq!(replacement.attr("xr3:uid"), None);
+            assert_eq!(replacement.attr("queryTableFieldId"), None);
+            let query = xml::parse(&u.parts[&target(u, &path, "queryTable")]).unwrap();
+            let fields = query.path(&["queryTableRefresh", "queryTableFields"]).unwrap();
+            assert_eq!(fields.attr_u32("count"), Some(1));
+            let ids = fields.kids("queryTableField").map(|f| (f.attr_u32("id"), f.attr_u32("tableColumnId"))).collect::<Vec<_>>();
+            assert_eq!(ids, [(Some(1), Some(3))]);
+        });
+    }
 }

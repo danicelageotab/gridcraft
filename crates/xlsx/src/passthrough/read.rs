@@ -433,6 +433,8 @@ pub struct KeptReader {
     overrides: HashMap<String, String>,
     pub(super) budget: usize,
     parts_left: usize,
+    workbook_rels: Vec<PreservedRel>,
+    connections: Preserved,
     /// Whether a VML drawing draws more than notes, by part name: many sheets can point at one.
     vml_objects: HashMap<String, Result<bool, String>>,
     /// Whether the workbook lists custom views: only then can its sheets hold `<customSheetViews>`,
@@ -451,7 +453,7 @@ impl KeptReader {
         self.on
     }
 
-    pub fn new(cx: &mut Ctx<'_>, wb_xml: &xml::El) -> KeptReader {
+    pub fn new(cx: &mut Ctx<'_>, wb_xml: &xml::El, wb_part: &str) -> KeptReader {
         let mut k = KeptReader {
             on: true,
             strict: false,
@@ -459,6 +461,8 @@ impl KeptReader {
             overrides: HashMap::new(),
             budget: kept_total(),
             parts_left: MAX_KEPT_PARTS,
+            workbook_rels: vec![],
+            connections: Preserved::default(),
             vml_objects: HashMap::new(),
             custom_views: wb_xml.child(SLOT_CUSTOM_WORKBOOK_VIEWS).is_some(),
             value_cells: 0,
@@ -481,6 +485,19 @@ impl KeptReader {
             }
             None => k.on = false,
         }
+        let wb_rels = raw_rels(cx, wb_part).unwrap_or_default();
+        if k.on {
+            // Reserve the workbook dependency before sheets can keep queries that use it.
+            let mut connections = Preserved::default();
+            let mut seen = HashSet::new();
+            for r in wb_rels.iter().filter(|r| !r.external && is_kind(r, &["connections"])) {
+                if let Err(why) = k.keep(cx, &mut connections, std::slice::from_ref(r), &mut seen) {
+                    cx.warn(format!("connections part {} was dropped: {why}", r.target));
+                }
+            }
+            k.connections = connections;
+        }
+        k.workbook_rels = wb_rels;
         k
     }
 
@@ -671,8 +688,8 @@ impl KeptReader {
         file_to_model: &[Option<usize>],
         names_by_file: &[Option<&str>],
     ) -> Option<Arc<Preserved>> {
+        let wb_rels = std::mem::take(&mut self.workbook_rels);
         if !self.on {
-            let wb_rels = raw_rels(cx, wb_part).unwrap_or_default();
             for KeptEntry { se, kind, .. } in kept_sheet_entries(wb_xml, &wb_rels, file_to_model) {
                 cx.warn(format!("{} \"{}\" was skipped and is not kept on save", sheet_label(kind), se.attr("name").unwrap_or("")));
             }
@@ -681,8 +698,8 @@ impl KeptReader {
             }
             return None;
         }
-        let mut p = Preserved::default();
-        let mut seen = HashSet::new();
+        let mut p = std::mem::take(&mut self.connections);
+        let mut seen = p.parts.iter().map(|part| normalize(&part.name)).collect();
         // Package root: custom document properties, the thumbnail, sensitivity labels, ribbon
         // customisation, task panes… everything but the parts GridCraft writes itself.
         if let Ok(root) = raw_rels(cx, "") {
@@ -708,7 +725,6 @@ impl KeptReader {
                 }
             }
         }
-        let wb_rels = raw_rels(cx, wb_part).unwrap_or_default();
         for r in wb_rels.iter().filter(|r| is_root(Owner::Workbook, r)) {
             if let Err(why) = self.keep(cx, &mut p, std::slice::from_ref(r), &mut seen) {
                 cx.warn(format!("{} part {} was dropped: {why}", kind(&r.rel_type), r.target));
@@ -1176,7 +1192,12 @@ impl KeptReader {
         };
         let mut seen = HashSet::new();
         for r in rels.iter().filter(|r| is_root(Owner::Sheet, r)) {
-            if let Err(why) = self.keep(cx, &mut p, std::slice::from_ref(r), &mut seen) {
+            let kept = if is_kind(r, &["queryTable"]) && self.connections.rels.is_empty() {
+                Err("the workbook's data connections were not kept".into())
+            } else {
+                self.keep(cx, &mut p, std::slice::from_ref(r), &mut seen)
+            };
+            if let Err(why) = kept {
                 cx.warn(format!("sheet \"{name}\": {} was dropped: {why}", kind(&r.rel_type)));
             }
         }
@@ -1352,14 +1373,18 @@ impl KeptReader {
         if children.is_empty() && !is_query {
             return None;
         }
+        let mut ids = HashSet::new();
         let columns: Option<Vec<_>> = source
             .columns
             .iter()
             .zip(&model.columns)
-            .map(|(c, model)| Some(PreservedTableColumn { name: model.name.clone(), id: c.id?, query_field_id: model.query_field_id, attrs: vec![] }))
+            .map(|(c, model)| {
+                let id = c.id.filter(|&id| ids.insert(id))?;
+                Some(PreservedTableColumn { name: model.name.clone(), id, query_field_id: c.query_table_field_id, attrs: vec![] })
+            })
             .collect();
         let Some(columns) = columns else {
-            cx.warn(format!("sheet {sheet:?}: the attachments of {part} were dropped: the table's columns are not numbered"));
+            cx.warn(format!("sheet {sheet:?}: the attachments of {part} were dropped: the table's columns are not uniquely numbered"));
             return None;
         };
         let mut table = PreservedTable { uid: model.uid.get(), range: model.range, columns, ..Default::default() };
@@ -1369,6 +1394,9 @@ impl KeptReader {
         let query = |r: &PreservedRel| !r.external && is_kind(r, &["queryTable"]);
         for r in children.iter().filter(|r| query(r)).chain(children.iter().filter(|r| !is_kind(r, &["queryTable"]) && !rewritten(r))) {
             if (has_query && query(r)) || table.rels.iter().any(|old| old.id == r.id) {
+                continue;
+            }
+            if query(r) && self.connections.rels.is_empty() {
                 continue;
             }
             let allowance = (self.budget, self.parts_left);
@@ -1398,13 +1426,22 @@ impl KeptReader {
                 }
             }
         }
-        if is_query {
-            if has_query {
+        if has_query {
+            if is_query {
                 model.table_type = source.table_type.clone();
                 model.connection_id = source.connection_id;
-            } else if !children.iter().any(query) {
-                cx.warn(format!("sheet {sheet:?}: {part} has no internal query table relationship"));
             }
+            for (column, original) in model.columns.iter_mut().zip(&table.columns) {
+                column.query_field_id = original.query_field_id;
+                column.query_source_id = Some(original.id);
+            }
+        } else if is_query {
+            let reason = if self.connections.rels.is_empty() {
+                "the workbook's data connections were not kept"
+            } else {
+                "no usable internal query table attachment"
+            };
+            cx.warn(format!("sheet {sheet:?}: {part} was kept as a plain table: {reason}"));
         }
         if table.rels.is_empty() {
             return None;

@@ -75,7 +75,17 @@ impl<'a> SheetKept<'a> {
     pub fn table_binding(&self, model: &Table, cols: &[String]) -> Option<TableBinding<'a>> {
         let table = self.p?.tables.iter().find(|t| t.uid == model.uid.get())?;
         let editable = model.query_table.is_some();
-        let original = match_columns(&table.columns, model, cols)?;
+        let original = if table.rels.iter().any(is_query_rel) {
+            let mut by_id: HashMap<_, _> = table.columns.iter().map(|c| (c.id, c)).collect();
+            let original: Vec<_> = (0..cols.len()).map(|i| by_id.remove(&model.columns.get(i)?.query_source_id?)).collect();
+            // An opaque query cannot lose columns: its XML can't be reconciled with the new IDs.
+            if !editable && !by_id.is_empty() {
+                return None;
+            }
+            original
+        } else {
+            match_other_columns(&table.columns, cols, model.columns.len())
+        };
         // Opaque parts may name a column by its original ID. The editable case can renumber
         // originally positional IDs, since we can reconcile the query XML with the new order.
         let positional = editable && table.columns.iter().enumerate().all(|(i, c)| c.id == i as u32 + 1);
@@ -364,7 +374,7 @@ impl TableBinding<'_> {
     }
 
     fn query_target(&self) -> Option<&str> {
-        self.table.rels.iter().find(|r| !r.external && is_kind(r, &["queryTable"])).map(|r| r.target.as_str())
+        self.table.rels.iter().find(|r| is_query_rel(r)).map(|r| r.target.as_str())
     }
 
     pub fn has_query(&self) -> bool {
@@ -411,39 +421,34 @@ impl TableBinding<'_> {
     }
 }
 
-/// Match query columns by field ID before considering headings. Editable query columns that lost
-/// their field must not hand their ID or Excel UID to a new unbound column in the same position.
-fn match_columns<'a>(file: &'a [PreservedTableColumn], table: &Table, cols: &[String]) -> Option<Vec<Option<&'a PreservedTableColumn>>> {
-    let editable = table.query_table.is_some();
-    let by_field: HashMap<u32, usize> = file.iter().enumerate().filter_map(|(i, c)| Some((c.query_field_id?, i))).collect();
-    let by_name: HashMap<String, usize> =
-        file.iter().enumerate().filter(|(_, c)| !editable || c.query_field_id.is_none()).map(|(i, c)| (c.name.to_lowercase(), i)).collect();
+fn is_query_rel(r: &PreservedRel) -> bool {
+    !r.external && is_kind(r, &["queryTable"])
+}
+
+/// Non-query attachments have no imported column identity in the model.
+fn match_other_columns<'a>(file: &'a [PreservedTableColumn], cols: &[String], modeled: usize) -> Vec<Option<&'a PreservedTableColumn>> {
+    let by_name: HashMap<_, _> = file.iter().enumerate().map(|(i, c)| (c.name.to_lowercase(), i)).collect();
     let mut taken = vec![false; file.len()];
     let mut found: Vec<_> = cols
         .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let field = table.columns.get(i).and_then(|c| c.query_field_id);
-            let j = field.and_then(|id| by_field.get(&id)).copied().or_else(|| by_name.get(&name.to_lowercase()).copied())?;
+        .map(|name| {
+            let j = *by_name.get(&name.to_lowercase())?;
             let slot = taken.get_mut(j).filter(|used| !**used)?;
             *slot = true;
             file.get(j)
         })
         .collect();
     // Unbound columns still follow a rename by position when no other column claimed that ID.
-    for (j, f) in found.iter_mut().enumerate().take(table.columns.len()) {
+    for (j, f) in found.iter_mut().enumerate().take(modeled) {
         if f.is_none()
-            && let Some(c) = file.get(j).filter(|c| !editable || c.query_field_id.is_none())
+            && let Some(c) = file.get(j)
             && let Some(slot) = taken.get_mut(j).filter(|used| !**used)
         {
             *slot = true;
             *f = Some(c);
         }
     }
-    if !editable && file.iter().zip(taken).any(|(c, used)| !used && c.query_field_id.is_some()) {
-        return None;
-    }
-    Some(found)
+    found
 }
 
 /// Where GridCraft's control entries go in a kept `<controls>` fragment: just before the close

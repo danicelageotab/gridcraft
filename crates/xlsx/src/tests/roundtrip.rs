@@ -310,6 +310,7 @@ fn sample() -> Workbook {
                 formula: None,
                 unique_name: None,
                 query_field_id: None,
+                query_source_id: None,
                 xml: None,
             },
             TableColumn {
@@ -319,6 +320,7 @@ fn sample() -> Workbook {
                 formula: None,
                 unique_name: None,
                 query_field_id: None,
+                query_source_id: None,
                 xml: None,
             },
             TableColumn {
@@ -328,6 +330,7 @@ fn sample() -> Workbook {
                 formula: Some("Q2*0.1".into()),
                 unique_name: None,
                 query_field_id: None,
+                query_source_id: None,
                 xml: None,
             },
         ],
@@ -1339,6 +1342,7 @@ fn writing_repairs_invalid_models() {
                 formula: None,
                 unique_name: None,
                 query_field_id: None,
+                query_source_id: None,
                 xml: None,
             },
             TableColumn {
@@ -1348,6 +1352,7 @@ fn writing_repairs_invalid_models() {
                 formula: None,
                 unique_name: None,
                 query_field_id: None,
+                query_source_id: None,
                 xml: None,
             },
         ],
@@ -2161,6 +2166,7 @@ fn table_newline_column_and_backslash_name_survive() {
         formula: None,
         unique_name: None,
         query_field_id: None,
+        query_source_id: None,
         xml: None,
     };
     s.tables.push(Table {
@@ -2214,6 +2220,7 @@ fn table_save_repairs_the_workbook_namespace() {
         formula: None,
         unique_name: None,
         query_field_id: None,
+        query_source_id: None,
         xml: None,
     };
     let table = |name: &str, r: &str| Table {
@@ -2280,6 +2287,7 @@ fn hidden_total_row_keeps_its_calculations() {
         formula: None,
         unique_name: None,
         query_field_id: None,
+        query_source_id: None,
         xml: None,
     };
     let mut wb = Workbook::new();
@@ -2364,6 +2372,7 @@ fn header_and_totals_table_without_data_row_survives() {
                 formula: None,
                 unique_name: None,
                 query_field_id: None,
+                query_source_id: None,
                 xml: None,
             },
             TableColumn {
@@ -2373,6 +2382,7 @@ fn header_and_totals_table_without_data_row_survives() {
                 formula: None,
                 unique_name: None,
                 query_field_id: None,
+                query_source_id: None,
                 xml: None,
             },
         ],
@@ -2683,6 +2693,7 @@ fn a_table_filter_criteria_survive_a_round_trip() {
             formula: None,
             unique_name: None,
             query_field_id: None,
+            query_source_id: None,
             xml: None,
         }],
         style: "TableStyleMedium2".into(),
@@ -2732,6 +2743,7 @@ fn a_partial_sheet_filter_is_not_folded_into_a_table() {
         formula: None,
         unique_name: None,
         query_field_id: None,
+        query_source_id: None,
         xml: None,
     };
     s.tables.push(Table {

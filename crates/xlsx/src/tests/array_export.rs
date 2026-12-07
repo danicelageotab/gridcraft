@@ -299,6 +299,7 @@ fn calculated_table_column_keeps_formula_and_cell_value() {
                 formula: None,
                 unique_name: None,
                 query_field_id: None,
+                query_source_id: None,
                 xml: None,
             },
             TableColumn {
@@ -308,6 +309,7 @@ fn calculated_table_column_keeps_formula_and_cell_value() {
                 formula: Some("A2*2".into()),
                 unique_name: None,
                 query_field_id: None,
+                query_source_id: None,
                 xml: None,
             },
         ],
@@ -359,6 +361,7 @@ fn this_row_references_are_written_in_long_form() {
                 formula: None,
                 unique_name: None,
                 query_field_id: None,
+                query_source_id: None,
                 xml: None,
             },
             TableColumn {
@@ -368,6 +371,7 @@ fn this_row_references_are_written_in_long_form() {
                 formula: Some("[@Input]*2".into()),
                 unique_name: None,
                 query_field_id: None,
+                query_source_id: None,
                 xml: None,
             },
         ],
@@ -558,6 +562,7 @@ fn implicit_intersection_metadata_distinguishes_table_rows_and_columns() {
                 formula: None,
                 unique_name: None,
                 query_field_id: None,
+                query_source_id: None,
                 xml: None,
             },
             TableColumn {
@@ -567,6 +572,7 @@ fn implicit_intersection_metadata_distinguishes_table_rows_and_columns() {
                 formula: Some("[@Input]*2".into()),
                 unique_name: None,
                 query_field_id: None,
+                query_source_id: None,
                 xml: None,
             },
         ],

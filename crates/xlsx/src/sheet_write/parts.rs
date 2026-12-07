@@ -693,6 +693,7 @@ mod tests {
             totals_label: None,
             formula: None,
             query_field_id: None,
+            query_source_id: None,
             unique_name: None,
             xml: None,
         };

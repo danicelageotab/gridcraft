@@ -714,6 +714,7 @@ fn grow_right(cx: &mut crate::cmd::Ctx, si: usize, ti: usize, new_range: RangeRe
                 formula: None,
                 unique_name: None,
                 query_field_id: None,
+                query_source_id: None,
                 xml: None,
             });
             cx.rebuild_deps = true;
