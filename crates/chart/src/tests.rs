@@ -61,6 +61,8 @@ fn chart(kind: ChartKind) -> Chart {
         by_rows: false,
         pivot: None,
         axis_number_formats: Default::default(),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
@@ -2947,4 +2949,92 @@ fn narrow_style_9_bars_retain_visible_fill() {
         assert_eq!(narrow_bars.len(), count, "Direct unmerged path must emit all {count} bars individually for {kind:?}");
         assert!(narrow_bars.iter().all(Option::is_none), "Narrow style 9 bars must omit the 1 px white outline: {narrow_bars:?}");
     }
+}
+
+#[test]
+fn long_category_labels_auto_rotate_to_show_all_names() {
+    // Reproduces GEOAPP-1964: 10 vehicle/asset names on a medium column chart used to drop most
+    // X-axis labels because horizontal-only stride skipped 2 out of every 3 labels.
+    let names: Vec<String> = (1..=10).map(|i| format!("Asset {i:02} - Fleet")).collect();
+    let values: Vec<f64> = (1..=10).map(|i| 10.0 + i as f64 * 5.0).collect();
+    let data = ChartData {
+        categories: names.clone(),
+        series: vec![series("Risk", &values, [0x25, 0x63, 0xEB, 0xFF], ChartKind::ColumnClustered)],
+        ..ChartData::default()
+    };
+    let mut c = chart(ChartKind::ColumnClustered);
+    c.legend = LegendPos::None;
+    c.x_title = None;
+    c.y_title = None;
+    let (prims, regions) = render_with_regions(&c, &data, 340.0, 240.0, &ApproxMeasure, &ChartLabels::default());
+    let x_texts: Vec<(&str, f32)> = prims
+        .iter()
+        .filter_map(|p| match p {
+            Prim::Text { text, rotation, .. } if text.starts_with("Asset ") => Some((text.as_str(), *rotation)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(x_texts.len(), names.len(), "All 10 asset labels should be rendered, got {x_texts:?}");
+    assert!(x_texts.iter().all(|(_, rot)| *rot < -0.1), "Auto-rotated labels must tilt rather than stay horizontal: {x_texts:?}");
+    assert!(regions.x_axis.is_some(), "X-axis interactive hit region should be recorded");
+    assert!(regions.y_axis.is_some(), "Y-axis interactive hit region should be recorded");
+}
+
+#[test]
+fn explicit_axis_style_controls_font_size_rotation_alignment_skip_and_hide() {
+    let names: Vec<String> = (1..=6).map(|i| format!("Truck {i:02} Alpha")).collect();
+    let values = vec![12.0, 18.0, 9.0, 25.0, 14.0, 20.0];
+    let data = ChartData {
+        categories: names.clone(),
+        series: vec![series("Score", &values, [0x10, 0x80, 0x60, 0xFF], ChartKind::ColumnClustered)],
+        ..ChartData::default()
+    };
+    let mut c = chart(ChartKind::ColumnClustered);
+    c.legend = LegendPos::None;
+    c.x_title = None;
+    c.y_title = None;
+
+    // Explicit font size + vertical rotation (-90°) + show-all interval.
+    c.x_axis = AxisStyle {
+        font_size: Some(7.5),
+        rotation: Some(-90.0),
+        hide_labels: false,
+        align: None,
+        tick_label_skip: Some(1),
+    };
+    let prims = render(&c, &data, 300.0, 240.0, &ApproxMeasure);
+    let rotated: Vec<(f32, f32)> = prims
+        .iter()
+        .filter_map(|p| match p {
+            Prim::Text { text, size, rotation, .. } if text.starts_with("Truck ") => Some((*size, *rotation)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rotated.len(), 6, "tick_label_skip=1 must render all 6 labels");
+    assert!(rotated.iter().all(|(sz, _)| (*sz - 7.5).abs() < 1e-3), "Font size must honor 7.5pt: {rotated:?}");
+    assert!(rotated.iter().all(|(_, r)| (*r + std::f32::consts::FRAC_PI_2).abs() < 1e-3), "Rotation must be -90 deg: {rotated:?}");
+
+    // Explicit horizontal (0°) + Left alignment + skip every 2nd label.
+    c.x_axis = AxisStyle {
+        font_size: Some(8.0),
+        rotation: Some(0.0),
+        hide_labels: false,
+        align: Some(AxisLabelAlign::Left),
+        tick_label_skip: Some(2),
+    };
+    let prims = render(&c, &data, 480.0, 220.0, &ApproxMeasure);
+    let horiz: Vec<(&str, HAlign, f32)> = prims
+        .iter()
+        .filter_map(|p| match p {
+            Prim::Text { text, align, rotation, .. } if text.starts_with("Truck ") => Some((text.as_str(), *align, *rotation)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(horiz.len(), 3, "tick_label_skip=2 over 6 items must render 3 labels: {horiz:?}");
+    assert!(horiz.iter().all(|(_, al, rot)| *al == HAlign::Left && *rot == 0.0), "{horiz:?}");
+
+    // Hiding X-axis labels suppresses all category texts.
+    c.x_axis.hide_labels = true;
+    let prims = render(&c, &data, 480.0, 220.0, &ApproxMeasure);
+    assert!(!prims.iter().any(|p| matches!(p, Prim::Text { text, .. } if text.starts_with("Truck "))));
 }

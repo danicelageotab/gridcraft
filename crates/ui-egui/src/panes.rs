@@ -359,6 +359,110 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
             }
         });
     });
+    let expand_axis = if app.grid.chart_axis_expand {
+        app.grid.chart_axis_expand = false;
+        app.grid.chart_axis_focus.filter(|(cid, _)| *cid == id).map(|(_, ax)| ax)
+    } else {
+        None
+    };
+    let x_header = egui::CollapsingHeader::new(lang.tr("Horizontal Axis"))
+        .id_salt(("gridcraft.chart_x_axis", id))
+        .open(if expand_axis == Some(crate::grid::ChartAxisTarget::X) { Some(true) } else { None });
+    x_header.show(ui, |ui| {
+        let mut show = !chart.x_axis.hide_labels;
+        if ui.checkbox(&mut show, lang.tr("Show labels")).changed() {
+            app.run_or_alert("chart.set", json!({"chart": id, "xAxisHideLabels": !show}));
+        }
+        ui.horizontal(|ui| {
+            let lbl = ui.label(lang.tr("Font size:"));
+            let cur_sz = chart.x_axis.font_size.unwrap_or(9.0);
+            let mut sz = cur_sz;
+            let r = ui.add(egui::DragValue::new(&mut sz).speed(0.5).range(4.0..=72.0).suffix(" pt")).labelled_by(lbl.id);
+            if r.changed() && (sz - cur_sz).abs() > 0.01 {
+                app.run_or_alert("chart.set", json!({"chart": id, "xAxisFontSize": sz}));
+            }
+            if ui.selectable_label(chart.x_axis.font_size.is_none(), lang.tr("Auto")).clicked() && chart.x_axis.font_size.is_some() {
+                app.run_or_alert("chart.set", json!({"chart": id, "xAxisFontSize": Json::Null}));
+            }
+        });
+        ui.label(lang.tr("Text direction:"));
+        ui.horizontal_wrapped(|ui| {
+            let rot = chart.x_axis.rotation;
+            if ui.selectable_label(rot.is_none(), lang.tr("Auto")).clicked() && rot.is_some() {
+                app.run_or_alert("chart.set", json!({"chart": id, "xAxisRotation": Json::Null}));
+            }
+            for (label, deg) in [("Horizontal (0°)", 0.0f32), ("Angled (-45°)", -45.0), ("Vertical (-90°)", -90.0), ("Rotated (90°)", 90.0)] {
+                let active = rot.is_some_and(|r| (r - deg).abs() < 0.5);
+                if ui.selectable_label(active, lang.tr(label)).clicked() && !active {
+                    app.run_or_alert("chart.set", json!({"chart": id, "xAxisRotation": deg}));
+                }
+            }
+        });
+        let mut deg = chart.x_axis.rotation.unwrap_or(0.0).round() as i32;
+        let deg_draft = egui::Id::unique(("gridcraft.chart_x_rot_draft", id));
+        let cur_deg = ui.data_mut(|d| d.get_temp::<i32>(deg_draft)).unwrap_or(deg);
+        deg = cur_deg;
+        let sl = ui.add(egui::Slider::new(&mut deg, -90..=90).suffix("°").text(lang.tr("Angle")));
+        if sl.drag_stopped() || sl.clicked() || sl.lost_focus() {
+            ui.data_mut(|d| d.remove::<i32>(deg_draft));
+            if !crate::framework::escape_pressed(ui.ctx()) && chart.x_axis.rotation.is_none_or(|r| (r - deg as f32).abs() >= 0.5) {
+                app.run_or_alert("chart.set", json!({"chart": id, "xAxisRotation": deg}));
+            }
+        } else if sl.dragged() || sl.has_focus() {
+            ui.data_mut(|d| d.insert_temp(deg_draft, deg));
+        } else {
+            ui.data_mut(|d| d.remove::<i32>(deg_draft));
+        }
+        ui.horizontal(|ui| {
+            ui.label(lang.tr("Alignment:"));
+            let cur = chart.x_axis.align.unwrap_or(gridcraft_chart::AxisLabelAlign::Center);
+            for (label, val, variant) in [
+                ("Left", "left", gridcraft_chart::AxisLabelAlign::Left),
+                ("Center", "center", gridcraft_chart::AxisLabelAlign::Center),
+                ("Right", "right", gridcraft_chart::AxisLabelAlign::Right),
+            ] {
+                if ui.selectable_label(cur == variant, lang.tr(label)).clicked() && cur != variant {
+                    app.run_or_alert("chart.set", json!({"chart": id, "xAxisAlign": val}));
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let lbl = ui.label(lang.tr("Interval:"));
+            if ui.selectable_label(chart.x_axis.tick_label_skip.is_none(), lang.tr("Auto")).clicked() && chart.x_axis.tick_label_skip.is_some() {
+                app.run_or_alert("chart.set", json!({"chart": id, "xAxisLabelSkip": Json::Null}));
+            }
+            if ui.selectable_label(chart.x_axis.tick_label_skip == Some(1), lang.tr("All")).clicked() && chart.x_axis.tick_label_skip != Some(1) {
+                app.run_or_alert("chart.set", json!({"chart": id, "xAxisLabelSkip": 1}));
+            }
+            let cur_skip = chart.x_axis.tick_label_skip.unwrap_or(1);
+            let mut skip = cur_skip;
+            let r = ui.add(egui::DragValue::new(&mut skip).range(1..=100).prefix("Every ")).labelled_by(lbl.id);
+            if r.changed() && skip != cur_skip {
+                app.run_or_alert("chart.set", json!({"chart": id, "xAxisLabelSkip": skip}));
+            }
+        });
+    });
+    let y_header = egui::CollapsingHeader::new(lang.tr("Vertical Axis"))
+        .id_salt(("gridcraft.chart_y_axis", id))
+        .open(if expand_axis == Some(crate::grid::ChartAxisTarget::Y) { Some(true) } else { None });
+    y_header.show(ui, |ui| {
+        let mut show = !chart.y_axis.hide_labels;
+        if ui.checkbox(&mut show, lang.tr("Show labels")).changed() {
+            app.run_or_alert("chart.set", json!({"chart": id, "yAxisHideLabels": !show}));
+        }
+        ui.horizontal(|ui| {
+            let lbl = ui.label(lang.tr("Font size:"));
+            let cur_sz = chart.y_axis.font_size.unwrap_or(9.0);
+            let mut sz = cur_sz;
+            let r = ui.add(egui::DragValue::new(&mut sz).speed(0.5).range(4.0..=72.0).suffix(" pt")).labelled_by(lbl.id);
+            if r.changed() && (sz - cur_sz).abs() > 0.01 {
+                app.run_or_alert("chart.set", json!({"chart": id, "yAxisFontSize": sz}));
+            }
+            if ui.selectable_label(chart.y_axis.font_size.is_none(), lang.tr("Auto")).clicked() && chart.y_axis.font_size.is_some() {
+                app.run_or_alert("chart.set", json!({"chart": id, "yAxisFontSize": Json::Null}));
+            }
+        });
+    });
     ui.collapsing("Data Table", |ui| {
         let supported = chart.supports_data_table();
         let mut on = chart.data_table.is_some();

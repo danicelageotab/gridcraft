@@ -1158,6 +1158,8 @@ mod tests {
                 by_rows: false,
                 pivot: None,
                 axis_number_formats: Default::default(),
+                x_axis: Default::default(),
+                y_axis: Default::default(),
                 pivot_label_formats: Default::default(),
                 area_style: Default::default(),
                 user_shapes: Default::default(),
