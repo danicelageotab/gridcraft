@@ -2,7 +2,7 @@
 //! Axis expanded, and lets the user adjust rotation, alignment, and font size.
 
 use egui::{Event, Modifiers, PointerButton, accesskit::Role, vec2};
-use egui_kittest::kittest::{NodeT, Queryable as _};
+use egui_kittest::kittest::Queryable as _;
 use gridcraft_engine::Session;
 use gridcraft_engine::core::CellRef;
 use gridcraft_engine::model::AxisLabelAlign;
@@ -42,17 +42,16 @@ fn clicking_x_axis_labels_opens_horizontal_axis_formatting_and_applies_changes()
         crate::common::app(session),
     );
     h.run_steps(4);
-
-    // Click in the bottom X-axis label strip of the chart.
-    let click_pos = {
+    // Click inside the X-axis label strip (just above the bottom legend).
+    let (x_axis_click, body_click) = {
         let app = h.state();
         let sh = app.session.doc().unwrap().wb.active().unwrap();
         let geo = Geo::new(sh, app.grid.rect.unwrap(), app.view().scroll);
         let a = sh.charts.iter().find(|c| c.id == id).unwrap().anchor;
         let min = geo.cell_rect(sh, CellRef::parse("D3").unwrap()).min + vec2(a.dx, a.dy) * geo.z;
-        min + vec2(a.width * 0.5, a.height - 20.0) * geo.z
+        (min + vec2(a.width * 0.5, a.height - 55.0) * geo.z, min + vec2(a.width * 0.5, a.height * 0.3) * geo.z)
     };
-    click_at(&mut h, click_pos);
+    click_at(&mut h, x_axis_click);
 
     assert_eq!(h.state().selected_chart(), Some(id));
     assert_eq!(h.state().grid.chart_axis_focus, Some((id, ChartAxisTarget::X)));
@@ -71,7 +70,14 @@ fn clicking_x_axis_labels_opens_horizontal_axis_formatting_and_applies_changes()
         .click();
     h.run_steps(3);
 
-    let ch = h.state().session.doc().unwrap().wb.active().unwrap().charts.iter().find(|c| c.id == id).unwrap();
-    assert_eq!(ch.x_axis.rotation, Some(-90.0));
-    assert_eq!(ch.x_axis.align, Some(AxisLabelAlign::Left));
+    {
+        let ch = h.state().session.doc().unwrap().wb.active().unwrap().charts.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(ch.x_axis.rotation, Some(-90.0));
+        assert_eq!(ch.x_axis.align, Some(AxisLabelAlign::Left));
+    }
+
+    // Clicking the chart plot body clears axis focus while keeping the chart selected.
+    click_at(&mut h, body_click);
+    assert_eq!(h.state().selected_chart(), Some(id));
+    assert_eq!(h.state().grid.chart_axis_focus, None);
 }
