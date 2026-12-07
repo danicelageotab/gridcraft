@@ -158,12 +158,12 @@ impl Tables {
         self.index.meeting(sheet, range, hits);
     }
 
+    pub fn on_sheet(&self, sheet: usize) -> impl Iterator<Item = (CellRef, Layout)> + '_ {
+        self.layouts.range((sheet, CellRef::default())..=(sheet, CellRef::new(u32::MAX, u32::MAX))).map(|(&(_, anchor), &layout)| (anchor, layout))
+    }
+
     pub fn bounds(&self, sheet: usize) -> Option<RangeRef> {
-        self.layouts
-            .range((sheet, CellRef::default())..=(sheet, CellRef::new(u32::MAX, u32::MAX)))
-            .filter(|(_, layout)| layout.enumerable())
-            .map(|(_, layout)| layout.range)
-            .reduce(|a, b| a.union(&b))
+        self.on_sheet(sheet).filter(|(_, layout)| layout.enumerable()).map(|(_, layout)| layout.range).reduce(|a, b| a.union(&b))
     }
 
     pub fn automatic_anchors(&self) -> impl Iterator<Item = Key> + '_ {

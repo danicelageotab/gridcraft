@@ -360,10 +360,11 @@ pub(super) fn check_excel_table_range(calc: &Calc, sheet: usize, range: RangeRef
     Ok(())
 }
 
-pub(super) fn data_table_conflicts(sheet: &Sheet, body: RangeRef) -> bool {
+pub(super) fn data_table_conflicts(sheet: &Sheet, body: RangeRef, moving: Option<RangeRef>) -> bool {
     sheet.merges.iter().any(|r| r.intersects(&body))
         || sheet.spill_ranges.values().any(|r| r.intersects(&body))
         || sheet.tables.iter().any(|t| t.range.intersects(&body))
+        || super::legacy_array_ranges(sheet).any(|r| r.intersects(&body) && moving.is_none_or(|src| !src.contains_range(&r)))
 }
 
 fn data_table(s: &mut Session, p: &Json) -> Result<Json> {
@@ -390,9 +391,17 @@ fn data_table(s: &mut Session, p: &Json) -> Result<Json> {
     if row_in.is_some() && row_in == col_in {
         return Err(EngineError::Other("Input cell reference is not valid.".into()));
     }
-    let sheet = s.doc()?.wb.sheet(si).ok_or(EngineError::NoDocument)?;
+    let doc = s.doc()?;
+    let sheet = doc.wb.sheet(si).ok_or(EngineError::NoDocument)?;
     super::edit::check_pivot_writes(Some(sheet), [body])?;
-    if data_table_conflicts(sheet, body) {
+    // Check the indexed result blocks: a partial overlap can touch only blank, unstored
+    // cells. Replacing an entire data table is still allowed.
+    if doc.calc.data_table_intersects(si, body)
+        && doc.calc.data_table_ranges(si).any(|(_, range)| range.intersects(&body) && !body.contains_range(&range))
+    {
+        return Err(EngineError::Other(DATA_TABLE_EDIT_ERROR.into()));
+    }
+    if data_table_conflicts(sheet, body, None) {
         return Err(bad(CMD, "the result range overlaps merged cells, an array formula, or an Excel table"));
     }
     let (mode, first, second) = match (row_in, col_in) {

@@ -368,6 +368,40 @@ fn opening_and_resaving_keeps_the_excel_data_table_caches_without_refreshing_the
 }
 
 #[test]
+fn precision_as_displayed_refreshes_non_anchor_data_table_results_on_reformat() {
+    for range in ["G7", "7:7", "G:G"] {
+        let mut s = two_variable_table();
+        s.execute("cell.set", json!({"cell": "E5", "input": "=(10*B2+C3)/7"})).unwrap();
+        s.execute("cell.set", json!({"cell": "J1", "input": "=G7"})).unwrap();
+        s.execute("formulas.calculationOptions", json!({"precisionAsDisplayed": true})).unwrap();
+        for (format, expected) in [("0.0", 3.4), ("0.000", 3.429)] {
+            s.execute("home.numberFormat", json!({"range": range, "format": format})).unwrap();
+            assert_eq!([n(&s, "G7"), n(&s, "J1")], [expected; 2], "{range} {format}");
+        }
+    }
+}
+
+#[test]
+fn precision_as_displayed_does_not_round_cached_results_as_constants() {
+    let mut s = two_variable_table();
+    s.execute("cell.set", json!({"cell": "E5", "input": "=(10*B2+C3)/7"})).unwrap();
+    let cached = n(&s, "G7");
+    s.execute("formulas.calculationOptions", json!({"mode": "automaticExceptTables"})).unwrap();
+    s.execute("home.numberFormat", json!({"range": "G7", "format": "0.0"})).unwrap();
+    s.execute("formulas.calculationOptions", json!({"precisionAsDisplayed": true})).unwrap();
+    assert_eq!(n(&s, "G7"), cached);
+    for mode in ["automaticExceptTables", "manual"] {
+        s.execute("formulas.calculationOptions", json!({"mode": mode})).unwrap();
+        for format in ["0.00", "0.0"] {
+            s.execute("home.numberFormat", json!({"range": "G7", "format": format})).unwrap();
+            assert_eq!(n(&s, "G7"), cached, "{mode} {format}");
+        }
+    }
+    s.execute("formulas.calculationOptions", json!({"mode": "automatic"})).unwrap();
+    assert_eq!(n(&s, "G7"), 3.4);
+}
+
+#[test]
 fn table_results_can_be_cleared_together_but_not_individually() {
     let mut s = two_variable_table();
     for cell in ["F6", "G7"] {
@@ -429,6 +463,38 @@ fn blank_cached_results_still_belong_to_the_data_table() {
     assert_eq!(table(&s, "F6").range.a1(), "F6:G7");
     s.execute("edit.clearContents", json!({"range": "F6:G7"})).unwrap();
     assert!(s.doc().unwrap().calc.data_table_anchor(0, CellRef::parse("G7").unwrap()).is_none());
+}
+
+#[test]
+fn creating_a_data_table_cannot_overlap_an_unstored_result() {
+    let mut s = s();
+    s.execute("formulas.calculationOptions", json!({"mode": "manual"})).unwrap();
+    let first = json!({"range": "E5:G7", "rowInput": "B2"});
+    s.execute("data.dataTable", first.clone()).unwrap();
+    assert!(s.doc().unwrap().wb.active().unwrap().cell(CellRef::parse("G6").unwrap()).is_none());
+    let overlap = s.execute("data.dataTable", json!({"range": "F4:H6", "rowInput": "B2"}));
+    assert!(matches!(overlap, Err(crate::EngineError::Other(m)) if m == super::DATA_TABLE_EDIT_ERROR));
+    s.execute("data.dataTable", first).unwrap();
+    assert_eq!(table(&s, "F6").range.a1(), "F6:G7");
+}
+
+#[test]
+fn creating_or_moving_a_data_table_respects_an_unspilled_legacy_array() {
+    let mut s = two_variable_table();
+    s.execute("formulas.calculationOptions", json!({"mode": "manual"})).unwrap();
+    let doc = s.doc_mut().unwrap();
+    let sheet = std::sync::Arc::make_mut(&mut doc.wb).sheet_mut(0).unwrap();
+    let array = gridcraft_core::RangeRef::parse("J5:L6").unwrap();
+    let formula = gridcraft_model::Formula::new("=SEQUENCE(2,3)").with_array(Some(array));
+    sheet.set_cell(array.start, gridcraft_model::Cell::formula(formula));
+    doc.calc.rebuild(&doc.wb);
+
+    let create = s.execute("data.dataTable", json!({"range": "K5:L6", "rowInput": "B2"}));
+    assert!(create.unwrap_err().to_string().contains("overlaps merged cells, an array formula"));
+    let moved = s.execute("range.move", json!({"range": "E5:G7", "to": "K5", "overwrite": true}));
+    assert!(moved.unwrap_err().to_string().contains("can't overlap merged cells, an array formula"));
+    assert_eq!(table(&s, "F6").range.a1(), "F6:G7");
+    assert_eq!(v(&s, "L6"), Value::Empty);
 }
 
 #[test]

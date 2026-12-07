@@ -414,7 +414,7 @@ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, 
         // the option on in a workbook uses, so a constant and a formula result of equal value under one
         // format always store the same number.
         if import == FileKind::Ods && wb.calc.precision_as_displayed {
-            crate::cmd::round_all_constants_as_displayed(&mut wb);
+            crate::cmd::round_all_constants_as_displayed(&mut wb, false);
         }
         return Ok((wb, report.warnings));
     }

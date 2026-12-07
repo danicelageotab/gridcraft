@@ -1087,6 +1087,7 @@ fn calc_options(s: &mut Session, p: &Json) -> Result<Json> {
         Some("automatic") => Some(CalcMode::Automatic),
         _ => None,
     };
+    let has_data_tables = s.doc()?.calc.has_data_tables();
     edit(s, |cx| {
         let before = cx.wb.calc.clone();
         if let Some(m) = mode {
@@ -1105,7 +1106,7 @@ fn calc_options(s: &mut Session, p: &Json) -> Result<Json> {
         if let Some(v) = precision {
             cx.wb.calc.precision_as_displayed = v;
             if v && !before.precision_as_displayed {
-                crate::cmd::round_all_constants_as_displayed(&mut cx.wb);
+                crate::cmd::round_all_constants_as_displayed(&mut cx.wb, has_data_tables);
             }
         }
         let c = &cx.wb.calc;

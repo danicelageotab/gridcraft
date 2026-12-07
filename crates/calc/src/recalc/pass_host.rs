@@ -432,6 +432,25 @@ fn spill_hits_overlap(index: &SpillIndex, sheet: usize, hits: &[CellRef], range:
     })
 }
 
+/// A scenario substitution can fill a blank cell or clear a stored one.
+fn spill_hits_cells(sh: &gridcraft_model::Sheet, scenario: Option<&Scenario<'_>>, (sheet, anchor): Key, range: RangeRef) -> bool {
+    if let Some(scope) = scenario {
+        let mut filled = false;
+        scope.visit_inputs(&mut |k, _| {
+            if !filled && k.0 == sheet && k.1 != anchor && range.contains(k.1) {
+                // An inner input can shadow the same cell in an enclosing scenario.
+                filled = scope.overridden(k).is_some_and(|v| !v.is_empty());
+            }
+        });
+        if filled {
+            return true;
+        }
+    }
+    sh.cells.iter_range(range).any(|(c, cell)| {
+        c != anchor && (!cell.value.is_empty() || cell.formula.is_some()) && scenario.is_none_or(|s| s.overridden((sheet, c)).is_none())
+    })
+}
+
 /// Whether an array result at `k` can't spill: it is in a table (a one-value result is shown
 /// there, as in Excel), or its area runs off the sheet,
 /// overlaps merged cells, holds other cells, or the spill of another formula that outranks it on
@@ -464,7 +483,7 @@ fn spill_blocked(host: &mut PassHost<'_>, (sheet, anchor): Key, a: &Array) -> bo
         || host.tables_intersect(sheet, range)
         || sh.pivots.iter().filter_map(|pt| pt.last_range).any(|report| report.intersects(&range))
         || (a.data.len() > 1 && sh.tables.iter().any(|t| t.range.contains(anchor)))
-        || sh.cells.iter_range(range).any(|(c, cell)| c != anchor && (!cell.value.is_empty() || cell.formula.is_some()))
+        || spill_hits_cells(sh, host.scenario, (sheet, anchor), range)
         || sh.spill.range(range.start..=range.end).any(|(c, _)| range.contains(*c) && spilled_over(*c))
         || (a.data.len() > 1 && host.scenario_spill_blocked((sheet, anchor), range))
 }
@@ -1178,7 +1197,7 @@ impl Host for PassHost<'_> {
         let sh = self.wb.sheet(sheet)?;
         let blocked = end.row >= gridcraft_core::MAX_ROWS
             || end.col >= gridcraft_core::MAX_COLS
-            || sh.cells.iter_range(range).any(|(c, cell)| c != anchor && (cell.formula.is_some() || !cell.value.is_empty()))
+            || spill_hits_cells(sh, self.scenario, k, range)
             || sh.merges.iter().any(|m| m.intersects(&range));
         (!blocked).then_some(range)
     }

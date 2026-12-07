@@ -553,7 +553,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         }
     }
     if wb.calc.precision_as_displayed {
-        round_edited_as_displayed(&d.wb, &mut wb, &mut changed, structural);
+        round_edited_as_displayed(&d.wb, &mut wb, &mut changed, structural, &d.calc);
     }
     if !pivot_write_allowed {
         check_pivot_content(&d.wb, &wb)?;
@@ -671,7 +671,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
 /// the rest of the workbook; formula cells whose format changed are recalculated, and the
 /// recalculation rounds them. A structural edit recalculates everything anyway, so it only
 /// rounds its constants (a sheet the edit created, for one, holds written numbers).
-fn round_edited_as_displayed(old: &Workbook, wb: &mut Workbook, changed: &mut Vec<gridcraft_calc::Key>, structural: bool) {
+fn round_edited_as_displayed(old: &Workbook, wb: &mut Workbook, changed: &mut Vec<Key>, structural: bool, calc: &Calc) {
     let mut prec = gridcraft_calc::DisplayedPrecision::new();
     for si in 0..wb.sheets.len() {
         let Some(after) = wb.sheets.get(si) else { continue };
@@ -692,11 +692,13 @@ fn round_edited_as_displayed(old: &Workbook, wb: &mut Workbook, changed: &mut Ve
                 anchors.insert(c);
             }
         }
-        let updates = displayed_updates(&mut prec, wb, si, diffs.iter().copied());
-        // A spill destination is no stored cell: reformatting it (or its row or column) leaves
-        // no change in the store, so its anchor is recalculated to round the new element.
+        let updates = displayed_updates(&mut prec, wb, si, diffs.iter().copied(), calc.has_data_tables());
+        // Recalculate the producer when a spill or data-table result is reformatted, including
+        // when an unwritten result cell inherits its format from a changed row or column.
         if let (Some(before), false) = (before, structural) {
-            for (&anchor, range) in &after.spill_ranges {
+            let spills = after.spill_ranges.iter().map(|(&anchor, &range)| (anchor, range));
+            let tables = (wb.calc.mode == gridcraft_model::CalcMode::Automatic).then(|| calc.data_table_ranges(si)).into_iter().flatten();
+            for (anchor, range) in spills.chain(tables) {
                 if !anchors.contains(&anchor)
                     && (diffs.iter().any(|d| range.contains(*d))
                         || line_styles_differ(&before.rows, &after.rows, range.start.row, range.end.row)
@@ -735,11 +737,11 @@ fn line_styles_differ(
 /// Turning "Set precision as displayed" on rounds every number constant in the workbook to its
 /// format, permanently (Excel warns "Data will permanently lose accuracy"). Formulas are rounded
 /// by the recalculation that follows.
-pub(crate) fn round_all_constants_as_displayed(wb: &mut Workbook) {
+pub(crate) fn round_all_constants_as_displayed(wb: &mut Workbook, has_data_tables: bool) {
     let mut prec = gridcraft_calc::DisplayedPrecision::new();
     for si in 0..wb.sheets.len() {
         let Some(sh) = wb.sheets.get(si) else { continue };
-        let updates = displayed_updates(&mut prec, wb, si, sh.cells.iter().map(|(c, _)| c));
+        let updates = displayed_updates(&mut prec, wb, si, sh.cells.iter().map(|(c, _)| c), has_data_tables);
         if updates.is_empty() {
             continue;
         }
@@ -752,15 +754,17 @@ pub(crate) fn round_all_constants_as_displayed(wb: &mut Workbook) {
     }
 }
 
-/// The constants among `cells` on sheet `si` whose value the option changes, with their rounded
-/// values. Locked constants on a protected sheet and PivotTable results keep their stored values.
+/// Rounded constants among `cells` on sheet `si`. Locked constants and cached PivotTable
+/// and What-If Data Table results keep their stored values.
 fn displayed_updates(
     prec: &mut gridcraft_calc::DisplayedPrecision,
     wb: &Workbook,
     si: usize,
     cells: impl Iterator<Item = CellRef>,
+    has_data_tables: bool,
 ) -> Vec<(CellRef, f64)> {
     let Some(sh) = wb.sheet(si) else { return Vec::new() };
+    let table_ranges = std::cell::OnceCell::<Vec<RangeRef>>::new();
     cells
         .filter(|&c| !(sh.is_protected() && wb.styles.get(sh.style_id(c)).protection.locked))
         .filter_map(|c| {
@@ -768,7 +772,19 @@ fn displayed_updates(
             match cell.value {
                 gridcraft_core::Value::Number(n) if cell.formula.is_none() && edit::pivot_edit_message(sh, RangeRef::cell(c)).is_none() => {
                     let r = prec.round(wb, si, c, n);
-                    (r.to_bits() != n.to_bits()).then_some((c, r))
+                    if r.to_bits() == n.to_bits() {
+                        return None;
+                    }
+                    // A data-table result is a cache, not a constant, even off the anchor.
+                    if has_data_tables
+                        && table_ranges
+                            .get_or_init(|| sh.cells.iter().filter_map(|(_, cell)| Some(cell.formula.as_ref()?.data_table()?.range)).collect())
+                            .iter()
+                            .any(|range| range.contains(c))
+                    {
+                        return None;
+                    }
+                    Some((c, r))
                 }
                 _ => None,
             }
@@ -858,6 +874,11 @@ pub(crate) fn locked_cell_error(sh: &gridcraft_model::Sheet, c: CellRef, unlocke
         Some(t) => format!("The range \"{t}\" needs its password before it can be changed (Review › Allow Edit Ranges)."),
         None => PROTECTED.into(),
     })
+}
+
+/// Legacy multi-cell array extents, including formulas that have no cached spill.
+fn legacy_array_ranges(sh: &gridcraft_model::Sheet) -> impl Iterator<Item = RangeRef> + '_ {
+    sh.cells.iter().filter_map(|(_, cell)| cell.formula.as_ref()?.array).filter(|range| !range.is_single())
 }
 
 /// Refuses an edit that put something into a cell of a multi-cell legacy array other than its

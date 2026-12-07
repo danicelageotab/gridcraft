@@ -305,6 +305,11 @@ impl Calc {
         self.data_tables.intersects(sheet, range)
     }
 
+    /// Anchors and result blocks of all What-If Data Tables on this sheet.
+    pub fn data_table_ranges(&self, sheet: usize) -> impl Iterator<Item = (CellRef, RangeRef)> + '_ {
+        self.data_tables.on_sheet(sheet).map(|(anchor, layout)| (anchor, layout.range))
+    }
+
     fn now(&self) -> f64 {
         if let Some(n) = self.fixed_now {
             return n;

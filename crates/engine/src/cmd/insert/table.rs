@@ -18,10 +18,7 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
         return Err(EngineError::Other("A table can't overlap another table.".into()));
     }
     crate::cmd::whatif::check_excel_table_range(&d.calc, sheet, r)?;
-    let arrays = |sh: &gridcraft_model::Sheet| {
-        sh.cells.iter().any(|(_, x)| x.formula.as_ref().and_then(|f| f.array).is_some_and(|a| !a.is_single() && a.intersects(&r)))
-    };
-    if d.wb.sheet(sheet).is_some_and(arrays) {
+    if d.wb.sheet(sheet).is_some_and(|sh| crate::cmd::legacy_array_ranges(sh).any(|a| a.intersects(&r))) {
         return Err(EngineError::Other("Multi-cell array formulas aren't allowed in tables.".into()));
     }
     if r.count() > 50_000_000 {

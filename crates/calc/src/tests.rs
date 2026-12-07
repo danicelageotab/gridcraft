@@ -162,6 +162,29 @@ fn data_table_reads_spill_children_created_by_the_substitution() {
 }
 
 #[test]
+fn data_table_spill_occupancy_uses_the_scenario_input() {
+    let mut t = T::new();
+    t.set("G1", "=SEQUENCE(3)");
+    t.set("A2", "=G1");
+    t.set("A3", "=IFERROR(INDEX(G1#,3),-1)");
+    t.set("B1", "10");
+    install_data_table(&mut t, data_table("B2:C3", true, "G2", None));
+
+    let check_results = |t: &T| {
+        assert_eq!(t.get("B2"), Value::Error(CellError::Spill));
+        assert_eq!([t.num("B3"), t.num("C2"), t.num("C3")], [-1.0, 1.0, 3.0]);
+    };
+    check_results(&t);
+    assert_eq!(t.num("G2"), 2.0);
+
+    // A live constant blocks the live spill but not the scenario with the blank header.
+    t.set("G2", "99");
+    check_results(&t);
+    assert_eq!(t.get("G1"), Value::Error(CellError::Spill));
+    assert_eq!(t.num("G2"), 99.0);
+}
+
+#[test]
 fn data_table_recomputes_formulas_whose_live_spills_obstruct_a_scenario() {
     let mut t = T::new();
     t.set("A1", "1");

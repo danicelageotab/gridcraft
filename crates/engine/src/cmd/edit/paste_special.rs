@@ -632,7 +632,7 @@ fn check_data_table_move(wb: &Workbook, (from, to): (usize, usize), src: RangeRe
         } else if moves_table && src != dest {
             let translated = |at: CellRef| CellRef::new(dest.start.row + (at.row - src.start.row), dest.start.col + (at.col - src.start.col));
             let moved = RangeRef::new(translated(table.range.start), translated(table.range.end));
-            if data_table_conflicts(source, moved) {
+            if data_table_conflicts(source, moved, Some(src)) {
                 return Err(EngineError::Other("A What-If Data Table can't overlap merged cells, an array formula, or an Excel table.".into()));
             }
         }
