@@ -78,9 +78,12 @@ fn index_spills<'a>(batch: usize, on_sheet: usize, areas: impl ExactSizeIterator
     batch > INDEX_SPILLS_FROM && areas.len() > 0 && indexing_pays(areas, on_sheet)
 }
 
+mod data_table;
 mod graph;
 mod pass_host;
 
+pub use data_table::MAX_DATA_TABLE_CELLS;
+use data_table::{TableWork, Tables};
 #[cfg(test)]
 use graph::Intervals;
 pub use graph::{FxHasher, Graph, Key};
@@ -91,6 +94,7 @@ use pass_host::{PassHost, saved_arrays, spills_as_before};
 #[derive(Clone, Debug)]
 pub struct Calc {
     pub graph: Graph,
+    data_tables: Tables,
     rng: u64,
     /// Fixed "now" for deterministic tests; `None` = system clock.
     pub fixed_now: Option<f64>,
@@ -206,6 +210,7 @@ impl Default for Calc {
     fn default() -> Self {
         Calc {
             graph: Graph::default(),
+            data_tables: Tables::default(),
             rng: 0x9E37_79B9_7F4A_7C15,
             fixed_now: None,
             circular: vec![],
@@ -285,6 +290,16 @@ impl Calc {
         Self::default()
     }
 
+    /// Whether the dependency graph has any What-If Data Tables.
+    pub fn has_data_tables(&self) -> bool {
+        !self.data_tables.is_empty()
+    }
+
+    /// The formula anchor of a What-If Data Table covering `at`, including the anchor itself.
+    pub fn data_table_anchor(&self, sheet: usize, at: CellRef) -> Option<CellRef> {
+        self.data_tables.anchor(sheet, at)
+    }
+
     fn now(&self) -> f64 {
         if let Some(n) = self.fixed_now {
             return n;
@@ -295,6 +310,7 @@ impl Calc {
     /// Rebuilds the graph from scratch.
     pub fn rebuild(&mut self, wb: &Workbook) {
         self.graph = Graph::default();
+        self.data_tables = Tables::default();
         let mut circ = Vec::new();
         self.spill_errors.clear();
         // Cache shared formula precedent templates per (sheet, base Expr pointer) so millions of
@@ -306,6 +322,15 @@ impl Calc {
                     self.spill_errors.insert((si, c));
                 }
                 if let Some(f) = &cell.formula {
+                    if let Some(table) = f.data_table() {
+                        let k = (si, c);
+                        let node = self.data_tables.insert(k, table);
+                        self.graph.insert_fresh(k, node);
+                        if cell.value == Value::Error(CellError::Circ) {
+                            circ.push(k);
+                        }
+                        continue;
+                    }
                     let prec = if let Some((base, dr, dc)) = f.expr_shifted() {
                         if f.is_shared() {
                             let ptr = std::sync::Arc::as_ptr(base) as usize;
@@ -352,7 +377,11 @@ impl Calc {
             .iter()
             .map(|k| {
                 deps.clear();
-                self.graph.dependents(k.0, k.1, &mut deps);
+                if let Some(table) = self.data_tables.get(*k) {
+                    self.graph.dependents_of_range(k.0, table.range, &mut deps);
+                } else {
+                    self.graph.dependents(k.0, k.1, &mut deps);
+                }
                 let mut e: Vec<usize> = deps.iter().filter_map(|d| index.get(d).copied()).collect();
                 e.sort_unstable();
                 e.dedup();
@@ -395,7 +424,12 @@ impl Calc {
 
     /// Recalculates every formula (F9 / Ctrl+Alt+F9, and after loading).
     pub fn recalc_all(&mut self, wb: &mut Workbook) {
-        self.recalc_every_formula(wb, None);
+        self.recalc_every_formula(wb, None, true);
+    }
+
+    /// Recalculates ordinary formulas after opening a file, retaining its saved data-table results.
+    pub fn recalc_on_open(&mut self, wb: &mut Workbook) {
+        self.recalc_every_formula(wb, None, false);
     }
 
     /// Recalculates every formula after a structural edit (rows, columns, sheets, sorting, names,
@@ -405,11 +439,12 @@ impl Calc {
     /// directly or through other formulas, names and tables, or uses INDIRECT or OFFSET (see
     /// [`Calc::kept_value_readers`]). Edits that change nothing it reads keep its value.
     pub fn recalc_all_after_edit(&mut self, wb: &mut Workbook, changed: &[Key], changed_names: &[String]) {
-        self.recalc_every_formula(wb, Some((changed, changed_names)));
+        let tables_enabled = wb.calc.mode == CalcMode::Automatic;
+        self.recalc_every_formula(wb, Some((changed, changed_names)), tables_enabled);
     }
 
     /// `changed`: the cells and names a structural edit changed, `None` for F9 and loading.
-    fn recalc_every_formula(&mut self, wb: &mut Workbook, changed: Option<(&[Key], &[String])>) {
+    fn recalc_every_formula(&mut self, wb: &mut Workbook, changed: Option<(&[Key], &[String])>, tables_enabled: bool) {
         self.rebuild(wb);
         let reached = changed.map(|(c, names)| self.kept_value_readers(wb, c, names));
         let saved = saved_arrays(wb);
@@ -439,24 +474,35 @@ impl Calc {
         }
         let all: Vec<Key> = self.graph.nodes.keys().copied().collect();
         self.standing = Standing { held: true, keys: held, areas };
-        self.run(wb, all, true, reached.as_ref(), Some(&saved));
+        self.run(wb, all, true, reached.as_ref(), Some(&saved), tables_enabled);
         self.standing = Standing::default();
     }
 
     /// Updates the graph for cells whose content changed and recalculates what depends on them.
     pub fn cells_changed(&mut self, wb: &mut Workbook, changed: &[Key]) {
         let mut cleared: Vec<(usize, RangeRef)> = Vec::new();
+        let mut old_table_areas = Vec::new();
         for &k in changed {
             if wb.sheet(k.0).and_then(|s| s.cell(k.1)).is_some_and(|c| c.value == Value::Error(CellError::Spill)) {
                 self.spill_errors.insert(k);
             } else {
                 self.spill_errors.remove(&k);
             }
-            let precedent = wb
-                .sheet(k.0)
-                .and_then(|s| s.cell(k.1))
-                .and_then(|c| c.formula.as_ref())
-                .and_then(|f| f.with_expr(|e| precedents_at(wb, k.0, k.1, e)));
+            let formula = wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.formula.as_ref());
+            if let Some(definition) = formula.and_then(|f| f.data_table()) {
+                if let Some(old) = self.data_tables.get(k)
+                    && old.range != definition.range
+                {
+                    old_table_areas.push((k.0, old.range));
+                }
+                let node = self.data_tables.insert(k, definition);
+                self.graph.insert(k, node);
+                continue;
+            }
+            if let Some(old) = self.data_tables.remove(k) {
+                old_table_areas.push((k.0, old));
+            }
+            let precedent = formula.and_then(|f| f.with_expr(|e| precedents_at(wb, k.0, k.1, e)));
             let py = wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.py.as_ref());
             let python = py.is_some();
             // A Python cell whose result (if any) is not an array spills nothing.
@@ -504,10 +550,13 @@ impl Calc {
         if wb.calc.mode == CalcMode::Manual {
             // Only the edited formulas themselves are evaluated.
             let own: Vec<Key> = changed.iter().copied().filter(|k| self.graph.nodes.contains_key(k)).collect();
-            self.run(wb, own, false, None, None);
+            self.run(wb, own, false, None, None, false);
             return;
         }
         let mut seeds: Vec<Key> = changed.to_vec();
+        if self.has_data_tables() {
+            seeds.extend(changed.iter().filter_map(|&(sheet, at)| self.data_table_anchor(sheet, at).map(|anchor| (sheet, anchor))));
+        }
         let mut emptied: Vec<Key> = Vec::new();
         // Typing into (or clearing) a cell a dynamic array spills over (or would spill over)
         // re-evaluates the anchor, which may now be blocked or unblocked.
@@ -568,6 +617,7 @@ impl Calc {
         // Spill areas of changed anchors also change. They stay rectangles: one seed per spilled
         // cell listed the formulas reading the area once per cell.
         let mut areas: Vec<(usize, RangeRef)> = cleared;
+        areas.extend(old_table_areas);
         for &k in changed {
             if let Some(r) = wb.sheet(k.0).and_then(|s| s.spill_ranges.get(&k.1)) {
                 areas.push((k.0, *r));
@@ -578,7 +628,8 @@ impl Calc {
         let dirty = self.dirty_closure_from(wb, &reached, &seeds, &areas);
         let t1 = prof_now();
         let n = dirty.len();
-        self.run(wb, dirty, false, Some(&reached), None);
+        let tables_enabled = wb.calc.mode == CalcMode::Automatic;
+        self.run(wb, dirty, false, Some(&reached), None, tables_enabled);
         if std::env::var_os("GRIDCRAFT_PROFILE").is_some() {
             eprintln!("recalc: {} seeds, closure {} cells {:.1} ms, run {:.1} ms", seeds.len(), n, t1 - t0, prof_now() - t1);
         }
@@ -586,6 +637,14 @@ impl Calc {
 
     fn dirty_closure(&self, wb: &Workbook, seeds: &[Key], areas: &[(usize, RangeRef)]) -> Vec<Key> {
         self.dirty_closure_from(wb, &self.readers(seeds), seeds, areas)
+    }
+
+    fn change_dependents(&self, k: Key, taken: &mut Taken, out: &mut Vec<Key>) {
+        if let Some(table) = self.data_tables.get(k) {
+            self.graph.dependents_of_range(k.0, table.range, out);
+        } else {
+            self.graph.dependents_untaken(k.0, k.1, taken, out);
+        }
     }
 
     /// The formulas that read one of `seeds`, directly or through other formulas (a seed itself
@@ -597,7 +656,7 @@ impl Calc {
         let mut deps = Vec::new();
         for k in seeds {
             deps.clear();
-            self.graph.dependents_untaken(k.0, k.1, &mut taken, &mut deps);
+            self.change_dependents(*k, &mut taken, &mut deps);
             for d in deps.drain(..) {
                 if seen.insert(d) {
                     queue.push_back(d);
@@ -606,7 +665,7 @@ impl Calc {
         }
         while let Some(k) = queue.pop_front() {
             deps.clear();
-            self.graph.dependents_untaken(k.0, k.1, &mut taken, &mut deps);
+            self.change_dependents(k, &mut taken, &mut deps);
             for d in deps.drain(..) {
                 if seen.insert(d) {
                     queue.push_back(d);
@@ -708,7 +767,7 @@ impl Calc {
         }
         while let Some(k) = queue.pop_front() {
             deps.clear();
-            self.graph.dependents_untaken(k.0, k.1, &mut taken, &mut deps);
+            self.change_dependents(k, &mut taken, &mut deps);
             for d in deps.drain(..) {
                 if seen.insert(d) {
                     queue.push_back(d);
@@ -720,7 +779,15 @@ impl Calc {
 
     /// Evaluates the dirty set and writes results (and spills) back. `reached`: after an edit, the
     /// formulas that read a changed cell (see `PassHost::reached`).
-    fn run(&mut self, wb: &mut Workbook, mut dirty: Vec<Key>, full: bool, reached: Option<&HashSet<Key>>, saved: Option<&HashMap<Key, Value>>) {
+    fn run(
+        &mut self,
+        wb: &mut Workbook,
+        mut dirty: Vec<Key>,
+        full: bool,
+        reached: Option<&HashSet<Key>>,
+        saved: Option<&HashMap<Key, Value>>,
+        tables_enabled: bool,
+    ) {
         let mut dynamic_again = !self.graph.dynamic.is_empty();
         self.last_recalc_cells = 0;
         let mut seen: HashSet<Key> = HashSet::default();
@@ -766,12 +833,16 @@ impl Calc {
             let mut rng = self.rng;
             let tp = prof_now();
             let (results, spills, cycles) = {
+                let table_work = TableWork::default();
                 let mut host = PassHost::new(wb, &exprs, &mut rng, now, saved).with_python(python);
+                if self.has_data_tables() {
+                    host.set_data_tables(&self.data_tables, &table_work, tables_enabled.then_some(dirty.as_slice()));
+                }
                 host.standing = Some(&self.standing);
                 host.iterate = wb.calc.iterative;
                 host.reached = reached;
                 for k in &dirty {
-                    host.calculate(*k);
+                    host.calculate_group(*k);
                 }
                 if host.iterate && !host.members.is_empty() {
                     let passes = host.iterate_loops(&dirty, wb.calc.max_iterations, wb.calc.max_change);
@@ -839,6 +910,9 @@ impl Calc {
                 if cell.value != value {
                     cell.value = value;
                 }
+            } else if self.data_table_anchor(key.0, key.1).is_some() {
+                let style = sheet.style_id(key.1);
+                sheet.set_cell_record(key.1, gridcraft_model::Cell { value, style, ..Default::default() });
             }
         }
         for key in dirty {

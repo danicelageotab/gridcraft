@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
 use gridcraft_formula::adjust::{Axis, Edit};
-use gridcraft_model::{Anchor, AnchorMode, DrawingRef, PivotDataCell, PivotLookup, Sheet, Visibility};
+use gridcraft_model::{Anchor, AnchorMode, Cell, DrawingRef, Formula, PivotDataCell, PivotLookup, Sheet, Visibility};
 use serde_json::{Value as Json, json};
 
 use super::{
@@ -610,6 +610,75 @@ fn check_push_off_sheet(s: &Session, sheet: usize, axis: Axis, at: u32, count: u
     Ok(())
 }
 
+fn map_data_table_range(before: RangeRef, e: &Edit) -> Option<RangeRef> {
+    let mut range = map_range(before, e)?;
+    if range.start == before.start {
+        return Some(range);
+    }
+    // The inputs/formulas must stay immediately above and to the left of the results.
+    // Inserting between a header and the first result adds a result line rather than
+    // detaching the header from the table.
+    let (axis, at) = match *e {
+        Edit::Insert { axis, at, .. } => (axis, at),
+        Edit::InsertCells { axis: Axis::Rows, range } => (Axis::Rows, range.start.row),
+        Edit::InsertCells { axis: Axis::Cols, range } => (Axis::Cols, range.start.col),
+        _ => return Some(range),
+    };
+    match axis {
+        Axis::Rows if at != 0 && at == before.start.row => range.start.row = at,
+        Axis::Cols if at != 0 && at == before.start.col => range.start.col = at,
+        _ => {}
+    }
+    Some(range)
+}
+
+fn data_table_footprint(table: &gridcraft_model::DataTable) -> RangeRef {
+    RangeRef::new(table.range.start.offset_clamped(-1, -1), table.range.end)
+}
+
+/// The anchor stores the entire result range; if a deletion removes the anchor but not all
+/// results, the next result becomes the anchor and keeps its own cached value and style.
+fn remap_data_tables(sh: &mut Sheet, before: &Sheet, edits: &[Edit]) {
+    let map = |range| edits.iter().try_fold(range, map_range);
+    for (at, cell) in before.cells.iter() {
+        let Some(table) = cell.formula.as_ref().and_then(|f| f.data_table()).filter(|table| table.range.start == at) else { continue };
+        let Some(range) = edits.iter().try_fold(table.range, map_data_table_range) else { continue };
+        let mut next = table.clone();
+        next.range = range;
+        for (reference, deleted) in [(&mut next.r1, &mut next.del1), (&mut next.r2, &mut next.del2)] {
+            if *deleted == Some(true) {
+                continue;
+            }
+            if let Some((col, row, col_abs, row_abs, "")) = reference.as_deref().and_then(gridcraft_core::addr::parse_a1_prefix) {
+                let input = CellRef::new(row, col);
+                match map(RangeRef::cell(input)) {
+                    None => *deleted = Some(true),
+                    Some(r) if r.start != input => {
+                        *reference = Some(format!(
+                            "{}{}{}{}",
+                            if col_abs { "$" } else { "" },
+                            gridcraft_core::addr::col_to_letters(r.start.col),
+                            if row_abs { "$" } else { "" },
+                            r.start.row + 1
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if next != *table {
+            if let Some(shifted) = map(RangeRef::cell(at)).map(|r| r.start).filter(|&c| c != range.start)
+                && let Some(cell) = sh.cells.get_mut(shifted)
+            {
+                cell.formula = None;
+            }
+            let mut anchor = sh.cell(range.start).cloned().unwrap_or_else(|| Cell::styled(Default::default(), sh.style_id(range.start)));
+            anchor.formula = Some(Arc::new(Formula::from_data_table(next)));
+            sh.set_cell_record(range.start, anchor);
+        }
+    }
+}
+
 fn insert_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
     let (at, count) = lines(s, p, axis)?;
     let limit = if axis == Axis::Rows { MAX_ROWS } else { MAX_COLS };
@@ -620,10 +689,13 @@ fn insert_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
     check_lines_protection(s, p, axis, at, count, true)?;
     let sheet = target_sheet(s, p)?;
     check_push_off_sheet(s, sheet, axis, at, count, limit)?;
+    let has_data_tables = s.doc()?.calc.has_data_tables();
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
         cx.pivot_write_allowed = true;
+        let e = Edit::Insert { axis, at, count };
+        let before = cx.wb.sheets.get(sheet).filter(|_| has_data_tables).cloned();
         {
             let sh = cx.sheet_mut(sheet)?;
             match axis {
@@ -633,8 +705,11 @@ fn insert_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
             shift_sheet_features(sh, axis, at, count, true);
             // New lines take the format of the line before (Excel's "Format Same As Above").
             inherit_line_format(sh, axis, at, count);
+            if let Some(before) = before {
+                remap_data_tables(sh, &before, std::slice::from_ref(&e));
+            }
         }
-        rewrite(cx, &name, &Edit::Insert { axis, at, count })?;
+        rewrite(cx, &name, &e)?;
         cx.structural = true;
         Ok(Json::Null)
     })?;
@@ -681,10 +756,13 @@ fn delete_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
         check_lines_protection(s, p, axis, at, count, false)?;
     }
     let sheet = target_sheet(s, p)?;
+    let has_data_tables = s.doc()?.calc.has_data_tables();
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
         cx.pivot_write_allowed = true;
+        let edits: Vec<Edit> = areas.iter().map(|&(at, count)| Edit::Delete { axis, at, count }).collect();
+        let before = cx.wb.sheets.get(sheet).filter(|_| has_data_tables).cloned();
         {
             let sh = cx.sheet_mut(sheet)?;
             // Cells move once, past every deleted area above or left of them.
@@ -697,8 +775,10 @@ fn delete_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
             for &(at, count) in &areas {
                 shift_sheet_features(sh, axis, at, count, false);
             }
+            if let Some(before) = before {
+                remap_data_tables(sh, &before, &edits);
+            }
         }
-        let edits: Vec<Edit> = areas.iter().map(|&(at, count)| Edit::Delete { axis, at, count }).collect();
         rewrite_many(cx, &name, &edits)?;
         cx.structural = true;
         Ok(Json::Null)
@@ -722,10 +802,23 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
     }
     let sheet = target_sheet(s, p)?;
     let block = RangeRef::cols(from, end - 1);
-    if let Some(sh) = s.doc()?.wb.sheet(sheet) {
+    let doc = s.doc()?;
+    let has_data_tables = doc.calc.has_data_tables();
+    if let Some(sh) = doc.wb.sheet(sheet) {
         // Moving part of a report or inserting columns between its cells would split it. Reports
         // outside the moved block follow the whole-column shifts of their cells and metadata.
         super::edit::check_pivot_footprint(sh, |r| r.intersects(&block) || (r.start.col < before && before <= r.end.col))?;
+        if has_data_tables {
+            let tables = sh.cells.iter().filter_map(|(_, c)| c.formula.as_ref()?.data_table());
+            for table in tables {
+                let footprint = data_table_footprint(table);
+                if (block.intersects(&footprint) && !block.contains_range(&footprint))
+                    || (footprint.start.col < before && before <= footprint.end.col)
+                {
+                    return Err(EngineError::Other(super::whatif::DATA_TABLE_EDIT_ERROR.into()));
+                }
+            }
+        }
     }
     if let Some(u) = s.doc()?.wb.sheet(sheet).and_then(|sh| sh.used_range())
         && u.end.col >= before
@@ -756,7 +849,12 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
         // columns are made room for: a rule's formulas are written for its top-left cell, and
         // after the insert they no longer say what the moved cells read (a reference between the
         // rule's top-left and the moved columns has moved, the top-left has not).
-        let insert = Edit::Insert { axis: Axis::Cols, at: before, count };
+        let edits = [
+            Edit::Insert { axis: Axis::Cols, at: before, count },
+            Edit::Move { from: source, to_row: 0, to_col: destination },
+            Edit::Delete { axis: Axis::Cols, at: delete_at, count },
+        ];
+        let [insert, movement, delete] = &edits;
         let original = cx.wb.sheets.get(sheet).cloned().ok_or_else(|| bad("sheet.moveColumns", "no such sheet"))?;
         let at = CellRef::new(0, destination);
         let mut cfs: Vec<gridcraft_model::CondFormat> = crate::cmd::data::moved_rule_parts(&original.cond_formats, block, at);
@@ -765,7 +863,7 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
         // as those cells' formulas do; the move and delete below then rewrite them in place.
         let follow_insert = |t: &mut String| {
             if let Ok(e) = gridcraft_formula::parse(t.trim_start_matches('=')) {
-                let e = gridcraft_formula::adjust::adjust(e, &name, &name, &insert);
+                let e = gridcraft_formula::adjust::adjust(e, &name, &name, insert);
                 *t = format!("{}{}", if t.starts_with('=') { "=" } else { "" }, gridcraft_formula::print(&e));
             }
         };
@@ -777,7 +875,7 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
             sh.cells.shift_cols(before, count as i64);
             shift_sheet_features(sh, Axis::Cols, before, count, true);
         }
-        rewrite(cx, &name, &insert)?;
+        rewrite(cx, &name, insert)?;
 
         let mut touched = Vec::new();
         crate::cmd::edit::place_moved_rules(cx, (sheet, sheet), source, at, (cfs, dvs))?;
@@ -787,9 +885,8 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
                 sh.cell_pictures.iter().filter(|(cell, _)| source.contains(**cell)).map(|(cell, picture)| (*cell, picture.clone())).collect();
             let cells = sh.take_cells(source);
             let moved_lines: Vec<_> = (0..count).filter_map(|offset| sh.cols.remove(&(moved_from + offset)).map(|info| (offset, info))).collect();
-            let movement = Edit::Move { from: source, to_row: 0, to_col: destination };
             // (Its conditional formats and validation no longer touch the moved columns.)
-            shift_cell_features(sh, &movement);
+            shift_cell_features(sh, movement);
             for object in sh
                 .charts
                 .iter_mut()
@@ -820,14 +917,17 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
         for cell in touched {
             cx.touch(sheet, cell);
         }
-        rewrite(cx, &name, &Edit::Move { from: source, to_row: 0, to_col: destination })?;
+        rewrite(cx, &name, movement)?;
 
         {
             let sh = cx.sheet_mut(sheet)?;
             sh.cells.shift_cols(delete_at + count, -(count as i64));
             shift_sheet_features(sh, Axis::Cols, delete_at, count, false);
+            if has_data_tables {
+                remap_data_tables(sh, &original, &edits);
+            }
         }
-        rewrite(cx, &name, &Edit::Delete { axis: Axis::Cols, at: delete_at, count })?;
+        rewrite(cx, &name, delete)?;
         *cx.sel = crate::Selection {
             active: CellRef::new(active_row, final_start),
             anchor: CellRef::new(active_row, final_start),
@@ -846,6 +946,24 @@ fn check_pivot_shift(sh: &Sheet, r: RangeRef, horizontal: bool) -> Result<()> {
     super::edit::check_pivot_writes(Some(sh), [RangeRef::new(r.start, end)])
 }
 
+/// A partial shift must move the whole table across its other axis, including the headers
+/// that feed it. Input references elsewhere in the sheet can move independently.
+fn check_data_table_shift(sh: &Sheet, axis: Axis, r: RangeRef) -> Result<()> {
+    let (band, end) = match axis {
+        Axis::Rows => (RangeRef::cols(r.start.col, r.end.col), CellRef::new(MAX_ROWS - 1, r.end.col)),
+        Axis::Cols => (RangeRef::rows(r.start.row, r.end.row), CellRef::new(r.end.row, MAX_COLS - 1)),
+    };
+    let shifted = RangeRef::new(r.start, end);
+    let tables = sh.cells.iter().filter_map(|(_, c)| c.formula.as_ref()?.data_table());
+    for table in tables {
+        let footprint = data_table_footprint(table);
+        if shifted.intersects(&footprint) && !band.contains_range(&footprint) {
+            return Err(EngineError::Other(super::whatif::DATA_TABLE_EDIT_ERROR.into()));
+        }
+    }
+    Ok(())
+}
+
 fn insert_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let shift = str_param(p, "shift").unwrap_or("down");
     let r = target_range(s, p)?;
@@ -859,10 +977,17 @@ fn insert_cells(s: &mut Session, p: &Json) -> Result<Json> {
         }
         _ => {}
     }
-    let e = Edit::InsertCells { axis: if shift == "right" { Axis::Cols } else { Axis::Rows }, range: r };
-    if let Some(sh) = s.doc()?.wb.sheet(sheet) {
+    let right = shift == "right";
+    let axis = if right { Axis::Cols } else { Axis::Rows };
+    let e = Edit::InsertCells { axis, range: r };
+    let doc = s.doc()?;
+    let before = doc.wb.sheets.get(sheet).filter(|_| doc.calc.has_data_tables()).cloned();
+    if let Some(sh) = doc.wb.sheet(sheet) {
         check_pivot_shift(sh, r, shift == "right")?;
         check_table_shift(sh, &e)?;
+        if before.is_some() {
+            check_data_table_shift(sh, axis, r)?;
+        }
         // Refuse to push data off the sheet: cells in the last `width`/`height` positions would be dropped.
         let doomed = if shift == "right" {
             RangeRef::new(CellRef::new(r.start.row, r.start.col.max(MAX_COLS.saturating_sub(r.width()))), CellRef::new(r.end.row, MAX_COLS - 1))
@@ -873,7 +998,6 @@ fn insert_cells(s: &mut Session, p: &Json) -> Result<Json> {
             return Err(EngineError::Other("To prevent possible loss of data, GridCraft cannot shift nonblank cells off of the worksheet.".into()));
         }
     }
-    let right = shift == "right";
     let out = edit(s, |cx| {
         let sh = cx.sheet_mut(sheet)?;
         if right {
@@ -882,6 +1006,9 @@ fn insert_cells(s: &mut Session, p: &Json) -> Result<Json> {
             sh.cells.shift_rows_in_cols(r.start.col, r.end.col, r.start.row, r.height() as i64);
         }
         shift_cell_features(sh, &e);
+        if let Some(before) = before {
+            remap_data_tables(sh, &before, std::slice::from_ref(&e));
+        }
         let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
         rewrite(cx, &name, &e)?;
         cx.structural = true;
@@ -904,12 +1031,18 @@ fn delete_cells(s: &mut Session, p: &Json) -> Result<Json> {
         }
         _ => {}
     }
-    let e = Edit::DeleteCells { axis: if shift == "left" { Axis::Cols } else { Axis::Rows }, range: r };
-    if let Some(sh) = s.doc()?.wb.sheet(sheet) {
+    let left = shift == "left";
+    let axis = if left { Axis::Cols } else { Axis::Rows };
+    let e = Edit::DeleteCells { axis, range: r };
+    let doc = s.doc()?;
+    let before = doc.wb.sheets.get(sheet).filter(|_| doc.calc.has_data_tables()).cloned();
+    if let Some(sh) = doc.wb.sheet(sheet) {
         check_pivot_shift(sh, r, shift == "left")?;
         check_table_shift(sh, &e)?;
+        if before.is_some() {
+            check_data_table_shift(sh, axis, r)?;
+        }
     }
-    let left = shift == "left";
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
         {
@@ -921,6 +1054,9 @@ fn delete_cells(s: &mut Session, p: &Json) -> Result<Json> {
                 sh.cells.shift_rows_in_cols(r.start.col, r.end.col, r.end.row + 1, -(r.height() as i64));
             }
             shift_cell_features(sh, &e);
+            if let Some(before) = before {
+                remap_data_tables(sh, &before, std::slice::from_ref(&e));
+            }
         }
         // References into the deleted cells become #REF!; the rest move.
         rewrite(cx, &name, &e)?;

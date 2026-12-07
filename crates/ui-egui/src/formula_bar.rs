@@ -139,8 +139,8 @@ pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
                 let inner = field.shrink2(vec2(6.0, 3.0));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
                 let id = egui::Id::unique("gridcraft.formula_bar");
-                // A spill child shows its anchor's formula muted and read-only.
-                let read_only = active_spill_anchor(app).is_some();
+                // Spill children and What-If Data Table results show read-only formulas.
+                let read_only = active_spill_anchor(app).is_some() || active_data_table_anchor(app).is_some();
                 let info = if app.editor.is_some() {
                     editor_widget(app, &mut child, id, font.clone(), true, inner.width(), inner.height())
                 } else {
@@ -250,6 +250,11 @@ pub(crate) fn active_spill_anchor(app: &SheetApp) -> Option<gridcraft_engine::co
     sh.spill_anchor(at)
 }
 
+fn active_data_table_anchor(app: &SheetApp) -> Option<gridcraft_engine::core::CellRef> {
+    let d = app.session.active()?;
+    d.calc.data_table_anchor(d.wb.active_sheet(), d.selection.active)
+}
+
 fn cell_reading_order(app: &SheetApp, sheet_index: usize, cell: gridcraft_engine::core::CellRef) -> Option<gridcraft_engine::model::ReadingOrder> {
     let doc = app.session.active()?;
     let sheet = doc.wb.sheet(sheet_index)?;
@@ -286,6 +291,13 @@ fn active_input(app: &SheetApp) -> String {
     if let Some(picture) = sh.cell_pictures.get(&a) {
         let lang = app.ui.language;
         return if picture.alt.is_empty() { lang.tr("Picture in cell").into() } else { lang.tr_fill("Picture: {alt}", &[("alt", &picture.alt)]) };
+    }
+    if let Some(anchor) = active_data_table_anchor(app) {
+        return if gridcraft_engine::display::formula_hidden(&d.wb, sh, anchor) {
+            String::new()
+        } else {
+            sh.cell(anchor).map_or_else(String::new, gridcraft_engine::model::Cell::bar_text)
+        };
     }
     // Python code is shown as it is: it isn't a formula to translate or a value to format. Like
     // a formula, it stays out of view in a Hidden cell on a protected sheet.

@@ -280,6 +280,7 @@ pub struct Evaluator<'h> {
     /// Work this cell still has left (see [`EVAL_WORK`]), shared by every branch of the formula
     /// and by the formulas it computes on the way (names, computed criteria).
     work: u64,
+    shared_work: Option<&'h std::cell::Cell<u64>>,
     /// A spend found too little work left. A spend that leaves exactly nothing is fine, so this
     /// can't be told from `work` alone; a database function checks it after its computed
     /// criteria ran, whose failures it can't otherwise see.
@@ -349,6 +350,7 @@ impl Ctx for FnCtx<'_, '_> {
             stack_top: self.ev.stack_top,
             fuel: self.ev.fuel,
             work: self.ev.work,
+            shared_work: self.ev.shared_work,
             exhausted: false,
             active_criteria: std::mem::take(&mut self.ev.active_criteria),
         };
@@ -403,6 +405,7 @@ impl<'h> Evaluator<'h> {
             fuel: LAMBDA_FUEL,
             work: EVAL_WORK,
             exhausted: false,
+            shared_work: None,
             active_criteria: Vec::new(),
         }
     }
@@ -418,6 +421,12 @@ impl<'h> Evaluator<'h> {
         self
     }
 
+    /// Bounds total work across the formulas and substitutions of one table calculation.
+    pub(crate) fn with_shared_work(mut self, work: &'h std::cell::Cell<u64>) -> Self {
+        self.shared_work = Some(work);
+        self
+    }
+
     /// Whether a spend found too little work left (the formula stopped with `#CALC!`).
     pub fn is_exhausted(&self) -> bool {
         self.exhausted
@@ -425,6 +434,15 @@ impl<'h> Evaluator<'h> {
 
     /// Spends `units` of this cell's work; `false` (and nothing left) when there isn't enough.
     pub(crate) fn spend(&mut self, units: u64) -> bool {
+        if let Some(shared) = self.shared_work {
+            if let Some(left) = shared.get().checked_sub(units) {
+                shared.set(left);
+            } else {
+                shared.set(0);
+                self.exhausted = true;
+                return false;
+            }
+        }
         match self.work.checked_sub(units) {
             Some(w) => {
                 self.work = w;

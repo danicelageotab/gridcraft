@@ -428,10 +428,11 @@ impl DocState {
     pub fn new(mut wb: Workbook, path: Option<String>, title: String, trust: Trust) -> DocState {
         let _ = gridcraft_model::PIVOT_INDEXER.set(pivot::index_cells);
         let mut calc = Calc::new();
-        calc.recalc_all(&mut wb);
+        let recalculate = if trust == Trust::FromFile { Calc::recalc_on_open } else { Calc::recalc_all };
+        recalculate(&mut calc, &mut wb);
         let (refreshed, notices) = refresh_on_open(&mut wb);
         if !refreshed.is_empty() {
-            calc.recalc_all(&mut wb);
+            recalculate(&mut calc, &mut wb);
         }
         Self::with_calc(wb, calc, path, title, trust, notices)
     }

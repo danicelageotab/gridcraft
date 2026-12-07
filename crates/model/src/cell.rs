@@ -24,6 +24,7 @@ struct SharedFormula {
 enum FormulaRepr {
     Owned { text: String, expr: Option<Arc<Expr>> },
     Shared(SharedFormula),
+    DataTable(Box<DataTable>),
 }
 
 /// Keep the common representation inline. Only formulas with imported spelling need a box.
@@ -37,6 +38,47 @@ enum FormulaStorage {
 struct PresentedFormula {
     repr: FormulaRepr,
     text: String,
+}
+
+/// An Excel What-If Data Table, stored only on the top-left result cell. The values Excel
+/// caches in the result range live in the corresponding [`Cell::value`] records.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataTable {
+    pub range: RangeRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dt2d: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtr: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r2: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub del1: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub del2: Option<bool>,
+}
+
+impl DataTable {
+    pub fn is_two_dimensional(&self) -> bool {
+        self.dt2d == Some(true)
+    }
+
+    pub fn is_row(&self) -> bool {
+        !self.is_two_dimensional() && self.dtr == Some(true)
+    }
+
+    fn formula_body(&self) -> String {
+        let first = if self.del1 == Some(true) { "#REF!" } else { self.r1.as_deref().unwrap_or("#REF!") };
+        if self.is_two_dimensional() {
+            let second = if self.del2 == Some(true) { "#REF!" } else { self.r2.as_deref().unwrap_or("#REF!") };
+            format!("TABLE({first}, {second})")
+        } else if self.is_row() {
+            format!("TABLE({first},)")
+        } else {
+            format!("TABLE(,{first})")
+        }
+    }
 }
 
 /// A parsed formula. Its text is the canonical formula text without the leading `=`.
@@ -69,6 +111,8 @@ impl PartialEq for Formula {
         match (self.repr(), other.repr()) {
             (FormulaRepr::Owned { text: a, expr: ea }, FormulaRepr::Owned { text: b, expr: eb }) => a == b && ea == eb,
             (FormulaRepr::Shared(a), FormulaRepr::Shared(b)) if Arc::ptr_eq(&a.base, &b.base) && a.dr == b.dr && a.dc == b.dc => true,
+            (FormulaRepr::DataTable(a), FormulaRepr::DataTable(b)) => a == b,
+            (FormulaRepr::DataTable(_), _) | (_, FormulaRepr::DataTable(_)) => false,
             _ => self.has_cached_expr() == other.has_cached_expr() && self.text() == other.text(),
         }
     }
@@ -82,11 +126,20 @@ struct BorrowedSavedFormula<'a> {
     array: Option<RangeRef>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     dynamic: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_table: Option<&'a DataTable>,
 }
 
 impl Serialize for Formula {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        BorrowedSavedFormula { text: self.text(), display_text: self.display_text(), array: self.array, dynamic: self.dynamic }.serialize(serializer)
+        BorrowedSavedFormula {
+            text: self.text(),
+            display_text: self.display_text(),
+            array: self.array,
+            dynamic: self.dynamic,
+            data_table: self.data_table(),
+        }
+        .serialize(serializer)
     }
 }
 
@@ -108,6 +161,17 @@ impl Formula {
     pub fn from_shared(base: Arc<Expr>, dr: i32, dc: i32) -> Formula {
         Self::plain(FormulaRepr::Shared(SharedFormula { base, dr, dc }))
     }
+    pub fn from_data_table(table: DataTable) -> Formula {
+        Self::plain(FormulaRepr::DataTable(Box::new(table)))
+    }
+
+    pub fn data_table(&self) -> Option<&DataTable> {
+        match self.repr() {
+            FormulaRepr::DataTable(table) => Some(table),
+            _ => None,
+        }
+    }
+
     /// A formula keeping raw `text` verbatim with no cached AST (used for unparsed/raw-text tests).
     pub fn unparsed(text: impl Into<String>) -> Formula {
         Self::plain(FormulaRepr::Owned { text: text.into(), expr: None })
@@ -152,7 +216,7 @@ impl Formula {
                 legacy: self.legacy,
                 dynamic: self.dynamic,
             }),
-            FormulaRepr::Owned { .. } => None,
+            FormulaRepr::Owned { .. } | FormulaRepr::DataTable(_) => None,
         }
     }
     /// The formula's canonical text (without leading `=`). Zero-copy for owned formulas; formatted
@@ -161,6 +225,7 @@ impl Formula {
         match self.repr() {
             FormulaRepr::Owned { text, .. } => Cow::Borrowed(text.as_str()),
             FormulaRepr::Shared(s) => Cow::Owned(gridcraft_formula::print_shifted(&s.base, i64::from(s.dr), i64::from(s.dc))),
+            FormulaRepr::DataTable(table) => Cow::Owned(table.formula_body()),
         }
     }
     /// The imported formula-bar spelling when available, otherwise the canonical text.
@@ -172,6 +237,9 @@ impl Formula {
         let canonical = match self.repr() {
             FormulaRepr::Owned { text, .. } => text.len(),
             FormulaRepr::Shared(_) => 0,
+            FormulaRepr::DataTable(table) => {
+                std::mem::size_of::<DataTable>() + table.r1.as_ref().map_or(0, String::capacity) + table.r2.as_ref().map_or(0, String::capacity)
+            }
         };
         match &self.storage {
             FormulaStorage::Plain(_) => canonical,
@@ -187,7 +255,7 @@ impl Formula {
     pub fn expr_shifted(&self) -> Option<(&Arc<Expr>, i32, i32)> {
         match self.repr() {
             FormulaRepr::Owned { expr: Some(e), .. } => Some((e, 0, 0)),
-            FormulaRepr::Owned { expr: None, .. } => None,
+            FormulaRepr::Owned { expr: None, .. } | FormulaRepr::DataTable(_) => None,
             FormulaRepr::Shared(s) => Some((&s.base, s.dr, s.dc)),
         }
     }
@@ -208,6 +276,7 @@ impl Formula {
                 let text = gridcraft_formula::print_shifted(&s.base, i64::from(s.dr), i64::from(s.dc));
                 *repr = FormulaRepr::Owned { text, expr: None };
             }
+            FormulaRepr::DataTable(_) => {}
         }
     }
     /// Returns a copy with `array` set.
@@ -243,6 +312,7 @@ impl Formula {
             } else {
                 gridcraft_formula::adjust::shift_relative(s.base.as_ref().clone(), i64::from(s.dr), i64::from(s.dc))
             }),
+            FormulaRepr::DataTable(_) => None,
         }
     }
     /// The parsed expression without copying it for owned formulas (materializes a shifted tree
@@ -254,6 +324,7 @@ impl Formula {
             FormulaRepr::Shared(s) => {
                 Some(Arc::new(gridcraft_formula::adjust::shift_relative(s.base.as_ref().clone(), i64::from(s.dr), i64::from(s.dc))))
             }
+            FormulaRepr::DataTable(_) => None,
         }
     }
     /// Runs `f` on the parsed expression, borrowing the cached tree or, when none is cached,
@@ -267,6 +338,7 @@ impl Formula {
                 let shifted = gridcraft_formula::adjust::shift_relative(s.base.as_ref().clone(), i64::from(s.dr), i64::from(s.dc));
                 Some(f(&shifted))
             }
+            FormulaRepr::DataTable(_) => None,
         }
     }
 }
@@ -285,10 +357,15 @@ struct SavedFormula {
     legacy: bool,
     #[serde(default)]
     dynamic: bool,
+    #[serde(default)]
+    data_table: Option<DataTable>,
 }
 
 impl From<SavedFormula> for Formula {
     fn from(f: SavedFormula) -> Formula {
+        if let Some(table) = f.data_table {
+            return Self::from_data_table(table);
+        }
         let expr = gridcraft_formula::parse(&f.text).ok().map(Arc::new);
         let repr = FormulaRepr::Owned { text: f.text, expr };
         let storage = match f.display_text {
@@ -374,11 +451,11 @@ impl Cell {
             v => v.display(),
         }
     }
-    /// What the formula bar shows when not editing: [`input_text`](Self::input_text), with a
-    /// legacy array formula in braces (`{=A1:A2*2}`).
+    /// What the formula bar shows when not editing, with Excel's braces for legacy array
+    /// formulas and What-If Data Tables.
     pub fn bar_text(&self) -> String {
         match &self.formula {
-            Some(f) if f.array.is_some() => format!("{{={}}}", f.bar_body()),
+            Some(f) if f.array.is_some() || f.data_table().is_some() => format!("{{={}}}", f.bar_body()),
             Some(f) => format!("={}", f.bar_body()),
             _ => self.input_text(),
         }
@@ -399,6 +476,30 @@ mod tests {
         assert_eq!(restored, f);
         let old: Formula = serde_json::from_str(r#"{"text":"A1+2","array":null}"#)?;
         assert_eq!(old.display_text(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn saved_data_table_keeps_metadata_and_cached_value() -> Result<(), serde_json::Error> {
+        let old: Formula = serde_json::from_str(r#"{"text":"A1+2","array":null}"#)?;
+        assert!(old.data_table().is_none());
+        assert!(serde_json::to_value(&old)?.get("data_table").is_none());
+
+        let table = DataTable {
+            range: RangeRef::new(CellRef::new(3, 4), CellRef::new(4, 6)),
+            dt2d: Some(true),
+            dtr: Some(false),
+            r1: Some("$B$1".into()),
+            r2: Some("B2".into()),
+            del1: None,
+            del2: Some(true),
+        };
+        let mut cell = Cell::formula(Formula::from_data_table(table.clone()));
+        cell.value = Value::Number(12.5);
+        let restored: Cell = serde_json::from_str(&serde_json::to_string(&cell)?)?;
+        assert_eq!(restored.value, Value::Number(12.5));
+        assert_eq!(restored.formula.as_ref().and_then(|f| f.data_table()), Some(&table));
+        assert_eq!(restored.bar_text(), "{=TABLE($B$1, #REF!)}");
         Ok(())
     }
 

@@ -9,9 +9,9 @@ use std::io::{self, BufRead, Read};
 use std::sync::Arc;
 
 use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
-use gridcraft_model::{LineInfo, Sheet};
-use quick_xml::Reader;
+use gridcraft_model::{DataTable, LineInfo, Sheet};
 use quick_xml::events::{BytesStart, Event};
+use quick_xml::{Reader, XmlVersion};
 
 use super::{MAX_COLUMN_ASSIGNMENTS, RowState, StreamedFormula, StreamedFormulaKind, apply_sheet_columns, apply_streamed_cell, charge_cells};
 use crate::IoError;
@@ -395,21 +395,66 @@ fn parse_f_attrs(e: &BytesStart<'_>, acc: &mut CellAcc) {
     acc.f_kind = StreamedFormulaKind::Normal;
     acc.f_si = None;
     acc.f_ref = None;
+    let mut raw_ref = None;
     for a in e.attributes().with_checks(false).flatten() {
         match local_bytes(a.key.as_ref().as_bytes()) {
             b"t" => {
                 acc.f_kind = match a.value.as_ref() {
                     "shared" => StreamedFormulaKind::Shared,
                     "array" => StreamedFormulaKind::Array,
-                    "dataTable" => StreamedFormulaKind::DataTable,
+                    "dataTable" => StreamedFormulaKind::DataTable(None),
                     _ => StreamedFormulaKind::Normal,
                 };
             }
             b"si" => acc.f_si = parse_u32_bytes(a.value.as_bytes()),
-            b"ref" => acc.f_ref = RangeRef::parse(a.value.trim()),
+            b"ref" => raw_ref = Some(a),
             _ => {}
         }
     }
+    if matches!(acc.f_kind, StreamedFormulaKind::DataTable(_)) {
+        acc.f_kind = StreamedFormulaKind::DataTable(raw_ref.and_then(|a| {
+            let raw = a.normalized_value(XmlVersion::Explicit1_0).ok()?;
+            parse_data_table(e, raw.trim(), acc.pos?)
+        }));
+    } else {
+        acc.f_ref = raw_ref.and_then(|a| RangeRef::parse(a.value.trim()));
+    }
+}
+
+fn parse_data_table(e: &BytesStart<'_>, raw: &str, anchor: CellRef) -> Option<DataTable> {
+    // Unlike RangeRef::parse, do not normalize reversed corners or accept full rows/columns.
+    let (start, end) = match raw.split_once(':') {
+        Some((start, end)) => (CellRef::parse(start)?, CellRef::parse(end)?),
+        None => {
+            let cell = CellRef::parse(raw)?;
+            (cell, cell)
+        }
+    };
+    if start != anchor || start.row > end.row || start.col > end.col {
+        return None;
+    }
+    let mut table = DataTable { range: RangeRef { start, end }, dt2d: None, dtr: None, r1: None, r2: None, del1: None, del2: None };
+    for a in e.attributes().with_checks(false).flatten() {
+        let key = local_bytes(a.key.as_ref().as_bytes());
+        let flag = match key {
+            b"dt2D" => &mut table.dt2d,
+            b"dtr" => &mut table.dtr,
+            b"del1" => &mut table.del1,
+            b"del2" => &mut table.del2,
+            b"r1" | b"r2" => {
+                let value = a.normalized_value(XmlVersion::Explicit1_0).map_or_else(|_| a.value.to_string(), |v| v.into_owned());
+                if key == b"r1" {
+                    table.r1 = Some(value);
+                } else {
+                    table.r2 = Some(value);
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        *flag = a.normalized_value(XmlVersion::Explicit1_0).ok().and_then(|v| parse_bool_bytes(v.as_bytes()));
+    }
+    Some(table)
 }
 
 /// The parts of an inline string (`<is>`): each `<t>` or `<r>` child as a span of the raw text
@@ -670,8 +715,8 @@ impl SheetStreamer {
         let mut rich = gridcraft_model::RichId::NONE;
         let mut long = false;
         let value = decode_cell_value(cx, sheet, &self.cell_acc, vb, (ib, &self.is_parts), &mut rich, &mut long);
-        let formula = self.cell_acc.has_f.then_some(StreamedFormula {
-            kind: self.cell_acc.f_kind,
+        let formula = self.cell_acc.has_f.then(|| StreamedFormula {
+            kind: std::mem::replace(&mut self.cell_acc.f_kind, StreamedFormulaKind::Normal),
             text: fb.trim(),
             shared_index: self.cell_acc.f_si,
             range: self.cell_acc.f_ref,
@@ -738,7 +783,9 @@ impl SheetStreamer {
                         b"f" => {
                             self.fmla_buf.clear();
                             parse_f_attrs(e, &mut self.cell_acc);
-                            self.cell_acc.sub = CellSub::F;
+                            // A data table is defined by its attributes, never by formula text.
+                            self.cell_acc.sub =
+                                if matches!(self.cell_acc.f_kind, StreamedFormulaKind::DataTable(_)) { CellSub::Other } else { CellSub::F };
                         }
                         b"is" => {
                             self.cell_acc.has_is = true;

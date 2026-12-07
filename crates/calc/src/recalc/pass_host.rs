@@ -1,3 +1,4 @@
+use super::data_table::{Layout, Scenario, TABLE_DEPTH, TableWork, Tables};
 use super::graph::{HashMap, HashSet, Key};
 use super::{Evaluator, Host, OneCellReading, Workbook, reads_linked, stack_position};
 use crate::eval::{PivotIndexState, RangeSum};
@@ -120,6 +121,11 @@ pub(super) struct PassHost<'a> {
     /// repeated `GETPIVOTDATA` formulas against a stale/unindexable pivot do not rebuild the
     /// pivot index on every call.
     pivot_index_state: HashMap<(usize, usize), PivotIndexState>,
+    tables: Option<&'a Tables>,
+    table_work: Option<&'a TableWork>,
+    table_anchors: HashSet<Key>,
+    active_tables: Vec<Key>,
+    scenario: Option<&'a Scenario<'a>>,
 }
 
 impl<'a> PassHost<'a> {
@@ -175,6 +181,11 @@ impl<'a> PassHost<'a> {
             python: HashMap::default(),
             reading: OneCellReading::default(),
             pivot_index_state: HashMap::default(),
+            tables: None,
+            table_work: None,
+            table_anchors: HashSet::default(),
+            active_tables: Vec::new(),
+            scenario: None,
         }
     }
 
@@ -184,6 +195,36 @@ impl<'a> PassHost<'a> {
         self.pending.extend(python.keys().copied());
         self.python = python;
         self
+    }
+
+    pub(super) fn set_data_tables(&mut self, tables: &'a Tables, work: &'a TableWork, dirty: Option<&[Key]>) {
+        self.tables = Some(tables);
+        self.table_work = Some(work);
+        self.table_anchors.extend(dirty.into_iter().flatten().copied().filter(|k| tables.get(*k).is_some()));
+    }
+
+    fn scenario_spills(&self) -> Option<&'a SpillIndex> {
+        self.scenario?;
+        let work = self.table_work?;
+        Some(work.saved_spills.get_or_init(|| {
+            let mut index = SpillIndex::default();
+            // Full recalculation clears the sheet's old spills before evaluating anything.
+            if let Some(standing) = self.standing {
+                for (&key, &range) in &standing.areas {
+                    if self.wb.sheet(key.0).and_then(|s| s.cell(key.1)).is_some_and(|c| c.formula.is_some()) {
+                        index.insert_rect(key, range, false);
+                    }
+                }
+            }
+            for (sheet, sh) in self.wb.sheets.iter().enumerate() {
+                for (&anchor, &range) in &sh.spill_ranges {
+                    if sh.cell(anchor).is_some_and(|c| c.formula.is_some()) {
+                        index.insert_rect((sheet, anchor), range, false);
+                    }
+                }
+            }
+            index
+        }))
     }
 }
 
@@ -238,6 +279,7 @@ fn spill_blocked(host: &PassHost<'_>, (sheet, anchor): Key, a: &Array) -> bool {
     end.row >= gridcraft_core::MAX_ROWS
         || end.col >= gridcraft_core::MAX_COLS
         || sh.merges.iter().any(|m| m.intersects(&range))
+        || host.tables_intersect(sheet, range)
         || sh.pivots.iter().filter_map(|pt| pt.last_range).any(|report| report.intersects(&range))
         || (a.data.len() > 1 && sh.tables.iter().any(|t| t.range.contains(anchor)))
         || sh.cells.iter_range(range).any(|(c, cell)| c != anchor && (!cell.value.is_empty() || cell.formula.is_some()))
@@ -288,6 +330,129 @@ fn stored_spill_in<'s>(sheet: &'s gridcraft_model::Sheet, range: RangeRef, f: &m
 }
 
 impl PassHost<'_> {
+    fn table_for(&self, (sheet, at): Key) -> Option<(Key, Layout)> {
+        let tables = self.tables?;
+        if self.scenario.is_none() && self.table_anchors.is_empty() {
+            return None;
+        }
+        let key = (sheet, tables.anchor(sheet, at)?);
+        if self.scenario.is_none() && !self.table_anchors.contains(&key) {
+            return None;
+        }
+        let layout = tables.get(key)?;
+        let needs_calculation =
+            layout.enumerable() || (at == key.1 && self.wb.sheet(sheet).and_then(|sh| sh.value_ref(at)).is_none_or(Value::is_empty));
+        needs_calculation.then_some((key, layout))
+    }
+
+    fn tables_intersect(&self, sheet: usize, range: RangeRef) -> bool {
+        self.tables.is_some_and(|tables| tables.intersects(sheet, range))
+    }
+
+    fn table_range_in(&self, sheet: usize, anchor: CellRef, range: RangeRef) -> Option<RangeRef> {
+        let key = (sheet, anchor);
+        if self.scenario.is_none() && !self.table_anchors.contains(&key) {
+            return None;
+        }
+        let table = self.tables?.get(key)?;
+        let area = if table.enumerable() { table.range } else { RangeRef::cell(anchor) };
+        area.intersection(&range)
+    }
+
+    fn overrides_intersect(&self, sheet: usize, range: RangeRef) -> bool {
+        self.scenario.is_some_and(|s| s.intersects(sheet, range))
+    }
+
+    fn table_active(&self, key: Key) -> bool {
+        self.active_tables.contains(&key) || self.scenario.is_some_and(|s| s.active(key))
+    }
+
+    fn table_cycle(&mut self, anchor: Key) -> Value {
+        if let Some(work) = self.table_work {
+            work.note_cycle();
+        }
+        if self.cycle_seen.insert(anchor) {
+            self.cycles.push(anchor);
+        }
+        Value::Error(CellError::Circ)
+    }
+
+    fn data_table_result(&mut self, owner: Key, at: Key, table: Layout) -> Value {
+        if !table.enumerable() {
+            // Existing oversized caches bypass calculation entirely.
+            return Value::Error(CellError::Calc);
+        }
+        let (source, inputs) = match table.scenario(at) {
+            Ok(scenario) => scenario,
+            Err(error) => return Value::Error(error),
+        };
+        let depth = self.active_tables.len() + self.scenario.map_or(0, |s| s.depth);
+        let Some(work) = self.table_work else { return Value::Error(CellError::Calc) };
+        let Some(left) = work.remaining.get().checked_sub(1).filter(|_| depth <= TABLE_DEPTH) else {
+            return Value::Error(CellError::Calc);
+        };
+        work.remaining.set(left);
+        // Headers are read before this scenario starts: a formula header using the input cell
+        // must see its actual value (or the enclosing table's substitution for a nested table).
+        let cycles = work.cycles.get();
+        let inputs = inputs.map(|pair| pair.map(|(input, (sheet, header))| (input, self.cell_value(sheet, header))));
+        if self.suspend.is_some() {
+            return Value::Error(CellError::Calc);
+        }
+        let stack_top = self.scenario.map_or(self.stack_top, |s| s.stack_top);
+        let scope = Scenario { parent: self.scenario, active_tables: &self.active_tables, stack_top, depth, inputs };
+        let value = {
+            let expressions = HashMap::default();
+            let mut child = PassHost::new(self.wb, &expressions, self.rng, self.now, None);
+            child.standing = self.standing;
+            child.tables = self.tables;
+            child.table_work = Some(work);
+            child.scenario = Some(&scope);
+            child.calculate(source);
+            child.cell_value(source.0, source.1)
+        };
+        if cycles != work.cycles.get() {
+            self.table_cycle(owner)
+        } else if work.remaining.get() == 0 {
+            Value::Error(CellError::Calc)
+        } else {
+            value
+        }
+    }
+
+    fn expr_for(&self, k: Key) -> Option<(std::sync::Arc<Expr>, i32, i32)> {
+        if self.scenario.is_some() {
+            let f = self.wb.sheet(k.0)?.cell(k.1)?.formula.as_ref()?;
+            if let Some((expr, dr, dc)) = f.expr_shifted() {
+                return Some((std::sync::Arc::clone(expr), dr, dc));
+            }
+            f.expr_arc().map(|expr| (expr, 0, 0))
+        } else {
+            self.exprs.get(&k).cloned()
+        }
+    }
+
+    /// The scheduler tracks one anchor, while each output is also independently readable on demand.
+    pub(super) fn calculate_group(&mut self, key: Key) {
+        if let Some(tables) = self.tables
+            && let Some(table) = tables.get(key)
+        {
+            if self.table_anchors.contains(&key) {
+                if table.enumerable() {
+                    for at in table.range.iter() {
+                        if tables.anchor(key.0, at) == Some(key.1) {
+                            self.calculate((key.0, at));
+                        }
+                    }
+                } else {
+                    self.calculate(key);
+                }
+            }
+        } else {
+            self.calculate(key);
+        }
+    }
+
     fn clear_range_cache(&mut self) {
         self.range_cache.clear();
         self.range_cache_cells = 0;
@@ -360,11 +525,14 @@ impl PassHost<'_> {
     /// go deeper than [`MAX_NESTED`], it suspends what is in progress, the formula it needed is
     /// calculated from here, then the suspended ones again (reading the results kept so far).
     pub(super) fn calculate(&mut self, k: Key) {
+        self.compute(k);
+        if self.suspend.is_none() {
+            return;
+        }
         // Formulas to calculate, innermost last, each with the ones abandoned to calculate the
         // next.
         let mut work: Vec<(Key, Vec<Key>)> = vec![(k, Vec::new())];
-        while let Some(&(top, _)) = work.last() {
-            self.compute(top);
+        while !work.is_empty() {
             match self.suspend.take() {
                 Some(next) => {
                     #[cfg(test)]
@@ -397,10 +565,22 @@ impl PassHost<'_> {
                     }
                 }
             }
+            if let Some(&(top, _)) = work.last() {
+                self.compute(top);
+            }
         }
     }
 
     fn compute(&mut self, k: Key) -> Value {
+        if let Some(v) = self.scenario.and_then(|s| s.overridden(k)) {
+            return v.clone();
+        }
+        let table = self.table_for(k);
+        if let Some((owner, _)) = table
+            && self.table_active(owner)
+        {
+            return self.table_cycle(owner);
+        }
         if let Some(v) = self.results.get(&k) {
             let v = v.clone();
             if self.iterate && self.tainted.contains(&k) {
@@ -411,10 +591,10 @@ impl PassHost<'_> {
         if let Some(result) = self.python.get(&k).cloned() {
             return self.python_result(k, result);
         }
-        let Some((expr, dr, dc)) = self.exprs.get(&k) else {
+        let expr = if table.is_none() { self.expr_for(k) } else { None };
+        if table.is_none() && expr.is_none() {
             return self.wb.sheet(k.0).map(|s| s.value(k.1)).unwrap_or_default();
-        };
-        let (expr, shift) = (std::sync::Arc::clone(expr), (*dr, *dc));
+        }
         if self.suspend.is_some() {
             // Unwinding to `calculate`: the value is thrown away. A formula read at the limit is
             // calculated with the suspended one, so the evaluations are not restarted for each.
@@ -425,6 +605,11 @@ impl PassHost<'_> {
         }
         if self.in_progress.contains(&k) || self.waiting.contains(&k) {
             self.cycle = true;
+            if (self.scenario.is_some() || !self.active_tables.is_empty())
+                && let Some(work) = self.table_work
+            {
+                work.note_cycle();
+            }
             if self.iterate {
                 return self.circular_read(k);
             }
@@ -438,7 +623,7 @@ impl PassHost<'_> {
             self.suspend = Some(k);
             return Value::Error(CellError::Calc);
         }
-        if self.depth == 0 {
+        if self.depth == 0 && self.scenario.is_none() {
             self.stack_top = stack_position();
         }
         self.in_progress.insert(k);
@@ -450,9 +635,20 @@ impl PassHost<'_> {
         let outer_unknown = std::mem::replace(&mut self.unknown_link, false);
         let outer_out_of_stack = std::mem::replace(&mut self.out_of_stack, false);
         let legacy = self.wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.formula.as_ref()).and_then(|f| f.array);
-        let v = {
-            let mut ev = Evaluator::with_shift(self, k.0, k.1, shift).with_legacy_array(legacy.is_some());
-            ev.value_root(&expr)
+        let v = if let Some((owner, table)) = table {
+            self.active_tables.push(owner);
+            let v = self.data_table_result(owner, k, table);
+            self.active_tables.pop();
+            v
+        } else if let Some((expr, dr, dc)) = &expr {
+            let work = self.table_work.filter(|_| self.scenario.is_some());
+            let mut ev = Evaluator::with_shift(self, k.0, k.1, (*dr, *dc)).with_legacy_array(legacy.is_some());
+            if let Some(work) = work {
+                ev = ev.with_shared_work(&work.remaining);
+            }
+            ev.value_root(expr)
+        } else {
+            Value::Error(CellError::Calc)
         };
         let out_of_stack = std::mem::replace(&mut self.out_of_stack, outer_out_of_stack);
         let unknown = std::mem::replace(&mut self.unknown_link, outer_unknown);
@@ -481,7 +677,8 @@ impl PassHost<'_> {
         }
         // Excel keeps showing what it saved for a formula over a linked value it can't calculate,
         // until the formula has to be calculated again.
-        let v = if unknown && !self.reached.is_some_and(|r| r.contains(&k)) { self.saved_value(k).unwrap_or(v) } else { v };
+        let v =
+            if self.scenario.is_none() && unknown && !self.reached.is_some_and(|r| r.contains(&k)) { self.saved_value(k).unwrap_or(v) } else { v };
         // A legacy array formula fills the range it was entered in.
         let v = match legacy {
             Some(range) => fit_to_range(v, range),
@@ -502,7 +699,7 @@ impl PassHost<'_> {
         // A blank cell shows as 0 in a formula's result, inside an array as well (`=A1:A3`,
         // FILTER or SORT of a range with blanks). GROUPBY and PIVOTBY lay out blank cells
         // of their own, which stay blank.
-        let keep_blanks = matches!(&*expr, Expr::Call(n, _) if n.eq_ignore_ascii_case("GROUPBY") || n.eq_ignore_ascii_case("PIVOTBY"));
+        let keep_blanks = matches!(expr.as_ref().map(|(e, _, _)| e.as_ref()), Some(Expr::Call(n, _)) if n.eq_ignore_ascii_case("GROUPBY") || n.eq_ignore_ascii_case("PIVOTBY"));
         let v = match v {
             Value::Array(a) => {
                 let a = if keep_blanks || !a.data.iter().any(|x| matches!(x, Value::Empty)) {
@@ -635,13 +832,17 @@ impl PassHost<'_> {
     /// has already produced (Gauss-Seidel), until no formula on a loop changes by `max_change` or
     /// more, or after `max_iterations` passes in all. Returns the number of passes.
     pub(super) fn iterate_loops(&mut self, order: &[Key], max_iterations: u32, max_change: f64) -> u32 {
-        let again: Vec<Key> = order.iter().copied().filter(|k| self.tainted.contains(k)).collect();
+        let affected_tables: HashSet<Key> = self.tainted.iter().filter_map(|k| self.table_for(*k).map(|(owner, _)| owner)).collect();
+        let again: Vec<Key> = order.iter().copied().filter(|k| self.tainted.contains(k) || affected_tables.contains(k)).collect();
         let set: HashSet<Key> = again.iter().copied().collect();
         // Bounds the work whatever Maximum Iterations says.
         let max_passes = u32::try_from(MAX_ITERATION_WORK / again.len().max(1)).unwrap_or(u32::MAX).max(1);
         let mut passes = 1u32;
         while passes < max_iterations.min(max_passes) && !self.converged(max_change) {
             self.prev = again.iter().filter_map(|k| self.results.remove(k).map(|v| (*k, v))).collect();
+            if let Some(tables) = self.tables.filter(|_| !affected_tables.is_empty()) {
+                self.results.retain(|&(sheet, at), _| !tables.anchor(sheet, at).is_some_and(|a| affected_tables.contains(&(sheet, a))));
+            }
             self.pending = set.clone();
             let gone: Vec<Key> = self.spills.keys().filter(|a| set.contains(a)).copied().collect();
             for a in gone {
@@ -651,7 +852,7 @@ impl PassHost<'_> {
             self.rebuild_spill_bounds();
             self.clear_range_cache();
             for k in &again {
-                self.calculate(*k);
+                self.calculate_group(*k);
             }
             passes += 1;
         }
@@ -706,17 +907,23 @@ impl Host for PassHost<'_> {
         self.unknown_link = true;
     }
     fn stack_top(&self) -> Option<usize> {
-        (self.depth > 1).then_some(self.stack_top)
+        self.scenario.map(|s| s.stack_top).or_else(|| (self.depth > 1).then_some(self.stack_top))
     }
     fn stack_exhausted(&mut self) {
         self.out_of_stack = true;
     }
     fn is_cell_active(&self, sheet: usize, c: CellRef) -> bool {
         let k = (sheet, c);
-        self.in_progress.contains(&k) || self.waiting.contains(&k)
+        self.in_progress.contains(&k) || self.waiting.contains(&k) || self.table_for(k).is_some_and(|(owner, _)| self.table_active(owner))
     }
     fn is_cell_occupied(&self, sheet: usize, c: CellRef) -> bool {
         let k = (sheet, c);
+        if let Some(v) = self.scenario.and_then(|s| s.overridden(k)) {
+            return !v.is_empty();
+        }
+        if self.tables.is_some_and(|tables| tables.anchor(sheet, c).is_some()) {
+            return true;
+        }
         if let Some(v) = self.results.get(&k) {
             return !v.is_empty();
         }
@@ -736,7 +943,10 @@ impl Host for PassHost<'_> {
     }
     fn spill_range(&mut self, sheet: usize, anchor: CellRef) -> Option<RangeRef> {
         let k = (sheet, anchor);
-        if !(self.pending.contains(&k) || self.results.contains_key(&k)) {
+        if self.scenario.is_some_and(|s| s.overridden(k).is_some()) {
+            return None;
+        }
+        if !(self.pending.contains(&k) || self.results.contains_key(&k) || (self.scenario.is_some() && self.expr_for(k).is_some())) {
             return self.wb.sheet(sheet)?.spill_ranges.get(&anchor).copied();
         }
         // Recalculated in this pass: its new array, unless something blocks it (#SPILL!).
@@ -756,8 +966,31 @@ impl Host for PassHost<'_> {
     }
     fn cell_value(&mut self, sheet: usize, c: CellRef) -> Value {
         let k = (sheet, c);
-        if self.pending.contains(&k) || self.results.contains_key(&k) {
+        if let Some(v) = self.scenario.and_then(|s| s.overridden(k)) {
+            return v.clone();
+        }
+        if self.pending.contains(&k) || self.results.contains_key(&k) || self.table_for(k).is_some() {
             return self.compute(k);
+        }
+        if self.scenario.is_some() && self.wb.sheet(sheet).and_then(|s| s.cell(c)).is_some_and(|cell| cell.formula.is_some()) {
+            return self.compute(k);
+        }
+        let old_spill = self.scenario_spills().and_then(|index| {
+            // A scenario starts without cached arrays; recalculate the formula that owned this
+            // spill child before reading it. The array may shrink or stop spilling altogether.
+            if self.wb.sheet(sheet).and_then(|s| s.cells.get(c)).is_some_and(|cell| !cell.value.is_empty()) {
+                return None;
+            }
+            match index.covering(sheet, c) {
+                Cover::One(a) if a != c => Some(a),
+                _ => None,
+            }
+        });
+        if let Some(a) = old_spill {
+            let value = self.compute((sheet, a));
+            if value == Value::Error(CellError::Circ) {
+                return value;
+            }
         }
         // A cell covered by a spill computed in this pass. Where several overlap, the first in
         // `spills`' iteration order counts, as it always has.
@@ -773,6 +1006,9 @@ impl Host for PassHost<'_> {
             }
             return arr.get(dr, dc).cloned().unwrap_or_default();
         }
+        if old_spill.is_some() {
+            return Value::Empty;
+        }
         self.wb.sheet(sheet).map(|s| s.value(c)).unwrap_or_default()
     }
     fn range_values(&mut self, sheet: usize, range: RangeRef) -> Vec<Value> {
@@ -782,6 +1018,12 @@ impl Host for PassHost<'_> {
             self.materialized_range_cells += h * w;
         }
         let mut out = vec![Value::Empty; h * w];
+        // Scenario reads through existing dynamic spill regions must recalculate their owners,
+        // not copy children from the sheet's old spill store.
+        if self.scenario_spills().is_some_and(|index| index.intersects(sheet, range)) {
+            out.iter_mut().zip(range.iter()).for_each(|(slot, c)| *slot = self.cell_value(sheet, c));
+            return out;
+        }
         let Some(sh) = self.wb.sheet(sheet) else { return out };
         // Sparse walk: only stored cells; formula and Python cells that are (or were) dirty go
         // through `compute`, constants are copied straight from the store.
@@ -855,14 +1097,36 @@ impl Host for PassHost<'_> {
                 }
             }
         }
+        if let Some(tables) = self.tables.filter(|_| self.scenario.is_some() || !self.table_anchors.is_empty()) {
+            let mut hits = Vec::new();
+            tables.meeting(sheet, range, &mut hits);
+            for anchor in hits {
+                if let Some(covered) = self.table_range_in(sheet, anchor, range) {
+                    for c in covered.iter() {
+                        if let Some(slot) = out.get_mut((c.row - range.start.row) as usize * w + (c.col - range.start.col) as usize) {
+                            *slot = self.cell_value(sheet, c);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(scope) = self.scenario {
+            scope.visit_inputs(&mut |(s, c), v| {
+                if s == sheet
+                    && range.contains(c)
+                    && let Some(slot) = out.get_mut((c.row - range.start.row) as usize * w + (c.col - range.start.col) as usize)
+                {
+                    *slot = v.clone();
+                }
+            });
+        }
         out
     }
     /// Evaluates `range` into a shared [`Array`], caching ranges up to [`MAX_SINGLE_CACHE_CELLS`]
     /// while no cell inside `range` is in progress or waiting and dynamic-array spills are unchanged.
     fn range_array(&mut self, sheet: usize, range: RangeRef) -> Option<std::sync::Arc<Array>> {
-        if !self.iterate
-            && let Some((arr, accounted)) = self.range_cache.get_mut(&(sheet, range))
-        {
+        let cache = !self.iterate && !self.tables_intersect(sheet, range);
+        if cache && let Some((arr, accounted)) = self.range_cache.get_mut(&(sheet, range)) {
             let arr = std::sync::Arc::clone(arr);
             if !*accounted && arr.has_lookup_index() {
                 *accounted = true;
@@ -881,7 +1145,7 @@ impl Host for PassHost<'_> {
         let cells = h.saturating_mul(w);
         let data = self.range_values(sheet, range);
         let arr = std::sync::Arc::new(Array::new(h, w, data)?);
-        if !self.iterate
+        if cache
             && cells <= MAX_SINGLE_CACHE_CELLS
             && self.suspend.is_none()
             && !self.in_progress.iter().any(|&(s, c)| s == sheet && range.contains(c))
@@ -897,6 +1161,9 @@ impl Host for PassHost<'_> {
         Some(arr)
     }
     fn visit_range(&mut self, sheet: usize, range: RangeRef, f: &mut dyn FnMut(&Value) -> bool) -> bool {
+        if self.scenario_spills().is_some_and(|index| index.intersects(sheet, range)) {
+            return false;
+        }
         let wb = self.wb;
         let Some(sh) = wb.sheet(sheet) else { return false };
         // Formula and Python cells first, in row-major order like `range_values`: reading one
@@ -912,23 +1179,62 @@ impl Host for PassHost<'_> {
         if self.range_has_spill(sheet, range) {
             return false;
         }
+        // Merge non-stored table outputs or substituted inputs with the sparse store, so an
+        // aggregate over a full column doesn't expand the grid just to see a small table.
+        let mut virtual_cells = Vec::new();
+        if let Some(tables) = self.tables.filter(|_| self.scenario.is_some() || !self.table_anchors.is_empty()) {
+            let mut hits = Vec::new();
+            tables.meeting(sheet, range, &mut hits);
+            for anchor in hits {
+                if let Some(covered) = self.table_range_in(sheet, anchor, range) {
+                    virtual_cells.extend(covered.iter());
+                }
+            }
+        }
+        if let Some(scope) = self.scenario {
+            scope.visit_inputs(&mut |(s, c), _| {
+                if s == sheet && range.contains(c) {
+                    virtual_cells.push(c);
+                }
+            });
+        }
+        virtual_cells.sort_unstable();
+        virtual_cells.dedup();
+        let mut virtual_cells = virtual_cells.into_iter().peekable();
         for (c, cell) in sh.cells.iter_range(range) {
-            let go = if cell.formula.is_some() || cell.py.is_some() { f(&self.cell_value(sheet, c)) } else { f(&cell.value) };
+            while let Some(&at) = virtual_cells.peek().filter(|at| **at < c) {
+                virtual_cells.next();
+                if !f(&self.cell_value(sheet, at)) {
+                    return true;
+                }
+            }
+            let virtual_here = virtual_cells.next_if_eq(&c).is_some();
+            let go = if virtual_here || cell.formula.is_some() || cell.py.is_some() { f(&self.cell_value(sheet, c)) } else { f(&cell.value) };
             if !go {
+                return true;
+            }
+        }
+        for at in virtual_cells {
+            if !f(&self.cell_value(sheet, at)) {
                 break;
             }
         }
         true
     }
     fn range_nonempty_bounds(&mut self, sheet: usize, range: RangeRef) -> Option<Option<RangeRef>> {
-        if self.iterate || self.range_has_spill(sheet, range) {
+        if self.iterate
+            || self.tables_intersect(sheet, range)
+            || self.overrides_intersect(sheet, range)
+            || self.range_has_spill(sheet, range)
+            || self.scenario_spills().is_some_and(|index| index.intersects(sheet, range))
+        {
             return None;
         }
         let sh = self.wb.sheet(sheet)?;
         // When fewer calculations are in play than cells to inspect, check their coordinates
         // first. A formula near the bottom of a dense range would otherwise cost two walks.
         let pass_cells = self.pending.len() + self.results.len();
-        let checked_pass = (pass_cells as u64) < range.count() && pass_cells < sh.cells.len();
+        let checked_pass = self.scenario.is_none() && (pass_cells as u64) < range.count() && pass_cells < sh.cells.len();
         if checked_pass && self.pending.iter().chain(self.results.keys()).any(|&(s, c)| s == sheet && range.contains(c)) {
             return None;
         }
@@ -949,7 +1255,12 @@ impl Host for PassHost<'_> {
     fn range_sum(&mut self, sheet: usize, range: RangeRef) -> Option<RangeSum> {
         // Constants can't change during a pass, so a block's result stays valid for it. Spills
         // found in this pass (and iteration, which tracks what a read depends on) go the long way.
-        if self.iterate || self.sheet_spill_bounds.contains_key(&sheet) {
+        if self.iterate
+            || self.tables_intersect(sheet, range)
+            || self.overrides_intersect(sheet, range)
+            || self.sheet_spill_bounds.contains_key(&sheet)
+            || self.scenario_spills().is_some_and(|index| index.intersects(sheet, range))
+        {
             return None;
         }
         let sh = self.wb.sheet(sheet)?;
@@ -989,7 +1300,23 @@ impl Host for PassHost<'_> {
     }
     fn used_range(&mut self, sheet: usize) -> Option<RangeRef> {
         let wb = self.wb;
-        let base = *self.used.entry(sheet).or_insert_with(|| crate::eval::used_range_of(wb, sheet));
+        let tables = self.tables;
+        let scope = self.scenario;
+        let base = *self.used.entry(sheet).or_insert_with(|| {
+            let mut bounds = crate::eval::used_range_of(wb, sheet);
+            if let Some(r) = tables.and_then(|t| t.bounds(sheet)) {
+                bounds = Some(bounds.map_or(r, |base| base.union(&r)));
+            }
+            if let Some(scope) = scope {
+                scope.visit_inputs(&mut |(s, c), _| {
+                    if s == sheet {
+                        let r = RangeRef::cell(c);
+                        bounds = Some(bounds.map_or(r, |base| base.union(&r)));
+                    }
+                });
+            }
+            bounds
+        });
         match self.sheet_spill_bounds.get(&sheet) {
             Some(sb) => Some(base.map_or(*sb, |prev| prev.union(sb))),
             None => base,

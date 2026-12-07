@@ -1,6 +1,7 @@
 //! The auto-growing formula bar, the 5-line in-cell editor and the code editor widget.
 
 use egui::{Event, Key, Modifiers, Rect, vec2};
+use egui_kittest::kittest::Queryable;
 use gridcraft_engine::Session;
 use gridcraft_engine::core::{CellRef, Value};
 use gridcraft_ui_egui::formula_bar::{BarLayout, MAX_LINES, one_line};
@@ -104,6 +105,27 @@ fn bar_grows_to_five_lines_then_scrolls_with_name_box_pinned() {
     h.state_mut().session.execute("selection.set", json!({"cell": "B1"})).unwrap();
     settle(&mut h);
     assert!((layout(&h).height - base).abs() < 0.5);
+}
+
+#[test]
+fn what_if_table_result_cells_show_their_table_formula() {
+    let mut session = blank();
+    for inputs in [
+        json!({"range": "D2:F4", "rowInput": "A1", "columnInput": "A2"}),
+        json!({"range": "H2:J4", "rowInput": "A1"}),
+        json!({"range": "L2:N4", "columnInput": "A2"}),
+    ] {
+        session.execute("data.dataTable", inputs).unwrap();
+    }
+    let mut h = harness(session);
+    for (at, label) in [("E3", "{=TABLE(A1, A2)}"), ("F4", "{=TABLE(A1, A2)}"), ("J4", "{=TABLE(A1,)}"), ("N4", "{=TABLE(,A2)}")] {
+        h.state_mut().run("selection.set", json!({"cell": at})).unwrap();
+        h.run_steps(2);
+        assert!(layout(&h).field.contains(h.get_by_label(label).rect().center()));
+        h.get_by_label(label).click();
+        h.run_steps(2);
+        assert!(h.state().editor.is_none(), "the formula is read-only at {at}");
+    }
 }
 
 #[test]

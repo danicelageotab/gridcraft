@@ -29,7 +29,7 @@ pub mod view;
 pub mod whatif;
 pub mod wordart;
 
-use gridcraft_calc::Key;
+use gridcraft_calc::{Calc, Key};
 use gridcraft_core::{CellRef, RangeRef};
 use gridcraft_model::Workbook;
 use serde::Serialize;
@@ -544,6 +544,9 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     }
     if !structural {
         check_arrays(&d.wb, &wb)?;
+        if d.calc.has_data_tables() {
+            check_data_table_edits(&d.wb, &wb, &d.calc)?;
+        }
     }
     if wb.calc.precision_as_displayed {
         round_edited_as_displayed(&d.wb, &mut wb, &mut changed, structural);
@@ -883,13 +886,38 @@ fn check_arrays(old: &Workbook, new: &Workbook) -> Result<()> {
     Ok(())
 }
 
+/// Results belong to their anchor. Formatting is independent, but replacing the anchor while
+/// leaving its cached results behind would quietly turn the rest of the table into constants.
+fn check_data_table_edits(old: &Workbook, new: &Workbook, calc: &Calc) -> Result<()> {
+    for (si, before) in old.sheets.iter().enumerate() {
+        let Some(after) = new.sheets.get(si).filter(|sh| !std::sync::Arc::ptr_eq(before, sh)) else { continue };
+        let mut checked = std::collections::HashSet::new();
+        for at in before.cells.diff(&after.cells) {
+            let Some(anchor) = calc.data_table_anchor(si, at) else { continue };
+            if same_content(before.cell(at), after.cell(at)) || !checked.insert(anchor) {
+                continue;
+            }
+            let Some(original) = before.cell(anchor).and_then(|cell| cell.formula.as_ref()?.data_table()) else { continue };
+            if after.cell(anchor).and_then(|cell| cell.formula.as_ref()?.data_table()) == Some(original)
+                || before
+                    .cells
+                    .iter_range(original.range)
+                    .any(|(at, cell)| at != anchor && cell.has_content() && same_content(Some(cell), after.cell(at)))
+            {
+                return Err(EngineError::Other(whatif::DATA_TABLE_EDIT_ERROR.into()));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Two cells hold the same value, formula or Python code (formats aside; a Python cell's result
 /// is not something the person edits).
 fn same_content(a: Option<&gridcraft_model::Cell>, b: Option<&gridcraft_model::Cell>) -> bool {
     let empty = |c: Option<&gridcraft_model::Cell>| c.is_none_or(|c| !c.has_content());
     match (a, b) {
         (Some(a), Some(b)) => match (&a.formula, &b.formula) {
-            (Some(x), Some(y)) => x.text() == y.text() && x.array == y.array,
+            (Some(x), Some(y)) => x.array == y.array && x.data_table() == y.data_table() && x.text() == y.text(),
             (None, None) => match (&a.py, &b.py) {
                 (Some(x), Some(y)) => x.code == y.code && x.object == y.object,
                 (None, None) => a.value == b.value,

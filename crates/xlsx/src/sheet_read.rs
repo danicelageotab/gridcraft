@@ -8,9 +8,9 @@ use gridcraft_core::date::{serial_from_ymd, time_fraction};
 use gridcraft_core::{CellError, CellRef, DateSystem, MAX_COLS, MAX_ROWS, RangeRef, Value};
 use gridcraft_formula::Expr;
 use gridcraft_model::{
-    AutoFilter, Cell, CfOperator, CfRule, CfValueKind, Comment, CondFormat, EditRange, ErrorStyle, FilterCriterion, Formula, Hyperlink, LineInfo,
-    NoteBox, NoteCorner, Orientation, PageOrder, PasswordHash, Sheet, SheetProtection, Sparkline, SparklineKind, Style, Table, TableColumn, TotalsFn,
-    Validation, ValidationKind, XmlColumnPr,
+    AutoFilter, Cell, CfOperator, CfRule, CfValueKind, Comment, CondFormat, DataTable, EditRange, ErrorStyle, FilterCriterion, Formula, Hyperlink,
+    LineInfo, NoteBox, NoteCorner, Orientation, PageOrder, PasswordHash, Sheet, SheetProtection, Sparkline, SparklineKind, Style, Table, TableColumn,
+    TotalsFn, Validation, ValidationKind, XmlColumnPr,
 };
 
 use crate::IoError;
@@ -30,12 +30,11 @@ pub use parts::read_autofilter;
 use parts::read_threaded;
 use rules::{read_cf, read_validation, read_x14_cf};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum StreamedFormulaKind {
     Normal,
     Shared,
     Array,
-    DataTable,
+    DataTable(Option<DataTable>),
 }
 
 pub(super) struct StreamedFormula<'a> {
@@ -595,10 +594,20 @@ pub(super) fn apply_streamed_cell(
     }
     let dynamic = cell_metadata.is_some();
     st.shared_copy_refused = false;
-    let formula = raw_formula.as_ref().and_then(|f| read_streamed_formula(cx, st, f, pos, dynamic)).map(|f| f.with_legacy(!dynamic));
-    let py = match (&formula, &raw_formula) {
-        (Some(fm), Some(f)) => crate::python_part::cell_code(&mut cx.python, fm, f.text),
-        _ => crate::python_part::PyFormula::Not,
+    let (formula, py, is_data_table) = match raw_formula {
+        Some(StreamedFormula { kind: StreamedFormulaKind::DataTable(table), .. }) => {
+            let formula = table.map(Formula::from_data_table);
+            if formula.is_none() {
+                cx.warn("a what-if data table has a missing or invalid output range or anchor; kept its cached value");
+            }
+            (formula, crate::python_part::PyFormula::Not, true)
+        }
+        Some(f) => {
+            let formula = read_streamed_formula(cx, st, &f, pos, dynamic).map(|f| f.with_legacy(!dynamic));
+            let py = formula.as_ref().map_or(crate::python_part::PyFormula::Not, |fm| crate::python_part::cell_code(&mut cx.python, fm, f.text));
+            (formula, py, false)
+        }
+        None => (None, crate::python_part::PyFormula::Not, false),
     };
     let (formula, py) = match py {
         crate::python_part::PyFormula::Not => (formula, None),
@@ -614,7 +623,7 @@ pub(super) fn apply_streamed_cell(
     if formula.as_ref().is_some_and(|f| !f.dynamic && f.array.is_none() && f.has_cached_expr()) {
         cx.legacy_formulas.push(pos);
     }
-    let spilled_from = if formula.is_none() && py.is_none() && !st.shared_copy_refused { dynamic_range(st, pos) } else { None };
+    let spilled_from = if formula.is_none() && py.is_none() && !is_data_table && !st.shared_copy_refused { dynamic_range(st, pos) } else { None };
     let python_anchor = spilled_from.is_some_and(|(r, _)| sheet.cells.get(r.start).is_some_and(|a| a.py.is_some()));
     let value = match spilled_from {
         Some((r, _)) if python_anchor && r.count() <= gridcraft_model::python::MAX_RESULT_CELLS as u64 => {
@@ -889,10 +898,7 @@ fn read_streamed_formula_text(
             }
             Some(with_bar_text(fm, file_text, text, *unwrapped))
         }
-        StreamedFormulaKind::DataTable => {
-            cx.warn("what-if data tables are not supported; kept their values");
-            None
-        }
+        StreamedFormulaKind::DataTable(_) => None,
         StreamedFormulaKind::Normal => {
             if text.is_empty() {
                 None

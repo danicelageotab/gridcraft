@@ -11,7 +11,7 @@ use craft_xlsx::{
     Pane as CraftPane, Print as CraftPrint, PrintOptions as CraftPrintOptions, Range as CraftRange, Selection as CraftSelection,
     SheetFormat as CraftSheetFormat, SheetPart as CraftSheetPart, SheetView as CraftSheetView,
 };
-use gridcraft_core::{CellError, CellRef, RangeRef, Value};
+use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
 use gridcraft_formula::Expr;
 use gridcraft_model::{
     Cell, CfOperator, CfRule, CfValueKind, Color, CondFormat, ErrorStyle, FilterCriterion, FormControl, LineInfo, NoteBox, Orientation, PageOrder,
@@ -305,6 +305,9 @@ fn spill_exports(wb: &Workbook, si: usize, sheet: &Sheet, out: &mut Out) -> (BTr
     // Decide how each stored spill is saved before materializing any of its cached values.
     for (&a, &r) in sheet.spill_ranges.iter().filter(|(_, r)| !r.is_single()) {
         if let Some(cell) = sheet.cells.get(a) {
+            if cell.formula.as_deref().is_some_and(|f| f.data_table().is_some()) {
+                continue;
+            }
             if let Some(f) = cell.formula.as_deref().filter(|f| f.array.is_none()) {
                 // An unchanged legacy linked formula is saved as read, whatever it calculated.
                 if crate::external::saved_as_read(f) {
@@ -1464,22 +1467,35 @@ fn write_streamed_cell(
         return;
     }
 
+    if let Some(table) = formula.and_then(|f| f.data_table()) {
+        write_formula_cell_start(s, c, style, &value, None, value_meta);
+        let range = table.range;
+        if range.start != c || c.row > range.end.row || c.col > range.end.col || range.end.row >= MAX_ROWS || range.end.col >= MAX_COLS {
+            out.warn("A what-if data table had an invalid output range or anchor; only its cached value was saved.");
+        } else {
+            s.push_str("<f t=\"dataTable\" ref=\"");
+            push_range_a1(s, range);
+            s.push('"');
+            for (name, value) in [("dt2D", table.dt2d), ("dtr", table.dtr), ("del1", table.del1), ("del2", table.del2)] {
+                if let Some(value) = value {
+                    let _ = write!(s, " {name}=\"{}\"", u8::from(value));
+                }
+            }
+            for (name, value) in [("r1", table.r1.as_deref()), ("r2", table.r2.as_deref())] {
+                if let Some(value) = value {
+                    let _ = write!(s, " {name}=\"{}\"", esc_attr(value));
+                }
+            }
+            s.push_str("/>");
+        }
+        write_formula_cached_v(s, &value, out);
+        s.push_str("</c>");
+        return;
+    }
+
     if let SharedEmit::Dependent { si } = shared_emit {
-        s.push_str("<c r=\"");
-        push_a1(s, c);
-        s.push('"');
-        if style != 0 {
-            s.push_str(" s=\"");
-            push_u64(s, u64::from(style));
-            s.push('"');
-        }
-        if let Some(t) = formula_value_type(&value) {
-            s.push_str(" t=\"");
-            s.push_str(t);
-            s.push('"');
-        }
-        push_vm(s, value_meta);
-        s.push_str("><f t=\"shared\" si=\"");
+        write_formula_cell_start(s, c, style, &value, None, value_meta);
+        s.push_str("<f t=\"shared\" si=\"");
         push_u64(s, u64::from(si));
         s.push_str("\"/>");
         write_formula_cached_v(s, &value, out);
@@ -1536,26 +1552,8 @@ fn write_streamed_cell(
         ordinary_text.as_ref()
     };
 
-    s.push_str("<c r=\"");
-    push_a1(s, c);
-    s.push('"');
-    if style != 0 {
-        s.push_str(" s=\"");
-        push_u64(s, u64::from(style));
-        s.push('"');
-    }
-    if let Some(t) = formula_value_type(&value) {
-        s.push_str(" t=\"");
-        s.push_str(t);
-        s.push('"');
-    }
-    if let Some(cm) = cell_metadata {
-        s.push_str(" cm=\"");
-        push_u64(s, u64::from(cm));
-        s.push('"');
-    }
-    push_vm(s, value_meta);
-    s.push_str("><f");
+    write_formula_cell_start(s, c, style, &value, cell_metadata, value_meta);
+    s.push_str("<f");
     match (&shared_emit, formula.and_then(|f| f.array), dynamic_eff) {
         (SharedEmit::Master { si, end_row, .. }, None, None) => {
             s.push_str(" t=\"shared\" ref=\"");
@@ -1587,6 +1585,29 @@ fn write_streamed_cell(
     }
     write_formula_cached_v(s, &value, out);
     s.push_str("</c>");
+}
+
+fn write_formula_cell_start(s: &mut String, at: CellRef, style: u32, value: &Value, cell_metadata: Option<u32>, value_meta: Option<u32>) {
+    s.push_str("<c r=\"");
+    push_a1(s, at);
+    s.push('"');
+    if style != 0 {
+        s.push_str(" s=\"");
+        push_u64(s, u64::from(style));
+        s.push('"');
+    }
+    if let Some(t) = formula_value_type(value) {
+        s.push_str(" t=\"");
+        s.push_str(t);
+        s.push('"');
+    }
+    if let Some(cm) = cell_metadata {
+        s.push_str(" cm=\"");
+        push_u64(s, u64::from(cm));
+        s.push('"');
+    }
+    push_vm(s, value_meta);
+    s.push('>');
 }
 
 #[inline]

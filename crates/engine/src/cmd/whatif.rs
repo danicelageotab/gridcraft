@@ -1,16 +1,14 @@
 //! What-If Analysis (Data › Forecast): Goal Seek, Scenario Manager, Data Tables; and the Data
 //! Tools that work on whole lists: Advanced Filter and Consolidate.
 //!
-//! Every what-if evaluation is a *trial*: the workbook is cloned (cheap — sheets and cell bands
-//! are copy-on-write), the input cells are overwritten, and only their dependents are
-//! recalculated with the document's dependency graph. The document itself only changes when a
-//! command writes its final answer (one undo step).
+//! Goal Seek evaluates trials in a copy-on-write workbook. What-If Data Tables are stored
+//! formulas with isolated scenarios evaluated by the calculation engine.
 
 use std::collections::{HashMap, HashSet};
 
-use gridcraft_calc::Calc;
+use gridcraft_calc::{Calc, MAX_DATA_TABLE_CELLS};
 use gridcraft_core::{CellRef, RangeRef, Value};
-use gridcraft_model::{CalcMode, Cell, DefinedName, Sheet, StyleId, Workbook};
+use gridcraft_model::{CalcMode, Cell, DataTable, DefinedName, Formula, Sheet, StyleId, Workbook};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
@@ -73,7 +71,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Data Table…",
             ["Data", "Forecast", "What-If Analysis"],
             None,
-            "{range: \"D2:E10\", rowInput?: \"B1\", columnInput?: \"B2\"} one-variable (values down the first column with columnInput, or across the top row with rowInput; formulas in the other edge) or two-variable (formula in the top-left corner). Computes every result by substitution and writes static values (a snapshot, not a live {=TABLE()}); ≤100,000 cells.",
+            "{range: \"D2:E10\", rowInput?: \"B1\", columnInput?: \"B2\"} creates a live What-If Data Table. One variable: values down the first column with columnInput or across the top row with rowInput, and formulas on the other edge. Two variables: formula in the top-left corner. Inputs must be on the table's sheet; ≤100,000 result cells.",
             has_doc,
             data_table
         ),
@@ -353,7 +351,7 @@ fn goal_seek(s: &mut Session, p: &Json) -> Result<Json> {
 
 // ---------------------------------------------------------------- data tables
 
-const MAX_TABLE_CELLS: u64 = 100_000;
+pub const DATA_TABLE_EDIT_ERROR: &str = "You can't change part of a What-If Data Table.";
 
 fn data_table(s: &mut Session, p: &Json) -> Result<Json> {
     const CMD: &str = "data.dataTable";
@@ -368,67 +366,55 @@ fn data_table(s: &mut Session, p: &Json) -> Result<Json> {
         return Err(bad(CMD, "the table needs at least two rows and two columns"));
     }
     let body = RangeRef::new(CellRef::new(r.start.row + 1, r.start.col + 1), r.end);
-    if body.count() > MAX_TABLE_CELLS {
-        return Err(bad(CMD, format!("the table body is too large ({MAX_TABLE_CELLS} cells max)")));
+    if body.count() > MAX_DATA_TABLE_CELLS {
+        return Err(bad(CMD, format!("the table body is too large ({MAX_DATA_TABLE_CELLS} cells max)")));
     }
     for input in [row_in, col_in].into_iter().flatten() {
-        if input.0 == si && r.contains(input.1) {
+        if input.0 != si || r.contains(input.1) {
             return Err(EngineError::Other("Input cell reference is not valid.".into()));
         }
     }
-    let d = s.doc()?;
-    let sh = d.wb.sheet(si).ok_or(EngineError::NoDocument)?;
-    let (r0, c0) = (r.start.row, r.start.col);
-    let mut trial = Trial::new(d);
-    let mut out: Vec<(CellRef, Value)> = Vec::with_capacity(body.count() as usize);
-    let mode = match (row_in, col_in) {
-        (None, Some((isi, ic))) => {
-            let reads: Vec<(usize, CellRef)> = (c0 + 1..=r.end.col).map(|c| (si, CellRef::new(r0, c))).collect();
-            for row in r0 + 1..=r.end.row {
-                let v = sh.value(CellRef::new(row, c0));
-                let vals = trial.run(&[(isi, ic, v)], &reads);
-                for (k, val) in vals.into_iter().enumerate() {
-                    out.push((CellRef::new(row, c0 + 1 + k as u32), val));
-                }
-            }
-            "column"
-        }
-        (Some((isi, ic)), None) => {
-            let reads: Vec<(usize, CellRef)> = (r0 + 1..=r.end.row).map(|row| (si, CellRef::new(row, c0))).collect();
-            for col in c0 + 1..=r.end.col {
-                let v = sh.value(CellRef::new(r0, col));
-                let vals = trial.run(&[(isi, ic, v)], &reads);
-                for (k, val) in vals.into_iter().enumerate() {
-                    out.push((CellRef::new(r0 + 1 + k as u32, col), val));
-                }
-            }
-            "row"
-        }
-        (Some((rsi, rc)), Some((csi, cc))) => {
-            let reads = [(si, CellRef::new(r0, c0))];
-            for row in r0 + 1..=r.end.row {
-                let cv = sh.value(CellRef::new(row, c0));
-                for col in c0 + 1..=r.end.col {
-                    let rv = sh.value(CellRef::new(r0, col));
-                    let vals = trial.run(&[(rsi, rc, rv), (csi, cc, cv.clone())], &reads);
-                    out.push((CellRef::new(row, col), vals.into_iter().next().unwrap_or_default()));
-                }
-            }
-            "twoVariable"
-        }
+    if row_in.is_some() && row_in == col_in {
+        return Err(EngineError::Other("Input cell reference is not valid.".into()));
+    }
+    let sheet = s.doc()?.wb.sheet(si).ok_or(EngineError::NoDocument)?;
+    if sheet.merges.iter().any(|r| r.intersects(&body))
+        || sheet.spill_ranges.values().any(|r| r.intersects(&body))
+        || sheet.tables.iter().any(|t| t.range.intersects(&body))
+    {
+        return Err(bad(CMD, "the result range overlaps merged cells, an array formula, or an Excel table"));
+    }
+    let (mode, first, second) = match (row_in, col_in) {
+        (Some((_, row)), Some((_, col))) => ("twoVariable", row, Some(col)),
+        (Some((_, row)), None) => ("row", row, None),
+        (None, Some((_, col))) => ("column", col, None),
         (None, None) => return Err(bad(CMD, "give `rowInput`, `columnInput` or both")),
     };
-    let n = out.len();
+    let table = DataTable {
+        range: body,
+        dt2d: second.is_some().then_some(true),
+        dtr: row_in.is_some().then_some(true),
+        r1: Some(first.a1()),
+        r2: second.map(|cell| cell.a1()),
+        del1: None,
+        del2: None,
+    };
     edit(s, |cx| {
-        for (c, v) in out {
-            let sh = cx.sheet_mut(si)?;
-            let style = sh.style_id(c);
-            sh.set_cell(c, Cell { value: v, formula: None, style, rich: Default::default(), py: None });
-            cx.touch(si, c);
+        let sh = cx.sheet_mut(si)?;
+        for at in body.iter() {
+            // Keep the result grid's formatting; its previous content is replaced by results.
+            if let Some(cell) = sh.cells.get_mut(at) {
+                cell.clear_content();
+            }
+            sh.cell_pictures.remove(&at);
         }
+        let mut anchor = Cell::formula(Formula::from_data_table(table));
+        anchor.style = sh.style_id(body.start);
+        sh.set_cell(body.start, anchor);
+        cx.changed.extend(body.iter().map(|at| (si, at)));
         Ok(())
     })?;
-    Ok(json!({"range": body.a1(), "cells": n, "mode": mode, "static": true}))
+    Ok(json!({"range": body.a1(), "cells": body.count(), "mode": mode, "static": false}))
 }
 
 #[cfg(test)]

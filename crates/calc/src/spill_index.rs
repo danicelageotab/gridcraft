@@ -19,13 +19,13 @@ const BIG_AREA_BLOCKS: u64 = 1024;
 
 /// One indexed area: its rectangle, and whether it covers no cells (an array with no rows or no
 /// columns still meets the ranges its anchor is in, as a 1 x 1 area does for taint tracking).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Entry {
     rect: RangeRef,
     empty: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 struct SheetAreas {
     entries: HashMap<CellRef, Entry>,
     blocks: HashMap<(u32, u32), Vec<CellRef>>,
@@ -41,7 +41,7 @@ pub(crate) enum Cover {
     Many,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct SpillIndex {
     sheets: HashMap<usize, SheetAreas>,
 }

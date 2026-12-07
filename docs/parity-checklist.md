@@ -258,7 +258,7 @@ Implemented:
 - `data.consolidate` Consolidate (Data Tools)
 - `data.scenarioManager` Scenario Manager (Forecast)
 - `data.goalSeek` Goal Seek (Forecast)
-- `data.dataTable` Data Table (Forecast)
+- `data.dataTable` Data Table (Forecast): live one- and two-input results, preserved when opening and saving Excel workbooks.
 - `data.forecastSheet` Forecast Sheet (Forecast)
 - `data.group` Group (Outline)
 - `data.ungroup` Ungroup (Outline)

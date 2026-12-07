@@ -93,6 +93,9 @@ impl SheetApp {
     }
 
     fn cell_edit_message(&self, sheet: usize, at: CellRef) -> Option<String> {
+        if self.session.active().is_some_and(|d| d.calc.data_table_anchor(sheet, at).is_some()) {
+            return Some(gridcraft_engine::cmd::whatif::DATA_TABLE_EDIT_ERROR.into());
+        }
         self.session
             .active()
             .and_then(|d| d.wb.sheet(sheet))

@@ -27,7 +27,7 @@ pub mod style;
 pub mod table_refs;
 pub mod workbook;
 
-pub use cell::{Cell, CellPicture, Formula};
+pub use cell::{Cell, CellPicture, DataTable, Formula};
 pub use drawing_file::{DrawingFile, DrawingMarker, DrawingPlacement};
 pub use features::*;
 pub use geometry::{Geometry, SavedSheetGeometry};

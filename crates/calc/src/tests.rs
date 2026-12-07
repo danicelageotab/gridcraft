@@ -40,6 +40,204 @@ impl T {
     }
 }
 
+fn data_table(range: &str, row: bool, r1: &str, r2: Option<&str>) -> gridcraft_model::DataTable {
+    gridcraft_model::DataTable {
+        range: gridcraft_core::RangeRef::parse(range).unwrap(),
+        dt2d: r2.map(|_| true),
+        dtr: Some(row),
+        r1: Some(r1.to_owned()),
+        r2: r2.map(str::to_owned),
+        del1: None,
+        del2: None,
+    }
+}
+
+fn install_data_table(t: &mut T, table: gridcraft_model::DataTable) {
+    let anchor = table.range.start;
+    t.wb.sheet_mut(0).unwrap().cells.set(anchor, Cell::formula(Formula::from_data_table(table)));
+    t.calc.cells_changed(&mut t.wb, &[(0, anchor)]);
+}
+
+#[test]
+fn data_table_row_input_uses_live_headers_and_updates_early_dependents() {
+    let mut t = T::new();
+    t.set("A1", "17");
+    t.set("A2", "1");
+    t.set("B1", "2");
+    t.set("C1", "=A1+1"); // Formula headers read the live A1, not the scenario's substitution.
+    t.set("D1", "=B1+4");
+    t.set("B2", "=A1*10");
+    t.set("B3", "=SUM(A1:A2)"); // Range reads must see overridden input cells too.
+    t.set("E1", "=SUM(C2:D3)");
+    t.set("F1", "=D3");
+    install_data_table(&mut t, data_table("C2:D3", true, "$A$1", None));
+    assert!(t.calc.has_data_tables());
+    assert_eq!(t.calc.data_table_anchor(0, c("D3")), Some(c("C2")));
+    assert_eq!(t.calc.data_table_anchor(0, c("B3")), None);
+    assert_eq!([t.num("C2"), t.num("D2"), t.num("C3"), t.num("D3")], [180.0, 60.0, 19.0, 7.0]);
+    assert_eq!([t.num("E1"), t.num("F1"), t.num("A1"), t.num("B3")], [266.0, 7.0, 17.0, 18.0]);
+    t.set("B1", "4");
+    assert_eq!([t.num("E1"), t.num("F1")], [288.0, 9.0]);
+    t.set("A1", "5");
+    assert_eq!([t.num("C1"), t.num("C2"), t.num("D3"), t.num("E1")], [6.0, 60.0, 9.0, 156.0]);
+}
+
+#[test]
+fn data_table_column_input_recalculates_transitive_cross_sheet_sources() {
+    let mut t = T::new();
+    let mut other = gridcraft_model::Sheet::new("Other");
+    other.set_value(c("B1"), Value::Number(3.0));
+    other.cells.set(c("A1"), Cell::formula(Formula::new("=Sheet1!A1*B1")));
+    t.wb.sheets.push(std::sync::Arc::new(other));
+    t.calc.rebuild(&t.wb);
+    t.set("A1", "7");
+    t.set("B2", "4");
+    t.set("B3", "9");
+    t.set("C1", "=Other!A1+1");
+    t.set("D1", "=A1^2");
+    t.set("E1", "=C3+D3");
+    install_data_table(&mut t, data_table("C2:D3", false, "A1", None));
+    assert_eq!([t.num("C2"), t.num("C3"), t.num("D2"), t.num("D3")], [13.0, 28.0, 16.0, 81.0]);
+    assert_eq!(t.num("E1"), 109.0);
+    t.wb.sheet_mut(1).unwrap().set_value(c("B1"), Value::Number(5.0));
+    t.calc.cells_changed(&mut t.wb, &[(1, c("B1"))]);
+    assert_eq!([t.num("C2"), t.num("C3"), t.num("E1"), t.num("A1"), t.num("C1")], [21.0, 46.0, 127.0, 7.0, 36.0]);
+}
+
+#[test]
+fn data_table_two_inputs_respect_row_and_column_orientation() {
+    let mut t = T::new();
+    t.set("A1", "9");
+    t.set("A2", "8");
+    t.set("B2", "=10*A1+A2");
+    t.set("C2", "2");
+    t.set("D2", "4");
+    t.set("B3", "3");
+    t.set("B4", "5");
+    // Excel may set dtr even with dt2d; the first input is still the row input.
+    install_data_table(&mut t, data_table("C3:D4", true, "A1", Some("A2")));
+    assert_eq!([t.num("C3"), t.num("D3"), t.num("C4"), t.num("D4"), t.num("B2")], [23.0, 43.0, 25.0, 45.0, 98.0]);
+    t.set("B2", "=A1+10*A2");
+    assert_eq!([t.num("C3"), t.num("D3"), t.num("C4"), t.num("D4"), t.num("B2")], [32.0, 34.0, 52.0, 54.0, 89.0]);
+}
+
+#[test]
+fn data_table_recalculates_a_spilled_precedent_without_changing_its_live_values() {
+    let mut t = T::new();
+    t.set("A1", "3");
+    t.set("G1", "=SEQUENCE(2,1,A1)");
+    t.set("C1", "5");
+    t.set("D1", "9");
+    t.set("B2", "=G2*10");
+    install_data_table(&mut t, data_table("C2:D2", true, "A1", None));
+    assert_eq!([t.num("C2"), t.num("D2"), t.num("G1"), t.num("G2")], [60.0, 100.0, 3.0, 4.0]);
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!([t.num("C2"), t.num("D2"), t.num("G1"), t.num("G2")], [60.0, 100.0, 3.0, 4.0]);
+}
+
+#[test]
+fn data_table_invalid_and_deleted_inputs_return_ref_for_all_outputs() {
+    let mut t = T::new();
+    t.set("A2", "=G1*2");
+    t.set("B1", "3");
+    t.set("C1", "4");
+    t.set("D1", "=C2");
+    for r1 in ["#REF!", "B2", "C1", "XFE20"] {
+        install_data_table(&mut t, data_table("B2:C2", true, r1, None));
+        assert_eq!([t.get("B2"), t.get("C2"), t.get("D1")], [const { Value::Error(CellError::Ref) }; 3], "{r1}");
+    }
+    let mut deleted = data_table("B2:C2", true, "G1", Some("G2"));
+    deleted.del2 = Some(true);
+    install_data_table(&mut t, deleted);
+    assert_eq!([t.get("B2"), t.get("C2"), t.get("D1")], [const { Value::Error(CellError::Ref) }; 3]);
+    let mut deleted = data_table("B2:C2", true, "G1", None);
+    deleted.del2 = Some(true);
+    install_data_table(&mut t, deleted);
+    assert_eq!([t.get("B2"), t.get("C2"), t.get("D1")], [const { Value::Error(CellError::Ref) }; 3]);
+}
+
+#[test]
+fn data_table_nested_scenarios_are_isolated_and_cycles_cannot_read_cached_results() {
+    let mut t = T::new();
+    t.set("G1", "10");
+    t.set("G2", "20");
+    t.set("B1", "2");
+    t.set("C1", "3");
+    t.set("E1", "5");
+    t.set("A2", "=E2+G1");
+    t.set("D2", "=G2*G1");
+    install_data_table(&mut t, data_table("E2", true, "G2", None));
+    install_data_table(&mut t, data_table("B2:C2", true, "G1", None));
+    assert_eq!([t.num("B2"), t.num("C2"), t.num("E2")], [12.0, 18.0, 50.0]);
+    t.set("E1", "6");
+    assert_eq!([t.num("B2"), t.num("C2"), t.num("E2")], [14.0, 21.0, 60.0]);
+
+    // A nested source now reads the containing table's non-anchor output. IFERROR must not
+    // launder this circular read into a result dependent on evaluation order or old caches.
+    t.set("D2", "=IFERROR(C2+1,-1)");
+    assert_eq!([t.get("B2"), t.get("C2"), t.get("E2")], [const { Value::Error(CellError::Circ) }; 3]);
+    t.set("A2", "=IFERROR(SUM(B2:C2),-1)");
+    assert_eq!([t.get("B2"), t.get("C2")], [const { Value::Error(CellError::Circ) }; 2]);
+}
+
+#[test]
+fn data_table_open_retains_saved_results_for_deleted_input() {
+    let mut t = T::new();
+    t.set("A2", "4");
+    t.set("A3", "5");
+    t.set("B1", "=G1*2");
+    let mut saved = data_table("B2:B3", false, "G1", None);
+    saved.del1 = Some(true);
+    let sheet = t.wb.sheet_mut(0).unwrap();
+    let mut anchor = Cell::formula(Formula::from_data_table(saved));
+    anchor.value = Value::Number(20.0);
+    sheet.cells.set(c("B2"), anchor);
+    sheet.set_value(c("B3"), Value::Number(30.0));
+    sheet.cells.set(c("C1"), Cell::formula(Formula::new("=B2+B3")));
+    t.calc.rebuild(&t.wb);
+    assert_eq!([t.num("B2"), t.num("B3")], [20.0, 30.0]);
+    t.calc.recalc_on_open(&mut t.wb);
+    assert_eq!([t.num("B2"), t.num("B3"), t.num("C1")], [20.0, 30.0, 50.0]);
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!([t.get("B2"), t.get("B3"), t.get("C1")], [const { Value::Error(CellError::Ref) }; 3]);
+}
+
+#[test]
+fn data_table_waits_for_explicit_recalc_in_no_tables_and_manual_modes() {
+    use gridcraft_model::CalcMode;
+
+    let mut t = T::new();
+    t.set("A2", "4");
+    t.set("A3", "5");
+    t.set("B1", "=G1*2");
+    t.set("C1", "=B2+B3+A2");
+    install_data_table(&mut t, data_table("B2:B3", false, "G1", None));
+    assert_eq!([t.num("B2"), t.num("B3"), t.num("C1")], [8.0, 10.0, 22.0]);
+
+    t.wb.calc.mode = CalcMode::AutomaticExceptTables;
+    t.set("A2", "6");
+    assert_eq!([t.num("B2"), t.num("B3"), t.num("C1")], [8.0, 10.0, 24.0]);
+    t.wb.calc.mode = CalcMode::Manual;
+    t.set("A3", "7");
+    assert_eq!([t.num("B2"), t.num("B3"), t.num("C1")], [8.0, 10.0, 24.0]);
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!([t.num("B2"), t.num("B3"), t.num("C1")], [12.0, 14.0, 32.0]);
+}
+
+#[test]
+fn data_table_oversized_range_preserves_saved_caches() {
+    let mut t = T::new();
+    let mut anchor = Cell::formula(Formula::from_data_table(data_table("B2:C100001", false, "G1", None)));
+    anchor.value = Value::Number(45.0);
+    let sheet = t.wb.sheet_mut(0).unwrap();
+    sheet.cells.set(c("B2"), anchor);
+    sheet.set_value(c("C100001"), Value::Number(23.0));
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!(t.calc.data_table_anchor(0, c("C100001")), Some(c("B2")));
+    assert_eq!([t.num("B2"), t.num("C100001")], [45.0, 23.0]);
+    assert_eq!(t.get("B50000"), Value::Empty);
+}
+
 #[test]
 fn near_zero_at_the_end_of_an_arithmetic_formula() {
     let mut t = T::new();

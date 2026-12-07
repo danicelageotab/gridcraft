@@ -1147,6 +1147,131 @@ fn bare_rows_survive_import_and_save() {
 }
 
 #[test]
+fn what_if_data_tables_survive_two_xlsx_saves() {
+    use std::fmt::Write as _;
+
+    let mut body = String::from(
+        r##"<sheetData>
+          <row r="1">
+            <c r="A1"><f>$P$1+$P$2</f><v>7</v></c><c r="B1"><v>1</v></c><c r="C1"><v>2</v></c>
+            <c r="F1"><v>3</v></c><c r="G1"><v>4</v></c><c r="H1"><f t="shared" ref="H1:H64" si="3">A1+1</f><v>8</v></c>
+            <c r="J1"><f>$P$1+1</f><v>4</v></c><c r="K1"><f>$P$1+2</f><v>5</v></c>
+            <c r="M1"><f t="array" ref="M1:M1">SUM(A2:A3)</f><v>30</v></c><c r="P1"><v>3</v></c>
+          </row>
+          <row r="2">
+            <c r="A2"><v>10</v></c><c r="B2"><f ref="B2:C3" dt2D="true" t="dataTable" dtr="1" r1="$P$1" r2="bad&amp;&quot;&lt;&#9;ref" del1="false" del2="1"/><v>11</v></c>
+            <c r="C2" t="str"><v>Cached &amp; text</v></c>
+            <c r="E2"><f>$P$1*2</f><v>6</v></c><c r="F2" t="str"><f t="dataTable" ref="F2:G3" dt2D="0" dtr="true" r1="P1"/><v>test</v></c>
+            <c r="G2"><v>8</v></c><c r="H2"><f t="shared" si="3"/><v>11</v></c>
+            <c r="I2"><v>5</v></c><c r="J2" t="b"><f t="dataTable" ref="J2:K3" dtr="false" r1="#REF!" del1="1" del2="0"></f><v>1</v></c>
+            <c r="K2"><v>7</v></c><c r="N2"><f>SUM(B2:C3)</f><v>56</v></c><c r="P2"><v>4</v></c>
+          </row>
+          <row r="3">
+            <c r="A3"><v>20</v></c><c r="B3" t="b"><v>0</v></c><c r="C3" t="e"><v>#N/A</v></c>
+            <c r="E3"><f>$P$1*3</f><v>9</v></c><c r="F3"><v>9</v></c><c r="G3"><v>12</v></c><c r="H3"><f t="shared" si="3"/><v>21</v></c>
+            <c r="I3"><v>6</v></c><c r="J3"><v>7</v></c><c r="K3"><v>8</v></c>
+          </row>"##,
+    );
+    for row in 4..=64 {
+        write!(body, r#"<row r="{row}"><c r="H{row}"><f t="shared" si="3"/><v>1</v></c></row>"#).unwrap();
+    }
+    body.push_str("</sheetData>");
+
+    let tables = [
+        DataTable {
+            range: rr("B2:C3"),
+            dt2d: Some(true),
+            dtr: Some(true),
+            r1: Some("$P$1".into()),
+            r2: Some("bad&\"<\tref".into()),
+            del1: Some(false),
+            del2: Some(true),
+        },
+        DataTable { range: rr("F2:G3"), dt2d: Some(false), dtr: Some(true), r1: Some("P1".into()), r2: None, del1: None, del2: None },
+        DataTable { range: rr("J2:K3"), dt2d: None, dtr: Some(false), r1: Some("#REF!".into()), r2: None, del1: Some(true), del2: Some(false) },
+    ];
+    let outputs = [
+        ("B2", Value::Number(11.0)),
+        ("C2", Value::text("Cached & text")),
+        ("B3", Value::Bool(false)),
+        ("C3", Value::Error(CellError::NA)),
+        ("F2", Value::text("test")),
+        ("G2", Value::Number(8.0)),
+        ("F3", Value::Number(9.0)),
+        ("G3", Value::Number(12.0)),
+        ("J2", Value::Bool(true)),
+        ("K2", Value::Number(7.0)),
+        ("J3", Value::Number(7.0)),
+        ("K3", Value::Number(8.0)),
+    ];
+    let mut bytes = super::minimal(&body, &[], "", "");
+    for save in 0..=2 {
+        let (wb, report) = read_xlsx(&bytes).unwrap();
+        assert!(!report.warnings.iter().any(|w| w.contains("what-if data table")), "{:?}", report.warnings);
+        let sheet = &wb.sheets[0];
+        for (address, expected) in &outputs {
+            let pos = at(address);
+            let cell = sheet.cell(pos).unwrap();
+            assert_eq!(&cell.value, expected, "{address} after {save} saves");
+            if let Some(expected) = tables.iter().find(|t| t.range.start == pos) {
+                let formula = cell.formula.as_ref().unwrap();
+                assert_eq!(formula.data_table(), Some(expected), "{address} after {save} saves");
+                assert!(formula.expr().is_none() && !formula.dynamic && formula.array.is_none());
+            } else {
+                assert!(cell.formula.is_none(), "{address} is a cache, not a formula");
+            }
+        }
+        for (address, text, value) in [("A1", "$P$1+$P$2", 7.0), ("H2", "A2+1", 11.0), ("H64", "A64+1", 1.0), ("N2", "SUM(B2:C3)", 56.0)] {
+            let cell = sheet.cell(at(address)).unwrap();
+            assert_eq!(cell.formula.as_ref().unwrap().text(), text);
+            assert_eq!(cell.value, Value::Number(value));
+        }
+        let cell = sheet.cell(at("M1")).unwrap();
+        let array = cell.formula.as_ref().unwrap();
+        assert_eq!(array.text(), "SUM(A2:A3)");
+        assert_eq!(array.array, Some(rr("M1")));
+        assert_eq!(cell.value, Value::Number(30.0));
+
+        if save < 2 {
+            bytes = write_xlsx(&wb).unwrap();
+            let (xml, _) = sheet1_xml(&bytes);
+            let tags = xml.split(r#"<f t="dataTable""#).skip(1);
+            assert_eq!(tags.clone().count(), 3, "{xml}");
+            for tail in tags {
+                let (attrs, _) = tail.split_once('>').unwrap();
+                assert!(attrs.ends_with('/') && !attrs.contains(" si="), "{attrs}");
+            }
+            assert!(xml.contains(r#"<f t="shared" ref="H1:H64""#), "{xml}");
+            assert!(xml.contains(r#"<f t="array" ref="M1">SUM(A2:A3)</f>"#), "{xml}");
+        }
+    }
+}
+
+#[test]
+fn invalid_what_if_data_table_ranges_keep_the_cached_values() {
+    let body = r#"<sheetData><row r="2">
+        <c r="B2"><f t="dataTable"/><v>1</v></c>
+        <c r="C2"><f t="dataTable" ref="C2:XFE2"/><v>2</v></c>
+        <c r="D2"><f t="dataTable" ref="D2:D"/><v>3</v></c>
+        <c r="E2"><f t="dataTable" ref="E2:D3"/><v>4</v></c>
+        <c r="F2"><f t="dataTable" ref="E2:F3"/><v>5</v></c>
+        <c r="G2"><f t="dataTable" ref="G:G"/><v>6</v></c>
+        <c r="H2"><f t="dataTable" ref="H2" r1="A1"/><v>7</v></c>
+    </row></sheetData>"#;
+    let (wb, report) = read_xlsx(&super::minimal(body, &[], "", "")).unwrap();
+    assert!(report.warnings.iter().any(|w| w.contains("what-if data table") && w.contains("cached value")), "{:?}", report.warnings);
+    let sheet = &wb.sheets[0];
+    for col in 1..=6 {
+        let cell = sheet.cell(CellRef::new(1, col)).unwrap();
+        assert_eq!(cell.value, Value::Number(f64::from(col)));
+        assert!(cell.formula.is_none());
+    }
+    let cell = sheet.cell(at("H2")).unwrap();
+    assert_eq!(cell.value, Value::Number(7.0));
+    assert_eq!(cell.formula.as_ref().unwrap().data_table().unwrap().range, rr("H2"));
+}
+
+#[test]
 fn cell_text_carriage_returns_survive_xlsx_roundtrip() {
     let mut wb = Workbook::new();
     let values = [("A1", "Line 1\r\nLine 2"), ("A2", "Part A\rPart B"), ("A3", "Item 3\nItem 4"), ("A4", "literal _x000D_ marker")];

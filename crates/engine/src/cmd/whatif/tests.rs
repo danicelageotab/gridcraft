@@ -1,4 +1,5 @@
-use gridcraft_core::{CellRef, Value};
+use gridcraft_core::{CellError, CellRef, Value};
+use gridcraft_model::DataTable;
 use serde_json::json;
 
 use crate::Session;
@@ -146,6 +147,7 @@ fn data_tables() {
     s.execute("cell.set", json!({"cell": "F2", "input": "=B2*2"})).unwrap();
     let r = s.execute("data.dataTable", json!({"range": "D2:F5", "columnInput": "B2"})).unwrap();
     assert_eq!(r["cells"], 6);
+    assert_eq!(r["static"], false);
     assert!((n(&s, "E3") - 105.0).abs() < 1e-9);
     assert_eq!(n(&s, "F5"), 600.0);
     // The input cell is untouched.
@@ -166,6 +168,161 @@ fn data_tables() {
     assert!(s.execute("data.dataTable", json!({"range": "L1:N3"})).is_err());
     assert!(s.execute("data.dataTable", json!({"range": "A1:XFD100000", "columnInput": "B2"})).is_err());
     assert!(s.execute("data.dataTable", json!({"range": "L1:N3", "columnInput": "M2"})).is_err());
+
+    // Reopening the file keeps the cached results, and editing a header still updates both
+    // a non-anchor result and a formula that reads it.
+    let bytes = crate::io::save_bytes(&s.doc().unwrap().wb, "book.xlsx").unwrap();
+    let mut opened = Session::new();
+    opened.execute("file.open", json!({"name": "book.xlsx", "base64": crate::io::base64_encode(&bytes)})).unwrap();
+    assert_eq!(n(&opened, "N3"), 40.0);
+    opened.execute("cell.set", json!({"cell": "S1", "input": "=N3+1"})).unwrap();
+    opened.execute("cell.set", json!({"cell": "L3", "input": "50"})).unwrap();
+    assert_eq!(n(&opened, "N3"), 100.0);
+    assert_eq!(n(&opened, "S1"), 101.0);
+}
+
+fn table(s: &Session, anchor: &str) -> DataTable {
+    let cell = CellRef::parse(anchor).unwrap();
+    s.doc().unwrap().wb.active().unwrap().cell(cell).unwrap().formula.as_ref().unwrap().data_table().unwrap().clone()
+}
+
+fn two_variable_table() -> Session {
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "B2", "values": [[90], [null, 80]]})).unwrap();
+    s.execute("range.setValues", json!({"range": "F5", "values": [[1, 2]]})).unwrap();
+    s.execute("range.setValues", json!({"range": "E6", "values": [[3], [4]]})).unwrap();
+    s.execute("cell.set", json!({"cell": "E5", "input": "=10*B2+C3"})).unwrap();
+    s.execute("data.dataTable", json!({"range": "E5:G7", "rowInput": "B2", "columnInput": "C3"})).unwrap();
+    s
+}
+
+#[test]
+fn row_and_column_edits_shift_the_table_and_restore_deleted_inputs_on_undo() {
+    let mut s = two_variable_table();
+    assert_eq!(n(&s, "F6"), 13.0);
+    assert_eq!(n(&s, "G7"), 24.0);
+    let original = table(&s, "F6");
+
+    s.execute("home.insertRows", json!({"rows": "2:2"})).unwrap();
+    s.execute("home.insertColumns", json!({"cols": "B:B"})).unwrap();
+    let shifted = table(&s, "G7");
+    assert_eq!(shifted.range.a1(), "G7:H8");
+    assert_eq!(shifted.r1.as_deref(), Some("C3"));
+    assert_eq!(shifted.r2.as_deref(), Some("D4"));
+    assert_eq!(n(&s, "H8"), 24.0);
+
+    s.execute("home.deleteRows", json!({"rows": "3:3"})).unwrap();
+    let first_deleted = table(&s, "G6");
+    assert_eq!(first_deleted.del1, Some(true));
+    assert_eq!(first_deleted.r2.as_deref(), Some("D3"));
+    assert_eq!(v(&s, "H7"), Value::Error(CellError::Ref));
+    s.execute("home.deleteColumns", json!({"cols": "D:D"})).unwrap();
+    let both_deleted = table(&s, "F6");
+    assert_eq!(both_deleted.del1, Some(true));
+    assert_eq!(both_deleted.del2, Some(true));
+    assert_eq!(both_deleted.range.a1(), "F6:G7");
+    assert_eq!(v(&s, "G7"), Value::Error(CellError::Ref));
+
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(table(&s, "G6"), first_deleted);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(table(&s, "G7"), shifted);
+    assert_eq!(n(&s, "H8"), 24.0);
+    s.execute("edit.redo", json!({})).unwrap();
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(table(&s, "F6"), both_deleted);
+    assert_eq!(v(&s, "G7"), Value::Error(CellError::Ref));
+    for _ in 0..4 {
+        s.execute("edit.undo", json!({})).unwrap();
+    }
+    assert_eq!(table(&s, "F6"), original);
+}
+
+#[test]
+fn deleting_a_result_line_reanchors_a_surviving_table() {
+    let mut s = two_variable_table();
+    s.execute("home.deleteRows", json!({"rows": "6:6"})).unwrap();
+    assert_eq!(table(&s, "F6").range.a1(), "F6:G6");
+    assert_eq!(n(&s, "F6"), 14.0);
+    s.execute("home.deleteColumns", json!({"cols": "F:F"})).unwrap();
+    assert_eq!(table(&s, "F6").range.a1(), "F6");
+    assert_eq!(n(&s, "F6"), 24.0);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(table(&s, "F6").range.a1(), "F6:G6");
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(table(&s, "F6").range.a1(), "F6");
+}
+
+#[test]
+fn insert_at_the_first_result_preserves_the_adjacent_headers() {
+    let mut s = two_variable_table();
+    s.execute("home.insertRows", json!({"rows": "6:6"})).unwrap();
+    s.execute("home.insertColumns", json!({"cols": "F:F"})).unwrap();
+    assert_eq!(table(&s, "F6").range.a1(), "F6:H8");
+    assert_eq!(n(&s, "G7"), 13.0);
+    assert_eq!(n(&s, "H8"), 24.0);
+    let at = CellRef::parse("G7").unwrap();
+    assert!(s.doc().unwrap().wb.active().unwrap().cell(at).unwrap().formula.is_none());
+}
+
+#[test]
+fn partial_cell_shifts_preserve_a_whole_table_or_refuse_to_split_it() {
+    let mut s = two_variable_table();
+    assert!(s.execute("home.insertCells", json!({"range": "F5:G5", "shift": "down"})).is_err());
+    s.execute("home.insertCells", json!({"range": "E5:G5", "shift": "down"})).unwrap();
+    assert_eq!(table(&s, "F7").range.a1(), "F7:G8");
+    assert_eq!(n(&s, "G8"), 24.0);
+    s.execute("home.deleteCells", json!({"range": "B2", "shift": "up"})).unwrap();
+    assert_eq!(table(&s, "F7").del1, Some(true));
+    assert_eq!(v(&s, "G8"), Value::Error(CellError::Ref));
+}
+
+#[test]
+fn moving_columns_preserves_whole_tables_and_does_not_split_them() {
+    let mut s = two_variable_table();
+    assert!(s.execute("sheet.moveColumns", json!({"cols": "F:F", "before": 1})).is_err());
+    assert!(s.execute("sheet.moveColumns", json!({"cols": "B:B", "before": 5})).is_err());
+    s.execute("sheet.moveColumns", json!({"cols": "E:G", "before": 1})).unwrap();
+    let moved = table(&s, "C6");
+    assert_eq!(moved.range.a1(), "C6:D7");
+    assert_eq!(moved.r1.as_deref(), Some("E2"));
+    assert_eq!(moved.r2.as_deref(), Some("F3"));
+    assert_eq!(n(&s, "D7"), 24.0);
+}
+
+#[test]
+fn opening_and_resaving_keeps_the_excel_data_table_caches_without_refreshing_them() {
+    let s = two_variable_table();
+    let mut wb = (*s.doc().unwrap().wb).clone();
+    let sh = wb.sheet_mut(0).unwrap();
+    for (name, value) in [("F6", 123.0), ("G7", 987.0)] {
+        sh.cells.get_mut(CellRef::parse(name).unwrap()).unwrap().value = Value::Number(value);
+    }
+    let mut bytes = crate::io::save_bytes(&wb, "cached.xlsx").unwrap();
+    for _ in 0..2 {
+        let mut s = Session::new();
+        s.execute("file.open", json!({"name": "cached.xlsx", "base64": crate::io::base64_encode(&bytes)})).unwrap();
+        assert_eq!(table(&s, "F6").range.a1(), "F6:G7");
+        assert_eq!(n(&s, "F6"), 123.0);
+        assert_eq!(n(&s, "G7"), 987.0);
+        bytes = crate::io::save_bytes(&s.doc().unwrap().wb, "cached.xlsx").unwrap();
+    }
+}
+
+#[test]
+fn table_results_can_be_cleared_together_but_not_individually() {
+    let mut s = two_variable_table();
+    for cell in ["F6", "G7"] {
+        assert!(s.execute("cell.set", json!({"cell": cell, "input": "999"})).is_err());
+    }
+    assert_eq!(n(&s, "F6"), 13.0);
+    assert_eq!(n(&s, "G7"), 24.0);
+    s.execute("edit.clearContents", json!({"range": "F6:G7"})).unwrap();
+    assert_eq!(v(&s, "F6"), Value::Empty);
+    assert_eq!(v(&s, "G7"), Value::Empty);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(table(&s, "F6").range.a1(), "F6:G7");
+    assert_eq!(n(&s, "G7"), 24.0);
 }
 
 #[test]
