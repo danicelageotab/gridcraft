@@ -391,6 +391,7 @@ fn data_table(s: &mut Session, p: &Json) -> Result<Json> {
         return Err(EngineError::Other("Input cell reference is not valid.".into()));
     }
     let sheet = s.doc()?.wb.sheet(si).ok_or(EngineError::NoDocument)?;
+    super::edit::check_pivot_writes(Some(sheet), [body])?;
     if data_table_conflicts(sheet, body) {
         return Err(bad(CMD, "the result range overlaps merged cells, an array formula, or an Excel table"));
     }

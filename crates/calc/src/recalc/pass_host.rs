@@ -134,6 +134,10 @@ pub(super) struct PassHost<'a> {
     scenario: Option<&'a Scenario<'a>>,
     /// Actual spill footprints learned by an earlier attempt at this same scenario.
     scenario_layout: Option<&'a SpillIndex>,
+    /// Spill collisions resolved by the preceding attempt, applied before any dependent reads.
+    scenario_blocked_spills: Option<&'a HashSet<Key>>,
+    /// Spill proposals that pass the sheet's obstruction checks, including last attempt's losers.
+    scenario_spill_candidates: Vec<(Key, RangeRef)>,
     /// Bounds of potentially spill-backed reads per sheet, only collected in a scenario.
     scenario_reads: std::collections::BTreeMap<usize, RangeRef>,
     /// Spill anchors whose reevaluation found a cycle through a learned child.
@@ -202,6 +206,8 @@ impl<'a> PassHost<'a> {
             active_tables: Vec::new(),
             scenario: None,
             scenario_layout: None,
+            scenario_blocked_spills: None,
+            scenario_spill_candidates: Vec::new(),
             scenario_reads: Default::default(),
             scenario_cyclic_spills: HashSet::default(),
             scenario_spill_areas: None,
@@ -268,6 +274,18 @@ impl<'a> PassHost<'a> {
         value
     }
 
+    fn scenario_spill_blocked(&mut self, key: Key, range: RangeRef) -> bool {
+        let Some(blocked) = self.scenario_blocked_spills else { return false };
+        if self.standing_scenario_spill_blocks(key, range) {
+            return true;
+        }
+        self.scenario_spill_candidates.push((key, range));
+        // Discover competitors even if the source reads only this anchor: a contested
+        // array must either spill in full or return #SPILL!.
+        self.note_scenario_read(key.0, range);
+        blocked.contains(&key)
+    }
+
     fn standing_scenario_spill_blocks(&mut self, (sheet, anchor): Key, range: RangeRef) -> bool {
         let Some(saved) = self.scenario_spills() else { return false };
         if !saved.intersects(sheet, range) {
@@ -302,7 +320,7 @@ impl<'a> PassHost<'a> {
 
     /// A spill grows down and right. Check only formula anchors northwest of the reads, and
     /// only scan the new part of that window when probing an anchor leads to further reads.
-    fn discover_scenario_spills(&mut self, work: &TableWork<'_>, areas: &mut ScenarioSpillAreas) -> Vec<(Key, RangeRef)> {
+    fn discover_scenario_spills(&mut self, work: &TableWork<'_>, areas: &mut ScenarioSpillAreas) -> (Vec<(Key, RangeRef)>, HashSet<Key>) {
         let mut reads = BTreeMap::<usize, RangeRef>::new();
         let wb = self.wb;
         while !self.scenario_reads.is_empty() || !self.scenario_spill_probes.is_empty() {
@@ -310,7 +328,7 @@ impl<'a> PassHost<'a> {
             if self.scenario_reads.is_empty() {
                 continue;
             }
-            let Some(candidates) = work.spill_candidates() else { return Vec::new() };
+            let Some(candidates) = work.spill_candidates() else { return Default::default() };
             for (sheet, range) in std::mem::take(&mut self.scenario_reads) {
                 let Some(sh) = wb.sheet(sheet) else { continue };
                 let prior = reads.get(&sheet).copied();
@@ -332,7 +350,7 @@ impl<'a> PassHost<'a> {
                             break;
                         }
                         if !work.spend(1) {
-                            return Vec::new();
+                            return Default::default();
                         }
                         let k = (sheet, at);
                         if window.contains(at)
@@ -346,29 +364,47 @@ impl<'a> PassHost<'a> {
             }
         }
         let saved = self.scenario_spills();
-        let mut learned: Vec<_> = self
-            .spills
-            .keys()
-            .filter_map(|&(sheet, at)| {
-                if self.scenario_cyclic_spills.contains(&(sheet, at)) {
-                    return None;
+        let mut learned = std::mem::take(&mut self.scenario_spill_candidates);
+        learned.retain(|(key, _)| !self.scenario_cyclic_spills.contains(key));
+        let mut blocked = HashSet::default();
+        let mut winners = SpillIndex::default();
+        if learned.len() > 1 {
+            // The standing-spill probes reserve cells their old owner still needs. On all
+            // remaining shared cells, a prior spill outranks a new one, then reading order wins.
+            if !work.spend(learned.len() as u64) {
+                return Default::default();
+            }
+            learned.sort_unstable_by_key(|&((sheet, at), _)| (saved.is_none_or(|s| s.area(sheet, at).is_none()), sheet, at.row, at.col));
+        }
+        let track_winners = learned.len() > 1 || !self.scenario_cyclic_spills.is_empty();
+        learned.retain(|&(key, range)| {
+            if winners.intersects(key.0, range) {
+                blocked.insert(key);
+                if let Some(area) = areas.get_mut(&key) {
+                    *area = None;
                 }
-                let (range, empty) = self.spill_index.area(sheet, at)?;
-                (!empty
-                    && !range.is_single()
-                    && reads.get(&sheet).is_some_and(|r| range.intersects(r))
-                    && saved.and_then(|s| s.area(sheet, at)).is_none_or(|(old, _)| !old.contains(range.end)))
-                .then_some(((sheet, at), range))
-            })
-            .collect();
+                return false;
+            }
+            if track_winners {
+                winners.insert_rect(key, range, false);
+            }
+            if let Some(area) = areas.get_mut(&key) {
+                *area = Some(range);
+            }
+            true
+        });
+        learned.retain(|&((sheet, at), range)| saved.and_then(|s| s.area(sheet, at)).is_none_or(|(old, _)| !old.contains(range.end)));
         if let Some(layout) = self.scenario_layout {
             // Once a discovered child closes a real cycle, the failing anchor may no longer
             // produce an array. Keep its footprint for this attempt rather than alternating
             // between seeing the cycle and treating the same read as blank.
-            learned.extend(self.scenario_cyclic_spills.iter().filter_map(|&k| layout.area(k.0, k.1).map(|(range, _)| (k, range))));
+            learned.extend(self.scenario_cyclic_spills.iter().filter_map(|&k| {
+                let (range, _) = layout.area(k.0, k.1)?;
+                (!winners.intersects(k.0, range)).then_some((k, range))
+            }));
         }
         learned.sort_unstable_by_key(|(k, _)| *k);
-        learned
+        (learned, blocked)
     }
 }
 
@@ -430,7 +466,7 @@ fn spill_blocked(host: &mut PassHost<'_>, (sheet, anchor): Key, a: &Array) -> bo
         || (a.data.len() > 1 && sh.tables.iter().any(|t| t.range.contains(anchor)))
         || sh.cells.iter_range(range).any(|(c, cell)| c != anchor && (!cell.value.is_empty() || cell.formula.is_some()))
         || sh.spill.range(range.start..=range.end).any(|(c, _)| range.contains(*c) && spilled_over(*c))
-        || (a.data.len() > 1 && host.standing_scenario_spill_blocks((sheet, anchor), range))
+        || (a.data.len() > 1 && host.scenario_spill_blocked((sheet, anchor), range))
 }
 
 /// Whether `arr`, anchored at `anchor`, would spill exactly what the sheet already holds over
@@ -550,6 +586,7 @@ impl PassHost<'_> {
         let mut learned = Vec::new();
         let mut layout = SpillIndex::default();
         let mut spill_areas = ScenarioSpillAreas::new();
+        let mut blocked_spills = HashSet::default();
         let initial_rng = *self.rng;
         let header_cycles = work.cycles.get();
         let mut value = Value::Error(CellError::Calc);
@@ -562,6 +599,7 @@ impl PassHost<'_> {
             child.table_work = Some(work);
             child.scenario = Some(&scope);
             child.scenario_layout = Some(&layout);
+            child.scenario_blocked_spills = Some(&blocked_spills);
             child.scenario_spill_areas = Some(&spill_areas);
             child.calculate(source);
             let result = child.cell_value(source.0, source.1);
@@ -570,8 +608,8 @@ impl PassHost<'_> {
             // Probe only after the source finishes. A possible anchor is not a dependency; its
             // errors and volatility must not leak unless a subsequent read uses its actual spill.
             let mut actual_areas = ScenarioSpillAreas::new();
-            let discovered = child.discover_scenario_spills(work, &mut actual_areas);
-            if discovered == learned && actual_areas == spill_areas && work.remaining.get() != 0 {
+            let (discovered, blocked) = child.discover_scenario_spills(work, &mut actual_areas);
+            if discovered == learned && blocked == blocked_spills && actual_areas == spill_areas && work.remaining.get() != 0 {
                 work.cycles.set(result_cycles);
                 *self.rng = result_rng;
                 value = result;
@@ -588,6 +626,7 @@ impl PassHost<'_> {
                 layout.insert_rect(k, range, false);
             }
             learned = discovered;
+            blocked_spills = blocked;
             spill_areas = actual_areas;
         }
         if cycles != work.cycles.get() {

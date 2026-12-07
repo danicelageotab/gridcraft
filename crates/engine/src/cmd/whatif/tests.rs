@@ -197,6 +197,64 @@ fn two_variable_table() -> Session {
 }
 
 #[test]
+fn pivot_reports_cannot_overwrite_data_table_anchors_or_children() {
+    for (destination, replace, skip_tables) in [("G6", true, false), ("F6", true, false), ("G6", false, true)] {
+        let mut s = s();
+        if skip_tables {
+            s.execute("formulas.calculationOptions", json!({"mode": "automaticExceptTables"})).unwrap();
+        }
+        s.execute("range.setValues", json!({"range": "A12", "values": [["Region", "Sales"], ["East", 3], ["West", 5]]})).unwrap();
+        s.execute("range.setValues", json!({"range": "F5", "values": [[1, 2, 3]]})).unwrap();
+        s.execute("range.setValues", json!({"range": "E6", "values": [[3], [4]]})).unwrap();
+        s.execute("cell.set", json!({"cell": "E5", "input": "=10*B2+C3"})).unwrap();
+        s.execute("data.dataTable", json!({"range": "E5:H7", "rowInput": "B2", "columnInput": "C3"})).unwrap();
+        if skip_tables {
+            assert_eq!(v(&s, "G6"), Value::Empty);
+        }
+        let err = s
+            .execute(
+                "insert.pivotTable",
+                json!({"source": "A12:B14", "destination": destination, "rows": ["Region"], "values": ["Sales"], "replace": replace}),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("overlap a What-If Data Table"), "{err}");
+        s.execute("formulas.calculateNow", json!({})).unwrap();
+        assert_eq!([n(&s, "F6"), n(&s, "G7"), n(&s, "H7")], [13.0, 24.0, 34.0]);
+        assert!(s.doc().unwrap().wb.active().unwrap().pivots.is_empty());
+    }
+}
+
+#[test]
+fn pivot_refresh_cannot_expand_into_a_data_table() {
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A12", "values": [["Region", "Sales"], ["East", 3], ["West", 5], ["East", 7]]})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A12:B15", "destination": "G2", "rows": ["Region"], "values": ["Sales"]})).unwrap();
+    s.execute("cell.set", json!({"cell": "F5", "input": "=A9+10"})).unwrap();
+    s.execute("cell.set", json!({"cell": "E6", "input": "3"})).unwrap();
+    s.execute("data.dataTable", json!({"range": "E5:G6", "columnInput": "A9"})).unwrap();
+    s.execute("cell.set", json!({"cell": "A15", "input": "North"})).unwrap();
+    let err = s.execute("pivot.refresh", json!({"pivot": "PivotTable1"})).unwrap_err();
+    assert!(err.to_string().contains("overlap a What-If Data Table"), "{err}");
+    assert_eq!(n(&s, "F6"), 13.0);
+    assert_eq!(v(&s, "G6"), Value::text("Grand Total"));
+    assert_eq!(v(&s, "G5"), Value::text("Grand Total"));
+}
+
+#[test]
+fn data_table_cannot_overwrite_a_blank_pivot_report_cell() {
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Product", "Sales"], ["East", "A", 3], ["West", "B", 5]]})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A1:C3", "destination": "E4", "rows": ["Region"], "values": ["Sales"], "filters": ["Product"]}))
+        .unwrap();
+    assert_eq!(v(&s, "E3"), Value::Empty);
+    s.execute("cell.set", json!({"cell": "D2", "input": "=A9*2"})).unwrap();
+    let err = s.execute("data.dataTable", json!({"range": "C2:E3", "columnInput": "A9"})).unwrap_err();
+    assert!(err.to_string().contains("affect a PivotTable"), "{err}");
+    assert_eq!(v(&s, "E3"), Value::Empty);
+    assert_eq!(v(&s, "E4"), Value::text("Row Labels"));
+}
+
+#[test]
 fn row_and_column_edits_shift_the_table_and_restore_deleted_inputs_on_undo() {
     let mut s = two_variable_table();
     assert_eq!(n(&s, "F6"), 13.0);

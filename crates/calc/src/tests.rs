@@ -185,6 +185,36 @@ fn data_table_recomputes_formulas_whose_live_spills_obstruct_a_scenario() {
 }
 
 #[test]
+fn data_table_competing_spills_agree_with_live_sheet_precedence() {
+    for (input, live, expected) in [("1", [0.0, 0.0], [11.0, 23.0]), ("3", [101.0, 0.0], [101.0, 101.0]), ("4", [0.0, 0.0], [101.0, 101.0])] {
+        let mut t = T::new();
+        t.set("A1", input);
+        t.set("G1", "=IF(A1=2,SEQUENCE(3,1,10),IF(A1=3,SEQUENCE(1,1,0),0))");
+        t.set("F2", "=IF(A1=4,SEQUENCE(1,1,100),IF(A1>=2,SEQUENCE(1,3,100),0))");
+        t.set("C1", "2");
+        t.set("B2", "=G2");
+        t.set("B3", "=SUM(G2:G3)");
+        t.set("B4", "=F2");
+        t.set("B5", "=IFERROR(G1,-2)");
+        install_data_table(&mut t, data_table("C2:C5", true, "A1", None));
+
+        let check = |t: &T| {
+            assert_eq!([t.num("C2"), t.num("C3")], expected);
+            let horizontal = if input == "1" { Value::Error(CellError::Spill) } else { Value::number(100.0) };
+            assert_eq!(t.get("C4"), horizontal);
+            assert_eq!(t.num("C5"), if input == "1" { 10.0 } else { -2.0 });
+            assert_eq!([t.num("B2"), t.num("G1")], live);
+        };
+        check(&t);
+        t.calc.recalc_all(&mut t.wb);
+        check(&t);
+        let scenario = [t.get("C2"), t.get("C3"), t.get("C4"), t.get("C5")];
+        t.set("A1", "2");
+        assert_eq!([t.get("B2"), t.get("B3"), t.get("B4"), t.get("B5")], scenario);
+    }
+}
+
+#[test]
 fn data_table_sums_a_range_entirely_beyond_a_spills_live_end() {
     let mut t = T::new();
     t.set("A1", "2");

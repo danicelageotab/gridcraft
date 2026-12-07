@@ -428,6 +428,16 @@ fn render_report_with(wb: &mut Workbook, sheet: usize, idx: usize, policy: Confl
     if sh.tables.iter().any(|t| t.range.intersects(&area)) {
         return Err("A PivotTable report cannot overlap a table.".into());
     }
+    let end = pt.last_range.map_or(area.end, |old| area.union(&old).end);
+    // An uncached What-If Data Table still owns its whole body, not just its anchor.
+    if sh
+        .cells
+        .iter_range(RangeRef::new(CellRef::default(), end))
+        .filter_map(|(_, cell)| cell.formula.as_ref()?.data_table())
+        .any(|table| table.range.intersects(&area) || pt.last_range.is_some_and(|old| table.range.intersects(&old)))
+    {
+        return Err("A PivotTable report cannot overlap a What-If Data Table.".into());
+    }
     if sh.merges.iter().any(|m| !m.is_single() && m.intersects(&area) && !pt.last_range.is_some_and(|r| r.contains_range(m))) {
         return Err("A PivotTable report cannot overlap merged cells.".into());
     }
