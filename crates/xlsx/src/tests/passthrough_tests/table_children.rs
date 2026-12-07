@@ -164,7 +164,7 @@ fn a_new_column_gets_a_number_of_its_own() {
 }
 
 #[test]
-fn a_table_that_lost_a_column_of_its_query_is_written_without_the_query() {
+fn a_table_that_lost_a_column_keeps_its_query_and_other_bindings() {
     let (mut wb, _) = read_xlsx(&package()).unwrap();
     edit_table(&mut wb, |t| {
         t.columns.remove(1);
@@ -173,11 +173,13 @@ fn a_table_that_lost_a_column_of_its_query_is_written_without_the_query() {
     let u = Unpacked::new(&write_xlsx(&wb).unwrap());
     u.assert_valid();
     let (table, x, cols) = written_table(&u);
-    // The query table would name a column that isn't there: the table is a plain one.
-    assert_eq!(x.attr("tableType"), None);
-    assert_eq!(cols, [col("1", "Level", None), col("2", "Revision", None)]);
-    assert!(u.rels(&table).is_empty());
-    assert!(query_tables(&u).is_empty(), "{:?}", u.parts.keys());
+    assert_eq!(x.attr("tableType"), Some("queryTable"));
+    assert_eq!(cols, [col("3", "Level", Some("1")), col("9", "Revision", Some("3"))]);
+    let query = u.rels(&table).into_iter().find(|r| r.1.ends_with("/queryTable")).unwrap().2;
+    let query = xml::parse(&u.parts[&query]).unwrap();
+    let fields = query.path(&["queryTableRefresh", "queryTableFields"]).unwrap();
+    assert_eq!(fields.attr_u32("count"), Some(2));
+    assert_eq!(fields.kids("queryTableField").filter_map(|f| f.attr_u32("tableColumnId")).collect::<Vec<_>>(), [3, 9]);
 }
 
 #[test]

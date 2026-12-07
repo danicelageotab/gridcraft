@@ -22,6 +22,8 @@ pub struct KeptOut {
     pub(super) cache_ids: HashSet<u32>,
     /// Lowercased names of surviving workbook `timelineCache*.xml` definitions.
     pub(super) live_timeline_caches: HashSet<String>,
+    /// Written query output range by (worksheet index, modeled table ID).
+    pub(crate) written_query_tables: HashMap<(usize, u32), gridcraft_core::RangeRef>,
     patches: StylePatches,
 }
 

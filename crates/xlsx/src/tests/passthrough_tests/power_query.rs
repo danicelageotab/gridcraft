@@ -1,0 +1,248 @@
+use gridcraft_core::{CellRef, RangeRef, Value};
+use gridcraft_model::Workbook;
+
+use super::*;
+
+const LOADED: &[u8] = include_bytes!("power_query/loaded_to_sheet.xlsx");
+const CONNECTION_ONLY: &[u8] = include_bytes!("power_query/three_queries.xlsx");
+const WORKBOOK: &str = "xl/workbook.xml";
+const TABLE: &str = "xl/tables/table1.xml";
+const QUERY: &str = "xl/queryTables/queryTable1.xml";
+
+fn target(u: &Unpacked, owner: &str, kind: &str) -> String {
+    let rels: Vec<_> = u.rels(owner).into_iter().filter(|(_, ty, _, _)| ty.rsplit('/').next() == Some(kind)).collect();
+    assert_eq!(rels.len(), 1, "{owner}: expected one {kind} relationship, got {rels:?}");
+    let (_, _, target, external) = rels.into_iter().next().unwrap();
+    assert!(!external);
+    target
+}
+
+fn assert_workbook_query(u: &Unpacked, source: &Unpacked, connections: bool) {
+    u.assert_valid();
+    let item = target(u, WORKBOOK, "customXml");
+    assert_eq!(u.parts[&item], source.parts["customXml/item1.xml"]);
+    let props = target(u, &item, "customXmlProps");
+    assert_eq!(u.parts[&props], source.parts["customXml/itemProps1.xml"]);
+    if connections {
+        assert_eq!(u.parts[&target(u, WORKBOOK, "connections")], source.parts["xl/connections.xml"]);
+    } else {
+        assert!(!u.rels(WORKBOOK).iter().any(|r| r.1.ends_with("/connections")));
+    }
+}
+
+fn output_name(u: &Unpacked) -> Option<xml::El> {
+    xml::parse(&u.parts[WORKBOOK]).unwrap().child("definedNames")?.kids("definedName").find(|n| n.attr("name") == Some("ExternalData_1")).cloned()
+}
+
+fn table_link(u: &Unpacked, sheet: &str, name: &str) -> (String, craft_xml::El) {
+    u.rels(&sheet_part(u, sheet))
+        .into_iter()
+        .filter(|r| r.1.ends_with("/table"))
+        .find_map(|(_, _, part, _)| {
+            let table = craft_xml::parse(&u.parts[&part]).unwrap();
+            (table.attr("displayName") == Some(name)).then_some((part, table))
+        })
+        .unwrap_or_else(|| panic!("{sheet}: no table {name}"))
+}
+
+fn assert_loaded(u: &Unpacked, source: &Unpacked, sheet: &str, name: &str, scope: &str) -> String {
+    assert_workbook_query(u, source, true);
+    let (path, table) = table_link(u, sheet, name);
+    assert_eq!(table.attr("tableType"), Some("queryTable"));
+    let original = craft_xml::parse(&source.parts[TABLE]).unwrap();
+    for k in ["xr:uid", "mc:Ignorable", "xmlns:mc", "xmlns:xr", "xmlns:xr3"] {
+        assert!(original.attr(k).is_some());
+        assert_eq!(table.attr(k), original.attr(k), "table {k}");
+    }
+    assert_eq!(table.child("autoFilter").unwrap().attr("xr:uid"), original.child("autoFilter").unwrap().attr("xr:uid"));
+    let columns = |t: &craft_xml::El| t.child("tableColumns").unwrap().children("tableColumn").cloned().collect::<Vec<_>>();
+    let current = columns(&table);
+    let original = columns(&original);
+    assert_eq!(current.len(), 2);
+    for (c, o) in current.iter().zip(&original) {
+        for k in ["id", "name", "uniqueName", "queryTableFieldId", "xr3:uid"] {
+            assert!(o.attr(k).is_some());
+            assert_eq!(c.attr(k), o.attr(k), "column {k}");
+        }
+    }
+    let range = output_name(u).unwrap();
+    assert_eq!(range.attr("hidden"), Some("1"));
+    assert_eq!(range.attr("localSheetId"), Some(scope));
+    assert_eq!(range.text, format!("{sheet}!$A$1:$B$3"));
+    target(u, &path, "queryTable")
+}
+
+fn save_twice(mut wb: Workbook, mut check: impl FnMut(&Unpacked)) {
+    for _ in 0..2 {
+        let bytes = write_xlsx(&wb).unwrap();
+        check(&Unpacked::new(&bytes));
+        let (reopened, report) = read_xlsx(&bytes).unwrap();
+        assert!(!report.warnings.iter().any(|w| w.contains("queryTable") || w.contains("query table")), "{:?}", report.warnings);
+        wb = reopened;
+    }
+}
+
+#[test]
+fn excel_load_to_table_retains_all_query_parts_after_editing_cells() {
+    let source = Unpacked::new(LOADED);
+    let (mut wb, _) = read_xlsx(LOADED).unwrap();
+    wb.sheet_mut(0).unwrap().set_value(CellRef::new(4, 4), Value::Number(17.0));
+    save_twice(wb, |u| {
+        let query = assert_loaded(u, &source, "Sheet1", "Loaded", "0");
+        assert_eq!(u.parts[&query], source.parts[QUERY]);
+        let sheet = xml::parse(&u.parts[&sheet_part(u, "Sheet1")]).unwrap();
+        let row = sheet.child("sheetData").unwrap().kids("row").find(|r| r.attr("r") == Some("5")).unwrap();
+        let cell = row.kids("c").find(|c| c.attr("r") == Some("E5")).unwrap();
+        assert_eq!(cell.child("v").unwrap().text, "17");
+    });
+}
+
+#[test]
+fn excel_query_follows_its_table_and_sheet_through_rename_and_reorder() {
+    let source = Unpacked::new(LOADED);
+    let (mut wb, _) = read_xlsx(LOADED).unwrap();
+    let mut plain = wb.sheets[0].tables[0].clone();
+    plain.id += 1;
+    plain.name = "UnrelatedTable".into();
+    plain.range = RangeRef::parse("E1:F3").unwrap();
+    plain.query_table = None;
+    plain.table_type = None;
+    for col in &mut plain.columns {
+        col.query_field_id = None;
+    }
+    wb.sheet_mut(0).unwrap().tables.insert(0, plain);
+    wb.rename_table(0, 1, "RenamedOutput");
+    wb.sheet_mut(0).unwrap().name = "Reordered".into();
+    wb.rewrite_references(&|_, expr| gridcraft_formula::adjust::rename_sheet(expr, "Sheet1", "Reordered"));
+    wb.sheets.insert(0, Arc::new(Sheet::new("First")));
+    for n in &mut wb.names {
+        if n.scope == Some(0) {
+            n.scope = Some(1);
+        }
+    }
+    save_twice(wb, |u| {
+        let query = assert_loaded(u, &source, "Reordered", "RenamedOutput", "1");
+        assert_eq!(u.parts[&query], source.parts[QUERY]);
+        let (plain, _) = table_link(u, "Reordered", "UnrelatedTable");
+        assert!(u.rels(&plain).is_empty());
+        assert!(u.rels(&sheet_part(u, "First")).is_empty());
+    });
+}
+
+#[test]
+fn narrowing_a_query_table_keeps_its_refresh_target_at_the_new_range() {
+    let source = Unpacked::new(LOADED);
+    let (mut wb, _) = read_xlsx(LOADED).unwrap();
+    let table = &mut wb.sheet_mut(0).unwrap().tables[0];
+    table.columns.pop();
+    table.range = RangeRef::parse("A1:A3").unwrap();
+    save_twice(wb, |u| {
+        assert_workbook_query(u, &source, true);
+        let (path, table) = table_link(u, "Sheet1", "Loaded");
+        assert_eq!(table.attr("ref"), Some("A1:A3"));
+        assert_eq!(table.attr("tableType"), Some("queryTable"));
+        let query = xml::parse(&u.parts[&target(u, &path, "queryTable")]).unwrap();
+        let fields = query.path(&["queryTableRefresh", "queryTableFields"]).unwrap();
+        assert_eq!(fields.attr_u32("count"), Some(1));
+        assert_eq!(fields.child("queryTableField").unwrap().attr_u32("tableColumnId"), Some(3));
+        assert_eq!(output_name(u).unwrap().text, "Sheet1!$A$1:$A$3");
+    });
+}
+
+#[test]
+fn removing_the_output_table_or_sheet_keeps_the_workbook_queries() {
+    let source = Unpacked::new(LOADED);
+    let (mut loaded, _) = read_xlsx(LOADED).unwrap();
+    loaded.sheets.push(Arc::new(Sheet::new("Other")));
+    let mut no_table = loaded.clone();
+    no_table.sheet_mut(0).unwrap().tables.clear();
+    loaded.sheets.remove(0);
+    loaded.names.retain(|n| n.scope != Some(0));
+    for wb in [no_table, loaded] {
+        save_twice(wb, |u| {
+            assert_workbook_query(u, &source, true);
+            assert!(!u.parts.keys().any(|p| p.starts_with("xl/queryTables/") || p.starts_with("xl/tables/")));
+            assert!(output_name(u).is_none());
+        });
+    }
+}
+
+#[test]
+fn excel_connection_only_queries_survive_without_an_output_table() {
+    let source = Unpacked::new(CONNECTION_ONLY);
+    let (wb, _) = read_xlsx(CONNECTION_ONLY).unwrap();
+    save_twice(wb, |u| {
+        assert_workbook_query(u, &source, false);
+        assert!(!u.parts.keys().any(|p| p.starts_with("xl/queryTables/") || p.starts_with("xl/tables/")));
+    });
+}
+
+fn pack(u: &Unpacked) -> Vec<u8> {
+    make_zip(&u.parts.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect::<Vec<_>>())
+}
+
+#[test]
+fn an_unreadable_sibling_does_not_drop_a_utf16_query_and_its_own_relationships() {
+    let mut source = Unpacked::new(LOADED);
+    let query = source.text(QUERY).replace("UTF-8", "UTF-16");
+    let utf16 = [0xff, 0xfe].into_iter().chain(query.encode_utf16().flat_map(u16::to_le_bytes)).collect::<Vec<_>>();
+    source.parts.insert(QUERY.into(), utf16.clone());
+    source.parts.insert(
+        "xl/tables/_rels/table1.xml.rels".into(),
+        rels(&[("rId2", "vendorExtension", "missing.xml"), ("rId1", "queryTable", "../queryTables/queryTable1.xml")]).into_bytes(),
+    );
+    source.parts.insert("xl/queryTables/_rels/queryTable1.xml.rels".into(), rels(&[("rId1", "vendorExtension", "details.xml")]).into_bytes());
+    source.parts.insert("xl/queryTables/details.xml".into(), b"<details/>".to_vec());
+    let (wb, report) = read_xlsx(&pack(&source)).unwrap();
+    assert!(report.warnings.iter().any(|w| w.contains("vendorExtension") && w.contains("missing.xml")), "{:?}", report.warnings);
+    save_twice(wb, |u| {
+        let path = assert_loaded(u, &source, "Sheet1", "Loaded", "0");
+        assert_eq!(u.parts[&path], utf16);
+        assert_eq!(u.parts[&target(u, &path, "vendorExtension")], b"<details/>");
+    });
+}
+
+#[test]
+fn a_renumbered_query_keeps_reverse_only_fields_clipped_fields_and_extension_attributes() {
+    let mut source = Unpacked::new(LOADED);
+    let table = source
+        .text(TABLE)
+        .replace("id=\"3\" xr3:", "id=\"1\" xr3:")
+        .replace("id=\"4\" xr3:", "id=\"2\" xr3:")
+        .replace(" queryTableFieldId=\"2\"", "")
+        .replace(" mc:Ignorable=\"xr xr3\"", " xmlns:p=\"urn:vendor\" mc:Ignorable=\"xr xr3 p\" p:source=\"a &amp; b\"")
+        .replace(" tableType=\"queryTable\"", " tableType=\"queryTable\" connectionId=\"1\"");
+    source.parts.insert(TABLE.into(), table.into_bytes());
+    let query = source
+        .text(QUERY)
+        .replace("UTF-8", "UTF-16")
+        .replace("count=\"2\"", "count=\"3\"")
+        .replace("tableColumnId=\"3\"", "tableColumnId=\"1\"")
+        .replace("tableColumnId=\"4\"", "tableColumnId=\"2\"")
+        .replace("</queryTableFields>", "<queryTableField id=\"7\" name=\"Hidden\" clipped=\"1\"/></queryTableFields>");
+    let utf16 = [0xff, 0xfe].into_iter().chain(query.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    source.parts.insert(QUERY.into(), utf16);
+    let (mut wb, _) = read_xlsx(&pack(&source)).unwrap();
+    wb.sheet_mut(0).unwrap().tables[0].columns.swap(0, 1);
+    save_twice(wb, |u| {
+        let (table_path, table) = table_link(u, "Sheet1", "Loaded");
+        assert_eq!(table.attr("tableType"), Some("queryTable"));
+        assert_eq!(table.attr("connectionId"), Some("1"));
+        assert_eq!(table.attr("xmlns:p"), Some("urn:vendor"));
+        assert_eq!(table.attr("p:source"), Some("a & b"));
+        let columns =
+            table.child("tableColumns").unwrap().children("tableColumn").map(|c| (c.attr("name"), c.attr("queryTableFieldId"))).collect::<Vec<_>>();
+        assert_eq!(columns, [(Some("B"), None), (Some("A"), Some("1"))]);
+        let query_path = target(u, &table_path, "queryTable");
+        let text = u.text(&query_path);
+        assert!(text.contains("encoding=\"UTF-8\""));
+        let query = xml::parse(text.as_bytes()).unwrap();
+        assert_eq!(query.attr_u32("connectionId"), Some(1));
+        let fields = query.path(&["queryTableRefresh", "queryTableFields"]).unwrap();
+        assert_eq!(fields.attr_u32("count"), Some(3));
+        let ids =
+            fields.kids("queryTableField").map(|f| (f.attr_u32("id"), f.attr_u32("tableColumnId"), f.flag("clipped", false))).collect::<Vec<_>>();
+        assert_eq!(ids, [(Some(1), Some(2), false), (Some(2), Some(1), false), (Some(7), None, true)]);
+        assert_workbook_query(u, &source, true);
+    });
+}

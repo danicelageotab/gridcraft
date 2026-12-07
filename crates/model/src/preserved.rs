@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use gridcraft_core::{CellRef, Value};
+use gridcraft_core::{CellRef, RangeRef, Value};
 
 use crate::DrawingRef;
 use crate::features::{Chart, PivotTable};
@@ -188,6 +188,8 @@ pub struct PreservedTableColumn {
     pub id: u32,
     /// `queryTableFieldId`: the field of the query table the column shows.
     pub query_field_id: Option<u32>,
+    /// Qualified attributes and prefix declarations from the column's XML.
+    pub attrs: Vec<(String, String)>,
 }
 
 /// What ties a table to the parts that hang off its table part (the query table behind an
@@ -199,10 +201,14 @@ pub struct PreservedTable {
     /// The table's `id` in the model (`Table::id`), which is not the `id` its file gave it: the
     /// model numbers its tables itself.
     pub id: u32,
-    /// `tableType` of the table element (`queryTable`).
-    pub table_type: Option<String>,
-    /// `connectionId` of the table element.
-    pub connection_id: Option<u32>,
+    /// The query part's name for the sheet-local external data range.
+    pub query_name: Option<String>,
+    /// The table's original range, so a matching query output name can follow a resize.
+    pub range: RangeRef,
+    /// Qualified attributes and prefix declarations from the table, its filter and its columns.
+    pub attrs: Vec<(String, String)>,
+    pub filter_attrs: Vec<(String, String)>,
+    pub columns_attrs: Vec<(String, String)>,
     /// The columns in file order.
     pub columns: Vec<PreservedTableColumn>,
     /// The table part's relationships to kept parts, ids unchanged.

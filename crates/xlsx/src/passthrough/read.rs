@@ -1140,7 +1140,7 @@ impl KeptReader {
         cx: &mut Ctx<'_>,
         part: &str,
         name: &str,
-        sheet: &Sheet,
+        sheet: &mut Sheet,
         pivots: &[ExternalPivot],
         controls: &crate::controls::ReadControls,
     ) -> Option<Arc<Preserved>> {
@@ -1162,7 +1162,7 @@ impl KeptReader {
             }
             return None;
         }
-        let mut p = Preserved::default();
+        let mut p = sheet.preserved.take().and_then(Arc::into_inner).unwrap_or_default();
         if self.value_cells <= MAX_CELL_META {
             // The cells as they will be (value and formula) are noted once all sheets are read.
             p.cell_meta = value_meta.into_iter().map(|(cell, vm)| PreservedCellMeta { cell, vm, ..Default::default() }).collect();
@@ -1186,12 +1186,6 @@ impl KeptReader {
                 Ok(()) => p.elements.push(PreservedXml { slot: SLOT_TIMELINE_REF.into(), xml: r.id.clone() }),
                 Err(why) => cx.warn(format!("sheet \"{name}\": timeline {} was dropped: {why}", r.target)),
             }
-        }
-        // Tables are written from the model, but what hangs off a table part (the query table
-        // behind an external data range) is kept, with the file's numbering of the table's columns
-        // that it refers to.
-        for r in rels.iter().filter(|r| !r.external && is_kind(r, &["table"])) {
-            self.table_children(cx, name, r, &sheet.tables, &mut p);
         }
         // A sheet's legacy VML drawing holds its notes (GridCraft writes those) and may hold more:
         // check boxes, buttons and pictures with no element of their own in the sheet XML. The
@@ -1331,62 +1325,119 @@ impl KeptReader {
         }
     }
 
-    /// The relationships of the table part `table` to parts GridCraft doesn't rebuild, with those
-    /// parts and the numbering of the table's columns, for the table of `tables` that part holds.
-    fn table_children(&mut self, cx: &mut Ctx<'_>, sheet: &str, table: &PreservedRel, tables: &[Table], p: &mut Preserved) {
-        let children: Vec<PreservedRel> = match raw_rels(cx, &table.target) {
-            Ok(rels) => rels.into_iter().filter(|r| !rewritten(r)).collect(),
+    /// Reads the relationships of a table that the worksheet actually loaded. A broken sibling
+    /// relationship must not take a usable query (or any other independent attachment) with it.
+    pub(crate) fn table(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        sheet: &str,
+        part: &str,
+        source: &craft_xlsx::Table,
+        model: &mut Table,
+    ) -> Option<PreservedTable> {
+        let is_query = source.table_type.as_deref() == Some("queryTable");
+        if !self.on {
+            if is_query {
+                cx.warn(format!("sheet {sheet:?}: the query table of {part} could not be kept"));
+            }
+            return None;
+        }
+        let children = match raw_rels(cx, part) {
+            Ok(rels) => rels,
             Err(e) => {
-                cx.warn(format!(
-                    "sheet \"{sheet}\": the relationships of {} could not be read ({e}); what hangs off the table was dropped",
-                    table.target
-                ));
-                return;
+                cx.warn(format!("sheet {sheet:?}: the relationships of {part} could not be read ({e}); its table attachments were dropped"));
+                return None;
             }
         };
-        let Some(first) = children.first() else { return };
-        let what = kind(&first.rel_type).to_string();
-        let table_xml = cx.pkg.read_limited(&table.target, MAX_META).ok().flatten().and_then(|b| xml::parse(&b).ok());
-        let columns: Option<Vec<PreservedTableColumn>> = table_xml.as_ref().and_then(|x| x.child("tableColumns")).and_then(|tc| {
-            tc.kids("tableColumn")
-                .map(|c| {
-                    Some(PreservedTableColumn {
-                        name: xml::decode_xstring(c.attr("name").unwrap_or("")),
-                        id: c.attr_u32("id")?,
-                        query_field_id: c.attr_u32("queryTableFieldId"),
-                    })
-                })
-                .collect()
-        });
-        let Some((x, columns)) = table_xml.as_ref().zip(columns) else {
-            cx.warn(format!("sheet \"{sheet}\": {what} of {} was dropped: the table's columns are not numbered", table.target));
-            return;
-        };
-        // The model's table, found by its name: the model numbers its tables itself.
-        let file_name = x.attr("displayName").or_else(|| x.attr("name")).unwrap_or("Table");
-        let Some(model) = tables.iter().find(|t| t.name == file_name) else { return };
-        let mut q = Preserved::default();
-        if let Err(why) = self.keep(cx, &mut q, &children, &mut HashSet::new()) {
-            cx.warn(format!("sheet \"{sheet}\": {what} of {} was dropped: {why}", table.target));
-            return;
+        if children.is_empty() && !is_query {
+            return None;
         }
-        if x.attr("tableType") == Some("queryTable") && model.query_table.is_none() {
-            // A malformed query rejected by the model must not come back through pass-through.
-            // A valid query with its own relationships can still be kept as an opaque graph.
-            let query = q.rels.iter().find(|r| !r.external && is_kind(r, &["queryTable"]));
-            let root = query.and_then(|r| q.parts.iter().find(|p| normalize(&p.name) == normalize(&r.target)));
-            if !root.is_some_and(|p| crate::sheet_read::is_query_table_root(&xml::to_utf8(&p.data))) {
-                return;
+        let mut table = PreservedTable { id: model.id, range: model.range, ..Default::default() };
+        let mut seen = HashSet::new();
+        let mut has_query = false;
+        // Keep the query first, before any optional attachments consume the part budget.
+        let query = |r: &PreservedRel| !r.external && is_kind(r, &["queryTable"]);
+        for r in children.iter().filter(|r| query(r)).chain(children.iter().filter(|r| !is_kind(r, &["queryTable"]) && !rewritten(r))) {
+            if (has_query && query(r)) || table.rels.iter().any(|old| old.id == r.id) {
+                continue;
+            }
+            let kept = self.closure(cx, r, &seen, &[]).and_then(|parts| {
+                if query(r) {
+                    let root = parts.first().ok_or("query table part is missing")?;
+                    let text = xml::to_utf8(&root.data);
+                    let text = std::str::from_utf8(&text).map_err(|_| "query table XML is not UTF-8 or UTF-16")?;
+                    table.query_name = crate::sheet_read::query_table_name(text.as_bytes()).ok_or("query table XML is damaged")?;
+                    has_query = true;
+                    // Large queries still round-trip as opaque parts without a second copy.
+                    if text.len() <= MAX_META as usize {
+                        model.query_table = Some(text.to_owned());
+                    }
+                }
+                Ok(parts)
+            });
+            match kept {
+                Ok(parts) => {
+                    seen.extend(parts.iter().map(|p| normalize(&p.name)));
+                    table.parts.extend(parts);
+                    table.rels.push(r.clone());
+                }
+                Err(why) => cx.warn(format!("sheet {sheet:?}: {} of {part} was dropped: {why}", kind(&r.rel_type))),
             }
         }
-        p.tables.push(PreservedTable {
-            id: model.id,
-            table_type: x.attr("tableType").map(str::to_string),
-            connection_id: x.attr_u32("connectionId"),
-            columns,
-            rels: q.rels,
-            parts: q.parts,
-        });
+        if is_query {
+            if has_query {
+                model.table_type = source.table_type.clone();
+                model.connection_id = source.connection_id;
+            } else if !children.iter().any(query) {
+                cx.warn(format!("sheet {sheet:?}: {part} has no internal query table relationship"));
+            }
+        }
+        if table.rels.is_empty() {
+            return None;
+        }
+        table.columns = source
+            .columns
+            .iter()
+            .zip(&model.columns)
+            .enumerate()
+            .map(|(i, (c, model))| PreservedTableColumn {
+                name: model.name.clone(),
+                id: c.id.unwrap_or(i as u32 + 1),
+                query_field_id: model.query_field_id,
+                attrs: vec![],
+            })
+            .collect();
+        if has_query {
+            self.read_query_table_attributes(cx, part, &mut table);
+        }
+        Some(table)
+    }
+
+    /// The normal table parser canonicalizes prefixes and drops unknown namespaces. Keep their
+    /// spelling on the rewritten query table definition, including Excel's table/column UIDs.
+    fn read_query_table_attributes(&self, cx: &mut Ctx<'_>, part: &str, table: &mut PreservedTable) {
+        let Some(root) = cx
+            .pkg
+            .read_limited(part, MAX_META)
+            .ok()
+            .flatten()
+            .and_then(|bytes| self.kept_bytes(part, "application/xml", bytes).ok())
+            .and_then(|bytes| craft_xml::parse(&bytes).ok())
+        else {
+            return;
+        };
+        use craft_xml::Local;
+        let attrs = |e: &craft_xml::El| e.attrs.iter().filter(|(key, _)| key.contains(':')).cloned().collect();
+        table.attrs = attrs(&root);
+        if let Some(filter) = root.child(Local("autoFilter")) {
+            table.filter_attrs = attrs(filter);
+        }
+        if let Some(columns) = root.child(Local("tableColumns")) {
+            table.columns_attrs = attrs(columns);
+            for (stored, source) in table.columns.iter_mut().zip(columns.children(Local("tableColumn"))) {
+                stored.attrs = attrs(source);
+            }
+        }
     }
 
     fn keep_drawing_companions(

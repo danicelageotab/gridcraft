@@ -59,9 +59,8 @@
 //! format), which are written from the model: what they refer to is kept
 //! ([`PreservedSheet::indexes`]) and the indexes given anew on save.
 //!
-//! Table-linked query parts are held by the table model because the table part is rewritten.
-//!
-//! Table-linked query parts are held by the table model because the table part is rewritten.
+//! Table-linked query parts stay with their owning table; query definitions and connections are
+//! workbook data, including queries that aren't loaded to a sheet.
 //!
 //! On write, kept parts get fresh part names where needed and new relationship ids; the `r:id`s in
 //! kept XML are rewritten to match. Kept content is conservative:

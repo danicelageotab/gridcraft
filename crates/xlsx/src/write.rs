@@ -512,7 +512,7 @@ fn write_package(
     let (sheets_xml, kept, mut pivots, sheet_ids) =
         write_sheets(wb, (&table_names, catalog.as_ref()), &mut out, active, &mut wb_rels, kind.is_macro_enabled());
     let chart_renames = pivots.assign_names(wb);
-    let names = write_defined_names(wb, &defined_names, &kept, &out.chart_names, &out.slicers);
+    let names = write_defined_names(wb, &defined_names, &kept, &out);
     let pivots_xml = pivots.workbook_xml(&mut wb_rels);
     let slicer_ext = std::mem::take(&mut out.slicers).finish(wb, &sheet_ids, &pivots, &mut out, &mut wb_rels);
     crate::passthrough::finish_timeline_caches(wb, &sheet_ids, &pivots, &kept, &mut out);
@@ -881,16 +881,30 @@ fn pivot_catalog(
     Some(catalog)
 }
 
-fn write_defined_names(
-    wb: &Workbook,
-    defined_names: &[&gridcraft_model::DefinedName],
-    kept: &crate::passthrough::WorkbookKept,
-    chart_names: &[String],
-    slicers: &crate::slicer::SlicerWriter,
-) -> String {
+/// Rewrites a resized query output's matching name, or removes it when its table was deleted.
+fn query_result_formula(wb: &Workbook, n: &gridcraft_model::DefinedName, out: &Out) -> Option<Option<String>> {
+    let si = n.scope.filter(|_| n.hidden)?;
+    let sheet = wb.sheets.get(si)?;
+    let kept = sheet.preserved.as_deref()?;
+    let table = kept.tables.iter().find(|t| t.query_name.as_ref().is_some_and(|name| gridcraft_formula::same_name(name, &n.name)))?;
+    let Some(range) = out.kept.written_query_tables.get(&(si, table.id)) else { return Some(None) };
+    if *range == table.range {
+        return None;
+    }
+    let (qualifier, original) = gridcraft_core::split_sheet(&n.formula);
+    (qualifier.as_deref().is_some_and(|q| gridcraft_formula::same_name(q, &sheet.name)) && RangeRef::parse(original) == Some(table.range))
+        .then(|| Some(format!("{}!{}", quote_sheet(&sheet.name), abs_range(range))))
+}
+
+fn write_defined_names(wb: &Workbook, defined_names: &[&gridcraft_model::DefinedName], kept: &crate::passthrough::WorkbookKept, out: &Out) -> String {
     // Defined names, then print areas and titles.
     let mut names = String::new();
     for n in defined_names {
+        let formula = match query_result_formula(wb, n, out) {
+            Some(None) => continue,
+            Some(Some(formula)) => formula,
+            None => crate::fmla::text_to_file(&n.formula),
+        };
         let _ = write!(names, "<definedName name=\"{}\"", esc_attr(&crate::xml::encode_xstring(&n.name)));
         if let Some(sc) = n.scope {
             let _ = write!(names, " localSheetId=\"{}\"", kept.file_index(sc));
@@ -901,9 +915,9 @@ fn write_defined_names(
         if !n.comment.is_empty() {
             let _ = write!(names, " comment=\"{}\"", esc_attr(&n.comment));
         }
-        let _ = write!(names, ">{}</definedName>", esc(&crate::fmla::text_to_file(&n.formula)));
+        let _ = write!(names, ">{}</definedName>", esc(&formula));
     }
-    for (i, f) in chart_names.iter().enumerate() {
+    for (i, f) in out.chart_names.iter().enumerate() {
         let _ = write!(
             names,
             "<definedName name=\"{}{i}\" hidden=\"1\">{}</definedName>",
@@ -939,7 +953,7 @@ fn write_defined_names(
         }
     }
 
-    names.push_str(&slicers.defined_names());
+    names.push_str(&out.slicers.defined_names());
     // The names scoped to the kept chart, dialog and macro sheets.
     names.push_str(&kept.names);
     names

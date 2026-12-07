@@ -229,18 +229,21 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
             out.table_id += 1;
             let n = out.tables;
             let bound = kept.table_binding(t, cols);
-            let query = t.query_table.as_deref().filter(|_| bound.is_some() || !kept.narrowed_table(t));
+            let query = t.query_table.as_deref();
             let filter = table_filter(sheet, t);
             let xml = table_xml(t, cols, name, &filter, bound.as_ref(), query.is_some(), out);
+            if query.is_some() || bound.as_ref().is_some_and(TableBinding::has_query) {
+                out.kept.written_query_tables.insert((si, t.id), t.range);
+            }
             out.slicers.table_written((si, *ti), out.table_id, cols, |i| table_column_id(bound.as_ref(), i));
             let path = format!("xl/tables/table{n}.xml");
             out.part(&path, Some(CT_TABLE), xml.into_bytes());
             if let Some(b) = &bound {
-                let query = query.map(|q| remap_query_fields(q, t, b.ids()));
+                let query = query.map(|q| remap_query_fields(q, t, Some(b)));
                 b.write(&path, out, query, n);
             } else if let Some(query) = query {
                 let query_path = out.kept.claim(&format!("xl/queryTables/queryTable{n}.xml"));
-                out.part(&query_path, Some(CT_QUERY_TABLE), remap_query_fields(query, t, &[]).into_owned().into_bytes());
+                out.part(&query_path, Some(CT_QUERY_TABLE), remap_query_fields(query, t, None).into_owned().into_bytes());
                 let mut table_rels = Rels::default();
                 table_rels.add("queryTable", &format!("/{query_path}"));
                 out.part(&format!("xl/tables/_rels/table{n}.xml.rels"), None, table_rels.xml().into_bytes());
@@ -874,7 +877,7 @@ fn build_sheet_rules(
     if let Some(af) = &sheet.autofilter
         && !sheet.tables.iter().any(|t| t.range.intersects(&af.range))
     {
-        frag.push_str(&autofilter_xml(af.range, &af.criteria, out));
+        frag.push_str(&autofilter_xml(af.range, &af.criteria, &[], out));
     }
     let mut order: Vec<usize> = (0..sheet.cond_formats.len()).collect();
     order.sort_by_key(|&i| sheet.cond_formats.get(i).map(|c| c.priority).unwrap_or(0));

@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use super::*;
 
 use crate::threaded::{ThreadedOut, guid_key};
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesDecl, BytesStart, Event};
 use quick_xml::name::ResolveResult;
 use quick_xml::{NsReader, Writer};
 
@@ -48,8 +48,9 @@ fn filter_operator(op: &str) -> &'static str {
 const GC_FILTER_EXT_URI: &str = "{D7C4E9A1-2943-4B8E-9A11-6F8B2C4D5E01}";
 const GC_FILTER_NS: &str = "https://gridcraft.app/ns/spreadsheetml/2026/filter";
 
-pub(super) fn autofilter_xml(range: RangeRef, criteria: &[(u32, FilterCriterion)], out: &mut Out) -> String {
+pub(super) fn autofilter_xml(range: RangeRef, criteria: &[(u32, FilterCriterion)], attrs: &[(String, String)], out: &mut Out) -> String {
     let mut s = format!("<autoFilter ref=\"{}\"", range.a1());
+    push_table_attrs(&mut s, attrs);
     if criteria.is_empty() {
         s.push_str("/>");
         return s;
@@ -133,16 +134,37 @@ pub(super) fn table_column_id(bound: Option<&TableBinding<'_>>, i: usize) -> u32
 
 /// Rewrites the query's fields to name the saved column IDs; fields without a column are dropped.
 /// Unchanged parts keep their original bytes, including the formatting of their XML.
-pub(super) fn remap_query_fields<'a>(query: &'a str, t: &Table, ids: &[u32]) -> std::borrow::Cow<'a, str> {
-    let new_id: HashMap<u32, u32> = t
-        .columns
-        .iter()
-        .take(t.range.width() as usize)
-        .enumerate()
-        .filter_map(|(i, c)| Some((c.query_field_id?, ids.get(i).copied().unwrap_or(i as u32 + 1))))
-        .collect();
-    let Some((_, counts, true)) = walk_query_fields(query, &new_id, None) else { return query.into() };
-    walk_query_fields(query, &new_id, Some(&counts)).map_or_else(|| query.into(), |(xml, _, _)| xml.into())
+pub(super) fn remap_query_fields<'a>(query: &'a str, t: &Table, bound: Option<&TableBinding<'_>>) -> Cow<'a, str> {
+    let links = QueryColumns {
+        by_field: t
+            .columns
+            .iter()
+            .take(t.range.width() as usize)
+            .enumerate()
+            .filter_map(|(i, c)| Some((c.query_field_id?, table_column_id(bound, i))))
+            .collect(),
+        reverse: bound.into_iter().flat_map(TableBinding::reverse_query_columns).collect(),
+        original_fields: bound.into_iter().flat_map(TableBinding::original_query_fields).collect(),
+    };
+    let Some((_, counts, true)) = walk_query_fields(query, &links, None) else { return query.into() };
+    walk_query_fields(query, &links, Some(&counts)).map_or_else(|| query.into(), |(xml, _, _)| xml.into())
+}
+
+struct QueryColumns {
+    by_field: HashMap<u32, u32>,
+    reverse: HashMap<u32, u32>,
+    original_fields: HashSet<u32>,
+}
+
+impl QueryColumns {
+    /// `None` means the owning column was deleted. `Some(None)` is a field that has no column,
+    /// e.g. a clipped field not displayed in the worksheet.
+    fn target(&self, field: Option<u32>, column: Option<u32>) -> Option<Option<u32>> {
+        if let Some(id) = field.and_then(|id| self.by_field.get(&id)).or_else(|| column.and_then(|id| self.reverse.get(&id))) {
+            return Some(Some(*id));
+        }
+        (column.is_none_or(|id| id == 0) && field.is_none_or(|id| !self.original_fields.contains(&id))).then_some(None)
+    }
 }
 
 /// The only elements we edit are direct SpreadsheetML children of the query-table hierarchy.
@@ -161,7 +183,7 @@ fn query_level(parent: Option<u8>, local: &str, spreadsheet: bool) -> u8 {
 }
 
 /// First pass counts retained fields in each container; the second writes those counts and fields.
-fn walk_query_fields(query: &str, new_id: &HashMap<u32, u32>, counts: Option<&[usize]>) -> Option<(String, Vec<usize>, bool)> {
+fn walk_query_fields(query: &str, links: &QueryColumns, counts: Option<&[usize]>) -> Option<(String, Vec<usize>, bool)> {
     let mut reader = NsReader::from_reader(query.as_bytes());
     let mut writer = Writer::new(Vec::new());
     let mut buf = Vec::new();
@@ -194,15 +216,18 @@ fn walk_query_fields(query: &str, new_id: &HashMap<u32, u32>, counts: Option<&[u
                 if level == 3 {
                     found.push(0usize);
                     declared.push(query_attr_u32(&element, "count"));
-                    if let Some(counts) = counts {
+                    if let Some(counts) = counts
+                        && declared.last()?.is_some()
+                    {
                         element = set_attr(&element, "count", &counts.get(container)?.to_string());
                     }
                     container += 1;
                 } else if level == 4 {
-                    match query_attr_u32(&element, "id").and_then(|id| new_id.get(&id)).copied() {
+                    let column = query_attr_u32(&element, "tableColumnId");
+                    match links.target(query_attr_u32(&element, "id"), column) {
                         Some(id) => {
                             *found.last_mut()? += 1;
-                            if query_attr_u32(&element, "tableColumnId") != Some(id) {
+                            if let Some(id) = id.filter(|id| Some(*id) != column) {
                                 changed = true;
                                 if counts.is_some() {
                                     element = set_attr(&element, "tableColumnId", &id.to_string());
@@ -229,6 +254,11 @@ fn walk_query_fields(query: &str, new_id: &HashMap<u32, u32>, counts: Option<&[u
                 ancestors.pop()?;
                 Event::End(e)
             }
+            Event::Decl(decl) if counts.is_some() => {
+                let version = decl.version().ok()?;
+                let standalone = decl.standalone().transpose().ok()?;
+                Event::Decl(BytesDecl::new(&version, Some("UTF-8"), standalone.as_deref()))
+            }
             other => other,
         };
         if counts.is_some() {
@@ -238,12 +268,13 @@ fn walk_query_fields(query: &str, new_id: &HashMap<u32, u32>, counts: Option<&[u
     if !ancestors.is_empty() {
         return None;
     }
-    changed |= declared.into_iter().zip(&found).any(|(n, actual)| n != u32::try_from(*actual).ok());
+    changed |= declared.into_iter().zip(&found).any(|(n, actual)| n.is_some_and(|n| n as usize != *actual));
     Some((String::from_utf8(writer.into_inner()).ok()?, found, changed))
 }
 
 fn query_attr_u32(e: &BytesStart<'_>, key: &str) -> Option<u32> {
-    e.attributes().flatten().find(|a| a.key.as_ref() == key)?.value.trim().parse().ok()
+    let attr = e.try_get_attribute(key).ok()??;
+    quick_xml::escape::unescape(&attr.value).ok()?.trim().parse().ok()
 }
 
 /// The element with attribute `key` set to `value`, every other attribute kept in order.
@@ -314,23 +345,29 @@ pub(super) fn table_xml(
     } else {
         s.push_str(" totalsRowShown=\"0\"");
     }
-    let source_type = t.table_type.as_deref().or(bound.and_then(TableBinding::table_type));
+    let source_type = t.table_type.as_deref();
     let query_bound = query || bound.is_some_and(TableBinding::has_query);
     let ty = source_type.filter(|ty| *ty != "queryTable" || query_bound);
     if let Some(ty) = ty {
         let _ = write!(s, " tableType=\"{}\"", esc_attr(ty));
     }
-    let connection = t.connection_id.or(bound.and_then(TableBinding::connection_id));
-    if let Some(c) = connection.filter(|_| source_type != Some("queryTable") || query_bound) {
+    if let Some(c) = t.connection_id.filter(|_| source_type != Some("queryTable") || query_bound) {
         let _ = write!(s, " connectionId=\"{c}\"");
+    }
+    if let Some(bound) = bound {
+        push_table_attrs(&mut s, bound.attrs());
     }
     s.push('>');
     if t.filter_button
         && let Some(r) = t.autofilter_range()
     {
-        s.push_str(&autofilter_xml(r, filter, out));
+        s.push_str(&autofilter_xml(r, filter, bound.map_or(&[], TableBinding::filter_attrs), out));
     }
-    let _ = write!(s, "<tableColumns count=\"{}\">", cols.len());
+    let _ = write!(s, "<tableColumns count=\"{}\"", cols.len());
+    if let Some(bound) = bound {
+        push_table_attrs(&mut s, bound.columns_attrs());
+    }
+    s.push('>');
     for (i, name) in cols.iter().enumerate() {
         let col = t.columns.get(i);
         let col_id = table_column_id(bound, i);
@@ -339,7 +376,11 @@ pub(super) fn table_xml(
             let _ = write!(s, " uniqueName=\"{}\"", esc_attr(u));
         }
         let _ = write!(s, " name=\"{}\"", esc_attr(&encode_xstring(name)));
-        let field = if query { col.and_then(|c| c.query_field_id) } else { bound.and_then(|b| b.query_field_id(i)) };
+        let original = bound.and_then(|b| b.original_column(i));
+        if let Some(original) = original {
+            push_table_attrs(&mut s, &original.attrs);
+        }
+        let field = if query { col.and_then(|c| c.query_field_id) } else { original.and_then(|c| c.query_field_id) };
         if query_bound && let Some(f) = field {
             let _ = write!(s, " queryTableFieldId=\"{f}\"");
         }
@@ -398,6 +439,12 @@ pub(super) fn table_xml(
         t.banded_cols as u8
     );
     s
+}
+
+fn push_table_attrs(s: &mut String, attrs: &[(String, String)]) {
+    for (key, value) in attrs {
+        let _ = write!(s, " {key}=\"{}\"", esc_attr(value));
+    }
 }
 
 /// Per cell, one list per thread, beginning with that root's ID and followed by its replies.

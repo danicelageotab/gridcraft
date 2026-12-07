@@ -19,6 +19,7 @@ mod doc_props;
 mod drawing_objects;
 mod kept_pivots;
 mod kept_sheets;
+mod power_query;
 mod rich_values;
 pub(super) mod strict_kept;
 mod table_children;

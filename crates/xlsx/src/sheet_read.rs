@@ -25,7 +25,7 @@ mod parts;
 mod rules;
 mod stream;
 
-pub(crate) use parts::is_query_table_root;
+pub(crate) use parts::query_table_name;
 pub use parts::read_autofilter;
 use parts::read_threaded;
 use rules::{read_cf, read_validation, read_x14_cf};
@@ -288,7 +288,7 @@ pub fn read_sheet(
         }
     }
     sp.features.legacy_drawing = root.child("legacyDrawing").and_then(|e| e.attr("id")).map(str::to_string);
-    read_sheet_notes_and_tables(cx, &sp, &rels, &mut sheet)?;
+    read_sheet_notes_and_tables(cx, kept, &sp, &rels, &mut sheet)?;
     Ok((sheet, read_controls))
 }
 
@@ -921,11 +921,16 @@ fn with_bar_text(mut fm: Formula, file_text: &str, text: &str, unwrapped: bool) 
     fm
 }
 
-fn read_sheet_notes_and_tables(cx: &mut Ctx<'_>, sp: &CraftSheetPart, rels: &[Rel], sheet: &mut Sheet) -> Result<(), IoError> {
+fn read_sheet_notes_and_tables(
+    cx: &mut Ctx<'_>,
+    kept: &mut crate::passthrough::KeptReader,
+    sp: &CraftSheetPart,
+    rels: &[Rel],
+    sheet: &mut Sheet,
+) -> Result<(), IoError> {
     let tables = cx.pkg.craft_mut().tables(sp).map_err(craft_error)?;
     for (part, t) in tables {
         let (mut model, filter_range) = parts::from_craft_table(cx, &t);
-        parts::read_query_table(cx, &part, &t, &mut model);
         // The row flag has no provenance. Repair only an active, exact full-table ref;
         // a correctly bounded filter cannot explain a hidden totals row.
         if model.totals_row && model.autofilter_range().is_some() {
@@ -939,6 +944,10 @@ fn read_sheet_notes_and_tables(cx: &mut Ctx<'_>, sp: &CraftSheetPart, rels: &[Re
         }
         model.id = cx.next_object_id();
         record_file_table(cx, &t, model.id);
+        if let Some(table) = kept.table(cx, &sheet.name, &part, &t, &mut model) {
+            let preserved = sheet.preserved.get_or_insert_with(Default::default);
+            Arc::make_mut(preserved).tables.push(table);
+        }
         sheet.tables.push(model);
     }
     if let Some(comments) = cx.pkg.craft_mut().comments(sp).map_err(craft_error)? {

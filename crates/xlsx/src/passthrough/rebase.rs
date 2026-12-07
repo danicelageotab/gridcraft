@@ -71,23 +71,30 @@ impl<'a> SheetKept<'a> {
         proxies.anchors.iter().filter_map(|a| remap(a, &ids)).collect()
     }
 
-    /// The parts behind a table whose opaque dependencies still have all their required columns.
+    /// The parts behind a table that still exists under the same model identity.
     pub fn table_binding(&self, model: &Table, cols: &[String]) -> Option<TableBinding<'a>> {
         let table = self.p?.tables.iter().find(|t| t.id == model.id)?;
-        let (mut ids, fields) = match_columns(&table.columns, cols)?;
-        // Positional IDs follow column order when the field XML is editable. Preserve original
-        // nonpositional IDs and those used by opaque dependencies.
-        if model.query_table.is_some() && table.columns.iter().enumerate().all(|(i, c)| c.id == i as u32 + 1) {
-            for (i, id) in ids.iter_mut().enumerate() {
-                *id = i as u32 + 1;
-            }
-        }
-        Some(TableBinding { table, ids, fields })
-    }
-
-    /// A table resize shrank its on-sheet rectangle, not just its modeled column metadata.
-    pub fn narrowed_table(&self, model: &Table) -> bool {
-        self.p.and_then(|p| p.tables.iter().find(|t| t.id == model.id)).is_some_and(|t| (model.range.width() as usize) < t.columns.len())
+        let editable = model.query_table.is_some();
+        let original = match_columns(&table.columns, model, cols)?;
+        // Opaque parts may name a column by its original ID. The editable case can renumber
+        // originally positional IDs, since we can reconcile the query XML with the new order.
+        let positional = editable && table.columns.iter().enumerate().all(|(i, c)| c.id == i as u32 + 1);
+        let mut next = table.columns.iter().map(|c| c.id).max().unwrap_or(0);
+        let ids = original
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                if positional {
+                    i as u32 + 1
+                } else if let Some(c) = c {
+                    c.id
+                } else {
+                    next = next.saturating_add(1);
+                    next
+                }
+            })
+            .collect();
+        Some(TableBinding { table, ids, original })
     }
 
     /// The sheet's kept content.
@@ -326,19 +333,25 @@ pub struct TableBinding<'a> {
     table: &'a PreservedTable,
     /// The `id` of each `<tableColumn>`, in column order.
     ids: Vec<u32>,
-    /// The query table field each column shows, in column order.
-    fields: Vec<Option<u32>>,
+    /// The file columns these output columns came from.
+    original: Vec<Option<&'a PreservedTableColumn>>,
 }
 
 impl TableBinding<'_> {
-    /// `tableType` of the table (`queryTable`).
-    pub fn table_type(&self) -> Option<&str> {
-        self.table.table_type.as_deref()
+    pub fn attrs(&self) -> &[(String, String)] {
+        &self.table.attrs
     }
 
-    /// `connectionId` of the table.
-    pub fn connection_id(&self) -> Option<u32> {
-        self.table.connection_id
+    pub fn filter_attrs(&self) -> &[(String, String)] {
+        &self.table.filter_attrs
+    }
+
+    pub fn columns_attrs(&self) -> &[(String, String)] {
+        &self.table.columns_attrs
+    }
+
+    pub fn original_column(&self, i: usize) -> Option<&PreservedTableColumn> {
+        self.original.get(i).copied().flatten()
     }
 
     /// The `id` of column `i`, when the file numbered it.
@@ -346,8 +359,8 @@ impl TableBinding<'_> {
         self.ids.get(i).copied()
     }
 
-    pub fn ids(&self) -> &[u32] {
-        &self.ids
+    pub fn original_query_fields(&self) -> impl Iterator<Item = u32> + '_ {
+        self.table.columns.iter().filter_map(|c| c.query_field_id)
     }
 
     fn query_target(&self) -> Option<&str> {
@@ -358,11 +371,13 @@ impl TableBinding<'_> {
         self.query_target().is_some()
     }
 
-    /// `queryTableFieldId` of column `i`.
-    pub fn query_field_id(&self, i: usize) -> Option<u32> {
-        self.fields.get(i).copied().flatten()
+    /// Some fields have a `tableColumnId` in the query part but no field ID in the table.
+    pub fn reverse_query_columns(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.original.iter().zip(&self.ids).filter_map(|(col, &new)| {
+            let col = col.filter(|c| c.query_field_id.is_none())?;
+            Some((col.id, new))
+        })
     }
-
     /// Writes the kept graph, replacing the query XML when the model changed it.
     pub fn write(&self, table_part: &str, out: &mut Out, query: Option<Cow<'_, str>>, ordinal: u32) {
         let (query, replacement) = match (query, self.query_target()) {
@@ -371,7 +386,7 @@ impl TableBinding<'_> {
                 self.table
                     .parts
                     .iter()
-                    .find(|p| normalize(&p.name) == key && p.data.as_ref() != query.as_bytes())
+                    .find(|p| normalize(&p.name) == key && crate::xml::to_utf8(&p.data).as_ref() != query.as_bytes())
                     .map(|original| (key, PreservedPart { data: Arc::from(query.into_owned().into_bytes()), ..original.clone() }))
             }),
             (query, _) => (query, None),
@@ -396,47 +411,39 @@ impl TableBinding<'_> {
     }
 }
 
-/// Pairs the columns a table has now (`cols`, their header texts) with the columns the file
-/// numbered: by name, or by position for a column that was renamed. Returns the `id` of each
-/// current column (new ones get a number no other column has) and the query field it shows, or
-/// `None` when a column that showed a query field is gone.
-fn match_columns(file: &[PreservedTableColumn], cols: &[String]) -> Option<(Vec<u32>, Vec<Option<u32>>)> {
-    let by_name: HashMap<String, usize> = file.iter().enumerate().map(|(i, c)| (c.name.to_lowercase(), i)).collect();
+/// Match query columns by field ID before considering headings. Editable query columns that lost
+/// their field must not hand their ID or Excel UID to a new unbound column in the same position.
+fn match_columns<'a>(file: &'a [PreservedTableColumn], table: &Table, cols: &[String]) -> Option<Vec<Option<&'a PreservedTableColumn>>> {
+    let editable = table.query_table.is_some();
+    let by_field: HashMap<u32, usize> = file.iter().enumerate().filter_map(|(i, c)| Some((c.query_field_id?, i))).collect();
+    let by_name: HashMap<String, usize> =
+        file.iter().enumerate().filter(|(_, c)| !editable || c.query_field_id.is_none()).map(|(i, c)| (c.name.to_lowercase(), i)).collect();
     let mut taken = vec![false; file.len()];
-    let mut found: Vec<Option<usize>> = cols
+    let mut found: Vec<_> = cols
         .iter()
-        .map(|c| {
-            let i = by_name.get(&c.to_lowercase()).copied()?;
-            let slot = taken.get_mut(i).filter(|t| !**t)?;
+        .enumerate()
+        .map(|(i, name)| {
+            let field = table.columns.get(i).and_then(|c| c.query_field_id);
+            let j = field.and_then(|id| by_field.get(&id)).copied().or_else(|| by_name.get(&name.to_lowercase()).copied())?;
+            let slot = taken.get_mut(j).filter(|used| !**used)?;
             *slot = true;
-            Some(i)
+            file.get(j)
         })
         .collect();
-    // A column nobody else has the name of, at the position of a column that lost its name: renamed.
-    for (j, f) in found.iter_mut().enumerate() {
+    // Unbound columns still follow a rename by position when no other column claimed that ID.
+    for (j, f) in found.iter_mut().enumerate().take(table.columns.len()) {
         if f.is_none()
-            && let Some(slot) = taken.get_mut(j).filter(|t| !**t)
+            && let Some(c) = file.get(j).filter(|c| !editable || c.query_field_id.is_none())
+            && let Some(slot) = taken.get_mut(j).filter(|used| !**used)
         {
             *slot = true;
-            *f = Some(j);
+            *f = Some(c);
         }
     }
-    if file.iter().zip(&taken).any(|(c, &t)| !t && c.query_field_id.is_some()) {
+    if !editable && file.iter().zip(taken).any(|(c, used)| !used && c.query_field_id.is_some()) {
         return None;
     }
-    let mut next = file.iter().map(|c| c.id).max().unwrap_or(0);
-    let mut ids = Vec::with_capacity(cols.len());
-    for f in &found {
-        ids.push(match f.and_then(|i| file.get(i)) {
-            Some(c) => c.id,
-            None => {
-                next = next.saturating_add(1);
-                next
-            }
-        });
-    }
-    let fields = found.iter().map(|f| f.and_then(|i| file.get(i)).and_then(|c| c.query_field_id)).collect();
-    Some((ids, fields))
+    Some(found)
 }
 
 /// Where GridCraft's control entries go in a kept `<controls>` fragment: just before the close

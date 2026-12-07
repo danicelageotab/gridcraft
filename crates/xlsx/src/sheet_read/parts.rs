@@ -200,56 +200,29 @@ pub fn read_autofilter(cx: &mut Ctx<'_>, e: &El) -> Option<AutoFilter> {
     Some(AutoFilter { range, criteria })
 }
 
-/// Most bytes kept for one table's query table part.
-const MAX_QUERY_TABLE: u64 = 1024 * 1024;
-
-/// Keeps the query table part a table of type `queryTable` points to. Without the part the table
-/// is written as a plain table, so a file that names none stays valid.
-pub(super) fn read_query_table(cx: &mut Ctx<'_>, part: &str, source: &craft_xlsx::Table, t: &mut Table) {
-    if source.table_type.as_deref() != Some("queryTable") {
-        return;
-    }
-    let target = match cx.pkg.rels(part) {
-        Ok(rels) => rels.into_iter().find(|r| r.kind == "queryTable" && !r.external).map(|r| r.target),
-        Err(_) => None,
-    };
-    let kept = target.and_then(|n| {
-        let bytes = cx.pkg.read_limited(&n, MAX_QUERY_TABLE).ok().flatten()?;
-        // Its own relationships (none in practice) would need to be kept with it.
-        let own_rels = cx.pkg.rels(&n).ok().is_none_or(|r| !r.is_empty());
-        let text = String::from_utf8(bytes).ok()?;
-        (!own_rels && is_query_table_root(text.as_bytes())).then_some(text)
-    });
-    match kept {
-        Some(text) => {
-            t.query_table = Some(text);
-            t.table_type = Some("queryTable".to_string());
-            t.connection_id = source.connection_id;
-        }
-        None => cx.warn(format!("table \"{}\": its query table could not be read for editing", t.name)),
-    }
-}
-
-/// Whether the query is a complete XML part rooted in a SpreadsheetML `queryTable`.
-/// Unlike the recovery reader, this gates raw XML that would be copied into a new file.
-pub(crate) fn is_query_table_root(text: &[u8]) -> bool {
+/// The external data range's name (when present) in a complete SpreadsheetML query part.
+pub(crate) fn query_table_name(text: &[u8]) -> Option<Option<String>> {
     let mut reader = NsReader::from_reader(text);
     let mut buf = Vec::new();
+    let mut name = None;
     let (mut root, mut depth, mut nodes) = (false, 0usize, 0usize);
     loop {
-        let Ok((ns, event)) = reader.read_resolved_event_into(&mut buf) else { return false };
+        let (ns, event) = reader.read_resolved_event_into(&mut buf).ok()?;
         let open = matches!(&event, Event::Start(_));
         match event {
             Event::Start(e) | Event::Empty(e) => {
                 if depth == 0 {
                     if root || e.local_name().as_ref() != "queryTable" || !matches!(ns, ResolveResult::Bound(ns) if ns.as_ref() == NS_MAIN) {
-                        return false;
+                        return None;
                     }
                     root = true;
+                    if let Some(attr) = e.try_get_attribute("name").ok()? {
+                        name = Some(xml::decode_xstring(&quick_xml::escape::unescape(&attr.value).ok()?));
+                    }
                 }
                 nodes += 1;
                 if depth >= xml::MAX_DEPTH || nodes > xml::MAX_XML_NODES {
-                    return false;
+                    return None;
                 }
                 depth += usize::from(open);
             }
@@ -258,8 +231,8 @@ pub(crate) fn is_query_table_root(text: &[u8]) -> bool {
             Event::Comment(_) | Event::PI(_) => {}
             Event::Decl(_) | Event::DocType(_) if !root => {}
             Event::CData(_) | Event::GeneralRef(_) if depth != 0 => {}
-            Event::Eof => return root && depth == 0,
-            _ => return false,
+            Event::Eof => return (root && depth == 0).then_some(name),
+            _ => return None,
         }
         buf.clear();
     }

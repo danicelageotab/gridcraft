@@ -109,17 +109,17 @@ pub struct Table {
     /// SUBTOTAL distinguishes.
     #[serde(default)]
     pub filter: Vec<(u32, FilterCriterion)>,
-    /// `tableType` when it isn't a plain worksheet table: `xml` for a table bound to an XML map.
+    /// `tableType` of an XML-mapped table or a table fed by a query.
     #[serde(default)]
     pub table_type: Option<String>,
-    /// The connection (`xl/connections.xml`) an XML table is bound through.
+    /// The table's optional `connectionId`; a query part also names its connection separately.
     #[serde(default)]
     pub connection_id: Option<u32>,
     /// The table's identity while the app runs ([`crate::DefinitionUid`]). Not in JSON or the file.
     #[serde(skip)]
     pub uid: crate::DefinitionUid,
-    /// The XML of the table's query table part (`xl/queryTables/…`), kept as read so the table
-    /// stays attached to its data connection. Never refreshed.
+    /// Editable UTF-8 XML of the query part, when small enough to keep in the table model.
+    /// The XLSX part and its relationships are also preserved with the owning sheet. Never refreshed.
     #[serde(default)]
     pub query_table: Option<String>,
 }
