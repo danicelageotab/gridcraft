@@ -1377,7 +1377,7 @@ impl KeptReader {
                     let root = parts.first().ok_or("query table part is missing")?;
                     let text = xml::to_utf8(&root.data);
                     let text = std::str::from_utf8(&text).map_err(|_| "query table XML is not UTF-8 or UTF-16")?;
-                    table.query_name = crate::sheet_read::query_table_name(text.as_bytes()).ok_or("query table XML is damaged")?;
+                    table.output_name = crate::sheet_read::query_table_name(text).ok_or("query table XML is damaged")?;
                     has_query = true;
                     // Large queries still round-trip as opaque parts without a second copy.
                     if text.len() <= MAX_META as usize {

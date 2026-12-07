@@ -1,7 +1,7 @@
 use gridcraft_model::{ThreadEntry, ThreadPerson};
-use quick_xml::NsReader;
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
+use quick_xml::{NsReader, XmlVersion};
 
 use super::{
     AutoFilter, CellRef, Comment, Ctx, El, FilterCriterion, HashMap, MAX_COLS, MAX_ROWS, NoteBox, NoteCorner, RangeRef, Sheet, Table, TableColumn,
@@ -200,41 +200,61 @@ pub fn read_autofilter(cx: &mut Ctx<'_>, e: &El) -> Option<AutoFilter> {
     Some(AutoFilter { range, criteria })
 }
 
-/// The external data range's name (when present) in a complete SpreadsheetML query part.
-pub(crate) fn query_table_name(text: &[u8]) -> Option<Option<String>> {
-    let mut reader = NsReader::from_reader(text);
-    let mut buf = Vec::new();
-    let mut name = None;
+/// The external data range's name (if any) in a complete SpreadsheetML query part. The
+/// normal recovery reader can accept damaged markup, which must not be copied on save.
+pub(crate) fn query_table_name(text: &str) -> Option<Option<String>> {
+    let mut reader = NsReader::from_str(text);
+    reader.config_mut().check_comments = true;
     let (mut root, mut depth, mut nodes) = (false, 0usize, 0usize);
+    let mut name = None;
+    let mut first = true;
     loop {
-        let (ns, event) = reader.read_resolved_event_into(&mut buf).ok()?;
+        let event = reader.read_event().ok()?;
         let open = matches!(&event, Event::Start(_));
         match event {
             Event::Start(e) | Event::Empty(e) => {
+                let resolver = reader.resolver();
+                let (ns, local) = resolver.resolve_element(e.name());
+                if matches!(ns, ResolveResult::Unknown(_)) || depth >= xml::MAX_DEPTH || nodes >= xml::MAX_XML_NODES {
+                    return None;
+                }
                 if depth == 0 {
-                    if root || e.local_name().as_ref() != "queryTable" || !matches!(ns, ResolveResult::Bound(ns) if ns.as_ref() == NS_MAIN) {
+                    if root || local.as_ref() != "queryTable" || !matches!(ns, ResolveResult::Bound(ns) if ns.as_ref() == NS_MAIN) {
                         return None;
                     }
                     root = true;
-                    if let Some(attr) = e.try_get_attribute("name").ok()? {
-                        name = Some(xml::decode_xstring(&quick_xml::escape::unescape(&attr.value).ok()?));
+                }
+                for attr in e.attributes() {
+                    let attr = attr.ok()?;
+                    if matches!(resolver.resolve_attribute(attr.key).0, ResolveResult::Unknown(_)) {
+                        return None;
+                    }
+                    let value = attr.normalized_value(XmlVersion::Explicit1_0).ok()?;
+                    if depth == 0 && attr.key.as_ref() == "name" {
+                        name = Some(xml::decode_xstring(&value));
                     }
                 }
                 nodes += 1;
-                if depth >= xml::MAX_DEPTH || nodes > xml::MAX_XML_NODES {
-                    return None;
-                }
                 depth += usize::from(open);
             }
-            Event::End(_) if depth != 0 => depth -= 1,
-            Event::Text(t) if depth != 0 || t.as_bytes().iter().all(u8::is_ascii_whitespace) => {}
+            Event::End(_) => depth = depth.checked_sub(1)?,
+            Event::Text(t) if depth != 0 || t.as_bytes().iter().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) => {}
+            Event::Decl(d) if first => {
+                d.version().ok()?;
+                d.encoding().transpose().ok()?;
+                d.standalone().transpose().ok()?;
+            }
             Event::Comment(_) | Event::PI(_) => {}
-            Event::Decl(_) | Event::DocType(_) if !root => {}
-            Event::CData(_) | Event::GeneralRef(_) if depth != 0 => {}
+            Event::CData(_) if depth != 0 => {}
+            Event::GeneralRef(r) if depth != 0 => {
+                if r.resolve_char_ref().ok()?.is_none() && !matches!(r.as_ref(), "amp" | "lt" | "gt" | "quot" | "apos") {
+                    return None;
+                }
+            }
             Event::Eof => return (root && depth == 0).then_some(name),
             _ => return None,
         }
-        buf.clear();
+        first = false;
     }
 }
 

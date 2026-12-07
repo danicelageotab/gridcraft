@@ -739,6 +739,33 @@ fn read_defined_names(wb: &mut Workbook, wb_xml: &El, file_to_model: &[Option<us
     chart_names
 }
 
+/// Match query output names to tables before structural edits move their ranges or leave `#REF!`.
+fn bind_query_result_names(wb: &mut Workbook) {
+    let mut ranges = HashMap::new();
+    for name in &wb.names {
+        let Some(si) = name.scope else { continue };
+        let Some(sheet) = wb.sheets.get(si).filter(|s| s.preserved.as_deref().is_some_and(|p| !p.tables.is_empty())) else { continue };
+        // Save writes only the first name in the scope if a damaged file contains duplicates.
+        ranges.entry((si, name.name.to_ascii_lowercase())).or_insert_with(|| {
+            let (qualifier, address) = gridcraft_core::split_sheet(&name.formula);
+            let on_sheet = qualifier.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(&sheet.name));
+            if name.hidden && on_sheet { RangeRef::parse(address) } else { None }
+        });
+    }
+    for (si, sheet) in wb.sheets.iter_mut().enumerate() {
+        if sheet.preserved.as_deref().is_none_or(|p| p.tables.is_empty()) {
+            continue;
+        }
+        if let Some(kept) = Arc::make_mut(sheet).preserved.as_mut() {
+            for table in &mut Arc::make_mut(kept).tables {
+                if table.output_name.as_ref().is_some_and(|name| ranges.get(&(si, name.to_ascii_lowercase())) != Some(&Some(table.range))) {
+                    table.output_name = None;
+                }
+            }
+        }
+    }
+}
+
 /// The single window modelled by GridCraft: prefer the first visible window,
 /// including the format's default visibility, and otherwise retain the first one.
 fn selected_workbook_view(workbook: &El) -> Option<&El> {
@@ -1018,6 +1045,7 @@ pub fn read_xlsx<'a>(
     if let Some(q) = &qualifiers {
         q.rewrite_modeled(&mut wb);
     }
+    bind_query_result_names(&mut wb);
     // Only choose a PivotChart's cached points after resolving its live references.
     crate::chart::plot_pivot_caches(&mut wb, &cx.pivot_charts);
 

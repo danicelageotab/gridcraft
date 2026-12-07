@@ -194,6 +194,19 @@ fn a_replacement_table_does_not_take_the_deleted_tables_query() {
 }
 
 #[test]
+fn removing_a_query_table_leaves_an_unrelated_hidden_name_with_the_same_label() {
+    let mut source = Unpacked::new(LOADED);
+    let workbook = source.text(WORKBOOK).replace("Sheet1!$A$1:$B$3", "Sheet1!$E$1:$E$2");
+    source.parts.insert(WORKBOOK.into(), workbook.into_bytes());
+    let (mut wb, _) = read_xlsx(&pack(&source)).unwrap();
+    wb.sheet_mut(0).unwrap().tables.clear();
+    save_twice(wb, |u| {
+        assert_workbook_query(u, &source, true);
+        assert_eq!(output_name(u).unwrap().text, "Sheet1!$E$1:$E$2");
+    });
+}
+
+#[test]
 fn excel_connection_only_queries_survive_without_an_output_table() {
     let source = Unpacked::new(CONNECTION_ONLY);
     let (mut wb, _) = read_xlsx(CONNECTION_ONLY).unwrap();
@@ -210,6 +223,21 @@ fn pack(u: &Unpacked) -> Vec<u8> {
 
 fn utf16(xml: &str) -> Vec<u8> {
     [0xff, 0xfe].into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect()
+}
+
+#[test]
+fn a_query_with_a_malformed_encoding_declaration_leaves_a_plain_table() {
+    let mut source = Unpacked::new(LOADED);
+    let query = source.text(QUERY).replace("encoding=\"UTF-8\"", "encoding=UTF-16");
+    source.parts.insert(QUERY.into(), utf16(&query));
+    let (wb, report) = read_xlsx(&pack(&source)).unwrap();
+    assert!(report.warnings.iter().any(|w| w.contains("query table")), "{:?}", report.warnings);
+    save_twice(wb, |u| {
+        assert_workbook_query(u, &source, true);
+        let (path, table) = table_link(u, "Sheet1", "Loaded");
+        assert_eq!(table.attr("tableType"), None);
+        assert!(u.rels(&path).is_empty());
+    });
 }
 
 #[test]

@@ -200,9 +200,9 @@ pub struct PreservedTableColumn {
 pub struct PreservedTable {
     /// `Table::uid.get()`: the runtime definition identity, never reused by a replacement table.
     pub uid: u64,
-    /// The query part's name for the sheet-local external data range.
-    pub query_name: Option<String>,
-    /// The table's original range, so a matching query output name can follow a resize.
+    /// The hidden, sheet-local defined name matched to this query's output range on import.
+    pub output_name: Option<String>,
+    /// The range as imported, used to bind the output name before either can be edited.
     pub range: RangeRef,
     /// Qualified attributes and prefix declarations from the table, its filter and its columns.
     pub attrs: Vec<(String, String)>,

@@ -881,23 +881,14 @@ fn pivot_catalog(
     Some(catalog)
 }
 
-/// Rewrites a resized query output's matching name, or removes it when its table was deleted.
+/// Only names paired with a query output on import follow that table or disappear with it.
 fn query_result_formula(wb: &Workbook, n: &gridcraft_model::DefinedName, out: &Out) -> Option<Option<String>> {
     let si = n.scope.filter(|_| n.hidden)?;
     let sheet = wb.sheets.get(si)?;
     let kept = sheet.preserved.as_deref()?;
-    let table = kept.tables.iter().find(|t| t.query_name.as_ref().is_some_and(|name| gridcraft_formula::same_name(name, &n.name)))?;
-    let Some(range) = out.kept.written_query_tables.get(&(si, table.uid)) else { return Some(None) };
-    if *range == table.range {
-        return None;
-    }
-    let (qualifier, original) = gridcraft_core::split_sheet(&n.formula);
-    let original = RangeRef::parse(original)?;
-    // Structural edits can already have moved both the named range and the table's anchor.
-    (qualifier.as_deref().is_some_and(|q| gridcraft_formula::same_name(q, &sheet.name))
-        && original != *range
-        && (original == table.range || original.start == range.start))
-        .then(|| Some(format!("{}!{}", quote_sheet(&sheet.name), abs_range(range))))
+    let table = kept.tables.iter().find(|t| t.output_name.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(&n.name)))?;
+    let range = out.kept.written_query_tables.get(&(si, table.uid));
+    Some(range.map(|range| format!("{}!{}", quote_sheet(&sheet.name), abs_range(range))))
 }
 
 fn write_defined_names(wb: &Workbook, defined_names: &[&gridcraft_model::DefinedName], kept: &crate::passthrough::WorkbookKept, out: &Out) -> String {
