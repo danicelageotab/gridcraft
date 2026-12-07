@@ -36,44 +36,45 @@ fn chart_harness() -> (Harness, u32) {
     (h, id)
 }
 
-#[test]
-fn clicking_chart_elements_selects_and_formats_them_via_home_ribbon_and_pane() {
-    let (mut h, id) = chart_harness();
-
-    // Compute screen position of the rendered Chart Title and Legend using the chart's own regions.
-    let (title_pos, legend_pos) = {
-        let app = h.state();
-        let d = app.session.active().unwrap();
-        let si = d.wb.active_sheet();
-        let sh = d.wb.active().unwrap();
-        let ch = sh.charts.iter().find(|c| c.id == id).unwrap();
-        let geo = gridcraft_ui_egui::grid::Geo::new(sh, app.grid.rect.unwrap(), app.view().scroll);
-        let obj_rect = gridcraft_ui_egui::chartview::object_rect(&geo, sh, ObjRef::new(ObjKind::Chart, id)).unwrap();
-        let data = gridcraft_chart::resolve(&d.wb, si, ch);
-        let rendered = gridcraft_chart::render_with_regions(ch, &data, ch.anchor.width, ch.anchor.height, &ApproxMeasure);
-        let tb = rendered.element_bounds(ChartElement::ChartTitle).expect("title bounds");
-        let lb = rendered.element_bounds(ChartElement::Legend).expect("legend bounds");
-        let to_screen =
-            |b: gridcraft_chart::ChartRegion| egui::pos2(obj_rect.left() + (b.x + b.w / 2.0) * geo.z, obj_rect.top() + (b.y + b.h / 2.0) * geo.z);
-        (to_screen(tb), to_screen(lb))
-    };
-
-    // Click directly on the Chart Title -> selects chart and ChartTitle element.
-    h.input_mut().events.push(egui::Event::PointerMoved(title_pos));
+fn click_at(h: &mut Harness, pos: egui::Pos2) {
+    h.input_mut().events.push(egui::Event::PointerMoved(pos));
     h.input_mut().events.push(egui::Event::PointerButton {
-        pos: title_pos,
+        pos,
         button: egui::PointerButton::Primary,
         pressed: true,
         modifiers: egui::Modifiers::NONE,
     });
     h.run_steps(1);
     h.input_mut().events.push(egui::Event::PointerButton {
-        pos: title_pos,
+        pos,
         button: egui::PointerButton::Primary,
         pressed: false,
         modifiers: egui::Modifiers::NONE,
     });
     h.run_steps(2);
+}
+
+fn element_screen_center(h: &Harness, id: u32, el: ChartElement) -> egui::Pos2 {
+    let app = h.state();
+    let d = app.session.active().unwrap();
+    let si = d.wb.active_sheet();
+    let sh = d.wb.active().unwrap();
+    let ch = sh.charts.iter().find(|c| c.id == id).unwrap();
+    let geo = gridcraft_ui_egui::grid::Geo::new(sh, app.grid.rect.unwrap(), app.view().scroll);
+    let obj_rect = gridcraft_ui_egui::chartview::object_rect(&geo, sh, ObjRef::new(ObjKind::Chart, id)).unwrap();
+    let data = gridcraft_chart::resolve(&d.wb, si, ch);
+    let rendered = gridcraft_chart::render_with_regions(ch, &data, ch.anchor.width, ch.anchor.height, &ApproxMeasure);
+    let b = rendered.element_bounds(el).expect("element bounds");
+    egui::pos2(obj_rect.left() + (b.x + b.w / 2.0) * geo.z, obj_rect.top() + (b.y + b.h / 2.0) * geo.z)
+}
+
+#[test]
+fn clicking_chart_title_formats_via_home_ribbon_and_pane() {
+    let (mut h, id) = chart_harness();
+    let title_pos = element_screen_center(&h, id, ChartElement::ChartTitle);
+
+    // Click directly on the Chart Title -> selects chart and ChartTitle element.
+    click_at(&mut h, title_pos);
     assert_eq!(h.state().selected_object, Some(ObjRef::new(ObjKind::Chart, id)));
     assert_eq!(h.state().selected_chart_element, Some(ChartElement::ChartTitle));
 
@@ -88,56 +89,49 @@ fn clicking_chart_elements_selects_and_formats_them_via_home_ribbon_and_pane() {
     h.run_steps(2);
 
     // Model + Home ribbon active style + rendered Prim::Text all reflect the edits.
-    {
-        let app = h.state();
-        let d = app.session.active().unwrap();
-        let si = d.wb.active_sheet();
-        let ch = d.wb.active().unwrap().charts.iter().find(|c| c.id == id).unwrap();
-        assert_eq!(ch.element_styles.title.font.as_deref(), Some("Georgia"));
-        assert_eq!(ch.element_styles.title.size, Some(20.0));
-        assert_eq!(ch.element_styles.title.italic, Some(true));
-        assert_eq!(ch.element_styles.title.underline, Some(true));
-        assert_eq!(ch.element_styles.title.color, Some(Color::Rgb(0xCC2233)));
-        assert_eq!(ch.element_styles.title.align, Some(ShapeTextAlign::Left));
-        assert_eq!(ch.element_styles.title.valign, Some(ShapeTextAnchor::Top));
+    let app = h.state();
+    let d = app.session.active().unwrap();
+    let si = d.wb.active_sheet();
+    let ch = d.wb.active().unwrap().charts.iter().find(|c| c.id == id).unwrap();
+    assert_eq!(ch.element_styles.title.font.as_deref(), Some("Georgia"));
+    assert_eq!(ch.element_styles.title.size, Some(20.0));
+    assert_eq!(ch.element_styles.title.italic, Some(true));
+    assert_eq!(ch.element_styles.title.underline, Some(true));
+    assert_eq!(ch.element_styles.title.color, Some(Color::Rgb(0xCC2233)));
+    assert_eq!(ch.element_styles.title.align, Some(ShapeTextAlign::Left));
+    assert_eq!(ch.element_styles.title.valign, Some(ShapeTextAnchor::Top));
 
-        let active = app.chart_element_active_style().unwrap();
-        assert_eq!(active.font.name, "Georgia");
-        assert!((active.font.size - 20.0).abs() < 0.01);
-        assert!(active.font.italic);
+    let active = app.chart_element_active_style().unwrap();
+    assert_eq!(active.font.name, "Georgia");
+    assert!((active.font.size - 20.0).abs() < 0.01);
+    assert!(active.font.italic);
 
-        let data = gridcraft_chart::resolve(&d.wb, si, ch);
-        let prims = gridcraft_chart::render(ch, &data, ch.anchor.width, ch.anchor.height, &ApproxMeasure);
-        let title_prim = prims.iter().find(|p| matches!(p, Prim::Text { text, .. } if text == "Sales Overview")).unwrap();
-        let Prim::Text { font, size, italic, underline, color, align, .. } = title_prim else { panic!("title is a text prim") };
-        assert_eq!(font.as_deref(), Some("Georgia"));
-        assert!((*size - 20.0).abs() < 0.01);
-        assert!(*italic && *underline);
-        assert_eq!(*color, [0xCC, 0x22, 0x33, 0xFF]);
-        assert_eq!(*align, HAlign::Left);
-    }
+    let data = gridcraft_chart::resolve(&d.wb, si, ch);
+    let prims = gridcraft_chart::render(ch, &data, ch.anchor.width, ch.anchor.height, &ApproxMeasure);
+    let title_prim = prims.iter().find(|p| matches!(p, Prim::Text { text, .. } if text == "Sales Overview")).unwrap();
+    let Prim::Text { font, size, italic, underline, color, align, .. } = title_prim else { panic!("title is a text prim") };
+    assert_eq!(font.as_deref(), Some("Georgia"));
+    assert!((*size - 20.0).abs() < 0.01);
+    assert!(*italic && *underline);
+    assert_eq!(*color, [0xCC, 0x22, 0x33, 0xFF]);
+    assert_eq!(*align, HAlign::Left);
 
     // Format Chart pane header reflects the selected sub-element.
     h.state_mut().grid.pane = Some("formatChart".into());
     h.run_steps(2);
     assert!(h.query_by_role_and_label(Role::Label, "Format Chart Title").is_some());
+}
+
+#[test]
+fn clicking_chart_legend_selects_and_deletes_only_legend() {
+    let (mut h, id) = chart_harness();
+    let legend_pos = element_screen_center(&h, id, ChartElement::Legend);
 
     // Clicking the Legend switches selection to Legend and updates pane header.
-    h.input_mut().events.push(egui::Event::PointerMoved(legend_pos));
-    h.input_mut().events.push(egui::Event::PointerButton {
-        pos: legend_pos,
-        button: egui::PointerButton::Primary,
-        pressed: true,
-        modifiers: egui::Modifiers::NONE,
-    });
-    h.run_steps(1);
-    h.input_mut().events.push(egui::Event::PointerButton {
-        pos: legend_pos,
-        button: egui::PointerButton::Primary,
-        pressed: false,
-        modifiers: egui::Modifiers::NONE,
-    });
+    h.state_mut().grid.pane = Some("formatChart".into());
     h.run_steps(2);
+    click_at(&mut h, legend_pos);
+    assert_eq!(h.state().selected_object, Some(ObjRef::new(ObjKind::Chart, id)));
     assert_eq!(h.state().selected_chart_element, Some(ChartElement::Legend));
     assert!(h.query_by_role_and_label(Role::Label, "Format Legend").is_some());
 
