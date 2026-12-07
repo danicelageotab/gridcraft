@@ -632,13 +632,13 @@ fn map_data_table_range(before: RangeRef, e: &Edit) -> Option<RangeRef> {
     Some(range)
 }
 
-fn data_table_footprint(table: &gridcraft_model::DataTable) -> RangeRef {
+pub(crate) fn data_table_footprint(table: &gridcraft_model::DataTable) -> RangeRef {
     RangeRef::new(table.range.start.offset_clamped(-1, -1), table.range.end)
 }
 
 /// The anchor stores the entire result range; if a deletion removes the anchor but not all
 /// results, the next result becomes the anchor and keeps its own cached value and style.
-fn remap_data_tables(sh: &mut Sheet, before: &Sheet, edits: &[Edit]) {
+pub(crate) fn remap_data_tables(sh: &mut Sheet, before: &Sheet, edits: &[Edit]) {
     let map = |range| edits.iter().try_fold(range, map_range);
     for (at, cell) in before.cells.iter() {
         let Some(table) = cell.formula.as_ref().and_then(|f| f.data_table()).filter(|table| table.range.start == at) else { continue };
@@ -948,7 +948,7 @@ fn check_pivot_shift(sh: &Sheet, r: RangeRef, horizontal: bool) -> Result<()> {
 
 /// A partial shift must move the whole table across its other axis, including the headers
 /// that feed it. Input references elsewhere in the sheet can move independently.
-fn check_data_table_shift(sh: &Sheet, axis: Axis, r: RangeRef) -> Result<()> {
+pub(crate) fn check_data_table_shift(sh: &Sheet, axis: Axis, r: RangeRef) -> Result<()> {
     let (band, end) = match axis {
         Axis::Rows => (RangeRef::cols(r.start.col, r.end.col), CellRef::new(MAX_ROWS - 1, r.end.col)),
         Axis::Cols => (RangeRef::rows(r.start.row, r.end.row), CellRef::new(r.end.row, MAX_COLS - 1)),

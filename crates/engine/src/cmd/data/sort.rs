@@ -122,6 +122,9 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
     if body.count() > 20_000_000 {
         return Err(bad("data.sort", "range too large"));
     }
+    if s.doc()?.calc.data_table_intersects(sheet, body) {
+        return Err(EngineError::Other(crate::cmd::whatif::DATA_TABLE_EDIT_ERROR.into()));
+    }
     edit(s, |cx| {
         let Some(sh) = cx.wb.sheet(sheet) else { return Ok(Json::Null) };
         super::super::edit::check_pivot_writes(Some(sh), [body])?;

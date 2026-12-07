@@ -402,6 +402,8 @@ pub struct Ctx<'a> {
     /// table grow it. Other commands that rewrite or move cells (sort, Format Painter, checkboxes)
     /// leave tables as they are.
     pub entry: bool,
+    /// Complete content-write rectangles for commands that skip unstored blank cells.
+    pub(crate) data_table_writes: Vec<(usize, RangeRef)>,
     /// Structural edits recorded for macro range following (sheet name, edit), in rewrite order.
     pub edits: Vec<(String, gridcraft_formula::adjust::Edit)>,
     /// Floating objects the command placed itself on the lines it leaves (sheet uid, object).
@@ -499,6 +501,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         rebuild_deps: false,
         grown: Vec::new(),
         entry: false,
+        data_table_writes: Vec::new(),
         placed: Vec::new(),
     };
     let r = f(&mut ctx)?;
@@ -517,6 +520,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         rebuild_deps,
         grown,
         placed,
+        data_table_writes,
         ..
     } = ctx;
     // Sheets whose lines an insert or delete shifted: their objects were re-anchored then, so
@@ -545,7 +549,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     if !structural {
         check_arrays(&d.wb, &wb)?;
         if d.calc.has_data_tables() {
-            check_data_table_edits(&d.wb, &wb, &d.calc)?;
+            check_data_table_edits(&d.wb, &wb, &d.calc, &changed, &data_table_writes)?;
         }
     }
     if wb.calc.precision_as_displayed {
@@ -886,9 +890,10 @@ fn check_arrays(old: &Workbook, new: &Workbook) -> Result<()> {
     Ok(())
 }
 
-/// Results belong to their anchor. Formatting is independent, but replacing the anchor while
-/// leaving its cached results behind would quietly turn the rest of the table into constants.
-fn check_data_table_edits(old: &Workbook, new: &Workbook, calc: &Calc) -> Result<()> {
+/// A content change in a result block must write the entire block, including blank results
+/// and cells whose incoming values equal their current caches.
+fn check_data_table_edits(old: &Workbook, new: &Workbook, calc: &Calc, changed: &[Key], ranges: &[(usize, RangeRef)]) -> Result<()> {
+    let cells = std::cell::OnceCell::<std::collections::HashSet<Key>>::new();
     for (si, before) in old.sheets.iter().enumerate() {
         let Some(after) = new.sheets.get(si).filter(|sh| !std::sync::Arc::ptr_eq(before, sh)) else { continue };
         let mut checked = std::collections::HashSet::new();
@@ -898,12 +903,13 @@ fn check_data_table_edits(old: &Workbook, new: &Workbook, calc: &Calc) -> Result
                 continue;
             }
             let Some(original) = before.cell(anchor).and_then(|cell| cell.formula.as_ref()?.data_table()) else { continue };
-            if after.cell(anchor).and_then(|cell| cell.formula.as_ref()?.data_table()) == Some(original)
-                || before
-                    .cells
-                    .iter_range(original.range)
-                    .any(|(at, cell)| at != anchor && cell.has_content() && same_content(Some(cell), after.cell(at)))
-            {
+            let range = original.range;
+            let covered = ranges.iter().any(|(sheet, written)| *sheet == si && written.contains_range(&range))
+                || (range.count() <= changed.len() as u64 && {
+                    let written = cells.get_or_init(|| changed.iter().copied().collect());
+                    range.iter().all(|at| written.contains(&(si, at)))
+                });
+            if !covered {
                 return Err(EngineError::Other(whatif::DATA_TABLE_EDIT_ERROR.into()));
             }
         }

@@ -300,6 +300,11 @@ impl Calc {
         self.data_tables.anchor(sheet, at)
     }
 
+    /// Whether any What-If Data Table result block intersects `range`.
+    pub fn data_table_intersects(&self, sheet: usize, range: RangeRef) -> bool {
+        self.data_tables.intersects(sheet, range)
+    }
+
     fn now(&self) -> f64 {
         if let Some(n) = self.fixed_now {
             return n;
@@ -553,9 +558,15 @@ impl Calc {
             self.run(wb, own, false, None, None, false);
             return;
         }
+        let tables_enabled = wb.calc.mode == CalcMode::Automatic;
         let mut seeds: Vec<Key> = changed.to_vec();
         if self.has_data_tables() {
             seeds.extend(changed.iter().filter_map(|&(sheet, at)| self.data_table_anchor(sheet, at).map(|anchor| (sheet, anchor))));
+            if tables_enabled && !changed.is_empty() {
+                // A scenario can read a spill that doesn't exist in the live dependency graph,
+                // so even an edit outside a table's static precedents can change the result.
+                seeds.extend(self.data_tables.automatic_anchors());
+            }
         }
         let mut emptied: Vec<Key> = Vec::new();
         // Typing into (or clearing) a cell a dynamic array spills over (or would spill over)
@@ -628,7 +639,6 @@ impl Calc {
         let dirty = self.dirty_closure_from(wb, &reached, &seeds, &areas);
         let t1 = prof_now();
         let n = dirty.len();
-        let tables_enabled = wb.calc.mode == CalcMode::Automatic;
         self.run(wb, dirty, false, Some(&reached), None, tables_enabled);
         if std::env::var_os("GRIDCRAFT_PROFILE").is_some() {
             eprintln!("recalc: {} seeds, closure {} cells {:.1} ms, run {:.1} ms", seeds.len(), n, t1 - t0, prof_now() - t1);
@@ -833,7 +843,7 @@ impl Calc {
             let mut rng = self.rng;
             let tp = prof_now();
             let (results, spills, cycles) = {
-                let table_work = TableWork::default();
+                let table_work = TableWork::new(&self.graph);
                 let mut host = PassHost::new(wb, &exprs, &mut rng, now, saved).with_python(python);
                 if self.has_data_tables() {
                     host.set_data_tables(&self.data_tables, &table_work, tables_enabled.then_some(dirty.as_slice()));

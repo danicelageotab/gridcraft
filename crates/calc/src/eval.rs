@@ -211,6 +211,10 @@ pub trait Host {
     fn used_range(&mut self, sheet: usize) -> Option<RangeRef> {
         used_range_of(self.workbook(), sheet)
     }
+    /// Used range before trimming a read. A scenario may first need to lay out a spill into it.
+    fn used_range_for(&mut self, sheet: usize, _range: RangeRef) -> Option<RangeRef> {
+        self.used_range(sheet)
+    }
     /// Calls `f` on each stored value of a block, row-major (formula cells evaluated first),
     /// until `f` returns false. `false` when this host can't (callers use `range_values`).
     fn visit_range(&mut self, _sheet: usize, _range: RangeRef, _f: &mut dyn FnMut(&Value) -> bool) -> bool {
@@ -692,7 +696,7 @@ impl<'h> Evaluator<'h> {
         // row and column past them, so `[1]Data!A:A` reads an uncached cell and agrees with
         // `[1]Data!A1:A2`.
         let past = u32::from(self.linked_sheet(a.sheet).is_some_and(|s| s.refresh_error));
-        let used = self.host.used_range(a.sheet);
+        let used = self.host.used_range_for(a.sheet, a.range);
         let (mut r1, mut c1) = (a.range.end.row, a.range.end.col);
         match used {
             Some(u) => {

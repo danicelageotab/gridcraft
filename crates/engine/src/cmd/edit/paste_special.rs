@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use gridcraft_model::{LineInfo, Sheet, Workbook};
 
 use crate::cmd::Ctx;
+use crate::cmd::sheet::{data_table_footprint, remap_data_tables};
+use crate::cmd::whatif::{DATA_TABLE_EDIT_ERROR, data_table_conflicts};
 
 use super::clipboard::{What, paste_source};
 use super::{
@@ -105,6 +107,7 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
     // at all, after their source was gone, so it is refused here, before anything changes, and the
     // cut stays pending.
     let cut_move = clip.cut && same_doc;
+    let has_data_tables = cut_move && d.calc.has_data_tables();
     if cut_move {
         // A report may have been created or grown into the pending cut since Cut was pressed.
         check_pivot_writes(d.wb.sheet(clip.sheet), [src])?;
@@ -127,6 +130,9 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
             if s.doc()?.wb.sheet(dest_sheet).is_some_and(|sh| !super::filtered_rows(sh, dest).is_empty()) {
                 return Err(EngineError::Other("The cut area can't be pasted into rows the filter hides.".into()));
             }
+        }
+        if has_data_tables {
+            check_data_table_move(&d.wb, (clip.sheet, dest_sheet), src, pasted)?;
         }
     }
     let src_wb = clip.wb.clone();
@@ -171,6 +177,9 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
         // Notes and column widths write no cell, formats and validation none unless linked (a linked
         // paste writes a formula into every cell): only the rest is an entry that grows a table.
         cx.entry = !(matches!(what, What::Comments | What::ColumnWidths) || (!link && matches!(what, What::Formats | What::Validation)));
+        if !cut_move && writes_content && !skip_blanks && skip_rows.is_empty() && op == "none" {
+            cx.data_table_writes.push((dest_sheet, pasted));
+        }
         // Styles from another workbook must be re-interned.
         let dest_name = cx.wb.sheet(dest_sheet).map(|sh| sh.name.clone()).unwrap_or_default();
         let mut style_map = std::collections::HashMap::new();
@@ -295,6 +304,11 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
                     let mut new = old.clone();
                     let shift = |cell: &Cell| -> Option<std::sync::Arc<Formula>> {
                         let f = cell.formula.as_ref()?;
+                        // A data-table anchor has no expression; the structural remap below
+                        // updates its definition without replacing the moved cached value.
+                        if cut_move && f.data_table().is_some() {
+                            return Some(f.clone());
+                        }
                         let e = f.expr()?;
                         // `[1]…` is the source workbook's first link: kept where this one shares it.
                         let e = if same_doc { e } else { drop_linked_books(e, &shared) };
@@ -449,8 +463,9 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
                                 new.value = a;
                                 new.rich = old.rich;
                             }
-                            // A formula already there is kept and combined with the pasted number.
-                            if let Some(f) = &old.formula
+                            // Combine a regular formula with the pasted number. A data-table
+                            // result is a cached value, not a callable TABLE expression.
+                            if let Some(f) = old.formula.as_ref().filter(|f| f.data_table().is_none())
                                 && let Ok(y) = b.to_number()
                                 && (b.is_number() || b.is_empty())
                                 && let Some(sym) = match op.as_str() {
@@ -564,6 +579,9 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
                 gridcraft_formula::adjust::Edit::MoveToSheet { from: src, to_sheet: dest_name.clone(), to_row: at.row, to_col: at.col }
             };
             let (forgotten, moved, changed) = rewrite_all_formulas(&mut cx.wb, &src_sheet_name, &e)?;
+            if has_data_tables && dest_sheet == clip.sheet {
+                remap_data_tables(cx.sheet_mut(dest_sheet)?, live, std::slice::from_ref(&e));
+            }
             cx.changed.extend(forgotten);
             cx.moved_names.extend(moved);
             cx.changed_names.extend(changed);
@@ -586,6 +604,40 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
         s.clipboard = None;
     }
     Ok(json!({"pasted": s.doc()?.selection.a1()}))
+}
+
+fn check_data_table_move(wb: &Workbook, (from, to): (usize, usize), src: RangeRef, dest: RangeRef) -> Result<()> {
+    fn tables(sh: &Sheet) -> impl Iterator<Item = &gridcraft_model::DataTable> {
+        sh.cells.iter().filter_map(|(_, cell)| cell.formula.as_ref()?.data_table())
+    }
+
+    let same_sheet = from == to;
+    let source = wb.sheet(from).ok_or(EngineError::NoDocument)?;
+    for table in tables(source) {
+        let footprint = data_table_footprint(table);
+        let moves_table = src.contains_range(&footprint);
+        if (!moves_table && src.intersects(&footprint)) || (same_sheet && !moves_table && dest.intersects(&table.range)) {
+            return Err(EngineError::Other(DATA_TABLE_EDIT_ERROR.into()));
+        }
+        if !same_sheet {
+            let moving_input = [(table.r1.as_deref(), table.del1), (table.r2.as_deref(), table.del2)]
+                .into_iter()
+                .any(|(reference, deleted)| deleted != Some(true) && reference.and_then(CellRef::parse).is_some_and(|at| src.contains(at)));
+            if moves_table || moving_input {
+                return Err(EngineError::Other("You can't move a What-If Data Table or its input cells to another sheet.".into()));
+            }
+        } else if moves_table && src != dest {
+            let translated = |at: CellRef| CellRef::new(dest.start.row + (at.row - src.start.row), dest.start.col + (at.col - src.start.col));
+            let moved = RangeRef::new(translated(table.range.start), translated(table.range.end));
+            if data_table_conflicts(source, moved) {
+                return Err(EngineError::Other("A What-If Data Table can't overlap merged cells, an array formula, or an Excel table.".into()));
+            }
+        }
+    }
+    if !same_sheet && tables(wb.sheet(to).ok_or(EngineError::NoDocument)?).any(|table| dest.intersects(&table.range)) {
+        return Err(EngineError::Other(DATA_TABLE_EDIT_ERROR.into()));
+    }
+    Ok(())
 }
 
 /// Check whole rows using their inherited style and sparse explicit cells. A row without a style

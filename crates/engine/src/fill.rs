@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use gridcraft_core::date::{MONTHS, WEEKDAYS, datetime_from_serial, days_in_month, serial_from_ymd};
 use gridcraft_core::{CellRef, RangeRef, Value};
-use gridcraft_model::{Cell, Workbook};
+use gridcraft_model::{Cell, Formula, Workbook};
 use gridcraft_numfmt::{FormatKind, NumberFormat};
 
 use crate::Result;
@@ -318,12 +318,8 @@ fn fill_impl(
                 | FillMode::LinearTrend
                 | FillMode::GrowthTrend => {
                     let style = if mode == FillMode::ValuesOnly { sh.cell(*t).map(|c| c.style).unwrap_or_default() } else { cell.style };
-                    if let Some(f) = &cell.formula {
-                        if let Some(e) = f.expr() {
-                            let shifted = gridcraft_formula::adjust::shift_relative(e, t.row as i64 - sc.row as i64, t.col as i64 - sc.col as i64);
-                            cell.formula = Some(Arc::new(f.rewritten(shifted)));
-                            cell.value = Value::Empty;
-                        }
+                    if let Some(f) = cell.formula.take() {
+                        cell.formula = filled_formula(f, sc, *t, &mut cell.value);
                     } else if cell.py.is_none()
                         && let Some(v) = match per_cell.get(src_i) {
                             Some(p) => p.value(k as i64 / src_cells.len() as i64 + 1, forward, 1),
@@ -359,6 +355,20 @@ fn fill_impl(
         cx.touch(sheet, c);
     }
     Ok(())
+}
+
+fn filled_formula(formula: Arc<Formula>, from: CellRef, to: CellRef, cached: &mut Value) -> Option<Arc<Formula>> {
+    if formula.data_table().is_some() {
+        // Copy the cached value, not a table definition anchored to the source block.
+        return None;
+    }
+    if let Some(expr) = formula.expr() {
+        let shifted =
+            gridcraft_formula::adjust::shift_relative(expr, i64::from(to.row) - i64::from(from.row), i64::from(to.col) - i64::from(from.col));
+        *cached = Value::Empty;
+        return Some(Arc::new(formula.rewritten(shifted)));
+    }
+    Some(formula)
 }
 
 /// A filled value: a new text drops the source's runs, which spell another.

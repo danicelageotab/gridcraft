@@ -293,11 +293,14 @@ fn active_input(app: &SheetApp) -> String {
         return if picture.alt.is_empty() { lang.tr("Picture in cell").into() } else { lang.tr_fill("Picture: {alt}", &[("alt", &picture.alt)]) };
     }
     if let Some(anchor) = active_data_table_anchor(app) {
-        return if gridcraft_engine::display::formula_hidden(&d.wb, sh, anchor) {
-            String::new()
-        } else {
-            sh.cell(anchor).map_or_else(String::new, gridcraft_engine::model::Cell::bar_text)
-        };
+        if gridcraft_engine::display::formula_hidden(&d.wb, sh, anchor) {
+            return String::new();
+        }
+        return sh.cell(anchor).and_then(|c| c.formula.as_ref()).map_or_else(String::new, |f| {
+            let text = format!("={}", f.text());
+            let shown = crate::formula_locale::display(&text, app.ui.language.formula_locale(), &d.wb, d.wb.active_sheet());
+            format!("{{{shown}}}")
+        });
     }
     // Python code is shown as it is: it isn't a formula to translate or a value to format. Like
     // a formula, it stays out of view in a Hidden cell on a protected sheet.

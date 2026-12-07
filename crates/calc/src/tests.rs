@@ -136,6 +136,66 @@ fn data_table_recalculates_a_spilled_precedent_without_changing_its_live_values(
 }
 
 #[test]
+fn data_table_reads_spill_children_created_by_the_substitution() {
+    let mut t = T::new();
+    t.set("A1", "1");
+    t.set("G1", "=SEQUENCE(A1)");
+    t.set("C1", "3");
+    t.set("D1", "4");
+    t.set("B2", "=G2");
+    // This possible anchor reads the source but does not spill into it or its precedents.
+    t.set("F1", "=B2");
+    install_data_table(&mut t, data_table("C2:D2", true, "A1", None));
+    assert_eq!([t.num("C2"), t.num("D2")], [2.0, 2.0]);
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!([t.num("C2"), t.num("D2"), t.num("A1"), t.num("G1"), t.num("B2")], [2.0, 2.0, 1.0, 1.0, 0.0]);
+    assert_eq!(t.get("G2"), Value::Empty);
+
+    // The provisional read of an empty G2 must not create a false table cycle.
+    t.set("B2", "=IF(G2=0,C2,G2)");
+    assert_eq!([t.num("C2"), t.num("D2")], [2.0, 2.0]);
+
+    // If the actual spill needs its own child through the source, the cycle is real.
+    t.set("G1", "=IF(A1=1,1,SEQUENCE(A1,1,B2))");
+    t.set("B2", "=G2");
+    assert_eq!([t.get("C2"), t.get("D2")], [const { Value::Error(CellError::Circ) }; 2]);
+}
+
+#[test]
+fn data_table_sums_a_range_entirely_beyond_a_spills_live_end() {
+    let mut t = T::new();
+    t.set("A1", "2");
+    t.set("G1", "=SEQUENCE(A1)");
+    t.set("C1", "4");
+    t.set("D1", "5");
+    t.set("B2", "=SUM(G3:G4)");
+    install_data_table(&mut t, data_table("C2:D2", true, "A1", None));
+    assert_eq!([t.num("C2"), t.num("D2")], [7.0, 7.0]);
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!([t.num("C2"), t.num("D2"), t.num("A1"), t.num("G2"), t.num("B2")], [7.0, 7.0, 2.0, 2.0, 0.0]);
+    assert_eq!(t.get("G3"), Value::Empty);
+
+    t.set("B2", "=SUM(G3:G1048576*1)");
+    assert_eq!([t.num("C2"), t.num("D2"), t.num("B2")], [7.0, 12.0, 0.0]);
+}
+
+#[test]
+fn data_table_refreshes_scenario_only_spill_dependencies_on_edit() {
+    let mut t = T::new();
+    t.set("A1", "1");
+    t.set("B10", "3");
+    t.set("G1", "=IF(A1<3,1,SEQUENCE(A1,1,B10))");
+    t.set("C1", "3");
+    t.set("D1", "4");
+    t.set("B2", "=G2");
+    install_data_table(&mut t, data_table("C2:D2", true, "A1", None));
+    assert_eq!([t.num("C2"), t.num("D2")], [4.0, 4.0]);
+    t.set("B10", "8");
+    assert_eq!([t.num("C2"), t.num("D2"), t.num("G1")], [9.0, 9.0, 1.0]);
+    assert_eq!(t.get("G2"), Value::Empty);
+}
+
+#[test]
 fn data_table_invalid_and_deleted_inputs_return_ref_for_all_outputs() {
     let mut t = T::new();
     t.set("A2", "=G1*2");

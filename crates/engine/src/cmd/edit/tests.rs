@@ -747,6 +747,124 @@ fn cut_paste_that_overflows_the_grid_moves_nothing() {
     assert_eq!(get(&mut s, "XFD2")["value"], json!(2.0));
 }
 
+fn table_move_book() -> Session {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "B2", "values": [[90], [null, 80]]})).unwrap();
+    s.execute("range.setValues", json!({"range": "E5", "values": [["=10*B2+C3", 1, 2], [3], [4]]})).unwrap();
+    s.execute("data.dataTable", json!({"range": "E5:G7", "rowInput": "B2", "columnInput": "C3"})).unwrap();
+    s
+}
+
+fn move_table_at<'a>(s: &'a Session, at: &str) -> Option<&'a gridcraft_model::DataTable> {
+    let sh = s.doc().unwrap().wb.sheet(0).unwrap();
+    sh.cell(CellRef::parse(at).unwrap())?.formula.as_ref()?.data_table()
+}
+
+fn table_move_value(s: &Session, at: &str) -> Value {
+    s.doc().unwrap().wb.sheet(0).unwrap().value(CellRef::parse(at).unwrap())
+}
+
+#[test]
+fn cut_paste_and_range_move_refuse_part_of_a_data_table() {
+    let mut s = table_move_book();
+    let original = move_table_at(&s, "F6").unwrap().clone();
+    s.execute("edit.cut", json!({"range": "F6"})).unwrap();
+    let error = crate::cmd::whatif::DATA_TABLE_EDIT_ERROR;
+    assert!(matches!(s.execute("edit.paste", json!({"at": "K6"})), Err(EngineError::Other(message)) if message == error));
+    // Dragging the entire result body but leaving the headers is still a partial move.
+    assert!(matches!(s.execute("range.move", json!({"range": "F6:G7", "to": "K6"})), Err(EngineError::Other(message)) if message == error));
+    assert_eq!(move_table_at(&s, "F6"), Some(&original));
+    assert_eq!(table_move_value(&s, "G7"), Value::number(24.0));
+    assert_eq!(table_move_value(&s, "K6"), Value::Empty);
+    assert!(s.clipboard.as_ref().is_some_and(|clip| clip.cut && clip.range == RangeRef::cell(CellRef::new(5, 5))));
+}
+
+#[test]
+fn a_cut_cannot_replace_even_a_whole_data_table_body() {
+    let mut s = table_move_book();
+    s.execute("range.setValues", json!({"range": "J1", "values": [[71, 72], [73, 74]]})).unwrap();
+    s.execute("edit.cut", json!({"range": "J1:K2"})).unwrap();
+    let error = crate::cmd::whatif::DATA_TABLE_EDIT_ERROR;
+    assert!(matches!(s.execute("edit.paste", json!({"at": "F6"})), Err(EngineError::Other(message)) if message == error));
+    let moved = s.execute("range.move", json!({"range": "J1:K2", "to": "F6", "overwrite": true}));
+    assert!(matches!(moved, Err(EngineError::Other(message)) if message == error));
+    assert_eq!(move_table_at(&s, "F6").unwrap().range.a1(), "F6:G7");
+    assert_eq!(table_move_value(&s, "F6"), Value::number(13.0));
+    assert_eq!(table_move_value(&s, "G7"), Value::number(24.0));
+    assert_eq!(table_move_value(&s, "J1"), Value::number(71.0));
+    assert_eq!(table_move_value(&s, "K2"), Value::number(74.0));
+}
+
+#[test]
+fn a_whole_data_table_can_move_over_its_old_footprint_without_losing_cached_results() {
+    let mut s = table_move_book();
+    s.execute("cell.set", json!({"cell": "K1", "input": "=F6+G7"})).unwrap();
+    s.execute("formulas.calculationOptions", json!({"mode": "automaticExceptTables"})).unwrap();
+    s.execute("edit.cut", json!({"range": "E5:G7"})).unwrap();
+    s.execute("edit.paste", json!({"at": "F6"})).unwrap();
+    // Dropping the range in place must also keep the definition.
+    s.execute("range.move", json!({"range": "F6:H8", "to": "F6"})).unwrap();
+    assert!(move_table_at(&s, "F6").is_none());
+    assert_eq!(table_move_value(&s, "E5"), Value::Empty);
+    let table = move_table_at(&s, "G7").unwrap();
+    assert_eq!(table.range.a1(), "G7:H8");
+    assert_eq!(table.r1.as_deref(), Some("B2"));
+    assert_eq!(table.r2.as_deref(), Some("C3"));
+    assert_eq!(table_move_value(&s, "G7"), Value::number(13.0));
+    assert_eq!(table_move_value(&s, "H8"), Value::number(24.0));
+    assert_eq!(s.execute("cell.get", json!({"cell": "K1"})).unwrap()["formula"], "=G7+H8");
+    assert_eq!(table_move_value(&s, "K1"), Value::number(37.0));
+    s.execute("formulas.calculationOptions", json!({"mode": "automatic"})).unwrap();
+    s.execute("cell.set", json!({"cell": "F8", "input": "8"})).unwrap();
+    assert_eq!(table_move_value(&s, "H8"), Value::number(28.0));
+    assert_eq!(table_move_value(&s, "K1"), Value::number(41.0));
+}
+
+#[test]
+fn moving_only_a_data_table_input_on_its_sheet_remaps_the_reference() {
+    let mut s = table_move_book();
+    s.execute("range.move", json!({"range": "B2", "to": "J3"})).unwrap();
+    s.execute("edit.cut", json!({"range": "C3"})).unwrap();
+    s.execute("edit.paste", json!({"at": "K4"})).unwrap();
+    let table = move_table_at(&s, "F6").unwrap();
+    assert_eq!(table.range.a1(), "F6:G7");
+    assert_eq!(table.r1.as_deref(), Some("J3"));
+    assert_eq!(table.r2.as_deref(), Some("K4"));
+    assert_eq!(table_move_value(&s, "G7"), Value::number(24.0));
+    s.execute("cell.set", json!({"cell": "F5", "input": "5"})).unwrap();
+    assert_eq!(table_move_value(&s, "F6"), Value::number(53.0));
+}
+
+#[test]
+fn a_data_table_and_its_inputs_cannot_be_cut_to_another_sheet() {
+    let mut s = table_move_book();
+    s.execute("home.insertSheet", json!({"name": "Two"})).unwrap();
+    for range in ["B2", "C3", "E5:G7"] {
+        s.execute("edit.cut", json!({"range": range, "sheet": 0})).unwrap();
+        let pasted = s.execute("edit.paste", json!({"at": "A1", "sheet": "Two"}));
+        assert!(matches!(pasted, Err(EngineError::Other(message)) if message.contains("another sheet")));
+    }
+    assert_eq!(move_table_at(&s, "F6").unwrap().range.a1(), "F6:G7");
+    assert_eq!(table_move_value(&s, "B2"), Value::number(90.0));
+    assert_eq!(table_move_value(&s, "C3"), Value::number(80.0));
+    assert_eq!(table_move_value(&s, "G7"), Value::number(24.0));
+    let wb = &s.doc().unwrap().wb;
+    let dest = wb.sheet(wb.sheet_index("Two").unwrap()).unwrap();
+    assert!(dest.used_range().is_none());
+}
+
+#[test]
+fn a_data_table_cannot_be_moved_into_an_excel_table() {
+    let mut s = table_move_book();
+    s.execute("insert.table", json!({"range": "J6:K7", "header": true})).unwrap();
+    s.execute("edit.cut", json!({"range": "E5:G7"})).unwrap();
+    let pasted = s.execute("edit.paste", json!({"at": "I5"}));
+    assert!(matches!(pasted, Err(EngineError::Other(message)) if message.contains("can't overlap")));
+    assert_eq!(move_table_at(&s, "F6").unwrap().range.a1(), "F6:G7");
+    assert_eq!(table_move_value(&s, "F6"), Value::number(13.0));
+}
+
 #[test]
 fn transposed_paste_turns_the_formula_with_the_cell_that_carries_it() {
     // #2450: the values moved but the formula kept the offset it had in the source column,

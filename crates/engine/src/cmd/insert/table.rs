@@ -17,6 +17,7 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
     if d.wb.sheet(sheet).is_some_and(|sh| sh.tables.iter().any(|t| t.range.intersects(&r))) {
         return Err(EngineError::Other("A table can't overlap another table.".into()));
     }
+    crate::cmd::whatif::check_excel_table_range(&d.calc, sheet, r)?;
     let arrays = |sh: &gridcraft_model::Sheet| {
         sh.cells.iter().any(|(_, x)| x.formula.as_ref().and_then(|f| f.array).is_some_and(|a| !a.is_single() && a.intersects(&r)))
     };
@@ -33,6 +34,11 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
     // Inserting a header pushes every cell below it in these columns, not just the table body.
     let footprint = if header { r } else { RangeRef::new(r.start, CellRef::new(MAX_ROWS - 1, r.end.col)) };
     crate::cmd::edit::check_pivot_writes(d.wb.sheet(sheet), [footprint])?;
+    let insertion = RangeRef::new(r.start, CellRef::new(r.start.row, r.end.col));
+    let before = d.wb.sheets.get(sheet).filter(|_| !header && d.calc.has_data_tables()).cloned();
+    if let Some(before) = &before {
+        crate::cmd::sheet::check_data_table_shift(before, Axis::Rows, insertion)?;
+    }
     let name = str_param(p, "name").map_or_else(|| d.wb.next_table_name(), str::to_string);
     if !gridcraft_core::valid_table_name(&name) {
         return Err(EngineError::Other("The name that you entered is not valid.".into()));
@@ -63,8 +69,11 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
             sh.cells.shift_rows_in_cols(r.start.col, r.end.col, r.start.row, 1);
             // Like Insert Cells > Shift down: move merges, conditional formats, notes, links and pictures, and re-point every formula
             // reference (on any sheet) at the cells that moved.
-            let e = Edit::InsertCells { axis: Axis::Rows, range: RangeRef::new(r.start, CellRef::new(r.start.row, r.end.col)) };
+            let e = Edit::InsertCells { axis: Axis::Rows, range: insertion };
             shift_cell_features(sh, &e);
+            if let Some(before) = &before {
+                crate::cmd::sheet::remap_data_tables(sh, before, std::slice::from_ref(&e));
+            }
             let name = sh.name.clone();
             rewrite(cx, &name, &e)?;
             let sh = cx.sheet_mut(sheet)?;
@@ -179,6 +188,19 @@ fn find_table(s: &Session, p: &Json) -> Result<(usize, usize)> {
 pub(super) fn table_flag(s: &mut Session, p: &Json, which: &str) -> Result<Json> {
     let (si, ti) = find_table(s, p)?;
     let on = bool_param(p, "on");
+    if which == "totals" {
+        let d = s.doc()?;
+        let t = &d.wb.sheets[si].tables[ti];
+        let show = on.unwrap_or(!t.totals_row);
+        if show != t.totals_row {
+            let row = t.range.end.row + u32::from(show);
+            if row >= MAX_ROWS {
+                return Err(EngineError::Other("There's no room below the table for the total row.".into()));
+            }
+            let range = RangeRef::new(CellRef::new(row, t.range.start.col), CellRef::new(row, t.range.end.col));
+            crate::cmd::whatif::check_excel_table_range(&d.calc, si, range)?;
+        }
+    }
     edit(s, |cx| {
         let sh = cx.sheet_mut(si)?;
         let Some(t) = sh.tables.get_mut(ti) else { return Ok(Json::Null) };
@@ -186,9 +208,6 @@ pub(super) fn table_flag(s: &mut Session, p: &Json, which: &str) -> Result<Json>
             "totals" => {
                 let v = on.unwrap_or(!t.totals_row);
                 if v != t.totals_row {
-                    if v && t.range.end.row.saturating_add(1) >= MAX_ROWS {
-                        return Err(EngineError::Other("There's no room below the table for the total row.".into()));
-                    }
                     let full_proxy = sh.autofilter.as_ref().is_some_and(|af| af.range == t.range && t.matches_autofilter(af.range));
                     t.totals_row = v;
                     if v {

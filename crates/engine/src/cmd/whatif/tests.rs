@@ -326,6 +326,92 @@ fn table_results_can_be_cleared_together_but_not_individually() {
 }
 
 #[test]
+fn whole_table_overwrites_allow_equal_values_and_reapplying_the_same_table() {
+    let mut s = two_variable_table();
+    s.execute("data.dataTable", json!({"range": "E5:G7", "rowInput": "B2", "columnInput": "C3"})).unwrap();
+    assert_eq!(n(&s, "G7"), 24.0);
+
+    s.execute("range.setValues", json!({"range": "F6:G7", "values": [[1, 23], [3, 4]]})).unwrap();
+    assert_eq!(n(&s, "F6"), 1.0);
+    assert!(s.doc().unwrap().calc.data_table_anchor(0, CellRef::parse("F6").unwrap()).is_none());
+    s.execute("edit.undo", json!({})).unwrap();
+
+    s.execute("edit.copy", json!({"range": "F6:G7"})).unwrap();
+    s.execute("edit.pasteSpecial", json!({"at": "F6", "what": "values"})).unwrap();
+    assert!(s.doc().unwrap().calc.data_table_anchor(0, CellRef::parse("F6").unwrap()).is_none());
+    assert_eq!(n(&s, "G7"), 24.0);
+}
+
+#[test]
+fn arithmetic_paste_on_a_single_result_uses_its_cached_value() {
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1", "values": [[2, "=10*A1+A2", 3], [5, 7]]})).unwrap();
+    s.execute("data.dataTable", json!({"range": "B1:C2", "rowInput": "A1", "columnInput": "A2"})).unwrap();
+    assert_eq!(n(&s, "C2"), 37.0);
+    s.execute("edit.copy", json!({"range": "A1"})).unwrap();
+    s.execute("edit.pasteSpecial", json!({"at": "C2", "what": "values", "operation": "add"})).unwrap();
+    assert_eq!(n(&s, "C2"), 39.0);
+    assert!(s.doc().unwrap().wb.active().unwrap().cell(CellRef::new(1, 2)).unwrap().formula.is_none());
+}
+
+#[test]
+fn blank_cached_results_still_belong_to_the_data_table() {
+    let s = two_variable_table();
+    let mut wb = (*s.doc().unwrap().wb).clone();
+    let sheet = wb.sheet_mut(0).unwrap();
+    for at in table(&s, "F6").range.iter() {
+        sheet.cells.get_mut(at).unwrap().value = Value::Empty;
+    }
+    let bytes = crate::io::save_bytes(&wb, "uncached.xlsx").unwrap();
+    let mut s = Session::new();
+    s.execute("file.open", json!({"name": "uncached.xlsx", "base64": crate::io::base64_encode(&bytes)})).unwrap();
+    assert_eq!(v(&s, "G7"), Value::Empty);
+    assert!(s.execute("cell.set", json!({"cell": "F6", "input": "999"})).is_err());
+    assert!(s.execute("edit.clearContents", json!({"range": "F6:F7"})).is_err());
+    assert_eq!(table(&s, "F6").range.a1(), "F6:G7");
+    s.execute("edit.clearContents", json!({"range": "F6:G7"})).unwrap();
+    assert!(s.doc().unwrap().calc.data_table_anchor(0, CellRef::parse("G7").unwrap()).is_none());
+}
+
+#[test]
+fn sort_and_excel_table_creation_cannot_move_or_overwrite_data_table_results() {
+    let mut s = two_variable_table();
+    let expected = table(&s, "F6");
+    assert!(s.execute("data.sort", json!({"range": "F6:G7", "header": false, "keys": [{"column": 0, "order": "desc"}]})).is_err());
+    for header in [false, true] {
+        assert!(s.execute("insert.table", json!({"range": "F6:G7", "header": header})).is_err());
+    }
+    assert_eq!(table(&s, "F6"), expected);
+    assert_eq!(n(&s, "G7"), 24.0);
+
+    s.execute("insert.table", json!({"range": "B1:B2", "header": false})).unwrap();
+    assert_eq!(table(&s, "F6").r1.as_deref(), Some("B3"));
+    assert_eq!(n(&s, "G7"), 24.0);
+}
+
+#[test]
+fn excel_table_growth_cannot_replace_data_table_results() {
+    let mut s = two_variable_table();
+    s.execute("insert.table", json!({"range": "F4:G5", "header": true, "name": "Adjacent"})).unwrap();
+    assert!(s.execute("table.totalRow", json!({"table": "Adjacent", "on": true})).is_err());
+    assert!(s.execute("table.resize", json!({"table": "Adjacent", "range": "F4:G7"})).is_err());
+    assert_eq!(table(&s, "F6").range.a1(), "F6:G7");
+    assert_eq!(n(&s, "F6"), 13.0);
+}
+
+#[test]
+fn autofill_copies_cached_results_without_copying_an_anchor() {
+    let mut s = two_variable_table();
+    s.execute("edit.autoFill", json!({"source": "F6:G7", "target": "F6:I7", "mode": "copy"})).unwrap();
+    assert_eq!(n(&s, "H6"), 13.0);
+    assert_eq!(n(&s, "I7"), 24.0);
+    let doc = s.doc().unwrap();
+    let at = CellRef::parse("H6").unwrap();
+    assert!(doc.wb.active().unwrap().cell(at).unwrap().formula.is_none());
+    assert_eq!(table(&s, "F6").range.a1(), "F6:G7");
+}
+
+#[test]
 fn advanced_filter_in_place_and_copy() {
     let mut s = s();
     s.execute(

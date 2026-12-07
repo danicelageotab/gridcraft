@@ -126,6 +126,12 @@ fn what_if_table_result_cells_show_their_table_formula() {
         h.run_steps(2);
         assert!(h.state().editor.is_none(), "the formula is read-only at {at}");
     }
+    h.state_mut().ui.language = gridcraft_ui_egui::i18n::Language::Es;
+    for (at, label) in [("E3", "{=TABLE(A1;A2)}"), ("J4", "{=TABLE(A1;)}"), ("N4", "{=TABLE(;A2)}")] {
+        h.state_mut().run("selection.set", json!({"cell": at})).unwrap();
+        h.run_steps(2);
+        assert!(layout(&h).field.contains(h.get_by_label(label).rect().center()));
+    }
 }
 
 #[test]

@@ -353,6 +353,19 @@ fn goal_seek(s: &mut Session, p: &Json) -> Result<Json> {
 
 pub const DATA_TABLE_EDIT_ERROR: &str = "You can't change part of a What-If Data Table.";
 
+pub(super) fn check_excel_table_range(calc: &Calc, sheet: usize, range: RangeRef) -> Result<()> {
+    if calc.data_table_intersects(sheet, range) {
+        return Err(EngineError::Other("An Excel table can't overlap a What-If Data Table.".into()));
+    }
+    Ok(())
+}
+
+pub(super) fn data_table_conflicts(sheet: &Sheet, body: RangeRef) -> bool {
+    sheet.merges.iter().any(|r| r.intersects(&body))
+        || sheet.spill_ranges.values().any(|r| r.intersects(&body))
+        || sheet.tables.iter().any(|t| t.range.intersects(&body))
+}
+
 fn data_table(s: &mut Session, p: &Json) -> Result<Json> {
     const CMD: &str = "data.dataTable";
     let (si, r) = range_arg(s, p, "range", CMD)?;
@@ -378,10 +391,7 @@ fn data_table(s: &mut Session, p: &Json) -> Result<Json> {
         return Err(EngineError::Other("Input cell reference is not valid.".into()));
     }
     let sheet = s.doc()?.wb.sheet(si).ok_or(EngineError::NoDocument)?;
-    if sheet.merges.iter().any(|r| r.intersects(&body))
-        || sheet.spill_ranges.values().any(|r| r.intersects(&body))
-        || sheet.tables.iter().any(|t| t.range.intersects(&body))
-    {
+    if data_table_conflicts(sheet, body) {
         return Err(bad(CMD, "the result range overlaps merged cells, an array formula, or an Excel table"));
     }
     let (mode, first, second) = match (row_in, col_in) {

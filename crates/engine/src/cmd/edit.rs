@@ -351,6 +351,9 @@ fn clear(s: &mut Session, p: &Json, what: &str) -> Result<Json> {
             // with nothing stored in it.
             let used = cx.wb.sheet(sheet).and_then(|sh| sh.used_range()).and_then(|u| whole.intersection(&u));
             let skip = cx.wb.sheet(sheet).map(|sh| filtered_rows(sh, whole)).unwrap_or_default();
+            if matches!(what, "all" | "contents") && skip.is_empty() {
+                cx.data_table_writes.push((sheet, whole));
+            }
             let bulk_all = what == "all" && skip.is_empty();
             let mut cells: Vec<(CellRef, Cell)> = if bulk_all {
                 if let (Some(sh), Some(r)) = (cx.wb.sheet(sheet), used) {

@@ -1272,6 +1272,22 @@ fn invalid_what_if_data_table_ranges_keep_the_cached_values() {
 }
 
 #[test]
+fn invalid_what_if_table_anchor_saves_text_as_a_plain_cell() {
+    let mut wb = Workbook::new();
+    let table = gridcraft_model::DataTable { range: rr("F6:G7"), dt2d: None, dtr: None, r1: Some("A1".into()), r2: None, del1: None, del2: None };
+    let mut cell = Cell::formula(Formula::from_data_table(table));
+    cell.value = Value::text("cached result");
+    wb.sheet_mut(0).unwrap().cells.set(at("H6"), cell);
+    let (bytes, report) = crate::write_xlsx_named_with(&wb, crate::XlsxKind::Workbook, "book.xlsx", crate::FunctionInfo::default()).unwrap();
+    assert!(report.warnings.iter().any(|w| w.contains("invalid output range or anchor")));
+    let (xml, _) = sheet1_xml(&bytes);
+    assert!(xml.contains(r#"<c r="H6" t="s">"#), "{xml}");
+    assert!(!xml.contains("dataTable"));
+    let (opened, _) = read_xlsx(&bytes).unwrap();
+    assert_eq!(opened.sheets[0].value(at("H6")), Value::text("cached result"));
+}
+
+#[test]
 fn cell_text_carriage_returns_survive_xlsx_roundtrip() {
     let mut wb = Workbook::new();
     let values = [("A1", "Line 1\r\nLine 2"), ("A2", "Part A\rPart B"), ("A3", "Item 3\nItem 4"), ("A4", "literal _x000D_ marker")];

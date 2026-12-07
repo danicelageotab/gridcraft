@@ -11,7 +11,7 @@ use craft_xlsx::{
     Pane as CraftPane, Print as CraftPrint, PrintOptions as CraftPrintOptions, Range as CraftRange, Selection as CraftSelection,
     SheetFormat as CraftSheetFormat, SheetPart as CraftSheetPart, SheetView as CraftSheetView,
 };
-use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
+use gridcraft_core::{CellError, CellRef, RangeRef, Value};
 use gridcraft_formula::Expr;
 use gridcraft_model::{
     Cell, CfOperator, CfRule, CfValueKind, Color, CondFormat, ErrorStyle, FilterCriterion, FormControl, LineInfo, NoteBox, Orientation, PageOrder,
@@ -1420,7 +1420,15 @@ fn write_streamed_cell(
         return;
     }
 
-    let formula = if ov.is_some() { None } else { cell.and_then(|x| x.formula.as_ref()) };
+    let formula = if ov.is_some() { None } else { cell.and_then(|x| x.formula.as_ref()) }.filter(|f| {
+        let Some(table) = f.data_table() else { return true };
+        let range = table.range;
+        let valid = range.start == c && c.row <= range.end.row && c.col <= range.end.col && range.end.is_valid();
+        if !valid {
+            out.warn("A what-if data table had an invalid output range or anchor; only its cached value was saved.");
+        }
+        valid
+    });
     let py_text = if ov.is_some() || formula.is_some() {
         None
     } else {
@@ -1469,25 +1477,20 @@ fn write_streamed_cell(
 
     if let Some(table) = formula.and_then(|f| f.data_table()) {
         write_formula_cell_start(s, c, style, &value, None, value_meta);
-        let range = table.range;
-        if range.start != c || c.row > range.end.row || c.col > range.end.col || range.end.row >= MAX_ROWS || range.end.col >= MAX_COLS {
-            out.warn("A what-if data table had an invalid output range or anchor; only its cached value was saved.");
-        } else {
-            s.push_str("<f t=\"dataTable\" ref=\"");
-            push_range_a1(s, range);
-            s.push('"');
-            for (name, value) in [("dt2D", table.dt2d), ("dtr", table.dtr), ("del1", table.del1), ("del2", table.del2)] {
-                if let Some(value) = value {
-                    let _ = write!(s, " {name}=\"{}\"", u8::from(value));
-                }
+        s.push_str("<f t=\"dataTable\" ref=\"");
+        push_range_a1(s, table.range);
+        s.push('"');
+        for (name, value) in [("dt2D", table.dt2d), ("dtr", table.dtr), ("del1", table.del1), ("del2", table.del2)] {
+            if let Some(value) = value {
+                let _ = write!(s, " {name}=\"{}\"", u8::from(value));
             }
-            for (name, value) in [("r1", table.r1.as_deref()), ("r2", table.r2.as_deref())] {
-                if let Some(value) = value {
-                    let _ = write!(s, " {name}=\"{}\"", esc_attr(value));
-                }
-            }
-            s.push_str("/>");
         }
+        for (name, value) in [("r1", table.r1.as_deref()), ("r2", table.r2.as_deref())] {
+            if let Some(value) = value {
+                let _ = write!(s, " {name}=\"{}\"", esc_attr(value));
+            }
+        }
+        s.push_str("/>");
         write_formula_cached_v(s, &value, out);
         s.push_str("</c>");
         return;

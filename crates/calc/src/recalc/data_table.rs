@@ -1,6 +1,6 @@
 //! What-If Data Tables are scalar result blocks, not spill or legacy array formulas.
 
-use super::graph::{Key, Node};
+use super::graph::{Graph, Key, Node};
 use crate::eval::Area;
 use crate::spill_index::{Cover, SpillIndex};
 use gridcraft_core::{CellError, CellRef, RangeRef, Value};
@@ -165,6 +165,10 @@ impl Tables {
             .map(|(_, layout)| layout.range)
             .reduce(|a, b| a.union(&b))
     }
+
+    pub fn automatic_anchors(&self) -> impl Iterator<Item = Key> + '_ {
+        self.layouts.iter().filter(|(_, layout)| layout.enumerable() && layout.inputs.is_ok()).map(|(&key, _)| key)
+    }
 }
 
 /// Read-only input substitutions inherited from the outer scenarios of a nested table.
@@ -199,20 +203,43 @@ impl Scenario<'_> {
     }
 }
 
-pub(super) struct TableWork {
+pub(super) struct TableWork<'a> {
     pub remaining: Cell<u64>,
     /// Also detects circular reads hidden by a formula's IFERROR or another error handler.
     pub cycles: Cell<u64>,
     pub saved_spills: OnceCell<SpillIndex>,
+    graph: &'a Graph,
+    /// Sorted formula anchors, built only when a scenario needs to discover spill layout.
+    spill_candidates: OnceCell<Option<Vec<Key>>>,
 }
 
-impl Default for TableWork {
-    fn default() -> Self {
-        Self { remaining: Cell::new(TABLE_WORK), cycles: Cell::new(0), saved_spills: OnceCell::new() }
+impl<'a> TableWork<'a> {
+    pub fn new(graph: &'a Graph) -> Self {
+        Self { remaining: Cell::new(TABLE_WORK), cycles: Cell::new(0), saved_spills: OnceCell::new(), graph, spill_candidates: OnceCell::new() }
     }
-}
 
-impl TableWork {
+    pub fn spend(&self, work: u64) -> bool {
+        let Some(left) = self.remaining.get().checked_sub(work) else {
+            self.remaining.set(0);
+            return false;
+        };
+        self.remaining.set(left);
+        true
+    }
+
+    pub fn spill_candidates(&self) -> Option<&[Key]> {
+        self.spill_candidates
+            .get_or_init(|| {
+                if !self.spend(self.graph.nodes.len() as u64) {
+                    return None;
+                }
+                let mut anchors: Vec<_> = self.graph.nodes.keys().copied().collect();
+                anchors.sort_unstable_by_key(|&(sheet, at)| (sheet, at.row, at.col));
+                Some(anchors)
+            })
+            .as_deref()
+    }
+
     pub fn note_cycle(&self) {
         self.cycles.set(self.cycles.get().saturating_add(1));
     }
