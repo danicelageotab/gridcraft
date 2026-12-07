@@ -1618,8 +1618,8 @@ fn read_unplaced_filters(cx: &mut Ctx<'_>, pfs: &[&El], cache: &CacheIn, placed_
 fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<PivotTable> {
     let mut pt = PivotTable { id, cache_id: gridcraft_model::PivotCacheId(Some(cache.id)), ..PivotTable::default() };
     pt.had_x14_cache_id.0 = cache.slicer_id.is_some();
-    if let Some(n) = x.attr("name").filter(|n| !n.trim().is_empty()) {
-        pt.name = n.to_string();
+    if let Some(name) = x.attr("name").map(decode_xstring).filter(|n| !n.trim().is_empty()) {
+        pt.name = name;
     } else {
         pt.name = format!("PivotTable{id}");
     }

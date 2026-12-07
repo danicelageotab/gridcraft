@@ -250,7 +250,7 @@ fn read_cache_def(x: &El) -> Option<CacheDef> {
     }
     let pivots = x
         .child("pivotTables")
-        .map(|p| p.kids("pivotTable").filter_map(|t| Some((t.attr_u32("tabId")?, t.attr("name")?.to_string()))).collect())
+        .map(|p| p.kids("pivotTable").filter_map(|t| Some((t.attr_u32("tabId")?, crate::xml::decode_xstring(t.attr("name")?)))).collect())
         .unwrap_or_default();
     let tabular = x.path(&["data", "tabular"]).map(|t| Tabular {
         cache_id: t.attr_u32("pivotCacheId"),
@@ -991,7 +991,7 @@ fn pivot_cache_xml(
         }
         let Some(tab) = sheet_ids.get(psi) else { continue };
         let pname = pivots.renamed_table(psi, pi).unwrap_or(&t.name);
-        let _ = write!(x, "<pivotTable tabId=\"{tab}\" name=\"{}\"/>", esc_attr(pname));
+        let _ = write!(x, "<pivotTable tabId=\"{tab}\" name=\"{}\"/>", esc_attr(&crate::xml::encode_xstring(pname)));
     }
     let _ = write!(x, "</pivotTables><data><tabular pivotCacheId=\"{}\"", info.cache_id);
     if sort == PivotSort::Desc {

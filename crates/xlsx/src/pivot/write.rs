@@ -942,7 +942,7 @@ impl PivotWriter {
             block(*si, name);
         }
         if let Some(kept) = &wb.preserved {
-            for part in kept.parts.iter().filter(|p| p.content_type == CT_PIVOT_TABLE) {
+            for part in kept.parts.iter().filter(|p| p.content_type.eq_ignore_ascii_case(CT_PIVOT_TABLE)) {
                 if let Some(name) = pivot_part_name(&part.data) {
                     names.block(&name);
                 }
@@ -999,7 +999,7 @@ fn pivot_part_name(xml: &[u8]) -> Option<String> {
         match reader.read_event().ok()? {
             Event::Start(e) | Event::Empty(e) => {
                 let attr = e.try_get_attribute("name").ok()??;
-                return attr.normalized_value(quick_xml::XmlVersion::Explicit1_0).ok().map(Cow::into_owned);
+                return attr.normalized_value(quick_xml::XmlVersion::Explicit1_0).ok().map(|v| crate::xml::decode_xstring(&v));
             }
             Event::Eof => return None,
             _ => {}
@@ -1367,7 +1367,7 @@ pub(crate) fn rewrite_preserved_pivot_table(data: &[u8], pt: &PivotTable, new_id
     }
     root.set_attr("cacheId", new_id);
     if !pt.name.is_empty() {
-        root.set_attr("name", &pt.name);
+        root.set_attr("name", crate::xml::encode_xstring(&pt.name));
     }
     if let Some(loc_el) = root.child_mut(craft_xml::Local("location")) {
         let orig_loc = loc_el.attr("ref").and_then(|r| RangeRef::parse(&r.replace('$', "")));
@@ -2384,7 +2384,7 @@ fn table_xml(pt: &PivotTable, name: &str, cache_id: u32, c: &Cache, axis_map: &[
     let compact = pt.layout == PivotLayout::Compact;
     let mut s = format!(
         "{XML_DECL}<pivotTableDefinition xmlns=\"{NS_MAIN}\" name=\"{}\" cacheId=\"{cache_id}\" applyNumberFormats=\"0\" applyBorderFormats=\"0\" applyFontFormats=\"0\" applyPatternFormats=\"0\" applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"1\" dataCaption=\"{}\"",
-        esc_attr(name),
+        esc_attr(&crate::xml::encode_xstring(name)),
         esc_attr(pt.data_caption.as_deref().unwrap_or("Values"))
     );
     if let Some(c) = &pt.grand_total_caption {

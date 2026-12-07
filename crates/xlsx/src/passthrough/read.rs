@@ -792,7 +792,7 @@ impl KeptReader {
             }
         }
         self.keep_pivot_caches(cx, wb_xml, &wb_rels, &mut p, &mut seen);
-        self.keep_non_worksheet_pivots(cx, wb_xml, &wb_rels, &mut p, &mut seen);
+        let non_worksheet_caches = self.keep_non_worksheet_pivots(cx, wb_xml, &wb_rels, &mut p, &mut seen);
         // Excel trusts the saved cell values only when both are present; without them it
         // recalculates everything on open, and links into closed workbooks come back as errors.
         if let Some(v) = wb_xml.child("fileVersion") {
@@ -821,7 +821,15 @@ impl KeptReader {
         // slicer lists name the slicer caches the slicer reader reads.
         let slicer_caches: HashSet<&str> =
             wb_rels.iter().filter(|r| !r.external && is_kind(r, &["slicerCache"]) && cx.pkg.has(&r.target)).map(|r| r.id.as_str()).collect();
-        crate::extlist::keep_workbook(cx, wb_xml.child("extLst"), &mut p, &slicer_caches, &timeline_caches, &timeline_pivot_caches);
+        crate::extlist::keep_workbook(
+            cx,
+            wb_xml.child("extLst"),
+            &mut p,
+            &slicer_caches,
+            &timeline_caches,
+            &timeline_pivot_caches,
+            &non_worksheet_caches,
+        );
         p.theme = self.theme(cx, &wb_rels);
         // A kept macro sheet's cells carry value and cell metadata as a worksheet's do (MS-OFFMACRO2
         // CT_Worksheet holds ordinary sheet data): the metadata they name is kept with theirs.
@@ -989,32 +997,47 @@ impl KeptReader {
 
     /// The workbook, not a worksheet, owns the PivotTable parts of non-worksheet PivotCharts.
     /// Keep the x15 table and cache registries together with their relationship graphs.
-    fn keep_non_worksheet_pivots(
+    fn keep_non_worksheet_pivots<'a>(
         &mut self,
         cx: &mut Ctx<'_>,
         wb_xml: &xml::El,
-        wb_rels: &[PreservedRel],
+        wb_rels: &'a [PreservedRel],
         p: &mut Preserved,
         seen: &mut HashSet<String>,
-    ) {
-        let ext = |uri: &str, child: &str| {
-            wb_xml.child("extLst")?.kids("ext").find(|e| e.attr("uri").is_some_and(|u| u.trim().eq_ignore_ascii_case(uri)))?.child(child)
+    ) -> HashSet<(&'a str, u32)> {
+        let ext_list = |uri: &'static str, child: &'static str| {
+            wb_xml
+                .child("extLst")
+                .into_iter()
+                .flat_map(|l| l.kids("ext"))
+                .filter_map(move |e| if e.attr("uri")?.trim().eq_ignore_ascii_case(uri) { e.child(child) } else { None })
         };
-        let Some(tables) = ext(EXT_NON_WORKSHEET_PIVOTS, "pivotTableReferences") else { return };
-        let Some(caches) = ext(EXT_NON_WORKSHEET_PIVOT_CACHES, "pivotCaches") else { return };
+        let mut tables = ext_list(EXT_NON_WORKSHEET_PIVOTS, "pivotTableReferences").flat_map(|l| l.kids("pivotTableReference")).peekable();
+        if tables.peek().is_none() {
+            return HashSet::new();
+        }
         let rel = |rid: &str, k: &str| wb_rels.iter().find(|r| r.id == rid && !r.external && is_kind(r, &[k]));
-        let caches: HashMap<_, _> =
-            caches.kids("pivotCache").filter_map(|e| Some((e.attr_u32("cacheId")?, rel(e.attr("id")?, "pivotCacheDefinition")?))).collect();
-        let mut kept_caches = HashSet::new();
-        for table in tables.kids("pivotTableReference") {
-            let Some(rid) = table.attr("id") else { continue };
+        let mut caches = HashMap::new();
+        // Prefer the x15 registry. Some producers list the cache in the base workbook instead;
+        // emit the required x15 registry for these too, without removing any worksheet entry.
+        for (list, extended) in
+            ext_list(EXT_NON_WORKSHEET_PIVOT_CACHES, "pivotCaches").map(|l| (l, true)).chain(wb_xml.child("pivotCaches").map(|l| (l, false)))
+        {
+            for (id, cache) in list.kids("pivotCache").filter_map(|e| Some((e.attr_u32("cacheId")?, rel(e.attr("id")?, "pivotCacheDefinition")?))) {
+                caches.entry(id).or_insert((cache, extended));
+            }
+        }
+        let mut kept_cache_ids = HashSet::new();
+        let mut kept_x15_refs = HashSet::new();
+        let mut visited = HashSet::new();
+        for rid in tables.filter_map(|table| table.attr("id")).filter(|rid| visited.insert(*rid)) {
             let Some(root) = rel(rid, "pivotTable") else { continue };
-            let Some((cache_id, cache)) = cx
+            let Some((id, (cache, extended))) = cx
                 .pkg
                 .read_limited(&root.target, MAX_KEPT_PART)
                 .ok()
                 .flatten()
-                .and_then(|bytes| xml::first_start(&bytes, "pivotTableDefinition")?.attr_u32("cacheId"))
+                .and_then(|bytes| xml::first_start(&xml::to_utf8(&bytes), "pivotTableDefinition")?.attr_u32("cacheId"))
                 .and_then(|id| Some((id, *caches.get(&id)?)))
             else {
                 continue;
@@ -1022,16 +1045,20 @@ impl KeptReader {
             match self.keep_through(cx, p, &[root.clone(), cache.clone()], seen, NON_WORKSHEET_PIVOT_GRAPH) {
                 Ok(()) => {
                     p.elements.push(PreservedXml { slot: SLOT_NON_WORKSHEET_PIVOT.into(), xml: rid.into() });
-                    if kept_caches.insert(cache_id) {
+                    if kept_cache_ids.insert(id) {
                         p.elements.push(PreservedXml {
                             slot: SLOT_NON_WORKSHEET_PIVOT_CACHE.into(),
-                            xml: format!("<pivotCache xmlns:r=\"{NS_REL}\" cacheId=\"{cache_id}\" r:id=\"{}\"/>", esc_attr(&cache.id)),
+                            xml: format!("<pivotCache xmlns:r=\"{NS_REL}\" cacheId=\"{id}\" r:id=\"{}\"/>", esc_attr(&cache.id)),
                         });
+                        if extended {
+                            kept_x15_refs.insert((cache.id.as_str(), id));
+                        }
                     }
                 }
                 Err(why) => cx.warn(format!("the workbook: non-worksheet PivotTable {} was dropped: {why}", root.target)),
             }
         }
+        kept_x15_refs
     }
 
     /// Preserves workbook timeline caches (`x15:timelineCacheRefs`) and any dedicated timeline

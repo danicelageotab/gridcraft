@@ -155,6 +155,7 @@ pub(crate) fn keep_workbook(
     slicer_caches: &HashSet<&str>,
     timeline_caches: &HashSet<String>,
     timeline_pivot_caches: &HashSet<String>,
+    non_worksheet_pivot_caches: &HashSet<(&str, u32)>,
 ) {
     let Some(list) = ext_lst else { return };
     let mut kept: Vec<String> = vec![];
@@ -164,14 +165,14 @@ pub(crate) fn keep_workbook(
             || is_kept_timeline_ext(ext, crate::passthrough::EXT_WB_TIMELINE_CACHES, "timelineCacheRefs", "timelineCacheRef", |id| {
                 timeline_caches.contains(id)
             })
-            || is_kept_pivot_caches_ext(ext, crate::passthrough::EXT_WB_TIMELINE_PIVOT_CACHES, "timelineCachePivotCaches", |id| {
+            || is_kept_pivot_caches_ext(ext, crate::passthrough::EXT_WB_TIMELINE_PIVOT_CACHES, "timelineCachePivotCaches", |id, _| {
                 timeline_pivot_caches.contains(id)
             })
             || is_kept_timeline_ext(ext, crate::passthrough::EXT_NON_WORKSHEET_PIVOTS, "pivotTableReferences", "pivotTableReference", |id| {
                 p.elements.iter().any(|e| e.slot == crate::passthrough::SLOT_NON_WORKSHEET_PIVOT && e.xml == id)
             })
-            || is_kept_pivot_caches_ext(ext, crate::passthrough::EXT_NON_WORKSHEET_PIVOT_CACHES, "pivotCaches", |id| {
-                p.rels.iter().any(|r| r.id == id)
+            || is_kept_pivot_caches_ext(ext, crate::passthrough::EXT_NON_WORKSHEET_PIVOT_CACHES, "pivotCaches", |id, cache_id| {
+                non_worksheet_pivot_caches.contains(&(id, cache_id))
             })
         {
             continue;
@@ -282,7 +283,7 @@ fn is_kept_timeline_ext(ext: &El, want_uri: &str, list: &str, item: &str, names_
 }
 
 /// Whether the workbook pivot cache registry was kept by passthrough.
-fn is_kept_pivot_caches_ext(ext: &El, want_uri: &str, list: &str, names_part: impl Fn(&str) -> bool) -> bool {
+fn is_kept_pivot_caches_ext(ext: &El, want_uri: &str, list: &str, names_part: impl Fn(&str, u32) -> bool) -> bool {
     let blank = |e: &El| e.text.trim().is_empty();
     let [l] = ext.children.as_slice() else { return false };
     matches!(ext.attrs.as_slice(), [(k, u)] if k == "uri" && u.trim().eq_ignore_ascii_case(want_uri))
@@ -292,7 +293,10 @@ fn is_kept_pivot_caches_ext(ext: &El, want_uri: &str, list: &str, names_part: im
         && blank(l)
         && !l.children.is_empty()
         && l.children.iter().all(|i| {
-            i.name == "pivotCache" && i.children.is_empty() && blank(i) && i.attr_u32("cacheId").is_some() && i.attr("id").is_some_and(&names_part)
+            i.name == "pivotCache"
+                && i.children.is_empty()
+                && blank(i)
+                && i.attr("id").zip(i.attr_u32("cacheId")).is_some_and(|(id, cache_id)| names_part(id, cache_id))
         })
 }
 
