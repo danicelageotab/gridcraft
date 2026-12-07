@@ -2079,6 +2079,7 @@ fn x101_image_mime(declared: &str, payload: &[u8], mime: &str) {
         data: payload.to_vec().into(),
         mime: "image/png".into(),
         alt: String::new(),
+        rotation: 0.0,
     });
     let mut u = Unpacked::new(&write_xlsx(&wb).unwrap());
     let data = u.parts.remove("xl/media/image1.png").unwrap();

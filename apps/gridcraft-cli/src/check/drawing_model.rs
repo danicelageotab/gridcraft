@@ -155,7 +155,7 @@ macro_rules! drawing_fields {
 drawing_fields!(Anchor: cell, dx, dy, width, height, mode);
 drawing_fields!(Shape: kind, anchor, fill, line, text, format.no_line, format.font_size, format.bold, format.italic, format.font, format.text_color,
     format.text_outline, format.text_shadow, format.align, format.anchor, format.rtl, format.left_indent, rotation);
-drawing_fields!(Image: anchor, data, mime, alt);
+drawing_fields!(Image: anchor, data, mime, alt, rotation);
 drawing_fields!(DrawingGroup: name, anchor, child_offset, child_extent, flip, rotation, member_rotations, members);
 drawing_fields!(FormControl: kind, anchor, name, text, link, value, min, max, step, page, horizontal, action, print, locked, list_range, selected,
     drop_lines, drop_style, drop_display, drop_vml_display, checked, no_three_d, check_lock_text, check_vml_lock_text, check_vml_wrap_tight,
@@ -192,6 +192,7 @@ mod tests {
             data: Arc::new(vec![0, pixel]),
             mime: "image/png".into(),
             alt: String::new(),
+            rotation: 0.0,
         });
         let mut members = vec![DrawingRef::Shape(id), DrawingRef::Image(id + 1)];
         if reversed {

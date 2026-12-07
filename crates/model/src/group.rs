@@ -263,6 +263,17 @@ impl Sheet {
         self.groups.iter().find(|g| g.members.contains(&r)).map(|g| g.id)
     }
 
+    /// Whether `r` is a direct group member whose stored anchor holds the quarter-turned
+    /// (axis-swapped) box from `ChildTransform::leaf_box` rather than its pre-rotation box.
+    /// Renderers unswap the box about its centre before applying the member's own rotation.
+    pub fn grouped_member_swaps_axes(&self, r: DrawingRef) -> bool {
+        self.groups
+            .iter()
+            .find(|g| g.members.contains(&r))
+            .and_then(|g| g.member_rotations.iter().find(|(m, _)| *m == r).map(|&(_, rot)| rot))
+            .is_some_and(crate::group_projection::leaf_swaps_axes)
+    }
+
     /// The outermost group holding `r` (`None` when `r` isn't grouped).
     pub fn outer_group(&self, r: DrawingRef) -> Option<u32> {
         let mut cur = self.parent_group(r)?;

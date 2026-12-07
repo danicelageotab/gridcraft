@@ -357,6 +357,7 @@ fn sample() -> Workbook {
         data: png.into(),
         mime: "image/png".into(),
         alt: "Logo \"x\"".into(),
+        rotation: 0.0,
     });
     s.shapes.push(Shape {
         math: Default::default(),
