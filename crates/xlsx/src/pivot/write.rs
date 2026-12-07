@@ -941,6 +941,13 @@ impl PivotWriter {
         for (si, name) in &self.preserved_names {
             block(*si, name);
         }
+        if let Some(kept) = &wb.preserved {
+            for part in kept.parts.iter().filter(|p| p.content_type == CT_PIVOT_TABLE) {
+                if let Some(name) = pivot_part_name(&part.data) {
+                    names.block(&name);
+                }
+            }
+        }
         let original = |p: &Pending| &wb.sheets[p.sheet].pivots[p.idx].name;
         for p in &self.pending {
             names.reserve(original(p));

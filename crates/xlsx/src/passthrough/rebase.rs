@@ -1,5 +1,5 @@
 use super::read::{apply_note_fills, first_free_block, merge_vml, relids_in};
-use super::write::{NameMap, attach, part_rels_xml, reachable_in, remap, sheet_owned_parts, write_parts};
+use super::write::{NameMap, attach, part_rels_xml, reachable_in, remap, sheet_owned_parts, timeline_key, write_parts};
 use super::*;
 
 /// A sheet's kept content being written.
@@ -36,7 +36,7 @@ impl<'a> SheetKept<'a> {
             .collect();
         let mut live_timeline_names = HashSet::new();
         for q in &mut owned {
-            if !q.content_type.eq_ignore_ascii_case("application/vnd.ms-excel.timeline+xml") {
+            if !q.content_type.eq_ignore_ascii_case(CT_TIMELINE) {
                 continue;
             }
             match filter_timeline_part(&q.data, live_timeline_caches) {
@@ -222,7 +222,7 @@ impl<'a> SheetKept<'a> {
             return false;
         }
         match name {
-            Some(n) => self.live_timeline_names.contains(&n.to_ascii_lowercase()),
+            Some(n) => self.live_timeline_names.contains(&n.to_lowercase()),
             None => !self.live_timeline_names.is_empty(),
         }
     }
@@ -248,6 +248,7 @@ fn filter_timeline_part(data: &[u8], live_caches: &HashSet<String>) -> Option<(O
     let mut kept_any = false;
     let mut dropped_any = false;
     let mut skip_depth: usize = 0;
+    let mut depth = 0usize;
     let timeline_keep = |e: &BytesStart<'_>| -> Option<Option<String>> {
         let mut cache = None;
         let mut name = None;
@@ -255,9 +256,9 @@ fn filter_timeline_part(data: &[u8], live_caches: &HashSet<String>) -> Option<(O
             let a = a.ok()?;
             let local_k = a.key.local_name();
             if local_k.as_ref() == "cache" {
-                cache = a.normalized_value(XmlVersion::Explicit1_0).ok().map(|v| v.to_ascii_lowercase());
+                cache = a.normalized_value(XmlVersion::Explicit1_0).ok().map(|v| timeline_key(&v));
             } else if local_k.as_ref() == "name" {
-                name = a.normalized_value(XmlVersion::Explicit1_0).ok().map(|v| v.to_ascii_lowercase());
+                name = a.normalized_value(XmlVersion::Explicit1_0).ok().map(|v| timeline_key(&v));
             }
         }
         Some(cache.filter(|c| live_caches.contains(c)).map(|_| name.unwrap_or_default()))
@@ -276,12 +277,13 @@ fn filter_timeline_part(data: &[u8], live_caches: &HashSet<String>) -> Option<(O
         }
         match ev {
             Event::Eof => break,
-            Event::Start(e) if e.name().local_name().as_ref() == "timeline" => match timeline_keep(&e)? {
+            Event::Start(e) if depth == 1 && e.local_name().as_ref() == "timeline" => match timeline_keep(&e)? {
                 Some(name) => {
                     kept_any = true;
                     if !name.is_empty() {
                         live_names.push(name);
                     }
+                    depth += 1;
                     writer.write_event(Event::Start(e)).ok()?;
                 }
                 None => {
@@ -289,7 +291,7 @@ fn filter_timeline_part(data: &[u8], live_caches: &HashSet<String>) -> Option<(O
                     skip_depth = 1;
                 }
             },
-            Event::Empty(e) if e.name().local_name().as_ref() == "timeline" => match timeline_keep(&e)? {
+            Event::Empty(e) if depth == 1 && e.local_name().as_ref() == "timeline" => match timeline_keep(&e)? {
                 Some(name) => {
                     kept_any = true;
                     if !name.is_empty() {
@@ -299,6 +301,15 @@ fn filter_timeline_part(data: &[u8], live_caches: &HashSet<String>) -> Option<(O
                 }
                 None => dropped_any = true,
             },
+            Event::Start(e) => {
+                depth += 1;
+                writer.write_event(Event::Start(e)).ok()?;
+            }
+            Event::End(e) => {
+                depth -= 1;
+                writer.write_event(Event::End(e)).ok()?;
+            }
+            Event::Decl(_) if matches!(text, Cow::Owned(_)) => writer.get_mut().extend_from_slice(XML_DECL.as_bytes()),
             ev => writer.write_event(ev).ok()?,
         }
         buf.clear();

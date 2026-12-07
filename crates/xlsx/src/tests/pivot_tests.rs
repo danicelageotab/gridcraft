@@ -5478,6 +5478,238 @@ fn timeline_package(pivot_attr_xml: &str, extra_pt_attr: &str, source_name_xml: 
     ])
 }
 
+const TIMELINE_CACHE_PART: &str = "xl/timelineCaches/timelineCache1.xml";
+const NON_WORKSHEET_TIMELINE_BINDING: &str = r#"<pivotTable tabId="4294967295" name="PivotChartDates"/>"#;
+
+fn timeline_variant(edit: impl FnOnce(&mut HashMap<String, Vec<u8>>)) -> Vec<u8> {
+    let mut parts = unzip(&timeline_package("PivotSales", "", "Date"));
+    edit(&mut parts);
+    let mut entries: Vec<_> = parts.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    entries.sort_unstable_by_key(|(k, _)| *k);
+    super::make_zip(&entries)
+}
+
+fn replace_xml(parts: &mut HashMap<String, Vec<u8>>, part: &str, old: &str, new: &str) {
+    let bytes = parts.get_mut(part).unwrap();
+    let text = std::str::from_utf8(bytes).unwrap();
+    assert!(text.contains(old), "fixture is missing {old} in {part}");
+    *bytes = text.replacen(old, new, 1).into_bytes();
+}
+
+fn extension_child<'a>(root: &'a xml::El, uri: &str, name: &str) -> &'a xml::El {
+    root.child("extLst").unwrap().kids("ext").find(|e| e.attr("uri").is_some_and(|u| u.eq_ignore_ascii_case(uri))).unwrap().child(name).unwrap()
+}
+
+fn related_part(pkg: &mut crate::package::Package<'_>, owner: &str, element: &xml::El, kind: &str) -> String {
+    let r = pkg.rels(owner).unwrap().into_iter().find(|r| Some(r.id.as_str()) == element.attr("id")).unwrap();
+    assert!(!r.external);
+    assert_eq!(r.kind, kind);
+    assert!(pkg.has(&r.target), "missing relationship target {}", r.target);
+    r.target
+}
+
+/// Check the actual relationship targets, not just that XML tokens occur somewhere in the ZIP.
+fn assert_timeline_package(bytes: &[u8], sheet_no: usize) -> (xml::El, String) {
+    use crate::passthrough::{EXT_SHEET_TIMELINES, EXT_WB_TIMELINE_CACHES, EXT_WB_TIMELINE_PIVOT_CACHES};
+    let mut pkg = crate::package::Package::open(bytes).unwrap();
+    let workbook = xml::parse(&pkg.read("xl/workbook.xml").unwrap().unwrap()).unwrap();
+    let sheet = related_part(&mut pkg, "xl/workbook.xml", workbook.child("sheets").unwrap().kids("sheet").nth(sheet_no).unwrap(), "worksheet");
+    let ws = xml::parse(&pkg.read(&sheet).unwrap().unwrap()).unwrap();
+    let view_ref = extension_child(&ws, EXT_SHEET_TIMELINES, "timelineRefs").child("timelineRef").unwrap();
+    let view = related_part(&mut pkg, &sheet, view_ref, "timeline");
+    assert!(view.starts_with("xl/timelines/"));
+    let view = xml::parse(&pkg.read(&view).unwrap().unwrap()).unwrap();
+    let view = view.child("timeline").unwrap();
+    let drawing = related_part(&mut pkg, &sheet, ws.child("drawing").unwrap(), "drawing");
+    let drawing = String::from_utf8(pkg.read(&drawing).unwrap().unwrap()).unwrap();
+    assert!(drawing.contains(r#"<sle15:timeslicer name="Date""#), "{drawing}");
+    assert_eq!(view.attr("name"), Some("Date"));
+
+    let owner = "xl/workbook.xml";
+    let cache_ref = extension_child(&workbook, EXT_WB_TIMELINE_CACHES, "timelineCacheRefs").child("timelineCacheRef").unwrap();
+    let cache = related_part(&mut pkg, owner, cache_ref, "timelineCache");
+    assert!(cache.starts_with("xl/timelineCaches/"));
+    let cache_xml = String::from_utf8(pkg.read(&cache).unwrap().unwrap()).unwrap();
+    let cache = xml::parse(cache_xml.as_bytes()).unwrap();
+    assert_eq!(view.attr("cache"), cache.attr("name"));
+
+    let pivot_ref = extension_child(&workbook, EXT_WB_TIMELINE_PIVOT_CACHES, "timelineCachePivotCaches").child("pivotCache").unwrap();
+    let pivot_cache = related_part(&mut pkg, owner, pivot_ref, "pivotCacheDefinition");
+    assert_eq!(crate::pivot::x14_pivot_cache_id(&pkg.read(&pivot_cache).unwrap().unwrap()), cache.child("state").unwrap().attr_u32("pivotCacheId"));
+    (cache, cache_xml)
+}
+
+#[test]
+fn pivot_timeline_non_worksheet_and_detached_bindings_survive_two_saves() {
+    let original = "<pivotTables>\n    <pivotTable tabId=\"1\" name=\"PivotSales\"/>\n  </pivotTables>";
+    for tables in [format!("<pivotTables>{NON_WORKSHEET_TIMELINE_BINDING}</pivotTables>"), "<pivotTables/>".into(), String::new()] {
+        let mut bytes = timeline_variant(|parts| replace_xml(parts, TIMELINE_CACHE_PART, original, &tables));
+        for _ in 0..2 {
+            let (wb, _) = read_xlsx(&bytes).unwrap();
+            bytes = write_xlsx(&wb).unwrap();
+            let (_, cache) = assert_timeline_package(&bytes, 0);
+            if !tables.is_empty() {
+                assert!(cache.contains(&tables), "{cache}");
+            } else {
+                assert!(!cache.contains("pivotTables"), "{cache}");
+            }
+        }
+        // With no owner, even an opaque or unbound cache and its dedicated PivotCache must go.
+        let (mut wb, _) = read_xlsx(&bytes).unwrap();
+        wb.sheets.push(Arc::new(Sheet::new("Cover")));
+        wb.sheets.remove(0);
+        for _ in 0..2 {
+            let bytes = write_xlsx(&wb).unwrap();
+            let parts = unzip(&bytes);
+            assert!(
+                !parts.keys().any(|p| ["xl/timelines/", "xl/timelineCaches/", "xl/drawings/", "xl/pivotCache/"].iter().any(|dir| p.starts_with(dir)))
+            );
+            for path in ["xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/worksheets/sheet1.xml", "[Content_Types].xml"] {
+                assert!(!std::str::from_utf8(&parts[path]).unwrap().contains("timeline"), "stale link in {path}");
+            }
+            (wb, _) = read_xlsx(&bytes).unwrap();
+        }
+    }
+}
+
+#[test]
+fn pivot_timeline_mixed_bindings_follow_renamed_worksheet_pivot_across_two_saves() {
+    let raw = timeline_variant(|parts| {
+        replace_xml(parts, TIMELINE_CACHE_PART, "</pivotTables>", &format!("{NON_WORKSHEET_TIMELINE_BINDING}</pivotTables>"));
+        let cache = parts.get_mut(TIMELINE_CACHE_PART).unwrap();
+        let utf16 = std::str::from_utf8(cache).unwrap().replace("encoding=\"UTF-8\"", "encoding=\"UTF-16\"");
+        *cache = [0xff, 0xfe].into_iter().chain(utf16.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    });
+    let (mut wb, _) = read_xlsx(&raw).unwrap();
+    let sheet = wb.sheet_mut(0).unwrap();
+    sheet.name = "Sales History".into();
+    sheet.pivots[0].name = "Sales by _x0041_ & Date".into();
+    wb.rewrite_references(&|_, e| gridcraft_formula::adjust::rename_sheet(e, "Data", "Sales History"));
+    let mut cover = Sheet::new("Cover");
+    cover.file_id = 1;
+    wb.sheets.insert(0, Arc::new(cover));
+
+    for _ in 0..2 {
+        let bytes = write_xlsx(&wb).unwrap();
+        let (cache, cache_xml) = assert_timeline_package(&bytes, 1);
+        assert!(cache_xml.contains(NON_WORKSHEET_TIMELINE_BINDING), "{cache_xml}");
+        assert!(cache_xml.contains("encoding=\"UTF-8\""), "{cache_xml}");
+        let bindings: Vec<_> = cache.child("pivotTables").unwrap().kids("pivotTable").collect();
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[0].attr("tabId"), Some("2"));
+        assert_eq!(xml::decode_xstring(bindings[0].attr("name").unwrap()), "Sales by _x0041_ & Date");
+        (wb, _) = read_xlsx(&bytes).unwrap();
+        let sheet = wb.sheet(1).unwrap();
+        assert_eq!(sheet.file_id, 2);
+        assert_eq!(sheet.name, "Sales History");
+        assert_eq!(sheet.pivots[0].name, "Sales by _x0041_ & Date");
+    }
+}
+
+#[test]
+fn pivot_timeline_keeps_workbook_rooted_pivot_and_cache_relationships() {
+    use crate::passthrough::{EXT_NON_WORKSHEET_PIVOT_CACHES, EXT_NON_WORKSHEET_PIVOTS, NS_X15};
+    let mut bytes = timeline_variant(|parts| {
+        replace_xml(parts, TIMELINE_CACHE_PART, r#"<pivotTable tabId="1" name="PivotSales"/>"#, NON_WORKSHEET_TIMELINE_BINDING);
+        let table = std::str::from_utf8(&parts["xl/pivotTables/pivotTable1.xml"]).unwrap().replace("PivotSales", "PivotChartDates");
+        let table = table.replace(r#"cacheId="1""#, r#"cacheId="8""#).replace("D1:E5", "A1:B5");
+        parts.insert("xl/pivotTables/pivotTable2.xml".into(), table.into_bytes());
+        let cache =
+            std::str::from_utf8(&parts["xl/pivotCache/pivotCacheDefinition1.xml"]).unwrap().replace(r#"pivotCacheId="1""#, r#"pivotCacheId="80""#);
+        parts.insert("xl/pivotCache/pivotCacheDefinition2.xml".into(), cache.into_bytes());
+        replace_xml(
+            parts,
+            "[Content_Types].xml",
+            "</Types>",
+            r#"
+  <Override PartName="/xl/pivotTables/pivotTable2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml"/>
+  <Override PartName="/xl/pivotCache/pivotCacheDefinition2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml"/>
+</Types>"#,
+        );
+        replace_xml(
+            parts,
+            "xl/_rels/workbook.xml.rels",
+            "</Relationships>",
+            r#"
+  <Relationship Id="rId20" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable" Target="pivotTables/pivotTable2.xml"/>
+  <Relationship Id="rId21" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="pivotCache/pivotCacheDefinition2.xml"/>
+</Relationships>"#,
+        );
+        replace_xml(
+            parts,
+            "xl/workbook.xml",
+            "</extLst>",
+            &format!(
+                r#"
+  <ext uri="{EXT_NON_WORKSHEET_PIVOTS}" xmlns:x15="{NS_X15}"><x15:pivotTableReferences><x15:pivotTableReference r:id="rId20"/></x15:pivotTableReferences></ext>
+  <ext uri="{EXT_NON_WORKSHEET_PIVOT_CACHES}" xmlns:x15="{NS_X15}"><x15:pivotCaches><pivotCache cacheId="8" r:id="rId21"/></x15:pivotCaches></ext>
+</extLst>"#
+            ),
+        );
+    });
+    for _ in 0..2 {
+        let (wb, report) = read_xlsx(&bytes).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        bytes = write_xlsx(&wb).unwrap();
+        assert!(assert_timeline_package(&bytes, 0).1.contains(NON_WORKSHEET_TIMELINE_BINDING));
+        let mut pkg = crate::package::Package::open(&bytes).unwrap();
+        let owner = "xl/workbook.xml";
+        let book = xml::parse(&pkg.read(owner).unwrap().unwrap()).unwrap();
+        let pt_ref = extension_child(&book, EXT_NON_WORKSHEET_PIVOTS, "pivotTableReferences").child("pivotTableReference").unwrap();
+        let cache_ref = extension_child(&book, EXT_NON_WORKSHEET_PIVOT_CACHES, "pivotCaches").child("pivotCache").unwrap();
+        let pt = related_part(&mut pkg, owner, pt_ref, "pivotTable");
+        let pt = xml::parse(&pkg.read(&pt).unwrap().unwrap()).unwrap();
+        assert_eq!(pt.attr("name"), Some("PivotChartDates"));
+        assert_eq!(pt.attr_u32("cacheId"), cache_ref.attr_u32("cacheId"));
+        let cache = related_part(&mut pkg, owner, cache_ref, "pivotCacheDefinition");
+        assert_eq!(crate::pivot::x14_pivot_cache_id(&pkg.read(&cache).unwrap().unwrap()), Some(80));
+    }
+}
+
+#[test]
+fn pivot_timeline_keeps_valid_sheet_ref_and_fallback_relationship_across_two_saves() {
+    let mut bytes = timeline_variant(|parts| {
+        replace_xml(parts, "xl/worksheets/sheet1.xml", "</x15:timelineRefs>", r#"<x15:timelineRef r:id="Missing"/></x15:timelineRefs>"#);
+        parts.insert("xl/drawings/drawing1.xml".into(), br#"
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+          xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+          xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+  <xdr:twoCellAnchor>
+    <xdr:from><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+    <xdr:to><xdr:col>9</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>7</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+    <mc:AlternateContent>
+      <mc:Choice xmlns:sle15="http://schemas.microsoft.com/office/drawing/2012/timeslicer" Requires="sle15">
+        <xdr:graphicFrame>
+          <xdr:nvGraphicFramePr><xdr:cNvPr id="5" name="Date"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>
+          <xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm>
+          <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2012/timeslicer"><sle15:timeslicer name="Date"/></a:graphicData></a:graphic>
+        </xdr:graphicFrame>
+      </mc:Choice>
+      <mc:Fallback>
+        <xdr:sp><xdr:nvSpPr><xdr:cNvPr id="5" name="Fallback"><a:hlinkClick r:id="rId1"/></xdr:cNvPr><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr/></xdr:sp>
+      </mc:Fallback>
+    </mc:AlternateContent>
+    <xdr:clientData/>
+  </xdr:twoCellAnchor>
+</xdr:wsDr>"#.to_vec());
+        parts.insert("xl/drawings/_rels/drawing1.xml.rels".into(), br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/" TargetMode="External"/></Relationships>"#.to_vec());
+    });
+    for _ in 0..2 {
+        let (wb, _) = read_xlsx(&bytes).unwrap();
+        bytes = write_xlsx(&wb).unwrap();
+        assert_timeline_package(&bytes, 0);
+        let mut pkg = crate::package::Package::open(&bytes).unwrap();
+        let draw = "xl/drawings/drawing1.xml";
+        let xml = xml::parse(&pkg.read(draw).unwrap().unwrap()).unwrap();
+        let link = xml.path(&["twoCellAnchor", "AlternateContent", "Fallback", "sp", "nvSpPr", "cNvPr", "hlinkClick"]).unwrap();
+        let rels = pkg.rels(draw).unwrap();
+        let rel = rels.iter().find(|r| link.attr("id") == Some(&r.id)).unwrap();
+        assert!(rel.external);
+        assert_eq!(rel.target, "https://example.com/");
+    }
+}
+
 /// GEOAPP-1895 review #1 & #3: copying a sheet with a PivotTable and Timeline must not rebind
 /// `timelineCache*.xml` to the copied sheet and must not emit a dangling `<timeslicer>` frame on
 /// the copy (even if a caller left timeline `opaque_drawings` on a sheet without `SLOT_TIMELINE_REF`).

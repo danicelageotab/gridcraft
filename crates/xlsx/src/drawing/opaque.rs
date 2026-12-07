@@ -134,8 +134,19 @@ impl<'a> Reader<'a> {
         if target_el.path(&[nonvisual, "xdr:cNvPr"]).and_then(|p| p.attr("id")).is_none() {
             return Err("its nonvisual properties have no object ID".into());
         }
-        if matches!(object, Kind::Timeline(_)) {
-            self.kept.charge_opaque_drawing(xml.len())?;
+        let mut pending = vec![e];
+        let mut ids = Vec::new();
+        let mut distinct = HashSet::new();
+        while let Some(e) = pending.pop() {
+            for (k, id) in &e.attrs {
+                if k.starts_with("r:") && !id.is_empty() && distinct.insert(id.as_str()) {
+                    ids.push(id.as_str());
+                }
+            }
+            pending.extend(e.elements());
+        }
+        self.kept.charge_opaque_drawing(xml.len())?;
+        if matches!(object, Kind::Timeline(_)) && ids.is_empty() {
             return Ok((xml, OpaqueDrawingParts { roots: vec![], parts: vec![] }));
         }
         let rels = self
@@ -173,21 +184,9 @@ impl<'a> Reader<'a> {
             }
             Kind::Timeline(_) => None,
         };
-        let mut pending = vec![e];
-        let mut ids = Vec::new();
-        let mut distinct = HashSet::new();
-        while let Some(e) = pending.pop() {
-            for (k, id) in &e.attrs {
-                if k.starts_with("r:") && !id.is_empty() && distinct.insert(id.as_str()) {
-                    ids.push(id.as_str());
-                }
-            }
-            pending.extend(e.elements());
-        }
         let mut roots = Vec::with_capacity(ids.len());
         let mut parts = Vec::new();
         let mut seen = HashSet::new();
-        self.kept.charge_opaque_drawing(xml.len())?;
         for id in ids {
             let r = find(id)?;
             let next = self.kept.opaque_drawing_part(cx, self.owner, r, &seen)?;

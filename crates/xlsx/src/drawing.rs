@@ -263,6 +263,12 @@ fn drawing_objects<'a, 'b>(children: &'a [El], sources: impl Iterator<Item = &'b
             })
             .or_else(|| o.children.iter().position(|c| c.name == "Fallback"));
         if let Some((branch, raw)) = ix.and_then(|i| Some((o.children.get(i)?, source.elements().nth(i)?))) {
+            if opaque::is_timeline_ac(source)
+                && let Some(frame) = branch.child("graphicFrame")
+            {
+                out.push((frame, source));
+                continue;
+            }
             out.extend(branch.children.iter().zip(raw.elements()));
         }
     }
@@ -337,15 +343,6 @@ pub fn read_drawing(
             let place = Place { anchor, frame: sheet.anchor_rect(&anchor), parent: None };
             let obj_el = from_craft_el(&craft_a.object);
             let Some(source_obj) = opaque::source_anchor(source) else { continue };
-            if opaque::is_timeline_ac(source_obj) {
-                let obj_for_name =
-                    drawing_objects(std::slice::from_ref(&obj_el), std::iter::once(source_obj)).into_iter().next().map_or(&obj_el, |(o, _)| o);
-                if let Some(reference) = read_object(cx, &mut kept_objects, n, sheet, (obj_for_name, source_obj), place, 0)? {
-                    sheet.drawing_files.insert(reference, DrawingFile { anchor, placement: placement.clone() });
-                    sheet.drawing_order.insert(reference, n);
-                }
-                continue;
-            }
             for (obj, source) in drawing_objects(std::slice::from_ref(&obj_el), std::iter::once(source_obj)) {
                 if let Some(reference) = read_object(cx, &mut kept_objects, n, sheet, (obj, source), place, 0)? {
                     sheet.drawing_files.insert(reference, DrawingFile { anchor, placement: placement.clone() });

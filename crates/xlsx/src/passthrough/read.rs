@@ -792,6 +792,7 @@ impl KeptReader {
             }
         }
         self.keep_pivot_caches(cx, wb_xml, &wb_rels, &mut p, &mut seen);
+        self.keep_non_worksheet_pivots(cx, wb_xml, &wb_rels, &mut p, &mut seen);
         // Excel trusts the saved cell values only when both are present; without them it
         // recalculates everything on open, and links into closed workbooks come back as errors.
         if let Some(v) = wb_xml.child("fileVersion") {
@@ -983,6 +984,53 @@ impl KeptReader {
             cx.warn(format!(
                 "{no_model} PivotTable cache(s) on the workbook's Data Model were dropped with their PivotTables (kept as plain cells): the Data Model was not kept"
             ));
+        }
+    }
+
+    /// The workbook, not a worksheet, owns the PivotTable parts of non-worksheet PivotCharts.
+    /// Keep the x15 table and cache registries together with their relationship graphs.
+    fn keep_non_worksheet_pivots(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        wb_xml: &xml::El,
+        wb_rels: &[PreservedRel],
+        p: &mut Preserved,
+        seen: &mut HashSet<String>,
+    ) {
+        let ext = |uri: &str, child: &str| {
+            wb_xml.child("extLst")?.kids("ext").find(|e| e.attr("uri").is_some_and(|u| u.trim().eq_ignore_ascii_case(uri)))?.child(child)
+        };
+        let Some(tables) = ext(EXT_NON_WORKSHEET_PIVOTS, "pivotTableReferences") else { return };
+        let Some(caches) = ext(EXT_NON_WORKSHEET_PIVOT_CACHES, "pivotCaches") else { return };
+        let rel = |rid: &str, k: &str| wb_rels.iter().find(|r| r.id == rid && !r.external && is_kind(r, &[k]));
+        let caches: HashMap<_, _> =
+            caches.kids("pivotCache").filter_map(|e| Some((e.attr_u32("cacheId")?, rel(e.attr("id")?, "pivotCacheDefinition")?))).collect();
+        let mut kept_caches = HashSet::new();
+        for table in tables.kids("pivotTableReference") {
+            let Some(rid) = table.attr("id") else { continue };
+            let Some(root) = rel(rid, "pivotTable") else { continue };
+            let Some((cache_id, cache)) = cx
+                .pkg
+                .read_limited(&root.target, MAX_KEPT_PART)
+                .ok()
+                .flatten()
+                .and_then(|bytes| xml::first_start(&bytes, "pivotTableDefinition")?.attr_u32("cacheId"))
+                .and_then(|id| Some((id, *caches.get(&id)?)))
+            else {
+                continue;
+            };
+            match self.keep_through(cx, p, &[root.clone(), cache.clone()], seen, NON_WORKSHEET_PIVOT_GRAPH) {
+                Ok(()) => {
+                    p.elements.push(PreservedXml { slot: SLOT_NON_WORKSHEET_PIVOT.into(), xml: rid.into() });
+                    if kept_caches.insert(cache_id) {
+                        p.elements.push(PreservedXml {
+                            slot: SLOT_NON_WORKSHEET_PIVOT_CACHE.into(),
+                            xml: format!("<pivotCache xmlns:r=\"{NS_REL}\" cacheId=\"{cache_id}\" r:id=\"{}\"/>", esc_attr(&cache.id)),
+                        });
+                    }
+                }
+                Err(why) => cx.warn(format!("the workbook: non-worksheet PivotTable {} was dropped: {why}", root.target)),
+            }
         }
     }
 

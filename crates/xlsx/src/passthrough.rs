@@ -152,6 +152,15 @@ pub(crate) const EXT_WB_TIMELINE_CACHES: &str = "{D0CA8CA8-9F24-4464-BF8E-62219D
 pub(crate) const EXT_WB_TIMELINE_PIVOT_CACHES: &str = "{A2CB5862-8E78-49c6-8D9D-AF26E26ADB89}";
 /// Excel 2013 (`x15`) spreadsheetml namespace URI.
 pub(crate) const NS_X15: &str = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main";
+/// MS-XLSX CT_TimelineCachePivotTable: this is not a worksheet sheetId.
+const NON_WORKSHEET_TAB_ID: u32 = u32::MAX;
+/// Workbook extension registries for the PivotTables behind non-worksheet PivotCharts.
+pub(crate) const EXT_NON_WORKSHEET_PIVOTS: &str = "{983426D0-5260-488c-9760-48F4B6AC55F4}";
+pub(crate) const EXT_NON_WORKSHEET_PIVOT_CACHES: &str = "{841E416B-1EF1-43b6-AB56-02D37102CBD5}";
+pub(crate) const SLOT_NON_WORKSHEET_PIVOT: &str = "nonWorksheetPivot";
+const SLOT_NON_WORKSHEET_PIVOT_CACHE: &str = "nonWorksheetPivotCache";
+const CT_TIMELINE: &str = "application/vnd.ms-excel.timeline+xml";
+
 /// Relationship URI of a chart's user shapes drawing part.
 pub(crate) const REL_CHART_USER_SHAPES: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartUserShapes";
 /// Extension URI for `<asvg:svgBlip>` inside `<a:blip><a:extLst>`.
@@ -297,6 +306,8 @@ fn is_sheet_slot(slot: &str) -> bool {
 const PIVOT_TABLE_GRAPH: &[&str] = &["pivotTable", "pivotCacheDefinition"];
 /// Rewritten kinds a kept pivot cache reaches.
 const PIVOT_CACHE_GRAPH: &[&str] = &["pivotCacheDefinition", "pivotCacheRecords"];
+/// A workbook-rooted, non-worksheet PivotTable and its cache/records.
+const NON_WORKSHEET_PIVOT_GRAPH: &[&str] = &["pivotTable", "pivotCacheDefinition", "pivotCacheRecords"];
 /// The workbook's Data Model part (Power Pivot), kept byte for byte when its connections are.
 const DATA_MODEL_GRAPH: &[&str] = &["powerPivotData"];
 

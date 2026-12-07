@@ -296,6 +296,9 @@ pub struct WorkbookKept {
     timeline_cache_refs: Vec<String>,
     /// Kept workbook `<x15:timelineCachePivotCaches><pivotCache .../>` entries: (`cacheId`, new relationship id).
     timeline_pivot_caches: Vec<(u32, String)>,
+    /// The non-worksheet PivotTable registry and the cache registry it uses (both x15).
+    non_worksheet_pivots: Vec<String>,
+    non_worksheet_pivot_caches: Vec<(u32, String)>,
     /// Written package paths of kept `timelineCache*.xml` parts, patched once PivotTables finish.
     timeline_cache_parts: Vec<String>,
     /// Actual `x14:pivotCacheDefinition/@pivotCacheId` values inside kept workbook pivot caches
@@ -307,8 +310,14 @@ impl WorkbookKept {
     /// The `cacheId`s and `x14:pivotCacheDefinition/@pivotCacheId`s of kept pivot caches and
     /// dedicated timeline pivot caches (written PivotTables must not reuse them).
     pub fn pivot_cache_ids(&self) -> Vec<u32> {
-        let mut ids: Vec<u32> =
-            self.pivot_caches.iter().chain(&self.timeline_pivot_caches).map(|(id, _)| *id).chain(self.fixed_x14_cache_ids.iter().copied()).collect();
+        let mut ids: Vec<u32> = self
+            .pivot_caches
+            .iter()
+            .chain(&self.timeline_pivot_caches)
+            .chain(&self.non_worksheet_pivot_caches)
+            .map(|(id, _)| *id)
+            .chain(self.fixed_x14_cache_ids.iter().copied())
+            .collect();
         ids.sort_unstable();
         ids.dedup();
         ids
@@ -332,6 +341,20 @@ impl WorkbookKept {
     /// and `timelineCacheRefs`).
     pub fn timeline_exts(&self) -> String {
         let mut x = String::new();
+        if !self.non_worksheet_pivot_caches.is_empty() {
+            let _ = write!(x, "<ext uri=\"{EXT_NON_WORKSHEET_PIVOT_CACHES}\" xmlns:x15=\"{NS_X15}\"><x15:pivotCaches>");
+            for (id, rid) in &self.non_worksheet_pivot_caches {
+                let _ = write!(x, "<pivotCache cacheId=\"{id}\" r:id=\"{}\"/>", esc_attr(rid));
+            }
+            x.push_str("</x15:pivotCaches></ext>");
+        }
+        if !self.non_worksheet_pivots.is_empty() {
+            let _ = write!(x, "<ext uri=\"{EXT_NON_WORKSHEET_PIVOTS}\" xmlns:x15=\"{NS_X15}\"><x15:pivotTableReferences>");
+            for rid in &self.non_worksheet_pivots {
+                let _ = write!(x, "<x15:pivotTableReference r:id=\"{}\"/>", esc_attr(rid));
+            }
+            x.push_str("</x15:pivotTableReferences></ext>");
+        }
         if !self.timeline_pivot_caches.is_empty() {
             let _ = write!(x, "<ext uri=\"{EXT_WB_TIMELINE_PIVOT_CACHES}\" xmlns:x15=\"{NS_X15}\"><x15:timelineCachePivotCaches>");
             for (id, rid) in &self.timeline_pivot_caches {
@@ -647,28 +670,36 @@ pub fn write_workbook(wb: &Workbook, catalog: Option<&Workbook>, wb_rels: &mut R
             .filter_map(|part| xml::parse(&part.data).ok()?.attr_u32("cacheId"))
             .filter_map(|id| cache_of_id.get(&id).cloned()),
     );
-    // Timeline caches whose sheets were deleted or whose PivotTables will not be written are pruned
-    // along with any dedicated timeline pivot caches only they use.
+    let non_worksheet_caches = pivot_cache_slots(p, SLOT_NON_WORKSHEET_PIVOT_CACHE);
+    used_caches.extend(non_worksheet_caches.iter().map(|(_, r)| normalize(&r.target)));
+    // A live worksheet must still reference the cache. For ordinary worksheet bindings, at
+    // least one PivotTable must survive; detached caches and non-worksheet bindings are opaque.
     let used_timeline_caches: HashSet<String> = sheet_parts()
-        .filter(|part| part.content_type.eq_ignore_ascii_case("application/vnd.ms-excel.timeline+xml"))
+        .filter(|part| part.content_type.eq_ignore_ascii_case(CT_TIMELINE))
         .filter_map(|part| xml::parse(&part.data).ok())
-        .flat_map(|el| el.kids("timeline").filter_map(|t| t.attr("cache").map(str::to_ascii_lowercase)).collect::<Vec<_>>())
+        .flat_map(|el| el.kids("timeline").filter_map(|t| t.attr("cache").map(timeline_key)).collect::<Vec<_>>())
         .collect();
-    let surviving_pivots = surviving_timeline_pivots(wb, catalog, p, &used_caches, &cache_of_id);
+    let surviving_pivots =
+        if used_timeline_caches.is_empty() { HashSet::new() } else { surviving_timeline_pivots(wb, catalog, p, &used_caches, &cache_of_id) };
     let mut live_timeline_caches: HashSet<String> = HashSet::new();
     let mut used_timeline_pivot_ids: HashSet<u32> = HashSet::new();
     let mut unused_timeline_caches: Vec<&PreservedRel> = Vec::new();
     for r in p.rels.iter().filter(|r| !r.external && is_kind(r, &["timelineCache"])) {
         let target = normalize(&r.target);
         let parsed = p.parts.iter().find(|q| normalize(&q.name) == target).and_then(|q| xml::parse(&q.data).ok());
-        let cache_name = parsed.as_ref().and_then(|el| el.attr("name")).map(str::to_ascii_lowercase);
-        let has_live_pivot = parsed.as_ref().and_then(|el| el.child("pivotTables")).is_some_and(|pts| {
-            pts.kids("pivotTable")
-                .any(|pt| pt.attr_u32("tabId").zip(pt.attr("name")).is_some_and(|(t, n)| surviving_pivots.contains(&(t, n.to_ascii_lowercase()))))
+        let cache_name = parsed.as_ref().and_then(|el| el.attr("name")).map(timeline_key);
+        let has_live_binding = parsed.as_ref().and_then(|el| el.child("pivotTables")).is_none_or(|pts| {
+            let mut tables = pts.kids("pivotTable").peekable();
+            tables.peek().is_none()
+                || tables.any(|pt| {
+                    pt.attr_u32("tabId").is_some_and(|tab| {
+                        tab == NON_WORKSHEET_TAB_ID || pt.attr("name").is_some_and(|n| surviving_pivots.contains(&(tab, timeline_key(n))))
+                    })
+                })
         });
         if let Some(name) = cache_name
             && used_timeline_caches.contains(&name)
-            && has_live_pivot
+            && has_live_binding
         {
             live_timeline_caches.insert(name);
             if let Some(id) = parsed.as_ref().and_then(|el| el.child("state")).and_then(|s| s.attr_u32("pivotCacheId")) {
@@ -747,6 +778,15 @@ pub fn write_workbook(wb: &Workbook, catalog: Option<&Workbook>, wb_rels: &mut R
             fixed_x14_cache_ids.insert(x14_id);
         }
     }
+    let non_worksheet_pivot_caches = non_worksheet_caches
+        .into_iter()
+        .filter_map(|(id, rel)| {
+            let rid = ids.get(&rel.id)?.clone();
+            fixed_x14_cache_ids.extend(part_x14_id(&rel.target));
+            Some((id, rid))
+        })
+        .collect();
+    let non_worksheet_pivots = p.elements.iter().filter(|e| e.slot == SLOT_NON_WORKSHEET_PIVOT).filter_map(|e| ids.get(&e.xml).cloned()).collect();
     let timeline_pivot_caches: Vec<(u32, String)> = p
         .elements
         .iter()
@@ -775,6 +815,8 @@ pub fn write_workbook(wb: &Workbook, catalog: Option<&Workbook>, wb_rels: &mut R
         pivot_caches,
         timeline_cache_refs,
         timeline_pivot_caches,
+        non_worksheet_pivots,
+        non_worksheet_pivot_caches,
         timeline_cache_parts,
         fixed_x14_cache_ids,
         elements: p.elements.iter().filter(|e| e.slot == "externalReferences").filter_map(|e| remap(&e.xml, &ids)).collect(),
@@ -798,6 +840,23 @@ pub fn write_workbook(wb: &Workbook, catalog: Option<&Workbook>, wb_rels: &mut R
         kept.sheets.push(KeptSheet { before: s.before, name: s.name.clone(), visibility: s.visibility, rid, sheet_id: s.sheet_id });
     }
     kept
+}
+
+fn pivot_cache_slots<'a>(p: &'a Preserved, slot: &str) -> Vec<(u32, &'a PreservedRel)> {
+    p.elements
+        .iter()
+        .filter(|e| e.slot == slot)
+        .filter_map(|e| {
+            let x = xml::parse(e.xml.as_bytes()).ok()?;
+            let rid = x.attr("id")?;
+            Some((x.attr_u32("cacheId")?, p.rels.iter().find(|r| r.id == rid)?))
+        })
+        .collect()
+}
+
+/// Case-insensitive key for the ST_Xstring names in the timeline parts.
+pub(super) fn timeline_key(value: &str) -> String {
+    xml::decode_xstring(value).to_lowercase()
 }
 
 /// Whether `wb.sheets[si]` is a copied worksheet that must not inherit original sheet/timeline bindings.
@@ -853,7 +912,7 @@ fn surviving_timeline_pivots(
                     && by_id_ok
                     && let Some(name) = root.attr("name")
                 {
-                    surviving_tab_names.insert((sheet.file_id, name.to_ascii_lowercase()));
+                    surviving_tab_names.insert((sheet.file_id, timeline_key(name)));
                 }
             }
         }
@@ -863,7 +922,7 @@ fn surviving_timeline_pivots(
         let (Some(id), Some(old_tab), Some(old_name)) = (parts.next(), parts.next(), parts.next()) else { continue };
         let (Ok(pt_id), Ok(old_tab_id)) = (id.parse::<u32>(), old_tab.parse::<u32>()) else { continue };
         if surviving_pt_ids.contains(&pt_id) {
-            surviving_tab_names.insert((old_tab_id, old_name.to_ascii_lowercase()));
+            surviving_tab_names.insert((old_tab_id, old_name.to_lowercase()));
         }
     }
     surviving_tab_names
@@ -905,7 +964,7 @@ pub fn finish_timeline_caches(wb: &Workbook, sheet_ids: &[usize], pivots: &crate
                     && by_id_ok
                     && let Some(name) = root.attr("name")
                 {
-                    raw_tab_names.push(((sheet.file_id, name.to_ascii_lowercase()), (new_tab_id, name.to_string(), None)));
+                    raw_tab_names.push(((sheet.file_id, timeline_key(name)), (new_tab_id, xml::decode_xstring(name), None)));
                 }
             }
         }
@@ -916,7 +975,7 @@ pub fn finish_timeline_caches(wb: &Workbook, sheet_ids: &[usize], pivots: &crate
             let (Some(id), Some(old_tab), Some(old_name)) = (parts.next(), parts.next(), parts.next()) else { continue };
             let (Ok(pt_id), Ok(old_tab_id)) = (id.parse::<u32>(), old_tab.parse::<u32>()) else { continue };
             if let Some(target) = by_pt_id.get(&pt_id) {
-                by_tab_name.entry((old_tab_id, old_name.to_ascii_lowercase())).or_insert_with(|| target.clone());
+                by_tab_name.entry((old_tab_id, old_name.to_lowercase())).or_insert_with(|| target.clone());
             }
         }
     }
@@ -941,7 +1000,10 @@ fn patch_timeline_cache_xml(
     let linked_x14_cache_id: Option<u32> = xml::parse(data).ok().and_then(|el| {
         el.child("pivotTables")?.kids("pivotTable").find_map(|pt| {
             let (t, n) = pt.attr_u32("tabId").zip(pt.attr("name"))?;
-            by_tab_name.get(&(t, n.to_ascii_lowercase())).and_then(|(_, _, cid)| *cid)
+            if t == NON_WORKSHEET_TAB_ID {
+                return None;
+            }
+            by_tab_name.get(&(t, timeline_key(n))).and_then(|(_, _, cid)| *cid)
         })
     });
     let text = xml::to_utf8(data);
@@ -960,11 +1022,14 @@ fn patch_timeline_cache_xml(
             if local_k.as_ref() == "tabId" {
                 tab_id = a.normalized_value(XmlVersion::Explicit1_0).ok().and_then(|v| v.trim().parse::<u32>().ok());
             } else if local_k.as_ref() == "name" {
-                pt_name = a.normalized_value(XmlVersion::Explicit1_0).ok().map(Cow::into_owned);
+                pt_name = a.normalized_value(XmlVersion::Explicit1_0).ok().map(|v| timeline_key(&v));
             }
             attrs.push(a);
         }
-        let Some((new_tab, new_name, _)) = tab_id.zip(pt_name).and_then(|(t, n)| by_tab_name.get(&(t, n.to_ascii_lowercase()))) else {
+        if tab_id == Some(NON_WORKSHEET_TAB_ID) {
+            return Some(Some(e.to_owned()));
+        }
+        let Some((new_tab, new_name, _)) = tab_id.zip(pt_name).and_then(|key| by_tab_name.get(&key)) else {
             *changed = true;
             return Some(None);
         };
@@ -980,9 +1045,9 @@ fn patch_timeline_cache_xml(
                     out.push_attribute(a);
                 }
             } else if local_k.as_ref() == "name" {
-                if a.normalized_value(XmlVersion::Explicit1_0).ok().as_deref() != Some(new_name.as_str()) {
+                if a.normalized_value(XmlVersion::Explicit1_0).ok().is_none_or(|v| xml::decode_xstring(&v) != new_name.as_str()) {
                     *changed = true;
-                    out.push_attribute(Attribute { key: a.key, value: Cow::Owned(esc_attr(new_name)) });
+                    out.push_attribute(Attribute { key: a.key, value: Cow::Owned(esc_attr(&xml::encode_xstring(new_name))) });
                 } else {
                     out.push_attribute(a);
                 }
@@ -1010,6 +1075,7 @@ fn patch_timeline_cache_xml(
         }
         Some(out.into_owned())
     };
+    let mut path = Vec::new();
     loop {
         let ev = reader.read_event_into(&mut buf).ok()?;
         if skip_depth > 0 {
@@ -1022,23 +1088,39 @@ fn patch_timeline_cache_xml(
             buf.clear();
             continue;
         }
+        let pivot_tables = path == [true, true];
+        let cache_root = path == [true];
         match ev {
             Event::Eof => break,
-            Event::Start(e) if e.name().local_name().as_ref() == "pivotTable" => match rewrite_pivot(&e, &mut changed)? {
-                Some(patched) => writer.write_event(Event::Start(patched)).ok()?,
+            Event::Start(e) if pivot_tables && e.local_name().as_ref() == "pivotTable" => match rewrite_pivot(&e, &mut changed)? {
+                Some(patched) => {
+                    path.push(false);
+                    writer.write_event(Event::Start(patched)).ok()?;
+                }
                 None => skip_depth = 1,
             },
-            Event::Empty(e) if e.name().local_name().as_ref() == "pivotTable" => {
+            Event::Empty(e) if pivot_tables && e.local_name().as_ref() == "pivotTable" => {
                 if let Some(patched) = rewrite_pivot(&e, &mut changed)? {
                     writer.write_event(Event::Empty(patched)).ok()?;
                 }
             }
-            Event::Start(e) if e.name().local_name().as_ref() == "state" => {
+            Event::Start(e) if cache_root && e.local_name().as_ref() == "state" => {
+                path.push(false);
                 writer.write_event(Event::Start(rewrite_state(&e, &mut changed)?)).ok()?;
             }
-            Event::Empty(e) if e.name().local_name().as_ref() == "state" => {
+            Event::Empty(e) if cache_root && e.local_name().as_ref() == "state" => {
                 writer.write_event(Event::Empty(rewrite_state(&e, &mut changed)?)).ok()?;
             }
+            Event::Start(e) => {
+                let expected = if path.is_empty() { "timelineCacheDefinition" } else { "pivotTables" };
+                path.push(path.len() <= 1 && e.local_name().as_ref() == expected);
+                writer.write_event(Event::Start(e)).ok()?;
+            }
+            Event::End(e) => {
+                path.pop();
+                writer.write_event(Event::End(e)).ok()?;
+            }
+            Event::Decl(_) if matches!(text, Cow::Owned(_)) => writer.get_mut().extend_from_slice(XML_DECL.as_bytes()),
             ev => writer.write_event(ev).ok()?,
         }
         buf.clear();

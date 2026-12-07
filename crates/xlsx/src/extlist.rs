@@ -164,7 +164,15 @@ pub(crate) fn keep_workbook(
             || is_kept_timeline_ext(ext, crate::passthrough::EXT_WB_TIMELINE_CACHES, "timelineCacheRefs", "timelineCacheRef", |id| {
                 timeline_caches.contains(id)
             })
-            || is_kept_timeline_pivot_caches_ext(ext, |id| timeline_pivot_caches.contains(id))
+            || is_kept_pivot_caches_ext(ext, crate::passthrough::EXT_WB_TIMELINE_PIVOT_CACHES, "timelineCachePivotCaches", |id| {
+                timeline_pivot_caches.contains(id)
+            })
+            || is_kept_timeline_ext(ext, crate::passthrough::EXT_NON_WORKSHEET_PIVOTS, "pivotTableReferences", "pivotTableReference", |id| {
+                p.elements.iter().any(|e| e.slot == crate::passthrough::SLOT_NON_WORKSHEET_PIVOT && e.xml == id)
+            })
+            || is_kept_pivot_caches_ext(ext, crate::passthrough::EXT_NON_WORKSHEET_PIVOT_CACHES, "pivotCaches", |id| {
+                p.rels.iter().any(|r| r.id == id)
+            })
         {
             continue;
         }
@@ -192,15 +200,16 @@ pub(crate) fn read_sheet_ext(cx: &mut Ctx<'_>, ext: &El, slicer_parts: &HashSet<
     if crate::slicer::is_regenerated_ext(ext, true, |id| slicer_parts.contains(id)) {
         return;
     }
-    if is_kept_timeline_ext(ext, crate::passthrough::EXT_SHEET_TIMELINES, "timelineRefs", "timelineRef", |id| timeline_parts.contains(id)) {
+    if uri(ext).eq_ignore_ascii_case(crate::passthrough::EXT_SHEET_TIMELINES) {
         if let Some(list) = ext.child("timelineRefs") {
-            for item in list.kids("timelineRef") {
-                if let Some(id) = item.attr("id")
-                    && !cx.sheet_timeline_refs.iter().any(|existing| existing == id)
-                {
+            for id in list.kids("timelineRef").filter_map(|item| item.attr("id")) {
+                if timeline_parts.contains(id) && !cx.sheet_timeline_refs.iter().any(|existing| existing == id) {
                     cx.sheet_timeline_refs.push(id.to_string());
                 }
             }
+        }
+        if !is_kept_timeline_ext(ext, crate::passthrough::EXT_SHEET_TIMELINES, "timelineRefs", "timelineRef", |id| timeline_parts.contains(id)) {
+            dropped(&mut cx.sheet_exts_dropped, uri(ext));
         }
         return;
     }
@@ -272,14 +281,13 @@ fn is_kept_timeline_ext(ext: &El, want_uri: &str, list: &str, item: &str, names_
             .all(|i| i.name == item && i.children.is_empty() && blank(i) && matches!(i.attrs.as_slice(), [(k, id)] if k == "id" && names_part(id)))
 }
 
-/// Whether `ext` is `<x15:timelineCachePivotCaches>` whose `<pivotCache cacheId="..." r:id="..."/>`
-/// entries were all kept by passthrough.
-fn is_kept_timeline_pivot_caches_ext(ext: &El, names_part: impl Fn(&str) -> bool) -> bool {
+/// Whether the workbook pivot cache registry was kept by passthrough.
+fn is_kept_pivot_caches_ext(ext: &El, want_uri: &str, list: &str, names_part: impl Fn(&str) -> bool) -> bool {
     let blank = |e: &El| e.text.trim().is_empty();
     let [l] = ext.children.as_slice() else { return false };
-    matches!(ext.attrs.as_slice(), [(k, u)] if k == "uri" && u.trim().eq_ignore_ascii_case(crate::passthrough::EXT_WB_TIMELINE_PIVOT_CACHES))
+    matches!(ext.attrs.as_slice(), [(k, u)] if k == "uri" && u.trim().eq_ignore_ascii_case(want_uri))
         && blank(ext)
-        && l.name == "timelineCachePivotCaches"
+        && l.name == list
         && l.attrs.is_empty()
         && blank(l)
         && !l.children.is_empty()
