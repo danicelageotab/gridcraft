@@ -390,11 +390,64 @@ pub fn render_with_labels(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &d
     if !entries.is_empty() && area.ok() {
         area = draw_legend(&mut ctx, &entries, chart.legend, area);
     }
+    if let Some(ml) = &chart.plot_layout {
+        area = apply_plot_layout(ml, w, h, area);
+    }
     if area.ok() && !data.series.is_empty() {
         draw_kind(&mut ctx, chart, &data, area);
     }
     draw_user_shapes(&mut ctx, chart, &data, w, h);
     finalize(ctx.out, w, h)
+}
+
+/// Applies `<c:plotArea><c:layout><c:manualLayout>` fractions to the chart canvas `(w, h)`.
+fn apply_plot_layout(ml: &gridcraft_model::PlotAreaLayout, w: f32, h: f32, auto: Bx) -> Bx {
+    let x = match ml.x {
+        Some(v) if v.is_finite() => {
+            if ml.x_edge {
+                (v as f32) * w
+            } else {
+                auto.x + (v as f32) * w
+            }
+        }
+        _ => auto.x,
+    };
+    let y = match ml.y {
+        Some(v) if v.is_finite() => {
+            if ml.y_edge {
+                (v as f32) * h
+            } else {
+                auto.y + (v as f32) * h
+            }
+        }
+        _ => auto.y,
+    };
+    let pw = match ml.w {
+        Some(v) if v.is_finite() && v > 0.0 => {
+            if ml.w_edge {
+                (v as f32) * w - x
+            } else {
+                (v as f32) * w
+            }
+        }
+        _ => auto.w,
+    };
+    let ph = match ml.h {
+        Some(v) if v.is_finite() && v > 0.0 => {
+            if ml.h_edge {
+                (v as f32) * h - y
+            } else {
+                (v as f32) * h
+            }
+        }
+        _ => auto.h,
+    };
+    let x0 = x.clamp(0.0, w);
+    let y0 = y.clamp(0.0, h);
+    let x1 = (x + pw).clamp(x0, w);
+    let y1 = (y + ph).clamp(y0, h);
+    let bx = Bx { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    if bx.ok() { bx } else { auto }
 }
 
 fn draw_kind(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {

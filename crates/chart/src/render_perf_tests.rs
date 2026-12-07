@@ -321,6 +321,7 @@ fn many_points_with_max_dpt_styles_uses_logarithmic_lookup() {
         pivot_label_formats: vec![],
         area_style: Default::default(),
         user_shapes: vec![],
+        plot_layout: None,
     };
     let n = 20_000usize;
     let points: Vec<crate::PointStyleData> = (0..4096)

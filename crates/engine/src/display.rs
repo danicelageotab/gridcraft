@@ -89,18 +89,23 @@ pub(crate) fn conditional_font(font: &mut gridcraft_model::Font, st: &gridcraft_
     }
 }
 
-/// Resolves the base, table or PivotTable, and conditional styles in the order used by the grid.
-/// Use a separate conditional-format cache for each sheet.
-pub fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crate::cf::CfCache) -> CellLook {
-    use gridcraft_model::PatternType;
-
-    let mut style = if let Some(t) = sh.table_at(c) {
+/// Base style of cell `c` from static cell styles, tables, or PivotTables (before conditional formatting).
+pub fn base_style(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crate::cf::CfCache) -> gridcraft_model::Style {
+    if let Some(t) = sh.table_at(c) {
         crate::tables::table_cell_shown_style(wb, si, t, cf.table_edges(sh, t), c)
     } else if let Some(pt) = sh.pivot_at(c) {
         crate::pivot::pivot_cell_style(wb, sh, pt, c)
     } else {
         wb.styles.get(sh.style_id(c)).clone()
-    };
+    }
+}
+
+/// Resolves the base, table or PivotTable, and conditional styles in the order used by the grid.
+/// Use a separate conditional-format cache for each sheet.
+pub fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crate::cf::CfCache) -> CellLook {
+    use gridcraft_model::PatternType;
+
+    let mut style = base_style(wb, si, sh, c, cf);
     let conditional = cf.look(wb, si, c);
     if let Some(st) = conditional.as_ref().and_then(|l| l.style.as_ref()) {
         if st.fill.pattern != PatternType::None {
@@ -137,6 +142,39 @@ pub fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crat
     });
     let text_color = style.font.color.resolve(&wb.theme).unwrap_or([0, 0, 0]);
     CellLook { style, fill, text_color, conditional }
+}
+
+/// Live displayed text of a worksheet shape: evaluates `<xdr:sp textlink="...">` against the
+/// workbook when present, falling back to the cached `sp.text` if empty or invalid.
+pub fn shape_text<'a>(wb: &Workbook, sheet: usize, sp: &'a gridcraft_model::Shape) -> std::borrow::Cow<'a, str> {
+    let Some(link) = sp.text_link.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return std::borrow::Cow::Borrowed(&sp.text);
+    };
+    let expr = link.strip_prefix('=').unwrap_or(link).trim();
+    if expr.is_empty() {
+        return std::borrow::Cow::Borrowed(&sp.text);
+    }
+    let val = gridcraft_calc::evaluate(wb, sheet, CellRef::default(), expr);
+    if matches!(val, Value::Empty | Value::Error(_)) {
+        return std::borrow::Cow::Borrowed(&sp.text);
+    }
+    if let Value::Text(t) = val {
+        return if t.is_empty() { std::borrow::Cow::Borrowed(&sp.text) } else { std::borrow::Cow::Owned(t.to_string()) };
+    }
+    let code = linked_cell_num_fmt(wb, sheet, expr);
+    let formatted = format(&val, code.as_deref().unwrap_or("General"), wb).text;
+    if formatted.is_empty() { std::borrow::Cow::Borrowed(&sp.text) } else { std::borrow::Cow::Owned(formatted) }
+}
+
+fn linked_cell_num_fmt(wb: &Workbook, sheet: usize, expr: &str) -> Option<String> {
+    let gridcraft_formula::Expr::Ref(r) = gridcraft_formula::parse(expr).ok()? else { return None };
+    let si = match r.sheet_name() {
+        Some(name) => wb.sheet_index(name)?,
+        None => sheet,
+    };
+    let sh = wb.sheet(si)?;
+    let code = wb.styles.get(sh.style_id(r.range().start)).num_fmt.display_code(wb.region);
+    (!code.eq_ignore_ascii_case("general")).then(|| code.to_string())
 }
 
 /// Initial grid text, before clipping and expansion of repeat fills. The grid selects the
@@ -797,5 +835,42 @@ mod tests {
             expected[i] = false;
             assert_eq!(flags(&look.style.font), expected, "stated off: {i}");
         }
+    }
+
+    #[test]
+    fn shape_text_evaluates_cross_sheet_text_link_and_falls_back() {
+        use gridcraft_model::{Anchor, Color, Shape, ShapeKind};
+
+        let mut wb = Workbook::new();
+        wb.sheets.push(std::sync::Arc::new(Sheet::new("Top & Bottom Performers")));
+        wb.sheet_mut(1).unwrap().set_value(CellRef::new(9, 26), Value::text("Adjust the weight each rule has on the total score."));
+        let num_style = wb.styles.derive(gridcraft_model::StyleId::DEFAULT, |s| s.num_fmt = gridcraft_model::NumFmt::new("0.0%"));
+        wb.sheet_mut(1).unwrap().set_cell(CellRef::new(0, 0), gridcraft_model::Cell::styled(Value::Number(0.85), num_style));
+
+        let mut sp = Shape {
+            id: 1,
+            kind: ShapeKind::TextBox,
+            anchor: Anchor::default(),
+            fill: Color::Auto,
+            line: Color::Auto,
+            text: String::new(),
+            text_link: Some("'Top & Bottom Performers'!AA10".into()),
+            format: Default::default(),
+            rotation: 0.0,
+            math: Default::default(),
+        };
+        assert_eq!(shape_text(&wb, 0, &sp), "Adjust the weight each rule has on the total score.");
+
+        // Live link overrides stale cached text.
+        sp.text = "**Stale cached".into();
+        assert_eq!(shape_text(&wb, 0, &sp), "Adjust the weight each rule has on the total score.");
+
+        // Numeric linked cell uses its number format.
+        sp.text_link = Some("'Top & Bottom Performers'!A1".into());
+        assert_eq!(shape_text(&wb, 0, &sp), "85.0%");
+
+        // Empty or invalid target falls back to cached text.
+        sp.text_link = Some("'Top & Bottom Performers'!Z99".into());
+        assert_eq!(shape_text(&wb, 0, &sp), "**Stale cached");
     }
 }

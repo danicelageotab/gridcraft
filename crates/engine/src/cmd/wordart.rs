@@ -192,6 +192,7 @@ fn insert_word_art(s: &mut Session, p: &Json) -> Result<Json> {
         fill: Color::Auto,
         line: Color::Auto,
         text: text.clone(),
+        text_link: None,
         format: ShapeFormat { no_line: true, align: Some(ShapeTextAlign::Center), anchor: Some(ShapeTextAnchor::Middle), ..Default::default() },
         math: Default::default(),
         rotation: 0.0,

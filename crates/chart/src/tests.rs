@@ -64,6 +64,7 @@ fn chart(kind: ChartKind) -> Chart {
         pivot_label_formats: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        plot_layout: None,
     }
 }
 
@@ -2947,4 +2948,48 @@ fn narrow_style_9_bars_retain_visible_fill() {
         assert_eq!(narrow_bars.len(), count, "Direct unmerged path must emit all {count} bars individually for {kind:?}");
         assert!(narrow_bars.iter().all(Option::is_none), "Narrow style 9 bars must omit the 1 px white outline: {narrow_bars:?}");
     }
+}
+
+#[test]
+fn doughnut_plot_layout_sizes_and_positions_ring_inside_manual_box() {
+    let data = ChartData {
+        categories: vec!["Low".into(), "Mild".into(), "Mod".into(), "High".into()],
+        series: vec![series("Risk", &[8.0, 7.0, 4.0, 1.0], [0x2E, 0x9E, 0x4F, 0xFF], ChartKind::Doughnut)],
+        ..ChartData::default()
+    };
+    let mut auto_chart = chart(ChartKind::Doughnut);
+    auto_chart.title = Some(String::new());
+    auto_chart.legend = LegendPos::None;
+    auto_chart.data_labels = false;
+    auto_chart.hole_size = 65;
+
+    let mut manual_chart = auto_chart.clone();
+    manual_chart.plot_layout = Some(gridcraft_model::PlotAreaLayout {
+        x: Some(0.198896589438458),
+        y: Some(0.0109205809578753),
+        w: Some(0.61421336017511),
+        h: Some(0.94146812393152),
+        inner: true,
+        x_edge: true,
+        y_edge: true,
+        w_edge: false,
+        h_edge: false,
+    });
+
+    let wedge_bounds = |c: &Chart| -> (f32, f32, f32) {
+        let prims = render(c, &data, 96.0, 97.3, &ApproxMeasure);
+        prims
+            .iter()
+            .find_map(|p| match p {
+                Prim::Wedge { cx, cy, r_outer, .. } => Some((*cx, *cy, *r_outer)),
+                _ => None,
+            })
+            .expect("doughnut wedge")
+    };
+    let (_, _, auto_r) = wedge_bounds(&auto_chart);
+    let (cx, cy, manual_r) = wedge_bounds(&manual_chart);
+    assert!(manual_r < auto_r * 0.72, "manualLayout w=0.614 must shrink donut radius: manual={manual_r}, auto={auto_r}");
+    assert!((cx - 48.57).abs() < 0.5, "manualLayout must centre horizontally: cx={cx}");
+    assert!((cy - 46.86).abs() < 0.5, "manualLayout must centre vertically: cy={cy}");
+    assert!(manual_r <= 28.0, "donut must fit inside 70px cell height with margin: r={manual_r}");
 }

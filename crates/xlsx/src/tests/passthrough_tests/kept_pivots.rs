@@ -246,6 +246,7 @@ fn a_renamed_pivot_table_a_pivot_chart_names_is_not_kept() {
         pivot_label_formats: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        plot_layout: None,
     });
     sheet.pivots[0].name = "Renamed".into();
     let (saved, report) = crate::write_xlsx_named_with(&wb, crate::XlsxKind::Workbook, "Book.xlsx", Default::default()).unwrap();

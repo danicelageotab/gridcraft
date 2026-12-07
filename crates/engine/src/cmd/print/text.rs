@@ -353,7 +353,7 @@ pub(super) fn draw_text(pg: &mut Page, b: &Block, placement: TextPlacement<'_>) 
     }
     let direction = text_direction(st.align.reading_order.unwrap_or_default()).resolve(&text);
     let mut tw = gridcraft_pdf::text_width_with_direction(font, size, &text, direction);
-    if st.align.shrink && !wrap && tw > avail && tw > 0.0 {
+    if st.align.shrink && !wrap && st.align.rotation != 255 && tw > avail && tw > 0.0 {
         size = (size * avail / tw).max(1.0);
         tw = gridcraft_pdf::text_width_with_direction(font, size, &text, direction);
     }
@@ -433,16 +433,48 @@ pub(super) fn draw_text(pg: &mut Page, b: &Block, placement: TextPlacement<'_>) 
     }
     if rot == 255 {
         pg.save();
-        pg.clip_rect(b.text_x(clip_l, clip_r - clip_l), y, clip_r - clip_l, h);
-        // Vertical stacked text.
+        pg.clip_rect(b.text_x(x, w), y, w, h);
+        // Vertical stacked text (ECMA-376 textRotation="255").
         let stacked: String = lines.iter().map(|line| line.text.as_str()).collect();
         let chars: Vec<&str> = stacked.graphemes(true).take(500).collect();
-        let mut yy = y + pad + extents.map_or(size * 0.8, |e| e.0);
+        let mut v_size = size;
+        let mut v_line_h = line_h;
+        let mut v_ascent = extents.map_or(size * 0.8, |e| e.0);
+        let mut v_descent = extents.map_or(size * 0.22, |e| e.1);
+        let mut max_cw = chars.iter().map(|ch| gridcraft_pdf::text_width(font, v_size, ch)).fold(0.0f32, f32::max);
+        if st.align.shrink && !chars.is_empty() {
+            let avail_h = (h - 2.0 * pad).max(1.0);
+            let avail_w = (w - 2.0 * pad - indent).max(1.0);
+            let total_h = chars.len() as f32 * v_line_h;
+            let h_scale = if total_h > avail_h { avail_h / total_h } else { 1.0 };
+            let w_scale = if max_cw > avail_w { avail_w / max_cw } else { 1.0 };
+            let scale = h_scale.min(w_scale);
+            if scale < 1.0 {
+                let new_size = (v_size * scale * 0.97).max(1.0);
+                let ratio = new_size / v_size.max(0.01);
+                v_size = new_size;
+                v_line_h *= ratio;
+                v_ascent *= ratio;
+                v_descent *= ratio;
+                max_cw = chars.iter().map(|ch| gridcraft_pdf::text_width(font, v_size, ch)).fold(0.0f32, f32::max);
+            }
+        }
+        let n_chars = chars.len().max(1) as f32;
+        let mut yy = match st.align.v {
+            VAlign::Top => y + pad + v_ascent,
+            VAlign::Center | VAlign::Justify | VAlign::Distributed => y + (h - (n_chars - 1.0) * v_line_h - v_ascent - v_descent) / 2.0 + v_ascent,
+            VAlign::Bottom => y + h - pad - v_descent - (n_chars - 1.0) * v_line_h,
+        };
         for ch in chars {
-            let cw = gridcraft_pdf::text_width(font, size, ch);
-            pg.text_with_direction(Point::new(b.text_x(x + (w - cw) / 2.0, cw), yy), size, font, color, ch, direction);
-            yy += line_h;
-            if yy > y + h + line_h {
+            let cw = gridcraft_pdf::text_width(font, v_size, ch);
+            let cx = match h_align {
+                HAlign::Left => x + pad + indent + (max_cw - cw) / 2.0,
+                HAlign::Right => x + w - pad - indent - max_cw + (max_cw - cw) / 2.0,
+                _ => x + (w - cw) / 2.0,
+            };
+            pg.text_with_direction(Point::new(b.text_x(cx, cw), yy), v_size, font, color, ch, direction);
+            yy += v_line_h;
+            if yy > y + h + v_line_h {
                 break;
             }
         }

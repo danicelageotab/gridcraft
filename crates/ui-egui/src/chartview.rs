@@ -226,7 +226,7 @@ fn shape_default_text_color(sp: &gridcraft_engine::model::Shape, wb: &Workbook) 
 
 /// A shape's text with its formatting: size, bold/italic, typeface, colour, outline, horizontal
 /// alignment and vertical anchor.
-fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Shape, r: Rect, z: f32) {
+fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Shape, text: &str, r: Rect, z: f32) {
     use gridcraft_engine::model::{ShapeTextAlign, ShapeTextAnchor};
     let f = &sp.format;
     let text_box = sp.kind == ShapeKind::TextBox;
@@ -250,7 +250,7 @@ fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Sh
         italics: f.italic && theme::slants_italic(p.ctx(), name, f.bold),
         ..egui::TextFormat::simple(FontId::new(size, family), color)
     };
-    let mut job = egui::text::LayoutJob::simple_format(sp.text.clone(), format);
+    let mut job = egui::text::LayoutJob::simple_format(text.to_owned(), format);
     job.wrap.max_width = width;
     job.halign = match align {
         ShapeTextAlign::Left => egui::Align::LEFT,
@@ -426,8 +426,11 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
                 }
             }
         }
-        if label && !sp.text.is_empty() && !app.editing_text_box(sp.id) {
-            paint_shape_text(p, wb, sp, r, geo.z);
+        if label && !app.editing_text_box(sp.id) {
+            let text = gridcraft_engine::display::shape_text(wb, si, sp);
+            if !text.is_empty() {
+                paint_shape_text(p, wb, sp, &text, r, geo.z);
+            }
         }
         if sp.rotation != 0.0 {
             turn_painted(p, start, r.center(), sp.rotation);
@@ -962,6 +965,7 @@ pub(crate) mod tests {
             fill: Color::Rgb(0xCCF0FC),
             line: Color::Auto,
             text: "Light callout".into(),
+            text_link: None,
             format: Default::default(),
             rotation: 0.0,
             math: Default::default(),
