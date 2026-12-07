@@ -183,6 +183,21 @@ fn pivot_r7_m1_show_values_as_sets_a_base_item_and_the_dialog_edits_base_field_a
 }
 
 #[test]
+fn pivot_base_item_uses_the_source_label_even_when_it_matches_a_translation_key() {
+    let mut s = session();
+    s.execute("cell.set", json!({"cell": "B2", "input": "Save"})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "Sheet1!A1:D5", "destination": "Sheet1!F2", "rows": ["Region"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.valueSettings", json!({"showAs": "differenceFrom", "baseField": "Region", "baseItem": "Save"})).unwrap();
+    s.execute("selection.set", json!({"cell": "F2"})).unwrap();
+    let mut h = os_harness(s, egui::os::OperatingSystem::Windows);
+    h.state_mut().run("app.language.set", json!({"language": "es"})).unwrap();
+    h.state_mut().run_or_alert("pivot.valueSettings", json!({}));
+    h.state_mut().dialog.as_mut().unwrap().tab = "Show Values As".into();
+    h.run_steps(2);
+    assert!(h.get_all_by_role(egui::accesskit::Role::ComboBox).any(|n| n.value().as_deref() == Some("Save")));
+}
+
+#[test]
 fn pivot_r7_m2_grouping_dialog_folds_levels_and_keeps_numeric_and_manual_groups() {
     // Multi-level dates: one OrderDate entry with both levels, opened from either level.
     let mut h = with_pivot(&["OrderDate", "Region"], Some(json!({"field": "OrderDate", "by": ["years", "quarters"]})));
@@ -248,6 +263,26 @@ fn pivot_r7_m2_grouping_dialog_reads_a_staged_more_date_grouping() {
     click(&mut h, "Update");
     let p = pivot(&h);
     assert_eq!(p.rows.iter().map(|f| f.date_group).collect::<Vec<_>>(), [PivotDateGroup::Years, PivotDateGroup::Quarters, PivotDateGroup::Months]);
+}
+
+#[test]
+fn pivot_grouping_dialog_keeps_auto_bounds_and_explicit_values_when_reopened() {
+    let mut h = with_pivot(&["Sales"], None);
+    click(&mut h, "Defer Layout Update");
+    click(&mut h, "Sales ▾");
+    click(&mut h, "Group…");
+    set_dialog(&mut h, "end", json!("500"));
+    set_dialog(&mut h, "step", json!("100"));
+    ok(&mut h);
+    assert_eq!(pivot(&h).rows[0].numeric_group, None, "the grouping is staged, not applied");
+
+    click(&mut h, "Sales ▾");
+    click(&mut h, "Group…");
+    let vals = dialog_values(&h);
+    assert_eq!((&vals["mode"], &vals["start"], &vals["end"], &vals["step"]), (&json!("numeric"), &json!(""), &json!("500"), &json!("100")));
+    ok(&mut h);
+    click(&mut h, "Update");
+    assert_eq!(pivot(&h).rows[0].numeric_group, Some(PivotNumericGroup { start: 100.0, end: 500.0, step: 100.0 }));
 }
 
 const TOP_FUNCS: [&str; 6] =

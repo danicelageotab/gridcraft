@@ -16,6 +16,10 @@ fn sheet_index(s: &Session, name: &str) -> usize {
 /// PivotTable with `cached` as its source, Row on rows, Column on columns, Sum of Value, and one
 /// report filter per page field.
 fn with_pivot(cached: PivotCachedSource) -> Session {
+    with_pivot_and_report(cached, None)
+}
+
+fn with_pivot_and_report(cached: PivotCachedSource, report: Option<serde_json::Value>) -> Session {
     let mut s = Session::new();
     s.new_workbook();
     s.execute("sheet.rename", json!({"name": "Data"})).unwrap();
@@ -23,6 +27,10 @@ fn with_pivot(cached: PivotCachedSource) -> Session {
     s.execute("range.setValues", json!({"range": "D1", "values": [["Name", "Tax"], ["Cake", 1.21]]})).unwrap();
     s.execute("home.insertSheet", json!({"name": "Report"})).unwrap();
     s.execute("sheet.activate", json!({"sheet": "Report"})).unwrap();
+    // Seed imported report cells before installing the PivotTable: public edits protect its anchor.
+    if let Some(values) = report {
+        s.execute("range.setValues", json!({"range": "A4", "values": values})).unwrap();
+    }
     let pages = cached.fields.iter().filter(|f| f.name.starts_with("Page")).map(|f| PivotFilter { source_col: f.name.clone(), ..Default::default() });
     let pt = PivotTable {
         name: "PT".into(),
@@ -226,8 +234,7 @@ fn consolidation_refuses_to_overwrite_its_second_source_range() {
     if let PivotCacheKind::Consolidation(c) = &mut cached.kind {
         c.ranges[1].source = "Report!$A$4:$B$5".into();
     }
-    let mut s = with_pivot(cached);
-    s.execute("range.setValues", json!({"range":"A4","values":[["Name","Tax"],["Cake",1.21]]})).unwrap();
+    let mut s = with_pivot_and_report(cached, Some(json!([["Name", "Tax"], ["Cake", 1.21]])));
     let before = pt(&s).cached;
     let e = s.execute("pivot.refresh", json!({"replace":true})).unwrap_err().to_string();
     assert!(e.contains("can't overlap its source data"), "{e}");
@@ -242,24 +249,26 @@ fn scenario_without_records_refuses_refresh_and_layout_and_keeps_stored_appearan
     cached.kind = PivotCacheKind::Scenario;
     cached.options.save_data = Some(false);
     cached.options.refresh_on_load = Some(true);
-    let mut s = with_pivot(cached);
-    s.execute("range.setValues", json!({"range":"A4","values":[["Stored report"]]})).unwrap();
+    let mut s = with_pivot_and_report(cached, Some(json!([["Stored report"]])));
     let w = &mut s.doc_mut().unwrap().wb;
     let wb = std::sync::Arc::make_mut(w);
     let si = wb.active_sheet();
-    let pt = &mut wb.sheet_mut(si).unwrap().pivots[0];
-    pt.last_range = gridcraft_core::RangeRef::parse("A4:C8");
-    pt.style = "PivotStyleMedium9".into();
+    let pivot = &mut wb.sheet_mut(si).unwrap().pivots[0];
+    pivot.last_range = gridcraft_core::RangeRef::parse("A4:C8");
+    pivot.style = "PivotStyleMedium9".into();
     let (back, _) = gridcraft_xlsx::read_xlsx(&gridcraft_xlsx::write_xlsx(wb).unwrap()).unwrap();
     let si = back.sheet_index("Report").unwrap();
     let sh = back.sheet(si).unwrap();
     let c = CellRef::parse("A4").unwrap();
     assert_eq!(sh.value(c), Value::text("Stored report"));
     assert_eq!(crate::display::cell_look(&back, si, sh, c, &mut crate::cf::CfCache::default()).style, *back.styles.get(sh.style_id(c)));
+    let before = pt(&s).cached;
     for (cmd, params) in [("pivot.refresh", json!({})), ("pivot.layout", json!({"layout":"tabular"}))] {
         let e = s.execute(cmd, params).unwrap_err().to_string();
         assert!(e.contains("didn't save this PivotTable's source data"), "{e}");
     }
+    assert_eq!(pt(&s).cached, before);
+    assert_eq!(s.doc().unwrap().wb.active().unwrap().value(c), Value::text("Stored report"));
 }
 
 #[test]

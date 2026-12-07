@@ -1297,7 +1297,14 @@ fn populate_field_items(vd: &RawVd, labels: &[String], col: &str, group: PivotDa
             }
         }
         let source_col = ctx.budget.clone_str(col)?;
-        ctx.filters.push(PivotFilter { source_col, selected: Some(shown), selected_keys: None, hidden: false, date_group: group, ..PivotFilter::default() });
+        ctx.filters.push(PivotFilter {
+            source_col,
+            selected: Some(shown),
+            selected_keys: None,
+            hidden: false,
+            date_group: group,
+            ..PivotFilter::default()
+        });
     }
     Some(())
 }

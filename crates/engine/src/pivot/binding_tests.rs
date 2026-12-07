@@ -222,10 +222,11 @@ fn an_explicit_source_change_rebinds_and_undo_restores_the_binding() {
     let current = |s: &crate::Session| (*s.doc().unwrap().wb).clone();
     s.execute("pivot.changeSource", json!({"sheet": "Report", "pivot": "P", "source": "Data!$A$1:$B$3"})).unwrap();
     assert_eq!(total(&mut current(&s)), Ok(FROM_DATA));
-    // Back to `rData`, which on Report now names Report's own: that is what it stands for.
-    s.execute("pivot.changeSource", json!({"sheet": "Report", "pivot": "P", "source": "rData"})).unwrap();
+    // The active sheet's own `rData` is now selected and stored with its sheet qualifier.
+    let changed = s.execute("pivot.changeSource", json!({"sheet": "Report", "pivot": "P", "source": "rData"})).unwrap();
+    assert_eq!(changed["source"], "Report!rData");
     assert_eq!(total(&mut current(&s)), Ok(FROM_REPORT));
-    assert_saved(&current(&s), r#"<worksheetSource name="rData"/>"#, &["901", "902"], 0, FROM_REPORT);
+    assert_saved(&current(&s), r#"<worksheetSource name="rData" sheet="Report"/>"#, &["901", "902"], 0, FROM_REPORT);
     s.execute("edit.undo", json!({})).unwrap();
     s.execute("edit.undo", json!({})).unwrap();
     let wb = current(&s);

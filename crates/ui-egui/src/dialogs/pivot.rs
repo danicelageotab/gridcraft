@@ -1,5 +1,7 @@
 //! PivotTable dialogs: Create PivotTable, Recommended PivotTables, Value Field Settings, and Group.
 
+use std::borrow::Cow;
+
 use gridcraft_engine::core::RangeRef;
 use gridcraft_engine::model::{PivotBaseField, PivotDateGroup, PivotField, PivotFunc, PivotManualGroup, PivotNumericGroup, PivotShowAs, PivotTable};
 use gridcraft_engine::pivot::{Source, distinct_labels_for_field, read_pivot_source};
@@ -138,12 +140,18 @@ fn date_by(levels: &[PivotDateGroup]) -> Json {
     }
 }
 
+struct DialogAxisField<'a> {
+    field: Cow<'a, PivotField>,
+    // Unlike the resolved model group, the staged inputs can leave any number on Auto.
+    numeric_preview: Option<&'a Json>,
+}
+
 /// A Rows/Columns entry of a `pivot.fields` answer (or its deferred preview) as a field: its
 /// source column, caption, and grouping.
-fn axis_field_from_entry(e: &Json) -> PivotField {
-    let numeric_group = e["numericGroup"]
-        .as_object()
-        .and_then(|g| Some(PivotNumericGroup { start: g.get("start")?.as_f64()?, end: g.get("end")?.as_f64()?, step: g.get("step")?.as_f64()? }));
+fn axis_field_from_entry(e: &Json) -> DialogAxisField<'_> {
+    let numeric_preview = e.get("numericGroup").filter(|g| g.is_object());
+    let numeric_group =
+        numeric_preview.and_then(|g| Some(PivotNumericGroup { start: g["start"].as_f64()?, end: g["end"].as_f64()?, step: g["step"].as_f64()? }));
     let manual_groups = e["manualGroups"]
         .as_array()
         .into_iter()
@@ -153,22 +161,23 @@ fn axis_field_from_entry(e: &Json) -> PivotField {
             Some(PivotManualGroup { name: g["name"].as_str()?.to_string(), items })
         })
         .collect();
-    PivotField {
+    let field = Cow::Owned(PivotField {
         source_col: e["field"].as_str().unwrap_or_default().to_string(),
         caption: e["caption"].as_str().map(str::to_string),
         date_group: e["group"].as_str().and_then(date_group_from_key).unwrap_or_default(),
         numeric_group,
         manual_groups,
         ..PivotField::default()
-    }
+    });
+    DialogAxisField { field, numeric_preview }
 }
 
 /// The Rows then Columns fields a dialog works on: the staged preview while layout updates are
 /// deferred, else the PivotTable's own.
-fn dialog_axis(app: &SheetApp, pt: &PivotTable, defer: bool) -> Vec<PivotField> {
+fn dialog_axis<'a>(app: &'a SheetApp, pt: &'a PivotTable, defer: bool) -> Vec<DialogAxisField<'a>> {
     match defer.then(|| crate::pivot_pane::deferred_info(app, pt.id)).flatten() {
         Some(info) => ["rows", "columns"].into_iter().flat_map(|a| info[a].as_array().into_iter().flatten()).map(axis_field_from_entry).collect(),
-        None => pt.rows.iter().chain(&pt.columns).cloned().collect(),
+        None => pt.rows.iter().chain(&pt.columns).map(|field| DialogAxisField { field: Cow::Borrowed(field), numeric_preview: None }).collect(),
     }
 }
 
@@ -424,11 +433,12 @@ const BASE_ITEM_LIMIT: usize = 1_000;
 
 /// Base Field choices for Show Values As: each Rows/Columns field's header, identity
 /// (`sourceCol` + `dateGroup`), and item labels for Base Item.
-fn base_field_choices(app: &SheetApp, pt: &PivotTable, axis: &[PivotField]) -> Vec<Json> {
+fn base_field_choices(app: &SheetApp, pt: &PivotTable, axis: &[DialogAxisField<'_>]) -> Vec<Json> {
     let src = pivot_source(app, pt);
     let wb = app.session.active().map(|d| &d.wb);
     axis.iter()
-        .map(|f| {
+        .map(|entry| {
+            let f = entry.field.as_ref();
             let items = match (wb, &src) {
                 (Some(wb), Some(src)) => {
                     src.col(&f.source_col).map(|c| distinct_labels_for_field(wb, src, c, f, BASE_ITEM_LIMIT)).unwrap_or_default()
@@ -622,6 +632,14 @@ pub(super) fn build_value_settings_params(d: &Dialog) -> Json {
     params
 }
 
+fn base_item_label(lang: i18n::Language, item: &str) -> &str {
+    match item {
+        "(previous)" => lang.tr("(previous)"),
+        "(next)" => lang.tr("(next)"),
+        _ => item,
+    }
+}
+
 /// Base Field / Base Item pickers of the Show Values As tab, for modes that take them.
 fn base_controls(ui: &mut egui::Ui, d: &mut Dialog, lang: i18n::Language) {
     let mode = show_as_from_key(value_str(&d.values, "showAs"));
@@ -662,10 +680,9 @@ fn base_controls(ui: &mut egui::Ui, d: &mut Dialog, lang: i18n::Language) {
     let cur_item = value_str(&d.values, "baseItem").to_string();
     ui.horizontal(|ui| {
         ui.label(lang.tr("Base item:"));
-        egui::ComboBox::from_id_salt("pv_base_item").width(170.0).selected_text(lang.tr(&cur_item)).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("pv_base_item").width(170.0).selected_text(base_item_label(lang, &cur_item)).show_ui(ui, |ui| {
             for item in ["(previous)", "(next)"].into_iter().chain(items.iter().map(String::as_str)) {
-                let label = if matches!(item, "(previous)" | "(next)") { lang.tr(item) } else { item };
-                if ui.selectable_label(cur_item == item, label).clicked() {
+                if ui.selectable_label(cur_item == item, base_item_label(lang, item)).clicked() {
                     d.values.insert("baseItem".into(), json!(item));
                 }
             }
@@ -761,7 +778,7 @@ struct GroupEntry {
     field: String,
     headers: Vec<String>,
     levels: Vec<PivotDateGroup>,
-    numeric: Option<PivotNumericGroup>,
+    numeric: Option<Json>,
     /// The manually grouped level's header and its groups.
     manual: Option<(String, Vec<PivotManualGroup>)>,
     date: bool,
@@ -774,7 +791,7 @@ impl GroupEntry {
             "field": self.field,
             "headers": self.headers,
             "by": if self.levels.is_empty() { Json::Null } else { date_by(&self.levels) },
-            "numeric": self.numeric.map(|g| json!({"start": g.start, "end": g.end, "step": g.step})),
+            "numeric": self.numeric,
             "groupField": self.manual.as_ref().map(|(h, _)| h),
             "groups": self.manual.as_ref().map_or_else(Vec::new, |(_, gs)| gs.iter().map(|g| json!({"name": g.name, "items": g.items})).collect()),
             "date": self.date,
@@ -783,9 +800,10 @@ impl GroupEntry {
     }
 }
 
-fn group_entries(axis: &[PivotField], src: Option<&Source>) -> Vec<GroupEntry> {
+fn group_entries(axis: &[DialogAxisField<'_>], src: Option<&Source>) -> Vec<GroupEntry> {
     let mut out: Vec<GroupEntry> = Vec::new();
-    for f in axis {
+    for entry in axis {
+        let f = entry.field.as_ref();
         let i = match out.iter().position(|e| e.field.eq_ignore_ascii_case(&f.source_col)) {
             Some(i) => i,
             None => {
@@ -808,8 +826,10 @@ fn group_entries(axis: &[PivotField], src: Option<&Source>) -> Vec<GroupEntry> {
         if f.date_group != PivotDateGroup::None && !e.levels.contains(&f.date_group) {
             e.levels.push(f.date_group);
         }
-        if f.numeric_group.is_some() {
-            e.numeric = f.numeric_group;
+        if let Some(preview) = entry.numeric_preview {
+            e.numeric = Some(preview.clone());
+        } else if let Some(g) = f.numeric_group {
+            e.numeric = Some(json!({"start": g.start, "end": g.end, "step": g.step}));
         }
         if !f.manual_groups.is_empty() {
             e.manual = Some((f.header().to_string(), f.manual_groups.clone()));
