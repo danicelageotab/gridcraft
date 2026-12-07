@@ -132,8 +132,8 @@ pub(super) fn table_column_id(bound: Option<&TableBinding<'_>>, i: usize) -> u32
     bound.and_then(|b| b.column_id(i)).unwrap_or_else(|| u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1))
 }
 
-/// Rewrites the query's fields to name the saved column IDs; fields without a column are dropped.
-/// Unchanged parts keep their original bytes, including the formatting of their XML.
+/// Rewrites the query fields for the saved columns, dropping links to removed columns. Unchanged
+/// parts keep their bytes unless emitted as a new UTF-8 part with no original encoding to keep.
 pub(super) fn remap_query_fields<'a>(query: &'a str, t: &Table, bound: Option<&TableBinding<'_>>) -> Cow<'a, str> {
     let links = QueryColumns {
         by_field: t
@@ -146,8 +146,9 @@ pub(super) fn remap_query_fields<'a>(query: &'a str, t: &Table, bound: Option<&T
         reverse: bound.into_iter().flat_map(TableBinding::reverse_query_columns).collect(),
         original_fields: bound.into_iter().flat_map(TableBinding::original_query_fields).collect(),
     };
-    let Some((_, counts, true)) = walk_query_fields(query, &links, None) else { return query.into() };
-    walk_query_fields(query, &links, Some(&counts)).map_or_else(|| query.into(), |(xml, _, _)| xml.into())
+    let new_part = bound.is_none_or(|b| !b.has_query());
+    let Some((_, counts, true)) = walk_query_fields(query, &links, None, new_part) else { return query.into() };
+    walk_query_fields(query, &links, Some(&counts), new_part).map_or_else(|| query.into(), |(xml, _, _)| xml.into())
 }
 
 struct QueryColumns {
@@ -183,7 +184,7 @@ fn query_level(parent: Option<u8>, local: &str, spreadsheet: bool) -> u8 {
 }
 
 /// First pass counts retained fields in each container; the second writes those counts and fields.
-fn walk_query_fields(query: &str, links: &QueryColumns, counts: Option<&[usize]>) -> Option<(String, Vec<usize>, bool)> {
+fn walk_query_fields(query: &str, links: &QueryColumns, counts: Option<&[usize]>, new_part: bool) -> Option<(String, Vec<usize>, bool)> {
     let mut reader = NsReader::from_reader(query.as_bytes());
     let mut writer = Writer::new(Vec::new());
     let mut buf = Vec::new();
@@ -254,10 +255,17 @@ fn walk_query_fields(query: &str, links: &QueryColumns, counts: Option<&[usize]>
                 ancestors.pop()?;
                 Event::End(e)
             }
-            Event::Decl(decl) if counts.is_some() => {
-                let version = decl.version().ok()?;
-                let standalone = decl.standalone().transpose().ok()?;
-                Event::Decl(BytesDecl::new(&version, Some("UTF-8"), standalone.as_deref()))
+            Event::Decl(decl) => {
+                let encoding = decl.encoding().transpose().ok()?;
+                let transcode = encoding.is_some_and(|e| !e.eq_ignore_ascii_case("UTF-8"));
+                changed |= new_part && transcode;
+                if counts.is_some() && transcode {
+                    let version = decl.version().ok()?;
+                    let standalone = decl.standalone().transpose().ok()?;
+                    Event::Decl(BytesDecl::new(&version, Some("UTF-8"), standalone.as_deref()))
+                } else {
+                    Event::Decl(decl)
+                }
             }
             other => other,
         };

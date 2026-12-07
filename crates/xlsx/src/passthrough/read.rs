@@ -1352,7 +1352,17 @@ impl KeptReader {
         if children.is_empty() && !is_query {
             return None;
         }
-        let mut table = PreservedTable { uid: model.uid.get(), range: model.range, ..Default::default() };
+        let columns: Option<Vec<_>> = source
+            .columns
+            .iter()
+            .zip(&model.columns)
+            .map(|(c, model)| Some(PreservedTableColumn { name: model.name.clone(), id: c.id?, query_field_id: model.query_field_id, attrs: vec![] }))
+            .collect();
+        let Some(columns) = columns else {
+            cx.warn(format!("sheet {sheet:?}: the attachments of {part} were dropped: the table's columns are not numbered"));
+            return None;
+        };
+        let mut table = PreservedTable { uid: model.uid.get(), range: model.range, columns, ..Default::default() };
         let mut seen = HashSet::new();
         let mut has_query = false;
         // Keep the query first, before any optional attachments consume the part budget.
@@ -1361,6 +1371,7 @@ impl KeptReader {
             if (has_query && query(r)) || table.rels.iter().any(|old| old.id == r.id) {
                 continue;
             }
+            let allowance = (self.budget, self.parts_left);
             let kept = self.closure(cx, r, &seen, &[]).and_then(|parts| {
                 if query(r) {
                     let root = parts.first().ok_or("query table part is missing")?;
@@ -1381,7 +1392,10 @@ impl KeptReader {
                     table.parts.extend(parts);
                     table.rels.push(r.clone());
                 }
-                Err(why) => cx.warn(format!("sheet {sheet:?}: {} of {part} was dropped: {why}", kind(&r.rel_type))),
+                Err(why) => {
+                    (self.budget, self.parts_left) = allowance;
+                    cx.warn(format!("sheet {sheet:?}: {} of {part} was dropped: {why}", kind(&r.rel_type)));
+                }
             }
         }
         if is_query {
@@ -1395,18 +1409,6 @@ impl KeptReader {
         if table.rels.is_empty() {
             return None;
         }
-        table.columns = source
-            .columns
-            .iter()
-            .zip(&model.columns)
-            .enumerate()
-            .map(|(i, (c, model))| PreservedTableColumn {
-                name: model.name.clone(),
-                id: c.id.unwrap_or(i as u32 + 1),
-                query_field_id: model.query_field_id,
-                attrs: vec![],
-            })
-            .collect();
         if has_query {
             self.read_query_table_attributes(cx, part, &mut table);
         }
@@ -1416,26 +1418,59 @@ impl KeptReader {
     /// The normal table parser canonicalizes prefixes and drops unknown namespaces. Keep their
     /// spelling on the rewritten query table definition, including Excel's table/column UIDs.
     fn read_query_table_attributes(&self, cx: &mut Ctx<'_>, part: &str, table: &mut PreservedTable) {
-        let Some(root) = cx
-            .pkg
-            .read_limited(part, MAX_META)
-            .ok()
-            .flatten()
-            .and_then(|bytes| self.kept_bytes(part, "application/xml", bytes).ok())
-            .and_then(|bytes| craft_xml::parse(&bytes).ok())
-        else {
+        let Some(bytes) = cx.pkg.read_limited(part, MAX_META).ok().flatten().and_then(|b| self.kept_bytes(part, "application/xml", b).ok()) else {
             return;
         };
-        use craft_xml::Local;
-        let attrs = |e: &craft_xml::El| e.attrs.iter().filter(|(key, _)| key.contains(':')).cloned().collect();
-        table.attrs = attrs(&root);
-        if let Some(filter) = root.child(Local("autoFilter")) {
-            table.filter_attrs = attrs(filter);
-        }
-        if let Some(columns) = root.child(Local("tableColumns")) {
-            table.columns_attrs = attrs(columns);
-            for (stored, source) in table.columns.iter_mut().zip(columns.children(Local("tableColumn"))) {
-                stored.attrs = attrs(source);
+        let text = xml::to_utf8(&bytes);
+        let mut reader = quick_xml::NsReader::from_reader(text.as_ref());
+        let mut ancestors = Vec::new();
+        let mut columns = table.columns.iter_mut();
+        while let Ok((ns, event)) = reader.read_resolved_event() {
+            let open = matches!(event, Event::Start(_));
+            match event {
+                Event::Start(e) | Event::Empty(e) => {
+                    let level = if matches!(ns, quick_xml::name::ResolveResult::Bound(ns) if ns.as_ref() == crate::write::NS_MAIN) {
+                        match (ancestors.last().copied(), e.local_name().as_ref()) {
+                            (None, "table") => 1,
+                            (Some(1), "autoFilter") => 2,
+                            (Some(1), "tableColumns") => 3,
+                            (Some(3), "tableColumn") => 4,
+                            _ => 0,
+                        }
+                    } else {
+                        0
+                    };
+                    let slot = match level {
+                        1 => Some(&mut table.attrs),
+                        2 => Some(&mut table.filter_attrs),
+                        3 => Some(&mut table.columns_attrs),
+                        4 => columns.next().map(|col| &mut col.attrs),
+                        _ => None,
+                    };
+                    if let Some(slot) = slot {
+                        *slot = e
+                            .attributes()
+                            .flatten()
+                            .filter_map(|a| {
+                                a.key.prefix()?;
+                                let key = a.key.as_ref();
+                                let value = quick_xml::escape::unescape(&a.value).ok()?;
+                                Some((key.to_owned(), value.into_owned()))
+                            })
+                            .collect();
+                    }
+                    if open {
+                        if ancestors.len() >= xml::MAX_DEPTH {
+                            break;
+                        }
+                        ancestors.push(level);
+                    }
+                }
+                Event::End(_) => {
+                    ancestors.pop();
+                }
+                Event::Eof => break,
+                _ => {}
             }
         }
     }

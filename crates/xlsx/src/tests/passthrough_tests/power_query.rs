@@ -131,22 +131,23 @@ fn excel_query_follows_its_table_and_sheet_through_rename_and_reorder() {
 }
 
 #[test]
-fn narrowing_a_query_table_keeps_its_refresh_target_at_the_new_range() {
+fn moving_then_narrowing_a_query_table_keeps_its_refresh_target_at_the_new_range() {
     let source = Unpacked::new(LOADED);
     let (mut wb, _) = read_xlsx(LOADED).unwrap();
+    wb.names.iter_mut().find(|n| n.name == "ExternalData_1").unwrap().formula = "Sheet1!$B$2:$C$4".into();
     let table = &mut wb.sheet_mut(0).unwrap().tables[0];
     table.columns.pop();
-    table.range = RangeRef::parse("A1:A3").unwrap();
+    table.range = RangeRef::parse("B2:B4").unwrap();
     save_twice(wb, |u| {
         assert_workbook_query(u, &source, true);
         let (path, table) = table_link(u, "Sheet1", "Loaded");
-        assert_eq!(table.attr("ref"), Some("A1:A3"));
+        assert_eq!(table.attr("ref"), Some("B2:B4"));
         assert_eq!(table.attr("tableType"), Some("queryTable"));
         let query = xml::parse(&u.parts[&target(u, &path, "queryTable")]).unwrap();
         let fields = query.path(&["queryTableRefresh", "queryTableFields"]).unwrap();
         assert_eq!(fields.attr_u32("count"), Some(1));
         assert_eq!(fields.child("queryTableField").unwrap().attr_u32("tableColumnId"), Some(3));
-        assert_eq!(output_name(u).unwrap().text, "Sheet1!$A$1:$A$3");
+        assert_eq!(output_name(u).unwrap().text, "Sheet1!$B$2:$B$4");
     });
 }
 
@@ -195,7 +196,8 @@ fn a_replacement_table_does_not_take_the_deleted_tables_query() {
 #[test]
 fn excel_connection_only_queries_survive_without_an_output_table() {
     let source = Unpacked::new(CONNECTION_ONLY);
-    let (wb, _) = read_xlsx(CONNECTION_ONLY).unwrap();
+    let (mut wb, _) = read_xlsx(CONNECTION_ONLY).unwrap();
+    wb.sheet_mut(0).unwrap().set_value(CellRef::new(0, 0), Value::Number(42.0));
     save_twice(wb, |u| {
         assert_workbook_query(u, &source, false);
         assert!(!u.parts.keys().any(|p| p.starts_with("xl/queryTables/") || p.starts_with("xl/tables/")));
@@ -206,11 +208,38 @@ fn pack(u: &Unpacked) -> Vec<u8> {
     make_zip(&u.parts.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect::<Vec<_>>())
 }
 
+fn utf16(xml: &str) -> Vec<u8> {
+    [0xff, 0xfe].into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect()
+}
+
+#[test]
+fn an_unchanged_utf16_query_is_written_with_a_valid_encoding_without_its_original_part() {
+    let mut source = Unpacked::new(LOADED);
+    let table = source.text(TABLE).replace("id=\"3\" xr3:", "id=\"1\" xr3:").replace("id=\"4\" xr3:", "id=\"2\" xr3:");
+    let query = source
+        .text(QUERY)
+        .replace("UTF-8", "UTF-16")
+        .replace("tableColumnId=\"3\"", "tableColumnId=\"1\"")
+        .replace("tableColumnId=\"4\"", "tableColumnId=\"2\"");
+    source.parts.insert(TABLE.into(), table.into_bytes());
+    source.parts.insert(QUERY.into(), utf16(&query));
+    let (mut wb, _) = read_xlsx(&pack(&source)).unwrap();
+    // A sheet copy carries its editable table but not the original sheet's preserved graph.
+    wb.sheet_mut(0).unwrap().preserved = None;
+    save_twice(wb, |u| {
+        assert_workbook_query(u, &source, true);
+        let (path, table) = table_link(u, "Sheet1", "Loaded");
+        assert_eq!(table.attr("tableType"), Some("queryTable"));
+        let text = u.text(&target(u, &path, "queryTable"));
+        assert_eq!(text, query.replace("UTF-16", "UTF-8"));
+    });
+}
+
 #[test]
 fn an_unreadable_sibling_does_not_drop_a_utf16_query_and_its_own_relationships() {
     let mut source = Unpacked::new(LOADED);
     let query = source.text(QUERY).replace("UTF-8", "UTF-16");
-    let utf16 = [0xff, 0xfe].into_iter().chain(query.encode_utf16().flat_map(u16::to_le_bytes)).collect::<Vec<_>>();
+    let utf16 = utf16(&query);
     source.parts.insert(QUERY.into(), utf16.clone());
     source.parts.insert(
         "xl/tables/_rels/table1.xml.rels".into(),
@@ -236,6 +265,7 @@ fn a_renumbered_query_keeps_reverse_only_fields_clipped_fields_and_extension_att
         .replace("id=\"4\" xr3:", "id=\"2\" xr3:")
         .replace(" queryTableFieldId=\"2\"", "")
         .replace(" mc:Ignorable=\"xr xr3\"", " xmlns:p=\"urn:vendor\" mc:Ignorable=\"xr xr3 p\" p:source=\"a &amp; b\"")
+        .replace("<tableColumns count=\"2\">", "<tableColumns count=\"2\"><p:tableColumn p:note=\"foreign\"/>")
         .replace(" tableType=\"queryTable\"", " tableType=\"queryTable\" connectionId=\"1\"");
     source.parts.insert(TABLE.into(), table.into_bytes());
     let query = source
@@ -245,8 +275,7 @@ fn a_renumbered_query_keeps_reverse_only_fields_clipped_fields_and_extension_att
         .replace("tableColumnId=\"3\"", "tableColumnId=\"1\"")
         .replace("tableColumnId=\"4\"", "tableColumnId=\"2\"")
         .replace("</queryTableFields>", "<queryTableField id=\"7\" name=\"Hidden\" clipped=\"1\"/></queryTableFields>");
-    let utf16 = [0xff, 0xfe].into_iter().chain(query.encode_utf16().flat_map(u16::to_le_bytes)).collect();
-    source.parts.insert(QUERY.into(), utf16);
+    source.parts.insert(QUERY.into(), utf16(&query));
     let (mut wb, _) = read_xlsx(&pack(&source)).unwrap();
     wb.sheet_mut(0).unwrap().tables[0].columns.swap(0, 1);
     save_twice(wb, |u| {
@@ -258,6 +287,7 @@ fn a_renumbered_query_keeps_reverse_only_fields_clipped_fields_and_extension_att
         let columns =
             table.child("tableColumns").unwrap().children("tableColumn").map(|c| (c.attr("name"), c.attr("queryTableFieldId"))).collect::<Vec<_>>();
         assert_eq!(columns, [(Some("B"), None), (Some("A"), Some("1"))]);
+        assert!(table.child("tableColumns").unwrap().children("tableColumn").all(|c| c.attr("xr3:uid").is_some() && c.attr("p:note").is_none()));
         let query_path = target(u, &table_path, "queryTable");
         let text = u.text(&query_path);
         assert!(text.contains("encoding=\"UTF-8\""));

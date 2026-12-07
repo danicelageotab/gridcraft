@@ -892,7 +892,11 @@ fn query_result_formula(wb: &Workbook, n: &gridcraft_model::DefinedName, out: &O
         return None;
     }
     let (qualifier, original) = gridcraft_core::split_sheet(&n.formula);
-    (qualifier.as_deref().is_some_and(|q| gridcraft_formula::same_name(q, &sheet.name)) && RangeRef::parse(original) == Some(table.range))
+    let original = RangeRef::parse(original)?;
+    // Structural edits can already have moved both the named range and the table's anchor.
+    (qualifier.as_deref().is_some_and(|q| gridcraft_formula::same_name(q, &sheet.name))
+        && original != *range
+        && (original == table.range || original.start == range.start))
         .then(|| Some(format!("{}!{}", quote_sheet(&sheet.name), abs_range(range))))
 }
 
