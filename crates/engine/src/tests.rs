@@ -11343,6 +11343,54 @@ fn convert_to_number_turns_numbers_stored_as_text_into_numbers() {
 }
 
 #[test]
+fn pivot_table_numeric_and_percent_text_cells_are_not_flagged_as_number_stored_as_text() {
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Asset", "RawRisk"], ["Truck 1", 0.1772], ["Truck 2", 0.0645]]})).unwrap();
+    s.execute("cell.set", json!({"cell": "C1", "input": "Collision risk"})).unwrap();
+    s.execute("cell.set", json!({"cell": "C2", "input": "=TEXT(B2,\"#,##0.00%\")"})).unwrap();
+    s.execute("cell.set", json!({"cell": "C3", "input": "=TEXT(B3,\"#,##0.00%\")"})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A1:C3", "destination": "E1", "rows": ["Asset", "Collision risk"], "layout": "tabular"}))
+        .unwrap();
+    // Ordinary percent-text constant outside the PivotTable is still flagged and quote-prefixed.
+    s.execute("cell.set", json!({"cell": "E10", "input": "'17.72%"})).unwrap();
+
+    let pivot_pct = {
+        let d = s.doc().unwrap();
+        let sh = d.wb.active().unwrap();
+        let report = sh.pivots[0].last_range.expect("pivot rendered");
+        let (at, _) =
+            sh.cells.iter_range(report).find(|(_, cell)| cell.value == Value::text("17.72%")).expect("pivot row label holds formatted percent text");
+        assert_eq!(crate::cmd::formulas::number_stored_as_text(sh, at), None, "PivotTable cell must not be flagged");
+        assert_eq!(crate::display::edit_text(&d.wb, sh, at), "17.72%", "PivotTable formula bar omits synthetic quote prefix");
+        let outside = CellRef::parse("E10").unwrap();
+        assert_eq!(crate::cmd::formulas::number_stored_as_text(sh, outside), Some(0.1772));
+        assert_eq!(crate::display::edit_text(&d.wb, sh, outside), "'17.72%");
+        at
+    };
+
+    // Convert to Number over the PivotTable itself is a no-op (does not error on PivotTable protection).
+    let only_pivot = s.execute("formulas.convertToNumber", json!({"range": pivot_pct.a1()})).unwrap();
+    assert_eq!(only_pivot["converted"], 0);
+    // Convert to Number over a range spanning both the PivotTable and an ordinary cell converts only the ordinary cell.
+    let mixed = s.execute("formulas.convertToNumber", json!({"range": "E1:G10"})).unwrap();
+    assert_eq!(mixed["converted"], 1);
+    assert_eq!(s.execute("cell.get", json!({"cell": "E10"})).unwrap()["value"], json!(0.1772));
+    assert_eq!(s.execute("cell.get", json!({"cell": pivot_pct.a1()})).unwrap()["value"], json!("17.72%"));
+
+    // Unimported PivotTable report areas are excluded the same way.
+    s.execute("cell.set", json!({"cell": "I2", "input": "'6.45%"})).unwrap();
+    {
+        let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+        wb.sheet_mut(0).unwrap().unimported_pivots.push(gridcraft_core::RangeRef::parse("I1:I4").unwrap());
+    }
+    let d = s.doc().unwrap();
+    let sh = d.wb.active().unwrap();
+    let unimported = CellRef::parse("I2").unwrap();
+    assert_eq!(crate::cmd::formulas::number_stored_as_text(sh, unimported), None);
+    assert_eq!(crate::display::edit_text(&d.wb, sh, unimported), "6.45%");
+}
+
+#[test]
 fn saving_csv_keeps_leading_empty_columns_and_rows() {
     let wb = gridcraft_xlsx::read_csv(b",x\r\n\r\n,,y\r\n", &gridcraft_xlsx::CsvOptions::default()).unwrap();
     let out = crate::io::save_bytes(&wb, "a.csv").unwrap();
