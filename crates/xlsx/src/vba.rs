@@ -233,7 +233,7 @@ fn module_source(cf: &CompoundFile<'_>, vba: usize, m: &DirModule, name: &str, c
 /// A name the `dir` stream gives in UTF-16LE (preferred, when present) and in the code page.
 fn text(unicode: &[u8], bytes: &[u8], code_page: u16) -> String {
     if unicode.len() >= 2 {
-        let units: Vec<u16> = unicode.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = unicode.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         return String::from_utf16_lossy(&units);
     }
     decode(bytes, code_page)
