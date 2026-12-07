@@ -1,4 +1,4 @@
-use gridcraft_core::Value;
+use gridcraft_core::{Value, number_to_text};
 
 use super::{CellRef, RangeRef};
 use crate::sheet::SheetUid;
@@ -58,6 +58,153 @@ impl PivotDateGroup {
     pub fn is_none(&self) -> bool {
         *self == PivotDateGroup::None
     }
+}
+
+/// Which bucket a numeric value falls into under a [`PivotNumericGroup`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PivotNumericBucket {
+    Below,
+    Bucket(u64),
+    Above,
+}
+
+/// Maximum number of numeric buckets generated for one field.
+pub const MAX_PIVOT_NUMERIC_BUCKETS: u64 = 100_000;
+
+/// Numeric range bucketing for a PivotTable axis field (Starting at / Ending at / By).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PivotNumericGroup {
+    pub start: f64,
+    pub end: f64,
+    pub step: f64,
+}
+
+impl PivotNumericGroup {
+    /// Whether the range bounds and step are finite and ordered (before bucket-count cap).
+    fn has_valid_bounds(&self) -> bool {
+        self.start.is_finite()
+            && self.end.is_finite()
+            && self.step.is_finite()
+            && self.step > 0.0
+            && self.start <= self.end
+            && (self.end - self.start).is_finite()
+    }
+
+    /// Whether the range bounds, step, bucket count, and bucket endpoints are finite and usable.
+    pub fn is_valid(&self) -> bool {
+        self.bucket_count().is_some()
+    }
+
+    /// Which bucket `n` falls into (`Below` `< start`, `Above` `> end`, else `[start + k*step, start + (k+1)*step)`).
+    /// Returns `None` for non-finite inputs, invalid group bounds, or bucket indices exceeding [`MAX_PIVOT_NUMERIC_BUCKETS`].
+    pub fn bucket_of(&self, n: f64) -> Option<PivotNumericBucket> {
+        if !n.is_finite() || !self.has_valid_bounds() {
+            return None;
+        }
+        if n < self.start {
+            return Some(PivotNumericBucket::Below);
+        }
+        if n > self.end {
+            return Some(PivotNumericBucket::Above);
+        }
+        let q = (n - self.start) / self.step;
+        if !q.is_finite() {
+            return None;
+        }
+        let mut k = q.floor().max(0.0);
+        // Compensate for IEEE-754 decimal division drift (e.g. `0.3 / 0.1 == 2.9999999999999996`).
+        const BOUNDARY_EPS: f64 = 16.0 * f64::EPSILON;
+        let next = k + 1.0;
+        if (next - q) <= BOUNDARY_EPS * next.max(1.0) || self.start + next * self.step <= n {
+            k = next;
+        } else if k > 0.0 && self.start + k * self.step > n && (q - k) > BOUNDARY_EPS * k.max(1.0) {
+            k -= 1.0;
+        }
+        if !k.is_finite() || k < 0.0 || k >= MAX_PIVOT_NUMERIC_BUCKETS as f64 {
+            return None;
+        }
+        Some(PivotNumericBucket::Bucket(k as u64))
+    }
+
+    /// Number of in-range buckets covering `[start, end]`, or `None` if invalid, overflowing, or over [`MAX_PIVOT_NUMERIC_BUCKETS`].
+    pub fn bucket_count(&self) -> Option<u64> {
+        if !self.has_valid_bounds() {
+            return None;
+        }
+        let Some(PivotNumericBucket::Bucket(last)) = self.bucket_of(self.end) else { return None };
+        if last >= MAX_PIVOT_NUMERIC_BUCKETS {
+            return None;
+        }
+        // Reject ranges whose bucket endpoints would overflow f64 and render as `#NUM!`.
+        let lo = self.start + (last as f64) * self.step;
+        let hi = self.start + ((last + 1) as f64) * self.step;
+        if !lo.is_finite() || !hi.is_finite() {
+            return None;
+        }
+        Some(last + 1)
+    }
+
+    /// Label for values below `start` (e.g. `"<0"`).
+    pub fn below_label(&self) -> String {
+        format!("<{}", number_to_text(self.start))
+    }
+
+    /// Label for values above `end` (e.g. `">100"`).
+    pub fn above_label(&self) -> String {
+        format!(">{}", number_to_text(self.end))
+    }
+
+    /// Label for in-range bucket `k` (e.g. `"0-9"` for whole start/step > 1, else `"0-0.5"`).
+    pub fn bucket_label(&self, k: u64) -> String {
+        let lo_raw = self.start + (k as f64) * self.step;
+        let lo = if lo_raw.is_finite() { lo_raw } else { self.start };
+        let hi_raw = self.start + ((k + 1) as f64) * self.step;
+        let hi_excl = if hi_raw.is_finite() { hi_raw } else { self.end };
+        let hi = if self.start.fract() == 0.0 && self.step.fract() == 0.0 && self.step > 1.0 {
+            let adj = hi_excl - 1.0;
+            if adj.is_finite() { adj } else { hi_excl }
+        } else {
+            hi_excl
+        };
+        format!("{}-{}", number_to_text(lo), number_to_text(hi))
+    }
+
+    /// Display label for any [`PivotNumericBucket`].
+    pub fn label_of(&self, bucket: PivotNumericBucket) -> String {
+        match bucket {
+            PivotNumericBucket::Below => self.below_label(),
+            PivotNumericBucket::Bucket(k) => self.bucket_label(k),
+            PivotNumericBucket::Above => self.above_label(),
+        }
+    }
+
+    /// All OOXML `<groupItems>` labels in order: below-range sentinel, buckets `0..count`, above-range sentinel.
+    /// Returns empty if invalid or if the bucket count exceeds `max_buckets`.
+    pub fn all_labels_capped(&self, max_buckets: u64) -> Vec<String> {
+        let Some(count) = self.bucket_count().filter(|&c| c <= max_buckets) else { return Vec::new() };
+        let mut out = Vec::with_capacity((count as usize).saturating_add(2));
+        out.push(self.below_label());
+        for k in 0..count {
+            out.push(self.bucket_label(k));
+        }
+        out.push(self.above_label());
+        out
+    }
+
+    /// All OOXML `<groupItems>` labels in order: below-range sentinel, buckets `0..count`, above-range sentinel.
+    pub fn all_labels(&self) -> Vec<String> {
+        self.all_labels_capped(MAX_PIVOT_NUMERIC_BUCKETS)
+    }
+}
+
+/// One named group of items in a manual item grouping (Group Selection).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PivotManualGroup {
+    /// Group label shown in the report (e.g. "Group1", "Coastal").
+    pub name: String,
+    /// Member item labels (matched case-insensitively against source labels or raw numbers).
+    pub items: Vec<String>,
 }
 
 /// Canonical typed identity key for a PivotTable item.
@@ -199,12 +346,22 @@ pub struct PivotField {
     /// Number format of the item labels (Field Settings > Number Format); `None` = the source
     /// column's format.
     pub number_format: Option<NumFmt>,
+    /// Numeric range bucketing (start/end/step); mutually exclusive with `date_group` and `manual_groups`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numeric_group: Option<PivotNumericGroup>,
+    /// Manual item groups; source items not listed in any group stay as themselves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_groups: Vec<PivotManualGroup>,
 }
 
 impl PivotField {
     /// The header text: the custom name, else the source column name.
     pub fn header(&self) -> &str {
         self.caption.as_deref().unwrap_or(&self.source_col)
+    }
+    /// Whether this field has any grouping applied (date, numeric range, or manual).
+    pub fn is_grouped(&self) -> bool {
+        self.date_group != PivotDateGroup::None || self.numeric_group.is_some() || !self.manual_groups.is_empty()
     }
 }
 
@@ -254,16 +411,87 @@ pub enum PivotShowAs {
     PercentOfGrandTotal,
     PercentOfColumnTotal,
     PercentOfRowTotal,
-    /// Running total in the first row field.
+    /// % of parent row total (`x14: percentOfParentRow`).
+    PercentOfParentRowTotal,
+    /// % of parent column total (`x14: percentOfParentCol`).
+    PercentOfParentColumnTotal,
+    /// % of parent total with respect to `base_field` (`x14: percentOfParent`).
+    PercentOfParentTotal,
+    /// Difference from `base_item` in `base_field` (`difference`).
+    DifferenceFrom,
+    /// % difference from `base_item` in `base_field` (`percentDiff`).
+    PercentDifferenceFrom,
+    /// % of `base_item` in `base_field` (`percent`).
+    PercentOf,
+    /// Running total in `base_field` (default: first row field).
     RunningTotal,
-    /// Rank largest to smallest among sibling row items.
+    /// % running total in `base_field` (`x14: percentOfRunningTotal`).
+    PercentRunningTotal,
+    /// Rank smallest to largest in `base_field` (`x14: rankAscending`).
+    RankSmallestToLargest,
+    /// Rank largest to smallest in `base_field` (`x14: rankDescending`).
     Rank,
+    /// Index: `(cell * grand_total) / (row_total * col_total)`.
+    Index,
+}
+
+impl PivotShowAs {
+    /// Whether this mode takes a configurable base field.
+    pub fn uses_base_field(self) -> bool {
+        matches!(
+            self,
+            Self::PercentOfParentTotal
+                | Self::DifferenceFrom
+                | Self::PercentDifferenceFrom
+                | Self::PercentOf
+                | Self::RunningTotal
+                | Self::PercentRunningTotal
+                | Self::RankSmallestToLargest
+                | Self::Rank
+        )
+    }
+
+    /// Whether this mode takes a configurable base item in addition to a base field.
+    pub fn uses_base_item(self) -> bool {
+        matches!(self, Self::DifferenceFrom | Self::PercentDifferenceFrom | Self::PercentOf)
+    }
+
+    /// Whether this mode formats as a percentage (`0.00%`) by default.
+    pub fn is_percent(self) -> bool {
+        matches!(
+            self,
+            Self::PercentOfGrandTotal
+                | Self::PercentOfColumnTotal
+                | Self::PercentOfRowTotal
+                | Self::PercentOfParentRowTotal
+                | Self::PercentOfParentColumnTotal
+                | Self::PercentOfParentTotal
+                | Self::PercentDifferenceFrom
+                | Self::PercentOf
+                | Self::PercentRunningTotal
+        )
+    }
 }
 
 impl PivotShowAs {
     /// All Show Values As calculations in Excel order.
-    pub const ALL: &'static [Self] =
-        &[Self::Normal, Self::PercentOfGrandTotal, Self::PercentOfColumnTotal, Self::PercentOfRowTotal, Self::RunningTotal, Self::Rank];
+    pub const ALL: &'static [Self] = &[
+        Self::Normal,
+        Self::PercentOfGrandTotal,
+        Self::PercentOfColumnTotal,
+        Self::PercentOfRowTotal,
+        Self::PercentOfParentRowTotal,
+        Self::PercentOfParentColumnTotal,
+        Self::PercentOfParentTotal,
+        Self::DifferenceFrom,
+        Self::PercentDifferenceFrom,
+        Self::PercentOf,
+        Self::RunningTotal,
+        Self::PercentRunningTotal,
+        Self::RankSmallestToLargest,
+        Self::Rank,
+        Self::Index,
+    ];
 }
 
 /// Reference field of a Show-Values-As calculation (`<dataField baseField>`).
@@ -281,8 +509,11 @@ pub struct PivotBaseField {
 /// and any other index names an item of the base field.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PivotBaseItem {
+    /// Previous item in display order (`baseItem="1048828"`).
     Previous,
+    /// Next item in display order (`baseItem="1048829"`).
     Next,
+    /// A specific item label (or unformatted number text).
     Item(String),
 }
 
@@ -295,15 +526,14 @@ pub struct PivotValue {
     /// Caption, e.g. "Sum of Sales".
     pub name: String,
     pub show_as: PivotShowAs,
-    pub number_format: Option<NumFmt>,
     /// Explicit base field for Show-Values-As calculations (`<dataField baseField>`).
-    /// `None` uses the default base field (first axis field for `RunningTotal`/`Rank`, else `-1`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_field: Option<PivotBaseField>,
     /// Explicit base item for Show-Values-As calculations (`<dataField baseItem>`).
-    /// `None` emits `1048832` when an explicit `base_field` is set on non-running/rank modes, else `0`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// `None` emits `1048832` when an explicit `base_field` is set on modes using a base item or non-base-field modes, else `0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_item: Option<PivotBaseItem>,
+    pub number_format: Option<NumFmt>,
 }
 
 /// A report filter (or, for a field also in Rows/Columns, its hidden-items filter).
@@ -327,6 +557,16 @@ pub struct PivotFilter {
     /// `fieldGroup` on the cache field), and on a field grouped at several levels it names the
     /// level filtered. See [`PivotTable::filter_group`].
     pub date_group: PivotDateGroup,
+    /// Numeric range grouping of this filter's items (when filtering a numeric-grouped field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numeric_group: Option<PivotNumericGroup>,
+    /// Manual item groups of this filter's items (when filtering a manually grouped field).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_groups: Vec<PivotManualGroup>,
+    /// Target axis field header when multiple axis fields share `source_col` with different groupings
+    /// (e.g. `keepDetail` manual parent `"Region2"` vs ungrouped detail `"Region"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_caption: Option<String>,
 }
 
 /// How a label filter compares an item's label with its value(s) (Label Filters).
@@ -943,6 +1183,8 @@ impl Eq for PivotStyleGrid {}
 pub struct PivotToggle {
     pub row: u32,
     pub col: u32,
+    /// The axis field's header (caption, else source column) so multi-level date and manual
+    /// group levels sharing one source column resolve to the toggled level.
     pub field: String,
     pub item: String,
     pub collapsed: bool,
@@ -997,7 +1239,8 @@ pub struct PivotCalcItem {
 }
 
 impl PivotTable {
-    fn axis(&self) -> impl Iterator<Item = &PivotField> {
+    /// Iterator over all row and column axis fields.
+    pub fn axis(&self) -> impl Iterator<Item = &PivotField> {
         self.rows.iter().chain(self.columns.iter())
     }
 
@@ -1008,7 +1251,20 @@ impl PivotTable {
 
     /// The date grouping a filter's labels are in.
     pub fn filter_group(&self, f: &PivotFilter) -> PivotDateGroup {
-        if f.date_group == PivotDateGroup::None { self.implied_group(&f.source_col) } else { f.date_group }
+        if f.numeric_group.is_some() || !f.manual_groups.is_empty() {
+            return PivotDateGroup::None;
+        }
+        if f.date_group != PivotDateGroup::None {
+            return f.date_group;
+        }
+        if let Some(cap) = f.field_caption.as_deref() {
+            return self
+                .axis()
+                .find(|a| a.source_col.eq_ignore_ascii_case(&f.source_col) && a.header().eq_ignore_ascii_case(cap))
+                .map(|a| a.date_group)
+                .unwrap_or_default();
+        }
+        self.implied_group(&f.source_col)
     }
 
     /// Clears each filter's `date_group` where the first Rows/Columns field implies it, so one
@@ -1016,7 +1272,7 @@ impl PivotTable {
     pub fn normalize_filter_groups(&mut self) {
         let implied: Vec<PivotDateGroup> = self.filters.iter().map(|f| self.implied_group(&f.source_col)).collect();
         for (f, g) in self.filters.iter_mut().zip(implied) {
-            if f.date_group == g {
+            if f.numeric_group.is_none() && f.manual_groups.is_empty() && f.field_caption.is_none() && f.date_group == g {
                 f.date_group = PivotDateGroup::None;
             }
         }
@@ -1043,7 +1299,13 @@ impl PivotTable {
     pub fn set_filter_with_keys(&mut self, col: &str, selected: Option<Vec<String>>, selected_keys: Option<Vec<String>>, group: PivotDateGroup) {
         let on_axis = self.axis().any(|f| f.source_col.eq_ignore_ascii_case(col));
         let date_group = if group == self.implied_group(col) { PivotDateGroup::None } else { group };
-        let i = self.filters.iter().position(|f| f.source_col.eq_ignore_ascii_case(col));
+        let i = self.filters.iter().position(|f| {
+            f.source_col.eq_ignore_ascii_case(col)
+                && f.numeric_group.is_none()
+                && f.manual_groups.is_empty()
+                && f.field_caption.is_none()
+                && self.filter_group(f) == group
+        });
         match (i, selected) {
             (Some(i), None) => {
                 let Some(f) = self.filters.get(i) else { return };
@@ -1065,9 +1327,14 @@ impl PivotTable {
                     f.date_group = date_group;
                 }
             }
-            (None, Some(sel)) => {
-                self.filters.push(PivotFilter { source_col: col.to_string(), selected: Some(sel), selected_keys, hidden: !on_axis, date_group })
-            }
+            (None, Some(sel)) => self.filters.push(PivotFilter {
+                source_col: col.to_string(),
+                selected: Some(sel),
+                selected_keys,
+                hidden: !on_axis,
+                date_group,
+                ..PivotFilter::default()
+            }),
             (None, None) => {}
         }
     }

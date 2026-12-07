@@ -1,8 +1,8 @@
 use super::create::pivot_json;
-use super::params::{area_param, func_param, group_param, position_param, show_as_param};
+use super::params::{area_param, base_field_param, base_item_param, func_param, position_param, show_as_param};
 use super::{
-    Json, PivotBaseField, PivotCalcField, PivotCalcItem, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotShowAs, PivotTable, PivotValue,
-    Result, Session, SlicerSource, Workbook, bad, bool_param, edit, find_pivot, json, ok, other, pv, str_param, u32_param,
+    Json, PivotCalcField, PivotCalcItem, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotShowAs, PivotTable, PivotValue, Result, Session,
+    SlicerSource, Workbook, bad, bool_param, edit, find_pivot, json, ok, other, pv, str_param, u32_param,
 };
 
 // ---------------------------------------------------------------- layout editing (pure)
@@ -219,7 +219,15 @@ fn place_in_area(pt: &mut PivotTable, src: &pv::Source, placement: AreaPlacement
                 _ => auto_name(f, &field),
             };
             let nm = unique_value_name(pt, &base, None);
-            let v = PivotValue { source_col: field, func: f, name: nm, show_as: PivotShowAs::Normal, number_format: None, ..PivotValue::default() };
+            let v = PivotValue {
+                source_col: field,
+                func: f,
+                name: nm,
+                show_as: PivotShowAs::Normal,
+                base_field: None,
+                base_item: None,
+                number_format: None,
+            };
             let at = position.clamped(pt.values.len());
             pt.values.insert(at, v);
         }
@@ -233,7 +241,9 @@ fn place_in_area(pt: &mut PivotTable, src: &pv::Source, placement: AreaPlacement
             take_from_axes(pt, &field);
             let entry = match existing {
                 Some(i) => PivotFilter { hidden: false, date_group: group, ..pt.filters.remove(i) },
-                None => PivotFilter { source_col: field, selected: None, selected_keys: None, hidden: false, date_group: group },
+                None => {
+                    PivotFilter { source_col: field, selected: None, selected_keys: None, hidden: false, date_group: group, ..PivotFilter::default() }
+                }
             };
             insert_report_filter(pt, entry, position);
         }
@@ -287,7 +297,14 @@ fn field_index(cmd: &str, pt: &PivotTable, field: FieldRef<'_>, area: &str) -> R
     let i = match area {
         "rows" | "columns" => {
             let list = if area == "rows" { &pt.rows } else { &pt.columns };
-            field.find(list.iter().enumerate().map(|(i, f)| (i, f.source_col.as_str())))
+            match field {
+                FieldRef::Index(i) => (i < list.len()).then_some(i),
+                FieldRef::Name(name) => list
+                    .iter()
+                    .position(|f| f.caption.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(name)))
+                    .or_else(|| list.iter().position(|f| f.caption.is_none() && f.source_col.eq_ignore_ascii_case(name)))
+                    .or_else(|| list.iter().position(|f| f.source_col.eq_ignore_ascii_case(name))),
+            }
         }
         "values" => value_index(pt, field),
         _ => field.find(report_filters(pt).map(|(i, f)| (i, f.source_col.as_str()))),
@@ -691,6 +708,7 @@ pub(super) fn value_settings(s: &mut Session, p: &Json) -> Result<Json> {
     };
     let name = str_param(p, "name").map(str::to_string);
     let base_field = p.get("baseField").cloned();
+    let base_item = p.get("baseItem").cloned();
     let fmt = p.get("numberFormat").cloned();
     update(s, p, |pt, src, _| {
         let i = match (index, &field) {
@@ -736,64 +754,20 @@ pub(super) fn value_settings(s: &mut Session, p: &Json) -> Result<Json> {
         if let Some(sa) = show {
             v.show_as = sa;
         }
-        match &base_field {
-            Some(Json::String(bf)) if !bf.trim().is_empty() => {
-                let bf = bf.trim();
-                let date_group_name = |g: PivotDateGroup| match g {
-                    PivotDateGroup::Years => Some("Years"),
-                    PivotDateGroup::Quarters => Some("Quarters"),
-                    PivotDateGroup::Months => Some("Months"),
-                    PivotDateGroup::Days => Some("Days"),
-                    PivotDateGroup::None => None,
-                };
-                let resolved = pt
-                    .rows
-                    .iter()
-                    .chain(pt.columns.iter())
-                    .find_map(|f| {
-                        if f.header().eq_ignore_ascii_case(bf) || date_group_name(f.date_group).is_some_and(|g| g.eq_ignore_ascii_case(bf)) {
-                            Some(PivotBaseField { source_col: f.source_col.clone(), date_group: f.date_group })
-                        } else {
-                            None
-                        }
-                    })
-                    .or_else(|| {
-                        pt.rows
-                            .iter()
-                            .chain(pt.columns.iter())
-                            .find(|f| f.source_col.eq_ignore_ascii_case(bf))
-                            .map(|f| PivotBaseField { source_col: f.source_col.clone(), date_group: f.date_group })
-                    })
-                    .or_else(|| {
-                        src.col(bf)
-                            .and_then(|c| src.headers.get(c))
-                            .map(|h| PivotBaseField { source_col: h.clone(), date_group: PivotDateGroup::None })
-                    })
-                    .ok_or_else(|| bad(C, format!("no field `{bf}` in the source data")))?;
-                v.base_field = Some(resolved);
-            }
-            Some(Json::Object(map)) => {
-                let col_name = map
-                    .get("field")
-                    .or_else(|| map.get("source_col"))
-                    .and_then(Json::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| bad(C, "`baseField` object requires `field`"))?;
-                let source_col = src
-                    .col(col_name)
-                    .and_then(|c| src.headers.get(c).cloned())
-                    .ok_or_else(|| bad(C, format!("no field `{col_name}` in the source data")))?;
-                let date_group = match map.get("dateGroup").or_else(|| map.get("date_group")).or_else(|| map.get("group")).and_then(Json::as_str) {
-                    Some(g) => group_param(Some(g)).ok_or_else(|| bad(C, format!("unknown date group `{g}`")))?,
-                    None => PivotDateGroup::None,
-                };
-                v.base_field = Some(PivotBaseField { source_col, date_group });
-            }
-            Some(Json::Null) => v.base_field = None,
-            Some(Json::String(_)) => v.base_field = None,
-            Some(_) => return Err(bad(C, "`baseField` is a field name, object, or null")),
+        if let Some(bf) = &base_field {
+            v.base_field = base_field_param(C, pt, &src.headers, bf)?;
+        }
+        match &base_item {
+            Some(Json::String(s)) if !s.trim().is_empty() => v.base_item = Some(base_item_param(s)),
+            Some(Json::Null) | Some(Json::String(_)) => v.base_item = None,
+            Some(_) => return Err(bad(C, "`baseItem` is an item label, \"(previous)\", \"(next)\", or null")),
             None => {}
+        }
+        if !v.show_as.uses_base_field() {
+            v.base_field = None;
+        }
+        if !v.show_as.uses_base_item() {
+            v.base_item = None;
         }
         match &fmt {
             Some(Json::String(f)) if !f.is_empty() && f.len() <= 255 => v.number_format = Some(gridcraft_model::NumFmt::new(f)),

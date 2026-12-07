@@ -1,6 +1,9 @@
 //! Staged layout edits for the PivotTable Fields pane when "Defer Layout Update" is checked.
 
+use gridcraft_engine::model::{PivotBaseField, PivotDateGroup};
 use serde_json::{Value as Json, json};
+
+use crate::dialogs::{date_group_from_key, date_group_info, date_levels, show_as_from_key};
 
 use crate::SheetApp;
 
@@ -339,6 +342,29 @@ fn place_in_area(info: &mut Json, field: &str, area: &str, func: Option<&str>, n
     }
 }
 
+fn find_axis_entry(arr: &[Json], field: &str) -> Option<usize> {
+    arr.iter()
+        .position(|e| e["caption"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(field)))
+        .or_else(|| arr.iter().position(|e| e["caption"].as_str().is_none() && e["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(field))))
+        .or_else(|| arr.iter().position(|e| e["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(field))))
+}
+
+/// The `(area, index)` of the Rows/Columns entry `field` names, resolved like the engine: a
+/// caption first, then an uncaptioned source column, then any source column.
+fn axis_entry_pos(info: &Json, field: &str) -> Option<(&'static str, usize)> {
+    let find_tier = |pred: fn(&Json, &str) -> bool| -> Option<(&'static str, usize)> {
+        ["rows", "columns"].into_iter().find_map(|area| info[area].as_array()?.iter().position(|e| pred(e, field)).map(|i| (area, i)))
+    };
+    find_tier(|e, name| e["caption"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(name)))
+        .or_else(|| find_tier(|e, name| e["caption"].as_str().is_none() && e["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(name))))
+        .or_else(|| find_tier(|e, name| e["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(name))))
+}
+
+fn axis_entry_mut<'a>(info: &'a mut Json, field: &str) -> Option<&'a mut Json> {
+    let (area, i) = axis_entry_pos(info, field)?;
+    info[area].as_array_mut()?.get_mut(i)
+}
+
 fn resolve_area_index(info: &Json, area: &str, params: &Json) -> Option<usize> {
     let arr = info[area].as_array()?;
     if let Some(index) = params["index"].as_u64().map(|i| i as usize) {
@@ -361,7 +387,7 @@ fn resolve_area_index(info: &Json, area: &str, params: &Json) -> Option<usize> {
             .enumerate()
             .filter(|(_, f)| f["report"].as_bool() != Some(false))
             .find_map(|(i, f)| f["field"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(field)).then_some(i)),
-        _ => arr.iter().position(|e| e["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(field))),
+        _ => find_axis_entry(arr, field),
     }
 }
 
@@ -496,8 +522,77 @@ fn is_auto_value_name(current: &str, cur_func: &str, field: &str) -> bool {
     matches_base(&format!("{cap} of {field}")) || (cur_func == "countNumbers" && matches_base(&format!("Count Numbers of {field}")))
 }
 
+/// The stored `baseField` (a serialized [`PivotBaseField`]) for a `pivot.valueSettings`
+/// `baseField` param, resolved against the previewed axes as the engine resolves it.
+fn preview_base_field(info: &Json, v: &Json) -> Json {
+    let axis: Vec<&Json> = ["rows", "columns"].into_iter().flat_map(|a| info[a].as_array().into_iter().flatten()).collect();
+    let group = |e: &Json| e["group"].as_str().and_then(date_group_from_key).unwrap_or_default();
+    let header = |e: &Json| e["caption"].as_str().or_else(|| e["field"].as_str()).unwrap_or_default().to_string();
+    let source = |e: &Json| e["field"].as_str().unwrap_or_default().to_string();
+    let canonical = |name: &str| {
+        info["fields"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f["name"].as_str())
+            .find(|n| n.eq_ignore_ascii_case(name))
+            .unwrap_or(name)
+            .to_string()
+    };
+    let bf = match v {
+        Json::String(s) if !s.trim().is_empty() => {
+            let name = s.trim();
+            let is = |e: &Json, by_header: bool| if by_header { header(e) } else { source(e) }.eq_ignore_ascii_case(name);
+            let hit = axis
+                .iter()
+                .find(|e| is(e, true) && group(e) == PivotDateGroup::None)
+                .or_else(|| axis.iter().find(|e| is(e, true)))
+                .or_else(|| axis.iter().find(|e| is(e, false) && group(e) == PivotDateGroup::None))
+                .or_else(|| axis.iter().find(|e| is(e, false)));
+            match hit {
+                Some(e) => {
+                    let dg = group(e);
+                    let shared = axis.iter().filter(|o| source(o).eq_ignore_ascii_case(&source(e)) && group(o) == dg).count() > 1;
+                    let source_col = if dg == PivotDateGroup::None && shared && e["caption"].is_string() { header(e) } else { source(e) };
+                    PivotBaseField { source_col, date_group: dg }
+                }
+                None => PivotBaseField { source_col: canonical(name), date_group: PivotDateGroup::None },
+            }
+        }
+        Json::Object(o) => {
+            let Some(raw) = o.get("field").or_else(|| o.get("source_col")).and_then(Json::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                return Json::Null;
+            };
+            let date_group = o
+                .get("dateGroup")
+                .or_else(|| o.get("date_group"))
+                .or_else(|| o.get("group"))
+                .and_then(Json::as_str)
+                .and_then(date_group_from_key)
+                .unwrap_or_default();
+            let source_col = axis.iter().find(|e| source(e).eq_ignore_ascii_case(raw)).map_or_else(|| canonical(raw), |e| source(e));
+            PivotBaseField { source_col, date_group }
+        }
+        _ => return Json::Null,
+    };
+    serde_json::to_value(bf).unwrap_or(Json::Null)
+}
+
+/// The stored `baseItem` for a `pivot.valueSettings` `baseItem` param.
+fn preview_base_item(v: &Json) -> Json {
+    match v.as_str() {
+        Some(s) if !s.trim().is_empty() => match s.trim().to_ascii_lowercase().as_str() {
+            "(previous)" => json!("(previous)"),
+            "(next)" => json!("(next)"),
+            _ => json!(s),
+        },
+        _ => Json::Null,
+    }
+}
+
 fn preview_value_settings(info: &mut Json, params: &Json) {
     let Some(index) = params["index"].as_u64().map(|i| i as usize) else { return };
+    let base_field = params.get("baseField").map(|v| preview_base_field(info, v));
     let Some(values) = info["values"].as_array_mut() else { return };
     let Some(entry) = values.get(index).cloned() else { return };
     let field = entry["field"].as_str().unwrap_or_default().to_string();
@@ -528,6 +623,20 @@ fn preview_value_settings(info: &mut Json, params: &Json) {
         if let Some(show) = new_show {
             slot["showAs"] = json!(show);
         }
+        if let Some(bf) = base_field {
+            slot["baseField"] = bf;
+        }
+        if let Some(bi) = params.get("baseItem") {
+            slot["baseItem"] = preview_base_item(bi);
+        }
+        // Modes without a base field or item drop them, as the engine does.
+        let mode = show_as_from_key(slot["showAs"].as_str().unwrap_or("normal"));
+        if !mode.uses_base_field() {
+            slot["baseField"] = Json::Null;
+        }
+        if !mode.uses_base_item() {
+            slot["baseItem"] = Json::Null;
+        }
         if let Some(fmt) = params.get("numberFormat") {
             slot["numberFormat"] = match fmt.as_str().map(str::trim) {
                 Some(s) if !s.is_empty() => json!(s),
@@ -537,17 +646,70 @@ fn preview_value_settings(info: &mut Json, params: &Json) {
     }
 }
 
+/// Previews `pivot.group` as the engine applies it: the levels sharing the field's source column
+/// are replaced, where the first of them stood, by one numeric-range level, one ungrouped level,
+/// or one level per date grouping (`by` a key or an array of keys). Manual groups name item
+/// labels the preview can't resolve and are left for the engine.
+fn preview_group(info: &mut Json, params: &Json) {
+    let Some(field) = params["field"].as_str() else { return };
+    if params.get("groups").is_some() || params.get("items").is_some() {
+        return;
+    }
+    let Some((area, pos)) = axis_entry_pos(info, field) else { return };
+    let values_here = info["valuesOnRows"].as_bool().unwrap_or(false) == (area == "rows");
+    let values_position = info["valuesPosition"].as_u64().map(|p| p as usize);
+    let Some(arr) = info[area].as_array_mut() else { return };
+    let template = arr[pos].clone();
+    let source = template["field"].as_str().unwrap_or_default().to_string();
+    let same = |e: &Json| e["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(&source));
+    let fresh = |caption: Json, group: &str, numeric: Json| {
+        json!({
+            "field": source, "caption": caption, "sort": template["sort"], "sortBy": null, "group": group,
+            "numericGroup": numeric, "manualGroups": [], "numberFormat": null, "collapsed": [], "subtotal": null,
+            "repeatLabels": false, "insertBlankRow": false,
+        })
+    };
+    let numeric = ["start", "end", "step"].iter().any(|k| params.get(*k).is_some()) || params["by"].is_number();
+    let ungroup = params["by"].as_str().and_then(date_group_from_key) == Some(PivotDateGroup::None);
+    let replacement: Vec<Json> = if numeric {
+        let step = params.get("step").unwrap_or(&params["by"]);
+        vec![fresh(template["caption"].clone(), "none", json!({"start": params["start"], "end": params["end"], "step": step}))]
+    } else if ungroup {
+        let single = arr.iter().filter(|e| same(e)).count() == 1;
+        let caption = if single && template["manualGroups"].as_array().is_none_or(Vec::is_empty) { template["caption"].clone() } else { Json::Null };
+        vec![fresh(caption, "none", Json::Null)]
+    } else {
+        let by = params.get("by").cloned().unwrap_or_else(|| json!("months"));
+        let Some(levels) = date_levels(&by).filter(|l| !l.is_empty()) else { return };
+        let last = levels.len() - 1;
+        levels
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                let (key, label) = date_group_info(*g);
+                fresh(if i < last { json!(label) } else { Json::Null }, key, Json::Null)
+            })
+            .collect()
+    };
+    let first = arr.iter().position(same).unwrap_or(pos);
+    let kept = arr.iter().filter(|e| !same(e)).count();
+    let new_values_position = values_position.and_then(|vp| {
+        let kept_before = arr.iter().take(vp).filter(|e| !same(e)).count();
+        let at = if vp <= first { kept_before } else { kept_before + replacement.len() };
+        (at < kept + replacement.len()).then_some(at)
+    });
+    arr.retain(|e| !same(e));
+    arr.splice(first..first, replacement);
+    if values_here && values_position.is_some() {
+        info["valuesPosition"] = new_values_position.map_or(Json::Null, |p| json!(p));
+    }
+}
+
 fn preview_axis_prop(info: &mut Json, params: &Json, prop: &str, param_key: &str) {
     let Some(field) = params["field"].as_str() else { return };
     let Some(val) = params.get(param_key).cloned() else { return };
-    for area in ["rows", "columns"] {
-        if let Some(arr) = info[area].as_array_mut() {
-            for entry in arr.iter_mut() {
-                if entry["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(field)) {
-                    entry[prop] = val.clone();
-                }
-            }
-        }
+    if let Some(entry) = axis_entry_mut(info, field) {
+        entry[prop] = val;
     }
 }
 
@@ -564,14 +726,8 @@ fn preview_subtotals(info: &mut Json, params: &Json) {
                 Some(_) => return,
             },
         };
-        for area in ["rows", "columns"] {
-            if let Some(arr) = info[area].as_array_mut() {
-                for entry in arr.iter_mut() {
-                    if entry["field"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(field)) {
-                        entry["subtotal"] = setting.clone();
-                    }
-                }
-            }
+        if let Some(entry) = axis_entry_mut(info, field) {
+            entry["subtotal"] = setting;
         }
         return;
     }
@@ -640,7 +796,7 @@ fn apply_preview(info: &mut Json, cmd: &str, params: &Json) {
         "pivot.moveField" => preview_move_field(info, params),
         "pivot.valueSettings" => preview_value_settings(info, params),
         "pivot.sort" => preview_axis_prop(info, params, "sort", "order"),
-        "pivot.group" => preview_axis_prop(info, params, "group", "by"),
+        "pivot.group" => preview_group(info, params),
         "pivot.subtotals" => preview_subtotals(info, params),
         _ => return,
     }
@@ -836,5 +992,102 @@ mod tests {
         assert_eq!(preview["valuesPosition"], expected["valuesPosition"]);
         assert_eq!(preview["columns"][0]["subtotal"], expected["columns"][0]["subtotal"]);
         assert_eq!(preview["columns"][0]["subtotal"], json!(false));
+    }
+
+    #[test]
+    fn preview_matches_engine_for_captioned_and_multi_level_grouped_axis_chips() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute(
+            "range.setValues",
+            json!({"range": "A1", "values": [
+                ["Date", "Region", "Sales"],
+                [45658, "East", 100],
+                [45748, "West", 200],
+            ]}),
+        )
+        .unwrap();
+        s.execute(
+            "insert.pivotTable",
+            json!({"source": "Sheet1!A1:C3", "destination": "Sheet1!E3", "rows": ["Date", "Region"], "values": ["Sales"]}),
+        )
+        .unwrap();
+        s.execute("pivot.group", json!({"field": "Date", "by": ["years", "quarters", "months"]})).unwrap();
+        s.execute("pivot.group", json!({"field": "Region", "items": ["East"], "name": "Coastal", "keepDetail": true})).unwrap();
+
+        let base = s.run("pivot.fields", json!({})).unwrap();
+        let mut defer = DeferredLayout { enabled: true, ..Default::default() };
+        assert!(!defer.sync(1, 1, 1, &base));
+
+        let ops: Vec<(&'static str, serde_json::Value)> = vec![
+            ("pivot.subtotals", json!({"field": "Years", "subtotal": false})),
+            ("pivot.sort", json!({"field": "Quarters", "order": "desc"})),
+            ("pivot.subtotals", json!({"field": "Date", "subtotal": false})),
+            ("pivot.subtotals", json!({"field": "Region2", "subtotal": false})),
+        ];
+        for (cmd, params) in &ops {
+            defer.queue(&base, cmd, params.clone());
+            s.execute(cmd, params.clone()).unwrap();
+        }
+
+        let expected = s.run("pivot.fields", json!({})).unwrap();
+        let preview = defer.active_info(&base);
+        for i in 0..5 {
+            assert_eq!(preview["rows"][i]["subtotal"], expected["rows"][i]["subtotal"], "row {i} subtotal mismatch");
+            assert_eq!(preview["rows"][i]["sort"], expected["rows"][i]["sort"], "row {i} sort mismatch");
+        }
+        assert_eq!(preview["rows"][0]["subtotal"], json!(false));
+        assert_eq!(preview["rows"][1]["subtotal"], json!(null));
+        assert_eq!(preview["rows"][1]["sort"], json!("desc"));
+        assert_eq!(preview["rows"][2]["subtotal"], json!(false));
+        assert_eq!(preview["rows"][3]["subtotal"], json!(false));
+        assert_eq!(preview["rows"][4]["subtotal"], json!(null));
+    }
+
+    #[test]
+    fn preview_cross_axis_tier_lookup_prefers_uncaptioned_columns_field() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute(
+            "range.setValues",
+            json!({"range": "A1", "values": [
+                ["Date", "Sales"],
+                [45658, 100],
+                [45748, 200],
+            ]}),
+        )
+        .unwrap();
+        s.execute("insert.pivotTable", json!({"source": "Sheet1!A1:B3", "destination": "Sheet1!D3", "rows": ["Date"], "values": ["Sales"]})).unwrap();
+        s.execute("pivot.group", json!({"field": "Date", "by": ["years", "months"]})).unwrap();
+        // Move uncaptioned Date (Months) to Columns so Rows has captioned "Years" (source_col: "Date")
+        // and Columns has uncaptioned "Date" (caption: None, source_col: "Date").
+        s.execute("pivot.moveField", json!({"from": "rows", "to": "columns", "index": 1, "position": 0})).unwrap();
+
+        let base = s.run("pivot.fields", json!({})).unwrap();
+        assert_eq!(base["rows"][0]["caption"], json!("Years"));
+        assert_eq!(base["columns"][0]["field"], json!("Date"));
+        assert_eq!(base["columns"][0]["caption"], json!(null));
+
+        let mut defer = DeferredLayout { enabled: true, ..Default::default() };
+        assert!(!defer.sync(1, 1, 1, &base));
+
+        let ops: Vec<(&'static str, serde_json::Value)> =
+            vec![("pivot.subtotals", json!({"field": "Date", "subtotal": false})), ("pivot.sort", json!({"field": "Date", "order": "desc"}))];
+        for (cmd, params) in &ops {
+            defer.queue(&base, cmd, params.clone());
+            s.execute(cmd, params.clone()).unwrap();
+        }
+
+        let expected = s.run("pivot.fields", json!({})).unwrap();
+        let preview = defer.active_info(&base);
+        // Columns uncaptioned Date must be mutated; Rows captioned Years must remain untouched.
+        assert_eq!(preview["columns"][0]["subtotal"], expected["columns"][0]["subtotal"]);
+        assert_eq!(preview["columns"][0]["subtotal"], json!(false));
+        assert_eq!(preview["columns"][0]["sort"], expected["columns"][0]["sort"]);
+        assert_eq!(preview["columns"][0]["sort"], json!("desc"));
+        assert_eq!(preview["rows"][0]["subtotal"], expected["rows"][0]["subtotal"]);
+        assert_eq!(preview["rows"][0]["subtotal"], json!(null));
+        assert_eq!(preview["rows"][0]["sort"], expected["rows"][0]["sort"]);
+        assert_ne!(preview["rows"][0]["sort"], json!("desc"));
     }
 }

@@ -754,13 +754,13 @@ fn a_kept_pivot_given_the_same_range_on_another_sheet_is_rebuilt_from_it() {
     let lossy = repack(
         &repro("", &EVENTS, true, ""),
         |name, x| match name {
-            "xl/pivotTables/pivotTable1.xml" => swap(x, r#"subtotal="count""#, r#"subtotal="count" showDataAs="index""#),
+            "xl/pivotTables/pivotTable1.xml" => swap(x, r#"subtotal="count""#, r#"subtotal="count" showDataAs="futureMode""#),
             _ => x,
         },
         &[],
     );
     let (mut s, warnings) = open(&lossy);
-    assert!(warnings.iter().any(|w| w.contains("show-values-as index")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("show-values-as futureMode")), "{warnings:?}");
     s.execute("home.insertSheet", json!({"name": "Other"})).unwrap();
     let mut values = vec![json!(["Event", "User"])];
     values.extend(LOG.iter().map(|(_, u)| json!(["OtherEvent", u])));

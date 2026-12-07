@@ -12,9 +12,10 @@ use gridcraft_core::date::datetime_from_serial;
 pub use gridcraft_core::quote_sheet;
 use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, number_to_text, split_sheet};
 use gridcraft_model::{
-    Cell, Chart, Color, HAlign, NumFmt, PivotBaseField, PivotColRole, PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc,
-    PivotIndexError, PivotItemRef, PivotLayout, PivotLookup, PivotRowRole, PivotShowAs, PivotSort, PivotSource, PivotStyleGrid, PivotStyleLayout,
-    PivotTable, PivotToggle, PivotToggles, PivotValue, Series, SlicerCrossFilter, Style, StyleId, Workbook, pivot_item_key, pivot_key,
+    Cell, Chart, Color, HAlign, NumFmt, PivotBaseField, PivotBaseItem, PivotColRole, PivotDataCell, PivotDateGroup, PivotField, PivotFilter,
+    PivotFunc, PivotIndexError, PivotItemRef, PivotLayout, PivotLookup, PivotManualGroup, PivotNumericBucket, PivotNumericGroup, PivotRowRole,
+    PivotShowAs, PivotSort, PivotSource, PivotStyleGrid, PivotStyleLayout, PivotTable, PivotToggle, PivotToggles, PivotValue, Series,
+    SlicerCrossFilter, Style, StyleId, Workbook, pivot_item_key, pivot_key,
 };
 
 use crate::pivot_calc::{CalcItemSet, CalcSet};
@@ -26,6 +27,7 @@ mod charts;
 mod compute;
 mod items;
 mod output;
+mod show_as;
 mod style;
 
 #[cfg(test)]
@@ -33,7 +35,10 @@ pub use cached::SCENARIO_REFRESH;
 pub use charts::{chart_link, chart_series, clear_output, detach_charts, links_to, parse_chart_link};
 use compute::compute_from;
 pub use compute::{NOT_A_VALUE_CELL, detail_cells, detail_records};
-pub use items::{DistinctItem, FilterSelection, SlicerTile, distinct_items, distinct_labels, func_caption, item_label, slicer_tiles};
+pub use items::{
+    DistinctItem, FilterSelection, SlicerTile, distinct_items, distinct_items_for_field, distinct_labels, distinct_labels_for_field, func_caption,
+    item_label, slicer_tiles,
+};
 use output::cell_style;
 #[cfg(test)]
 use output::data_cols_exceed_sheet;

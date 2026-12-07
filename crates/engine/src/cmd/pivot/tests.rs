@@ -4698,3 +4698,83 @@ fn calculated_items_survive_xlsx_save_reload_and_refresh() {
     assert_eq!(val(&reopened, &CellRef::new(r_coasts_after, 1).a1()), Value::Number(700.0));
     assert_eq!(val(&reopened, &CellRef::new(r_grand_after, 1).a1()), Value::Number(TOTAL + 700.0));
 }
+
+#[test]
+fn cross_axis_tier_lookup_prefers_uncaptioned_columns_field_over_captioned_rows_field() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let rows = json!([["Date", "Sales"], [45658, 100], [45748, 200], [46023, 300]]);
+    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Date"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.group", json!({"field": "Date", "by": ["years", "months"]})).unwrap();
+    // Move uncaptioned Date (index 1 in rows) to columns so rows=[Years(Date)] and columns=[Date].
+    s.execute("pivot.moveField", json!({"from": "rows", "to": "columns", "index": 1, "position": 0})).unwrap();
+    {
+        let p = pt(&s);
+        assert_eq!(p.rows.len(), 1);
+        assert_eq!(p.rows[0].caption.as_deref(), Some("Years"));
+        assert_eq!(p.columns.len(), 1);
+        assert_eq!(p.columns[0].source_col, "Date");
+        assert_eq!(p.columns[0].caption, None);
+    }
+
+    s.execute("pivot.subtotals", json!({"field": "Date", "subtotal": false})).unwrap();
+    s.execute("pivot.layout", json!({"field": "Date", "repeatLabels": true, "blankRows": true})).unwrap();
+
+    let p = pt(&s);
+    assert_eq!(p.columns[0].subtotal, Some(false), "uncaptioned Date in columns must receive subtotal=false");
+    assert!(p.columns[0].repeat_labels, "uncaptioned Date in columns must receive repeatLabels=true");
+    assert!(p.columns[0].insert_blank_row, "uncaptioned Date in columns must receive blankRows=true");
+    assert_eq!(p.rows[0].subtotal, None, "captioned Years in rows must remain untouched");
+    assert!(!p.rows[0].repeat_labels, "captioned Years in rows must remain untouched");
+    assert!(!p.rows[0].insert_blank_row, "captioned Years in rows must remain untouched");
+}
+
+#[test]
+fn move_and_remove_field_by_name_uses_three_tier_caption_matching() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let rows = json!([["Date", "Sales"], [45658, 100], [45748, 200], [46023, 300]]);
+    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Date"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.group", json!({"field": "Date", "by": ["years", "quarters", "months"]})).unwrap();
+    // Rows are now ["Years", "Quarters", "Date"] (all sharing source_col: "Date").
+    {
+        let p = pt(&s);
+        assert_eq!(p.rows.len(), 3);
+        assert_eq!(p.rows[0].caption.as_deref(), Some("Years"));
+        assert_eq!(p.rows[1].caption.as_deref(), Some("Quarters"));
+        assert_eq!(p.rows[2].caption, None);
+    }
+
+    // Move by caption ("Quarters") to position 0 -> ["Quarters", "Years", "Date"].
+    s.execute("pivot.moveField", json!({"field": "Quarters", "from": "rows", "to": "rows", "position": 0})).unwrap();
+    {
+        let p = pt(&s);
+        assert_eq!(p.rows[0].caption.as_deref(), Some("Quarters"));
+        assert_eq!(p.rows[1].caption.as_deref(), Some("Years"));
+        assert_eq!(p.rows[2].caption, None);
+    }
+
+    // Move by uncaptioned base field name ("Date") to columns -> must move index 2 (caption: None), not "Quarters".
+    s.execute("pivot.moveField", json!({"field": "Date", "from": "rows", "to": "columns", "position": 0})).unwrap();
+    {
+        let p = pt(&s);
+        assert_eq!(p.rows.len(), 2);
+        assert_eq!(p.rows[0].caption.as_deref(), Some("Quarters"));
+        assert_eq!(p.rows[1].caption.as_deref(), Some("Years"));
+        assert_eq!(p.columns.len(), 1);
+        assert_eq!(p.columns[0].source_col, "Date");
+        assert_eq!(p.columns[0].caption, None);
+    }
+
+    // Remove by caption ("Years") -> leaves only "Quarters" in rows.
+    s.execute("pivot.removeField", json!({"field": "Years", "area": "rows"})).unwrap();
+    {
+        let p = pt(&s);
+        assert_eq!(p.rows.len(), 1);
+        assert_eq!(p.rows[0].caption.as_deref(), Some("Quarters"));
+    }
+}

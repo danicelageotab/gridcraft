@@ -437,6 +437,7 @@ pub fn resolve(
                         selected_keys: None,
                         hidden: true,
                         date_group: group,
+                        ..PivotFilter::default()
                     });
                     pt.normalize_filter_groups();
                 }

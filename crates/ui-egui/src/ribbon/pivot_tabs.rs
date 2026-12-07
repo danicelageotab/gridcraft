@@ -102,7 +102,7 @@ fn active_field(app: &mut SheetApp, ui: &mut Ui, id: u32) {
     let lang = app.ui.language;
     let field_id = ui.scope_id().with(("pivot_active_field", app.session.active_window(), id));
     let saved = ui.data(|data| data.get_temp::<Arc<str>>(field_id));
-    let initial = saved.as_deref().and_then(|name| parent_fields(pivot).find(|f| f.source_col == name)).or_else(|| parent_fields(pivot).next());
+    let initial = saved.as_deref().and_then(|name| parent_fields(pivot).find(|f| f.header() == name)).or_else(|| parent_fields(pivot).next());
     let mut selected = initial;
     let enabled = selected.is_some();
     let (expand, collapse) = ui
@@ -133,12 +133,12 @@ fn active_field(app: &mut SheetApp, ui: &mut Ui, id: u32) {
         control_keytip(app, ui, &collapse, "pivot.collapse");
     }
     if let Some(field) = selected {
-        if initial.is_some_and(|initial| initial.source_col != field.source_col) {
-            ui.data_mut(|data| data.insert_temp(field_id, Arc::<str>::from(field.source_col.as_str())));
+        if initial.is_some_and(|initial| initial.header() != field.header()) {
+            ui.data_mut(|data| data.insert_temp(field_id, Arc::<str>::from(field.header())));
         }
         let collapse = collapse.clicked() || collapse_keyed;
         if expand.clicked() || expand_keyed || collapse {
-            act(app, "pivot.collapse", json!({"pivot": id, "field": field.source_col, "collapse": collapse}));
+            act(app, "pivot.collapse", json!({"pivot": id, "field": field.header(), "collapse": collapse}));
         }
     }
 }

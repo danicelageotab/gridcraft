@@ -136,7 +136,12 @@ impl<'a> FieldLayout<'a> {
                         .fields()
                         .iter()
                         .any(|src| src["calculated"].as_bool() == Some(true) && src["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(field)));
-                Some(Chip { source: Source::Chip { area, index }, field, caption: f["name"].as_str().unwrap_or(field), calculated })
+                Some(Chip {
+                    source: Source::Chip { area, index },
+                    field,
+                    caption: f["name"].as_str().or_else(|| f["caption"].as_str()).unwrap_or(field),
+                    calculated,
+                })
             })
             .collect();
         let values_area = if self.info["valuesOnRows"].as_bool() == Some(true) { Area::Rows } else { Area::Columns };
@@ -215,7 +220,7 @@ impl<'a> FieldLayout<'a> {
         if area == Area::Values {
             self.value_menu(app, ui, index, chip.calculated);
         } else if matches!(area, Area::Rows | Area::Columns) {
-            self.axis_menu(app, ui, area, index, chip.field);
+            self.axis_menu(app, ui, area, index, chip.caption);
         }
         if ui.button(lang.tr("Remove Field")).clicked() {
             self.dispatch(app, "pivot.removeField", json!({"pivot": self.pivot, "index": index, "area": area.key()}));
@@ -224,15 +229,16 @@ impl<'a> FieldLayout<'a> {
     }
 
     fn value_menu(&self, app: &mut SheetApp, ui: &mut Ui, index: usize, calculated: bool) {
-        let lang = i18n::current(ui.ctx());
-        for (func, label) in [
+        const TOP_FUNCS: [(&str, &str); 6] = [
             ("sum", "Summarize by Sum"),
             ("count", "Summarize by Count"),
             ("distinctCount", "Summarize by Distinct Count"),
             ("average", "Summarize by Average"),
             ("max", "Summarize by Max"),
             ("min", "Summarize by Min"),
-        ] {
+        ];
+        let lang = i18n::current(ui.ctx());
+        for (func, label) in TOP_FUNCS {
             if calculated && func == "distinctCount" {
                 continue;
             }
@@ -241,6 +247,19 @@ impl<'a> FieldLayout<'a> {
                 ui.close();
             }
         }
+        // Every other summary function, as Value Field Settings lists them.
+        ui.menu_button(lang.tr("More Summarize By"), |ui| {
+            for f in gridcraft_engine::model::PivotFunc::ALL {
+                let (func, label, _) = crate::dialogs::value_func_info(*f);
+                if TOP_FUNCS.iter().any(|(top, _)| *top == func) {
+                    continue;
+                }
+                if ui.button(lang.tr(label)).clicked() {
+                    self.dispatch(app, "pivot.valueSettings", json!({"pivot": self.pivot, "index": index, "func": func}));
+                    ui.close();
+                }
+            }
+        });
         for (show, label) in [
             ("normal", "Show as No Calculation"),
             ("percentOfGrandTotal", "Show as % of Grand Total"),
@@ -252,6 +271,30 @@ impl<'a> FieldLayout<'a> {
                 ui.close();
             }
         }
+        ui.menu_button(lang.tr("More Show Values As"), |ui| {
+            for (show, label, base_item) in [
+                ("percentOfColumnTotal", "% of Column Total", None),
+                ("percentOfRowTotal", "% of Row Total", None),
+                ("percentOfParentRowTotal", "% of Parent Row Total", None),
+                ("percentOfParentColumnTotal", "% of Parent Column Total", None),
+                ("percentOfParentTotal", "% of Parent Total", None),
+                ("differenceFrom", "Difference From (Previous)", Some("(previous)")),
+                ("percentDifferenceFrom", "% Difference From (Previous)", Some("(previous)")),
+                ("percentOf", "% Of (Previous)", Some("(previous)")),
+                ("percentRunningTotal", "% Running Total In", None),
+                ("rankSmallestToLargest", "Rank Smallest to Largest", None),
+                ("index", "Index", None),
+            ] {
+                if ui.button(lang.tr(label)).clicked() {
+                    let mut params = json!({"pivot": self.pivot, "index": index, "showAs": show});
+                    if let Some(bi) = base_item {
+                        params["baseItem"] = json!(bi);
+                    }
+                    self.dispatch(app, "pivot.valueSettings", params);
+                    ui.close();
+                }
+            }
+        });
         ui.separator();
         if ui.button(lang.tr("Value Field Settings…")).clicked() {
             app.open_dialog("pivotValueSettings", json!({"pivot": self.pivot, "index": index, "deferred": app.grid.pivot_defer.enabled}));
@@ -288,6 +331,18 @@ impl<'a> FieldLayout<'a> {
                 ui.close();
             }
         }
+        ui.menu_button(lang.tr("More Date Grouping"), |ui| {
+            for (levels, label) in [
+                (json!(["years", "quarters", "months"]), "Years + Quarters + Months"),
+                (json!(["years", "quarters"]), "Years + Quarters"),
+                (json!(["years", "months"]), "Years + Months"),
+            ] {
+                if ui.button(lang.tr(label)).clicked() {
+                    self.dispatch(app, "pivot.group", json!({"pivot": self.pivot, "field": field, "by": levels}));
+                    ui.close();
+                }
+            }
+        });
         if ui.button(lang.tr("Group…")).clicked() {
             app.open_dialog("pivotGroup", json!({"pivot": self.pivot, "field": field, "deferred": app.grid.pivot_defer.enabled}));
             ui.close();

@@ -1,16 +1,19 @@
 use std::borrow::Cow;
-use std::collections::{HashSet, hash_map::Entry};
+use std::collections::{BTreeSet, HashSet, hash_map::Entry};
 use std::fmt::Write as _;
 
 use super::{
     BASE_ITEM_NEXT, BASE_ITEM_NONE, BASE_ITEM_PREVIOUS, CT_PIVOT_CACHE_DEF, CT_PIVOT_CACHE_REC, CT_PIVOT_TABLE, CellRef, DateSystem,
     EXT_GC_DATA_FIELD, EXT_X14_CACHE_ID, EXT_X14_DATA_FIELD, EXT_X14_FIELD, EXT_X14_TABLE, EXT_XPDL_TABLE, HashMap, Key, LABEL_FILTERS, MAX_ITEMS,
-    MAX_RECORD_CELLS, MAX_SOURCE_CELLS, MONTHS, NS_GC, NS_MAIN, NS_REL, NS_X14, NS_XPDL, Out, PivotBaseField, PivotBaseItem, PivotDateGroup,
-    PivotField, PivotFilter, PivotFunc, PivotLabelOp, PivotLayout, PivotShowAs, PivotSort, PivotTable, PivotValue, PivotValueOp, RangeRef, Rels,
-    VALUE_FILTERS, VALUES_FIELD, Value, Workbook, XML_DECL, datetime_from_serial, esc_attr, func_caption, func_name, group_by_name, group_caption,
-    iso, key, label, mdy, number_to_text, same,
+    MAX_RECORD_CELLS, MAX_SOURCE_CELLS, MONTHS, NS_GC, NS_MAIN, NS_REL, NS_X14, NS_XPDL, Out, PivotBaseItem, PivotDateGroup, PivotField, PivotFilter,
+    PivotFunc, PivotLabelOp, PivotLayout, PivotShowAs, PivotSort, PivotTable, PivotValue, PivotValueOp, RangeRef, Rels, VALUE_FILTERS, VALUES_FIELD,
+    Value, Workbook, XML_DECL, datetime_from_serial, esc_attr, func_caption, func_name, group_by_name, group_caption, iso, key, label, mdy,
+    number_to_text, same,
 };
-use gridcraft_model::{FoundSource, NumFmt, PivotCacheKind, PivotCachedSource, PivotConsolidation, PivotSource, SavedSource};
+use gridcraft_model::{
+    FoundSource, NumFmt, PivotCacheKind, PivotCachedSource, PivotConsolidation, PivotManualGroup, PivotNumericGroup, PivotSource, SavedSource,
+};
+use gridcraft_numfmt::{NumberFormat, format_value};
 
 /// Excel compares names case-insensitively. Keep the next suffix so repeated names do not
 /// restart the search at 2 for every occurrence.
@@ -107,15 +110,20 @@ impl Stats {
     }
 }
 
+#[derive(Clone, PartialEq)]
+enum GroupKind {
+    Date { by: PivotDateGroup, start: f64, end: f64 },
+    Numeric(PivotNumericGroup),
+    Manual { discrete: Vec<usize> },
+}
+
 #[derive(Clone)]
 struct Group {
-    by: PivotDateGroup,
+    kind: GroupKind,
     /// The database field the grouping applies to.
     base: usize,
     /// The next (coarser) grouping field of the same base.
     par: Option<usize>,
-    start: f64,
-    end: f64,
     /// Group item captions, including the below- and above-range sentinels.
     items: Vec<String>,
 }
@@ -136,6 +144,17 @@ struct CField {
 }
 
 impl CField {
+    fn is_date_grouped(&self) -> bool {
+        self.group.as_ref().is_some_and(|g| matches!(g.kind, GroupKind::Date { .. }))
+    }
+
+    fn date_group(&self) -> Option<PivotDateGroup> {
+        match self.group.as_ref().map(|g| &g.kind) {
+            Some(GroupKind::Date { by, .. }) => Some(*by),
+            _ => None,
+        }
+    }
+
     /// Item captions the PivotTable's `<item x>` indices refer to.
     fn item_labels(&self) -> Vec<String> {
         match &self.group {
@@ -151,9 +170,12 @@ impl CField {
             Some(g) => g
                 .items
                 .iter()
-                .map(|l| {
-                    gridcraft_model::pivot_date_group_key(g.by, l)
-                        .unwrap_or_else(|| gridcraft_model::pivot_item_key(sys, &Value::text(l.as_str()), PivotDateGroup::None))
+                .map(|l| match g.kind {
+                    GroupKind::Date { by, .. } => gridcraft_model::pivot_date_group_key(by, l)
+                        .unwrap_or_else(|| gridcraft_model::pivot_item_key(sys, &Value::text(l.as_str()), PivotDateGroup::None)),
+                    GroupKind::Numeric(_) | GroupKind::Manual { .. } => {
+                        gridcraft_model::pivot_item_key(sys, &Value::text(l.as_str()), PivotDateGroup::None)
+                    }
                 })
                 .collect(),
             None => self.items.iter().map(|v| gridcraft_model::pivot_item_key(sys, v, PivotDateGroup::None)).collect(),
@@ -231,9 +253,7 @@ fn cache_compatible(a: &Cache, b: &Cache) -> bool {
                 && x.formula == y.formula
                 && match (&x.group, &y.group) {
                     (None, None) => true,
-                    (Some(g), Some(h)) => {
-                        g.by == h.by && g.base == h.base && g.par == h.par && g.start == h.start && g.end == h.end && g.items == h.items
-                    }
+                    (Some(g), Some(h)) => g.kind == h.kind && g.base == h.base && g.par == h.par && g.items == h.items,
                     _ => false,
                 }
         })
@@ -1475,7 +1495,8 @@ fn slicer_fields_on<'a>(wb: &'a Workbook, sheet: &str, name: &str) -> Vec<&'a st
 pub(crate) fn can_share(wb: &Workbook, catalog: &Workbook, members: &[(usize, usize)], slicer_fields: &[String]) -> bool {
     let pts: Vec<(&PivotTable, usize)> = members.iter().filter_map(|&(si, pi)| Some((wb.sheet(si)?.pivots.get(pi)?, si))).collect();
     // A PivotTable GridCraft can't refresh keeps its own cache: it shares none.
-    if pts.len() != members.len() || (pts.len() > 1 && pts.iter().any(|(pt, _)| pt.import.unrefreshable.is_some())) {
+    let has_custom_group = |pt: &PivotTable| pt.rows.iter().chain(&pt.columns).any(|f| f.numeric_group.is_some() || !f.manual_groups.is_empty());
+    if pts.len() != members.len() || (pts.len() > 1 && pts.iter().any(|(pt, _)| pt.import.unrefreshable.is_some() || has_custom_group(pt))) {
         return false;
     }
     let mut source: Option<(usize, RangeRef, String)> = None;
@@ -1486,20 +1507,114 @@ pub(crate) fn can_share(wb: &Workbook, catalog: &Workbook, members: &[(usize, us
         }
         source = Some(here);
     }
-    // The base grouping a table gives a column (finest of its axis fields' and its filter's).
+    // The base grouping a table gives a column: `None` if any usage requires the base column to
+    // stay non-date-grouped (ungrouped/numeric/manual/calculated-item, or a slicer without any
+    // axis/filter date grouping), else the finest date grouping across axes, filters, and
+    // `values[*].base_field`; for a slicer column, across the axes and filters only (finer
+    // `base_field` levels are derived fields, as [`build_cache`] writes them).
     let base = |pt: &PivotTable, col: &str| -> Option<PivotDateGroup> {
-        let axis = pt.rows.iter().chain(pt.columns.iter()).filter(|f| same(&f.source_col, col)).map(|f| f.date_group);
-        axis.chain(pt.filters.iter().filter(|f| same(&f.source_col, col)).map(|f| pt.filter_group(f))).min_by_key(|g| g.coarseness())
+        let finer = |g: PivotDateGroup, cur: Option<PivotDateGroup>| Some(cur.map_or(g, |c| if g.coarseness() < c.coarseness() { g } else { c }));
+        let mut has_none = false;
+        let mut finest: Option<PivotDateGroup> = None;
+        let mut finest_axis_or_filter: Option<PivotDateGroup> = None;
+        let mut push = |g: PivotDateGroup, from_axis_or_filter: bool| {
+            if g == PivotDateGroup::None {
+                has_none = true;
+            } else {
+                if from_axis_or_filter {
+                    finest_axis_or_filter = finer(g, finest_axis_or_filter);
+                }
+                finest = finer(g, finest);
+            }
+        };
+        for f in pt.rows.iter().chain(pt.columns.iter()).filter(|f| same(&f.source_col, col)) {
+            push(f.date_group, true);
+        }
+        for f in pt.filters.iter().filter(|f| same(&f.source_col, col)) {
+            push(pt.filter_group(f), true);
+        }
+        for bf in pt.values.iter().filter_map(|v| v.base_field.as_ref()).filter(|bf| same(&bf.source_col, col)) {
+            push(bf.date_group, false);
+        }
+        if pt.calculated_items.iter().any(|ci| same(&ci.field, col)) {
+            has_none = true;
+        }
+        if slicer_fields.iter().any(|f| same(f, col)) {
+            if finest_axis_or_filter.is_none() {
+                has_none = true;
+            }
+            finest = finest_axis_or_filter;
+        }
+        if has_none { Some(PivotDateGroup::None) } else { finest }
     };
     let uses = |pt: &PivotTable, col: &str| base(pt, col).is_some() || slicer_fields.iter().any(|f| same(f, col));
     for (pt, _) in &pts {
-        let cols = pt.rows.iter().chain(pt.columns.iter()).map(|f| &f.source_col).chain(pt.filters.iter().map(|f| &f.source_col));
+        let cols = pt
+            .rows
+            .iter()
+            .chain(pt.columns.iter())
+            .map(|f| &f.source_col)
+            .chain(pt.filters.iter().map(|f| &f.source_col))
+            .chain(pt.values.iter().filter_map(|v| v.base_field.as_ref().map(|bf| &bf.source_col)));
         for col in cols {
             let want = base(pt, col);
             if want.is_some_and(|g| g != PivotDateGroup::None) && pts.iter().any(|(o, _)| uses(o, col) && base(o, col) != want) {
                 return false;
             }
         }
+    }
+    let num_groups = |pt: &PivotTable| -> Vec<(String, (u64, u64, u64))> {
+        let mut v: Vec<(String, (u64, u64, u64))> =
+            pt.rows
+                .iter()
+                .chain(pt.columns.iter())
+                .filter_map(|f| f.numeric_group.map(|ng| (f.source_col.to_lowercase(), (ng.start.to_bits(), ng.end.to_bits(), ng.step.to_bits()))))
+                .chain(pt.filters.iter().filter_map(|f| {
+                    f.numeric_group.map(|ng| (f.source_col.to_lowercase(), (ng.start.to_bits(), ng.end.to_bits(), ng.step.to_bits())))
+                }))
+                .collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let first_num = pts.first().map(|(pt, _)| num_groups(pt)).unwrap_or_default();
+    if !pts.iter().all(|(pt, _)| num_groups(pt) == first_num) {
+        return false;
+    }
+    type ManualGroupSig = (String, String, Vec<(String, Vec<String>)>);
+    let manual_sig = |col: &str, cap: Option<&str>, groups: &[PivotManualGroup]| -> ManualGroupSig {
+        let mut gs: Vec<(String, Vec<String>)> = groups
+            .iter()
+            .map(|g| {
+                let mut items: Vec<String> = g.items.iter().map(|i| i.to_lowercase()).collect();
+                items.sort();
+                (g.name.to_lowercase(), items)
+            })
+            .collect();
+        gs.sort();
+        (col.to_lowercase(), cap.unwrap_or("").to_lowercase(), gs)
+    };
+    let manual_groups = |pt: &PivotTable| -> Vec<ManualGroupSig> {
+        let mut v: Vec<ManualGroupSig> = pt
+            .rows
+            .iter()
+            .chain(pt.columns.iter())
+            .filter(|f| !f.manual_groups.is_empty())
+            .map(|f| manual_sig(&f.source_col, f.caption.as_deref(), &f.manual_groups))
+            .chain(
+                pt.filters
+                    .iter()
+                    .filter(|f| !f.manual_groups.is_empty())
+                    .map(|f| manual_sig(&f.source_col, f.field_caption.as_deref(), &f.manual_groups)),
+            )
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let first_manual = pts.first().map(|(pt, _)| manual_groups(pt)).unwrap_or_default();
+    if !pts.iter().all(|(pt, _)| manual_groups(pt) == first_manual) {
+        return false;
     }
     let formula = |f: &str| f.trim().trim_start_matches('=').trim().to_lowercase();
     let calc = |pt: &PivotTable| -> Vec<(String, String)> {
@@ -1520,40 +1635,86 @@ pub(crate) fn can_share(wb: &Workbook, catalog: &Workbook, members: &[(usize, us
     pts.iter().all(|(pt, _)| calc(pt) == first && calc_items(pt) == first_items)
 }
 
-/// Marks non-grouped cache fields that `pt` references via page filters, ShowAs base items, or
-/// calculated items so their shared items are written to the cache.
-fn mark_table_itemized(pt: &PivotTable, fields: &mut [CField]) {
+fn collect_axis_maps(fields: &mut [CField], tables: &[(&PivotTable, usize)]) -> (Vec<AxisMap>, Vec<PendingManual>) {
     let find = |fields: &[CField], name: &str| fields.iter().position(|f| f.col.is_some() && same(&f.name, name));
-    for f in &pt.filters {
-        let g = pt.filter_group(f);
-        let on_axis = pt.rows.iter().chain(pt.columns.iter()).any(|a| same(&a.source_col, &f.source_col) && a.date_group == g);
-        if !on_axis
-            && let Some(i) = find(fields, &f.source_col)
-            && let Some(cf) = fields.get_mut(i)
-            && cf.group.is_none()
-        {
-            cf.itemized = true;
+    let mut axis_maps: Vec<AxisMap> = Vec::with_capacity(tables.len());
+    let mut pending_manual: Vec<PendingManual> = Vec::new();
+    for (ti, (pt, _)) in tables.iter().enumerate() {
+        let mut axis_map: AxisMap = Vec::with_capacity(pt.rows.len() + pt.columns.len());
+        let mut on_axis = HashSet::new();
+        for (pos, pf) in pt.rows.iter().chain(pt.columns.iter()).enumerate() {
+            let Some(b) = find(fields, &pf.source_col) else {
+                axis_map.push(None);
+                continue;
+            };
+            if !pf.manual_groups.is_empty() {
+                fields[b].itemized = true;
+                let name = pf.caption.clone().unwrap_or_else(|| format!("{}2", pf.source_col));
+                pending_manual.push(PendingManual {
+                    axis_slot: Some((ti, pos)),
+                    base: b,
+                    name,
+                    groups: pf.manual_groups.clone(),
+                    fmt: pf.number_format.clone(),
+                });
+                axis_map.push(None);
+                continue;
+            }
+            let grouped = if pf.date_group != PivotDateGroup::None {
+                fields.iter().position(|f| {
+                    f.group.as_ref().is_some_and(|g| g.base == b && matches!(g.kind, GroupKind::Date { by, .. } if by == pf.date_group))
+                })
+            } else if let Some(ng) = pf.numeric_group {
+                fields.iter().position(|f| f.group.as_ref().is_some_and(|g| g.base == b && matches!(g.kind, GroupKind::Numeric(x) if x == ng)))
+            } else {
+                None
+            };
+            let i = grouped.unwrap_or(b);
+            let first = on_axis.insert(i);
+            if first && fields[i].group.is_none() {
+                fields[i].itemized = true;
+            }
+            axis_map.push(first.then_some(i));
+        }
+        axis_maps.push(axis_map);
+        for f in &pt.filters {
+            let on_axis = pt.rows.iter().chain(pt.columns.iter()).any(|a| same(&a.source_col, &f.source_col));
+            if !f.manual_groups.is_empty()
+                && let Some(b) = find(fields, &f.source_col)
+                && !pending_manual.iter().any(|pm| pm.base == b && pm.groups == f.manual_groups)
+            {
+                fields[b].itemized = true;
+                let name = f.field_caption.clone().unwrap_or_else(|| format!("{}2", f.source_col));
+                pending_manual.push(PendingManual { axis_slot: None, base: b, name, groups: f.manual_groups.clone(), fmt: None });
+            }
+            if !on_axis
+                && let Some(i) = find(fields, &f.source_col)
+                && let Some(cf) = fields.get_mut(i)
+            {
+                cf.itemized = true;
+            }
+        }
+        for v in &pt.values {
+            if matches!(v.base_item, Some(PivotBaseItem::Item(_)))
+                && let Some(bf) = &v.base_field
+                && bf.date_group == PivotDateGroup::None
+                && let Some(i) = find(fields, &bf.source_col)
+                && let Some(cf) = fields.get_mut(i)
+                && cf.group.is_none()
+            {
+                cf.itemized = true;
+            }
+        }
+        for ci in &pt.calculated_items {
+            if let Some(i) = find(fields, &ci.field)
+                && let Some(cf) = fields.get_mut(i)
+                && cf.group.is_none()
+            {
+                cf.itemized = true;
+            }
         }
     }
-    for v in &pt.values {
-        if matches!(v.base_item, Some(PivotBaseItem::Item(_)))
-            && let Some(bf) = &v.base_field
-            && bf.date_group == PivotDateGroup::None
-            && let Some(i) = find(fields, &bf.source_col)
-            && let Some(cf) = fields.get_mut(i)
-            && cf.group.is_none()
-        {
-            cf.itemized = true;
-        }
-    }
-    for ci in &pt.calculated_items {
-        if let Some(i) = find(fields, &ci.field)
-            && let Some(cf) = fields.get_mut(i)
-            && cf.group.is_none()
-        {
-            cf.itemized = true;
-        }
-    }
+    (axis_maps, pending_manual)
 }
 
 /// The cache of `tables` (PivotTable, its sheet), which [`can_share`] one, and each table's axis
@@ -1568,38 +1729,43 @@ fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)
     let (mut fields, rows) = source_fields_and_rows(sh, r);
     let find = |fields: &[CField], name: &str| fields.iter().position(|f| f.col.is_some() && same(&f.name, name));
 
-    // How dates are grouped, by the axis fields and the filters (a filtered field in no area keeps
-    // its grouping): per base column, the base field takes the finest grouping and coarser ones
-    // become extra (non-database) fields chained through `par`, as Excel lays them out.
-    let used: Vec<(&str, PivotDateGroup)> = tables
-        .iter()
-        .flat_map(|(pt, _)| {
-            let axis = pt.rows.iter().chain(pt.columns.iter()).map(|f| (f.source_col.as_str(), f.date_group));
-            axis.chain(pt.filters.iter().map(|f| (f.source_col.as_str(), pt.filter_group(f))))
-        })
-        .collect();
-    apply_date_groupings(&mut fields, &used, wb.date_system);
-    let mut axis_maps: Vec<AxisMap> = Vec::with_capacity(tables.len());
+    // How dates are grouped, by the axis fields, filters (a filtered field in no area keeps its
+    // grouping), and value `base_field` references: per base column, the base field takes the
+    // finest grouping and coarser ones become extra (non-database) fields chained through `par`,
+    // unless the base column must remain non-date-grouped (ungrouped/numeric/manual/calc-item, or
+    // a slicer-filtered column with no axis/filter date grouping), in which case all date levels
+    // are emitted as derived `databaseField="0"` cacheFields referencing the base column. A slicer
+    // filters the base field's own items, so a slicer column the axes or filters date-group keeps
+    // their finest level; a finer level only a `base_field` names is derived instead.
+    let mut used: Vec<(&str, PivotDateGroup)> = Vec::new();
+    let mut derived: Vec<(&str, PivotDateGroup)> = Vec::new();
     for (pt, _) in tables {
-        let mut axis_map: AxisMap = Vec::with_capacity(pt.rows.len() + pt.columns.len());
-        // Rows take precedence over Columns; keep holes for offsets and sort scopes.
-        let mut on_axis = HashSet::new();
-        for pf in pt.rows.iter().chain(pt.columns.iter()) {
-            let Some(b) = find(&fields, &pf.source_col) else {
-                axis_map.push(None);
-                continue;
-            };
-            let grouped = fields.iter().position(|f| f.group.as_ref().is_some_and(|g| g.base == b && g.by == pf.date_group));
-            let i = grouped.unwrap_or(b);
-            let first = on_axis.insert(i);
-            if first && fields[i].group.is_none() {
-                fields[i].itemized = true;
+        used.extend(pt.rows.iter().chain(pt.columns.iter()).map(|f| (f.source_col.as_str(), f.date_group)));
+        used.extend(pt.filters.iter().map(|f| (f.source_col.as_str(), pt.filter_group(f))));
+        for bf in pt.values.iter().filter_map(|v| v.base_field.as_ref()) {
+            let below_slicer_level = bf.date_group != PivotDateGroup::None
+                && slicer_date_level(tables, slicer_fields, &bf.source_col).is_some_and(|lvl| bf.date_group.coarseness() < lvl.coarseness());
+            if below_slicer_level {
+                derived.push((bf.source_col.as_str(), bf.date_group));
+            } else {
+                used.push((bf.source_col.as_str(), bf.date_group));
             }
-            axis_map.push(first.then_some(i));
         }
-        axis_maps.push(axis_map);
-        mark_table_itemized(pt, &mut fields);
     }
+    let has_axis_or_filter_date = |col: &str| {
+        tables.iter().any(|(pt, _)| {
+            pt.rows.iter().chain(pt.columns.iter()).any(|f| same(&f.source_col, col) && f.date_group != PivotDateGroup::None)
+                || pt.filters.iter().any(|f| same(&f.source_col, col) && pt.filter_group(f) != PivotDateGroup::None)
+        })
+    };
+    let keep_base_ungrouped: Vec<&str> = tables
+        .iter()
+        .flat_map(|(pt, _)| pt.calculated_items.iter().map(|ci| ci.field.as_str()))
+        .chain(slicer_fields.iter().map(String::as_str).filter(|col| !has_axis_or_filter_date(col)))
+        .collect();
+    apply_date_groupings(&mut fields, &used, &keep_base_ungrouped, &derived, wb.date_system);
+    apply_numeric_groupings(&mut fields, tables);
+    let (mut axis_maps, pending_manual) = collect_axis_maps(&mut fields, tables);
     let slicer_idx: Vec<usize> = slicer_fields.iter().filter_map(|n| find(&fields, n)).collect();
     for &i in &slicer_idx {
         if let Some(f) = fields.get_mut(i) {
@@ -1623,6 +1789,8 @@ fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)
             }
         }
     }
+    populate_numeric_group_items(&mut fields);
+    materialize_manual_groups(wb, sh, r, &mut fields, &mut axis_maps, pending_manual);
     // Records snapshot.
     let db_fields = fields.iter().filter(|f| f.col.is_some()).count() as u64;
     let records = if (rows.len() as u64).saturating_mul(db_fields) <= MAX_RECORD_CELLS {
@@ -1638,7 +1806,7 @@ fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)
                     let _ = write!(s, "<x v=\"{i}\"/>");
                     continue;
                 }
-                s.push_str(&item_xml(&v, wb.date_system, f.group.is_some()));
+                s.push_str(&item_xml(&v, wb.date_system, f.is_date_grouped()));
             }
             s.push_str("</r>");
         }
@@ -1959,11 +2127,32 @@ fn write_field_group(s: &mut String, g: &Group, sys: DateSystem) {
         let _ = write!(s, " par=\"{p}\"");
     }
     let _ = write!(s, " base=\"{}\">", g.base);
-    let _ = write!(s, "<rangePr groupBy=\"{}\"", group_by_name(g.by));
-    if let (Some(a), Some(b)) = (iso(sys, g.start), iso(sys, g.end)) {
-        let _ = write!(s, " startDate=\"{a}\" endDate=\"{b}\"");
+    match &g.kind {
+        GroupKind::Date { by, start, end } => {
+            let _ = write!(s, "<rangePr groupBy=\"{}\"", group_by_name(*by));
+            if let (Some(a), Some(b)) = (iso(sys, *start), iso(sys, *end)) {
+                let _ = write!(s, " startDate=\"{a}\" endDate=\"{b}\"");
+            }
+            s.push_str("/>");
+        }
+        GroupKind::Numeric(ng) => {
+            let _ = write!(
+                s,
+                "<rangePr autoStart=\"0\" autoEnd=\"0\" startNum=\"{}\" endNum=\"{}\" groupInterval=\"{}\"/>",
+                crate::xml::num(ng.start),
+                crate::xml::num(ng.end),
+                crate::xml::num(ng.step)
+            );
+        }
+        GroupKind::Manual { discrete } => {
+            let _ = write!(s, "<discretePr count=\"{}\">", discrete.len());
+            for &v in discrete {
+                let _ = write!(s, "<x v=\"{v}\"/>");
+            }
+            s.push_str("</discretePr>");
+        }
     }
-    let _ = write!(s, "/><groupItems count=\"{}\">", g.items.len());
+    let _ = write!(s, "<groupItems count=\"{}\">", g.items.len());
     for it in &g.items {
         let _ = write!(s, "<s v=\"{}\"/>", esc_attr(it));
     }
@@ -2013,7 +2202,7 @@ fn cache_xml(
                 continue;
             }
         } else {
-            let fmt = if f.group.is_some() { 14 } else { 0 };
+            let fmt = if f.is_date_grouped() { 14 } else { 0 };
             let _ = write!(s, "<cacheField name=\"{}\" numFmtId=\"{fmt}\"", esc_attr(&f.name));
         }
         if let Some(formula) = &f.formula {
@@ -2028,7 +2217,7 @@ fn cache_xml(
             s.push_str("<sharedItems");
             if let Some(st) = cached_field.and_then(|f| f.shared.as_ref()) {
                 write_imported_shared_attrs(&mut s, st);
-            } else if f.group.is_some() {
+            } else if f.is_date_grouped() {
                 s.push_str(" containsSemiMixedTypes=\"0\" containsNonDate=\"0\" containsDate=\"1\" containsString=\"0\"");
                 if let (Some(a), Some(b)) = (iso(sys, st.min), iso(sys, st.max)) {
                     let _ = write!(s, " minDate=\"{a}\" maxDate=\"{b}\"");
@@ -2063,7 +2252,7 @@ fn cache_xml(
                     if let Some(field) = cached_field {
                         write_cached_item(&mut s, v, field.item_dates.get(&i).map(AsRef::as_ref), sys);
                     } else {
-                        s.push_str(&item_xml(v, sys, f.group.is_some()));
+                        s.push_str(&item_xml(v, sys, f.is_date_grouped()));
                     }
                 }
                 s.push_str("</sharedItems>");
@@ -2133,12 +2322,45 @@ fn table_xml(pt: &PivotTable, name: &str, cache_id: u32, c: &Cache, axis_map: &[
     let mut pages: Vec<(usize, &PivotFilter)> = Vec::new();
     for f in &pt.filters {
         let g = pt.filter_group(f);
-        let axis_pos = pt.rows.iter().chain(pt.columns.iter()).position(|a| same(&a.source_col, &f.source_col) && a.date_group == g);
-        let on_axis = axis_pos.is_some();
-        let level = axis_pos.and_then(|p| axis_map.get(p).copied().flatten());
+        let axis_iter = pt.rows.iter().chain(pt.columns.iter());
+        let level = axis_iter
+            .enumerate()
+            .find(|(_, a)| {
+                if !same(&a.source_col, &f.source_col) {
+                    return false;
+                }
+                if let Some(cap) = f.field_caption.as_deref() {
+                    return same(a.header(), cap);
+                }
+                if f.numeric_group.is_some() {
+                    return a.numeric_group == f.numeric_group;
+                }
+                if !f.manual_groups.is_empty() {
+                    return a.manual_groups == f.manual_groups;
+                }
+                a.date_group == g && a.numeric_group.is_none() && a.manual_groups.is_empty()
+            })
+            .and_then(|(p, _)| axis_map.get(p).copied().flatten());
+        let on_axis = level.is_some();
         let grouped = || {
             let b = find_db(&f.source_col)?;
-            c.fields.iter().position(|cf| cf.group.as_ref().is_some_and(|gr| gr.base == b && gr.by == g))
+            if let Some(ng) = f.numeric_group {
+                return c
+                    .fields
+                    .iter()
+                    .position(|cf| cf.group.as_ref().is_some_and(|gr| gr.base == b && matches!(gr.kind, GroupKind::Numeric(x) if x == ng)));
+            }
+            if !f.manual_groups.is_empty() {
+                return c.fields.iter().position(|cf| {
+                    cf.group.as_ref().is_some_and(|gr| {
+                        gr.base == b
+                            && matches!(gr.kind, GroupKind::Manual { .. })
+                            && f.field_caption.as_deref().is_none_or(|cap| same(&cf.name, cap))
+                            && f.manual_groups.iter().all(|mg| gr.items.iter().any(|it| same(it, &mg.name)))
+                    })
+                });
+            }
+            c.fields.iter().position(|cf| cf.group.as_ref().is_some_and(|gr| gr.base == b) && cf.date_group() == Some(g))
         };
         let Some(i) = level.or_else(grouped).or_else(|| find_db(&f.source_col)) else { continue };
         if on_axis || f.hidden {
@@ -2421,7 +2643,59 @@ fn write_filters(s: &mut String, pt: &PivotTable, axis_map: &[Option<usize>], va
     }
 }
 
-fn apply_date_groupings(fields: &mut Vec<CField>, used: &[(&str, PivotDateGroup)], date_system: DateSystem) {
+/// The finest date level the axes or filters of `tables` group slicer column `col` by; `None`
+/// when `col` isn't in `slicer_fields` or isn't date-grouped there.
+fn slicer_date_level(tables: &[(&PivotTable, usize)], slicer_fields: &[String], col: &str) -> Option<PivotDateGroup> {
+    if !slicer_fields.iter().any(|s| same(s, col)) {
+        return None;
+    }
+    let mut finest: Option<PivotDateGroup> = None;
+    for (pt, _) in tables {
+        let axis = pt.rows.iter().chain(pt.columns.iter()).filter(|f| same(&f.source_col, col)).map(|f| f.date_group);
+        let filters = pt.filters.iter().filter(|f| same(&f.source_col, col)).map(|f| pt.filter_group(f));
+        for g in axis.chain(filters).filter(|g| *g != PivotDateGroup::None) {
+            if finest.is_none_or(|cur| g.coarseness() < cur.coarseness()) {
+                finest = Some(g);
+            }
+        }
+    }
+    finest
+}
+
+/// Appends a derived (`databaseField="0"`) date level of base column `b`, uniquely named after
+/// its grouping; returns its index.
+fn push_derived_date_field(fields: &mut Vec<CField>, b: usize, by: PivotDateGroup, date_system: DateSystem) -> usize {
+    let st = &fields[b].stats;
+    let (start, end) = (st.min.floor(), st.max.floor() + 1.0);
+    let caption = group_caption(by);
+    let mut name = caption.to_string();
+    let mut i = 2;
+    while fields.iter().any(|f| same(&f.name, &name)) {
+        name = format!("{caption}{i}");
+        i += 1;
+    }
+    fields.push(CField {
+        name,
+        col: None,
+        stats: Stats::default(),
+        items: vec![],
+        index: HashMap::new(),
+        itemized: false,
+        group: Some(Group { kind: GroupKind::Date { by, start, end }, base: b, par: None, items: group_items(date_system, by, start, end) }),
+        formula: None,
+    });
+    fields.len() - 1
+}
+
+/// Date-groups the cache fields: `used` levels chain from the base column (see [`build_cache`]),
+/// `derived` levels are standalone derived fields off it.
+fn apply_date_groupings(
+    fields: &mut Vec<CField>,
+    used: &[(&str, PivotDateGroup)],
+    keep_base_ungrouped: &[&str],
+    derived: &[(&str, PivotDateGroup)],
+    date_system: DateSystem,
+) {
     let find = |fields: &[CField], name: &str| fields.iter().position(|f| f.col.is_some() && same(&f.name, name));
     let groupable = |f: &CField| {
         let s = &f.stats;
@@ -2432,11 +2706,17 @@ fn apply_date_groupings(fields: &mut Vec<CField>, used: &[(&str, PivotDateGroup)
             && datetime_from_serial(date_system, s.min).is_some()
             && datetime_from_serial(date_system, s.max).is_some()
     };
+    // Base columns that must remain non-date-grouped (ungrouped/numeric/manual/calc-item/slicer).
+    let mut keep_ungrouped: HashSet<usize> = HashSet::new();
     // (base column field, groupings fine → coarse)
     let mut groupings: Vec<(usize, Vec<PivotDateGroup>)> = Vec::new();
     for &(col, by) in used {
         let Some(b) = find(fields, col) else { continue };
-        if by == PivotDateGroup::None || !fields.get(b).is_some_and(groupable) {
+        if by == PivotDateGroup::None {
+            keep_ungrouped.insert(b);
+            continue;
+        }
+        if !fields.get(b).is_some_and(groupable) {
             continue;
         }
         match groupings.iter_mut().find(|(x, _)| *x == b) {
@@ -2448,43 +2728,170 @@ fn apply_date_groupings(fields: &mut Vec<CField>, used: &[(&str, PivotDateGroup)
             None => groupings.push((b, vec![by])),
         }
     }
-    for (b, list) in groupings.iter_mut() {
-        list.sort_by_key(|g| g.coarseness());
-        let st = &fields[*b].stats;
-        let (start, end) = (st.min.floor(), st.max.floor() + 1.0);
-        let make = |by: PivotDateGroup| Group { by, base: *b, par: None, start, end, items: group_items(date_system, by, start, end) };
-        let mut prev = *b;
-        for (k, by) in list.iter().enumerate() {
-            if k == 0 {
-                if let Some(f) = fields.get_mut(*b) {
-                    f.group = Some(make(*by));
-                }
-                continue;
-            }
-            let new = fields.len();
-            let caption = group_caption(*by);
-            let mut n = caption.to_string();
-            let mut i = 2;
-            while fields.iter().any(|f| same(&f.name, &n)) {
-                n = format!("{caption}{i}");
-                i += 1;
-            }
-            if let Some(g) = fields.get_mut(prev).and_then(|f| f.group.as_mut()) {
-                g.par = Some(new);
-            }
-            fields.push(CField {
-                name: n,
-                col: None,
-                stats: Stats::default(),
-                items: vec![],
-                index: HashMap::new(),
-                itemized: false,
-                group: Some(make(*by)),
-                formula: None,
-            });
-            prev = new;
+    for &col in keep_base_ungrouped {
+        if let Some(b) = find(fields, col) {
+            keep_ungrouped.insert(b);
         }
     }
+    for (b, list) in groupings.iter_mut() {
+        list.sort_by_key(|g| g.coarseness());
+        let keep_base = keep_ungrouped.contains(b);
+        let mut prev: Option<usize> = None;
+        for (k, by) in list.iter().enumerate() {
+            if k == 0 && !keep_base {
+                let st = &fields[*b].stats;
+                let (start, end) = (st.min.floor(), st.max.floor() + 1.0);
+                let group =
+                    Group { kind: GroupKind::Date { by: *by, start, end }, base: *b, par: None, items: group_items(date_system, *by, start, end) };
+                fields[*b].group = Some(group);
+                prev = Some(*b);
+                continue;
+            }
+            let new = push_derived_date_field(fields, *b, *by, date_system);
+            if let Some(p) = prev
+                && let Some(g) = fields.get_mut(p).and_then(|f| f.group.as_mut())
+            {
+                g.par = Some(new);
+            }
+            prev = Some(new);
+        }
+    }
+    for &(col, by) in derived {
+        let Some(b) = find(fields, col) else { continue };
+        let present = fields.iter().any(|f| f.group.as_ref().is_some_and(|g| g.base == b) && f.date_group() == Some(by));
+        if !present && fields.get(b).is_some_and(groupable) {
+            push_derived_date_field(fields, b, by, date_system);
+        }
+    }
+}
+
+fn apply_numeric_groupings(fields: &mut [CField], tables: &[(&PivotTable, usize)]) {
+    for (pt, _) in tables {
+        let axis_ngs = pt.rows.iter().chain(&pt.columns).filter_map(|pf| Some((pf.source_col.as_str(), pf.numeric_group?)));
+        let filter_ngs = pt.filters.iter().filter_map(|f| Some((f.source_col.as_str(), f.numeric_group?)));
+        for (source_col, ng) in axis_ngs.chain(filter_ngs) {
+            if !ng.is_valid() {
+                continue;
+            }
+            let Some(b) = fields.iter().position(|f| f.col.is_some() && same(&f.name, source_col)) else { continue };
+            if fields[b].group.is_none() {
+                fields[b].group = Some(Group { kind: GroupKind::Numeric(ng), base: b, par: None, items: Vec::new() });
+            }
+        }
+    }
+}
+
+struct PendingManual {
+    axis_slot: Option<(usize, usize)>,
+    base: usize,
+    name: String,
+    groups: Vec<PivotManualGroup>,
+    fmt: Option<NumFmt>,
+}
+
+/// Populates numeric `<groupItems>` after scanning source items, capping full enumeration
+/// to small ranges and falling back to observed buckets to prevent XML/memory blowups.
+fn populate_numeric_group_items(fields: &mut [CField]) {
+    const MAX_FULL_NUMERIC_GROUP_ITEMS: u64 = 256;
+    const MAX_OBSERVED_NUMERIC_GROUP_ITEMS: usize = 4096;
+    for f in fields {
+        let Some(GroupKind::Numeric(ng)) = f.group.as_ref().map(|g| g.kind.clone()) else { continue };
+        let items = if ng.bucket_count().is_some_and(|c| c <= MAX_FULL_NUMERIC_GROUP_ITEMS) {
+            ng.all_labels_capped(MAX_FULL_NUMERIC_GROUP_ITEMS)
+        } else {
+            let mut seen = BTreeSet::new();
+            for v in &f.items {
+                if let Value::Number(n) = v
+                    && let Some(bucket) = ng.bucket_of(*n)
+                    && (seen.len() < MAX_OBSERVED_NUMERIC_GROUP_ITEMS || seen.contains(&bucket))
+                {
+                    seen.insert(bucket);
+                }
+            }
+            seen.into_iter().map(|b| ng.label_of(b)).collect()
+        };
+        if let Some(g) = f.group.as_mut() {
+            g.items = items;
+        }
+    }
+}
+
+/// Materializes manual item group cache fields referencing their base field's shared items via `<discretePr>`.
+fn materialize_manual_groups(
+    wb: &Workbook,
+    sh: &gridcraft_model::Sheet,
+    r: RangeRef,
+    fields: &mut Vec<CField>,
+    axis_maps: &mut [AxisMap],
+    pending_manual: Vec<PendingManual>,
+) {
+    for pm in pending_manual {
+        let mut name = pm.name;
+        let mut suffix = 2usize;
+        while fields.iter().any(|f| same(&f.name, &name)) {
+            name = format!("{}{suffix}", fields[pm.base].name);
+            suffix += 1;
+        }
+        let col_fmt = pm.fmt.unwrap_or_else(|| {
+            if r.end.row > r.start.row {
+                let c = r.start.col + fields[pm.base].col.unwrap_or(0);
+                wb.styles.get(sh.style_id(CellRef::new(r.start.row + 1, c))).num_fmt.clone()
+            } else {
+                NumFmt::default()
+            }
+        });
+        let (group_items, discrete) = build_manual_discrete(&fields[pm.base].items, &pm.groups, col_fmt.display_code(wb.region), wb.date_system);
+        let idx = fields.len();
+        fields.push(CField {
+            name,
+            col: None,
+            stats: Stats::default(),
+            items: vec![],
+            index: HashMap::new(),
+            itemized: false,
+            group: Some(Group { kind: GroupKind::Manual { discrete }, base: pm.base, par: None, items: group_items }),
+            formula: None,
+        });
+        if let Some((ti, pos)) = pm.axis_slot
+            && let Some(am) = axis_maps.get_mut(ti)
+            && let Some(slot) = am.get_mut(pos)
+        {
+            *slot = Some(idx);
+        }
+    }
+}
+
+fn build_manual_discrete(base_items: &[Value], groups: &[PivotManualGroup], fmt_code: &str, date_system: DateSystem) -> (Vec<String>, Vec<usize>) {
+    let mut member_map: HashMap<String, &str> = HashMap::new();
+    for g in groups {
+        for m in &g.items {
+            member_map.entry(m.to_lowercase()).or_insert(g.name.as_str());
+        }
+    }
+    let parsed_fmt = (!fmt_code.eq_ignore_ascii_case("General")).then(|| NumberFormat::parse(fmt_code));
+    let mut group_items: Vec<String> = Vec::new();
+    let mut group_idx: HashMap<String, usize> = HashMap::new();
+    let mut discrete: Vec<usize> = Vec::with_capacity(base_items.len());
+    for v in base_items {
+        let lbl = label(v);
+        let matched = member_map.get(&lbl.to_lowercase()).copied().or_else(|| {
+            let fmt = parsed_fmt.as_ref()?;
+            matches!(v, Value::Number(_)).then(|| format_value(v, fmt, date_system).text.to_lowercase()).and_then(|s| member_map.get(&s).copied())
+        });
+        let target = matched.map(str::to_string).unwrap_or(lbl);
+        let key = target.to_lowercase();
+        let gi = match group_idx.entry(key) {
+            Entry::Occupied(e) => *e.get(),
+            Entry::Vacant(e) => {
+                let idx = group_items.len();
+                group_items.push(target);
+                e.insert(idx);
+                idx
+            }
+        };
+        discrete.push(gi);
+    }
+    (group_items, discrete)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2529,7 +2936,7 @@ fn write_pivot_fields(
             PivotLayout::Outline => s.push_str(" compact=\"0\""),
             PivotLayout::Tabular => s.push_str(" compact=\"0\" outline=\"0\""),
         }
-        if f.group.is_some() {
+        if f.is_date_grouped() {
             s.push_str(" numFmtId=\"14\"");
         } else if let Some(id) = af.and_then(|f| f.number_format.as_ref()).and_then(fmt_id) {
             let _ = write!(s, " numFmtId=\"{id}\"");
@@ -2575,6 +2982,10 @@ fn write_pivot_fields(
             }
             if let Some(c) = &af.caption {
                 let _ = write!(s, " name=\"{}\"", esc_attr(c));
+            } else if !af.manual_groups.is_empty() && !same(&f.name, &af.source_col) {
+                // Flat manual groups use a disambiguated cache field name (e.g. `Region2`); preserve the
+                // un-captioned header (`Region`) on round-trip via `<pivotField name="...">`.
+                let _ = write!(s, " name=\"{}\"", esc_attr(&af.source_col));
             }
         }
         let subtotals = af.and_then(|f| f.subtotal).unwrap_or(pt.subtotals);
@@ -2770,38 +3181,7 @@ fn write_data_fields(
     for (_, v) in vals {
         names.reserve(&v.name);
     }
-    let default_axis_base_field = row_idx.first().or(col_idx.first()).copied().unwrap_or(0);
-    let resolve_base_field = |bf: &PivotBaseField| -> Option<usize> {
-        let axis_pos = pt.rows.iter().chain(pt.columns.iter()).position(|a| same(&a.source_col, &bf.source_col) && a.date_group == bf.date_group);
-        if let Some(i) = axis_pos.and_then(|p| axis_map.get(p).copied().flatten()) {
-            return Some(i);
-        }
-        if bf.date_group != PivotDateGroup::None
-            && let Some(b) = c.fields.iter().position(|f| f.col.is_some() && same(&f.name, &bf.source_col))
-            && let Some(i) = c.fields.iter().position(|cf| cf.group.as_ref().is_some_and(|gr| gr.base == b && gr.by == bf.date_group))
-        {
-            return Some(i);
-        }
-        c.fields.iter().position(|f| (f.col.is_some() || f.formula.is_some()) && same(&f.name, &bf.source_col))
-    };
-    let resolve_base_item = |bf_idx: usize, bi: Option<&PivotBaseItem>| -> u32 {
-        match bi {
-            None => 0,
-            Some(PivotBaseItem::Previous) => BASE_ITEM_PREVIOUS,
-            Some(PivotBaseItem::Next) => BASE_ITEM_NEXT,
-            Some(PivotBaseItem::Item(label)) => {
-                let Some(cf) = c.fields.get(bf_idx) else { return 0 };
-                let labels = cf.item_labels();
-                let keys = cf.item_keys();
-                let af = axis_field(pt, axis_map, bf_idx);
-                let pos = written_order(&labels, &keys, af)
-                    .iter()
-                    .position(|&x| labels.get(x).is_some_and(|l| same(l, label)))
-                    .or_else(|| labels.iter().position(|l| same(l, label)));
-                pos.and_then(|p| u32::try_from(p).ok()).unwrap_or(0)
-            }
-        }
-    };
+    let default_base = row_idx.first().or(col_idx.first()).copied();
     for (i, v) in vals {
         let explicit = !v.name.trim().is_empty();
         let base = if explicit { Cow::Borrowed(v.name.as_str()) } else { Cow::Owned(format!("{} of {}", func_caption(v.func), c.fields[*i].name)) };
@@ -2810,31 +3190,39 @@ fn write_data_fields(
         if v.func != PivotFunc::Sum {
             let _ = write!(s, " subtotal=\"{}\"", func_name(v.func));
         }
-        let default_bf = match v.show_as {
-            PivotShowAs::RunningTotal | PivotShowAs::Rank => Some(default_axis_base_field),
-            _ => None,
-        };
-        let bf_opt = v.base_field.as_ref().and_then(resolve_base_field).or(default_bf);
-        let bf_attr = bf_opt.and_then(|i| i64::try_from(i).ok()).unwrap_or(-1);
-        let bi_attr = match (bf_opt, v.base_item.as_ref()) {
-            (Some(bf_idx), Some(bi)) => resolve_base_item(bf_idx, Some(bi)),
-            (Some(_), None) if !matches!(v.show_as, PivotShowAs::RunningTotal | PivotShowAs::Rank) => BASE_ITEM_NONE,
+        let default_bf = v.show_as.uses_base_field().then_some(default_base).flatten();
+        let bf_opt = resolve_base_field_idx(pt, axis_map, c, v, default_bf);
+        let bf_attr: i64 = bf_opt.and_then(|x| i64::try_from(x).ok()).unwrap_or(-1);
+        let bi_attr: u32 = match (bf_opt, v.base_item.as_ref()) {
+            (bfi, Some(bi)) if bfi.is_some() || v.show_as.uses_base_item() => resolve_base_item_idx(pt, axis_map, c, bfi, Some(bi)),
+            (Some(_), None) if !v.show_as.uses_base_field() => BASE_ITEM_NONE,
+            (_, None) if v.show_as.uses_base_item() => BASE_ITEM_NONE,
             _ => 0,
         };
-        let show_attr = match v.show_as {
-            PivotShowAs::Normal | PivotShowAs::Rank => "",
-            PivotShowAs::PercentOfGrandTotal => " showDataAs=\"percentOfTotal\"",
-            PivotShowAs::PercentOfColumnTotal => " showDataAs=\"percentOfCol\"",
-            PivotShowAs::PercentOfRowTotal => " showDataAs=\"percentOfRow\"",
-            PivotShowAs::RunningTotal => " showDataAs=\"runTotal\"",
+        let (show_attr, x14_show_as): (&str, Option<&str>) = match v.show_as {
+            PivotShowAs::Normal => ("", None),
+            PivotShowAs::PercentOfGrandTotal => (" showDataAs=\"percentOfTotal\"", None),
+            PivotShowAs::PercentOfColumnTotal => (" showDataAs=\"percentOfCol\"", None),
+            PivotShowAs::PercentOfRowTotal => (" showDataAs=\"percentOfRow\"", None),
+            PivotShowAs::PercentOfParentRowTotal => ("", Some("percentOfParentRow")),
+            PivotShowAs::PercentOfParentColumnTotal => ("", Some("percentOfParentCol")),
+            PivotShowAs::PercentOfParentTotal => ("", Some("percentOfParent")),
+            PivotShowAs::DifferenceFrom => (" showDataAs=\"difference\"", None),
+            PivotShowAs::PercentDifferenceFrom => (" showDataAs=\"percentDiff\"", None),
+            PivotShowAs::PercentOf => (" showDataAs=\"percent\"", None),
+            PivotShowAs::RunningTotal => (" showDataAs=\"runTotal\"", None),
+            PivotShowAs::PercentRunningTotal => ("", Some("percentOfRunningTotal")),
+            PivotShowAs::RankSmallestToLargest => ("", Some("rankAscending")),
+            PivotShowAs::Rank => ("", Some("rankDescending")),
+            PivotShowAs::Index => (" showDataAs=\"index\"", None),
         };
         let _ = write!(s, "{show_attr} baseField=\"{bf_attr}\" baseItem=\"{bi_attr}\"");
         if let Some(id) = v.number_format.as_ref().and_then(fmt_id) {
             let _ = write!(s, " numFmtId=\"{id}\"");
         }
         let mut ext = String::new();
-        if v.show_as == PivotShowAs::Rank {
-            let _ = write!(ext, "<ext uri=\"{EXT_X14_DATA_FIELD}\" xmlns:x14=\"{NS_X14}\"><x14:dataField pivotShowAs=\"rankDescending\"/></ext>");
+        if let Some(x14_mode) = x14_show_as {
+            let _ = write!(ext, "<ext uri=\"{EXT_X14_DATA_FIELD}\" xmlns:x14=\"{NS_X14}\"><x14:dataField pivotShowAs=\"{x14_mode}\"/></ext>");
         }
         if v.func == PivotFunc::DistinctCount {
             let _ = write!(ext, "<ext uri=\"{EXT_GC_DATA_FIELD}\" xmlns:gc=\"{NS_GC}\"><gc:summary func=\"distinctCount\"/></ext>");
@@ -2846,6 +3234,69 @@ fn write_data_fields(
         }
     }
     s.push_str("</dataFields>");
+}
+
+fn resolve_base_field_idx(pt: &PivotTable, axis_map: &[Option<usize>], c: &Cache, v: &PivotValue, default_base: Option<usize>) -> Option<usize> {
+    let Some(bf) = v.base_field.as_ref().filter(|bf| !bf.source_col.trim().is_empty()) else {
+        return default_base;
+    };
+    let name = bf.source_col.trim();
+    if bf.date_group != PivotDateGroup::None {
+        if let Some(idx) = pt
+            .rows
+            .iter()
+            .chain(&pt.columns)
+            .enumerate()
+            .find(|(_, f)| same(&f.source_col, name) && f.date_group == bf.date_group)
+            .and_then(|(pos, _)| axis_map.get(pos).copied().flatten())
+        {
+            return Some(idx);
+        }
+        return c.fields.iter().position(|cf| {
+            cf.group.as_ref().is_some_and(|gr| {
+                matches!(gr.kind, GroupKind::Date { by, .. } if by == bf.date_group)
+                    && c.fields.get(gr.base).is_some_and(|base| same(&base.name, name))
+            })
+        });
+    }
+    let match_axis = |pred: &dyn Fn(&PivotField) -> bool| -> Option<usize> {
+        pt.rows.iter().chain(&pt.columns).enumerate().find(|(_, f)| pred(f)).and_then(|(pos, _)| axis_map.get(pos).copied().flatten())
+    };
+    if let Some(idx) = match_axis(&|f| same(f.header(), name) && f.date_group == PivotDateGroup::None)
+        .or_else(|| match_axis(&|f| same(f.header(), name)))
+        .or_else(|| match_axis(&|f| same(&f.source_col, name) && f.date_group == PivotDateGroup::None))
+        .or_else(|| match_axis(&|f| same(&f.source_col, name)))
+    {
+        return Some(idx);
+    }
+    c.fields.iter().position(|cf| same(&cf.name, name))
+}
+
+fn resolve_base_item_idx(
+    pt: &PivotTable,
+    axis_map: &[Option<usize>],
+    c: &Cache,
+    base_field_idx: Option<usize>,
+    base_item: Option<&PivotBaseItem>,
+) -> u32 {
+    match base_item {
+        Some(PivotBaseItem::Previous) => BASE_ITEM_PREVIOUS,
+        Some(PivotBaseItem::Next) => BASE_ITEM_NEXT,
+        Some(PivotBaseItem::Item(lbl)) => {
+            let Some(bfi) = base_field_idx else { return BASE_ITEM_NONE };
+            let Some(cf) = c.fields.get(bfi) else { return BASE_ITEM_NONE };
+            let labels = cf.item_labels();
+            let keys = cf.item_keys();
+            let af = axis_field(pt, axis_map, bfi);
+            written_order(&labels, &keys, af)
+                .iter()
+                .position(|&x| labels.get(x).is_some_and(|it| same(it, lbl)))
+                .or_else(|| labels.iter().position(|it| same(it, lbl)))
+                .and_then(|i| u32::try_from(i).ok())
+                .unwrap_or(BASE_ITEM_NONE)
+        }
+        None => BASE_ITEM_NONE,
+    }
 }
 
 fn source_fields_and_rows(sh: &gridcraft_model::Sheet, r: RangeRef) -> (Vec<CField>, Vec<u32>) {

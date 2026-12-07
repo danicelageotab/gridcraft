@@ -39,7 +39,9 @@ use data::{abs, data_validation_fields, from_clipboard_form, remove_duplicates_r
 use find::go_to_entries;
 pub(crate) use names::insert_name;
 use names::pasteable_names;
-pub(crate) use pivot::{is_deferred_pivot_dialog, show_as_info, validate_dialog, value_func_info};
+pub(crate) use pivot::{
+    date_group_from_key, date_group_info, date_levels, is_deferred_pivot_dialog, show_as_from_key, show_as_info, validate_dialog, value_func_info,
+};
 pub(crate) use ref_edit::SHEET_DELETED;
 pub(crate) use show::build_params;
 pub use show::show;

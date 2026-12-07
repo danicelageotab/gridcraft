@@ -829,7 +829,7 @@ fn with_pivot(table: &str, cache: Option<&str>) -> Vec<u8> {
     minimal("<sheetData/>", &extra, "", "")
 }
 
-const GOOD_CACHE: &str = r#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cacheSource type="worksheet"><worksheetSource ref="A1:B3"/></cacheSource><cacheFields count="2"><cacheField name="K"><sharedItems><s v="x"/><n v="2"/><m/><b v="1"/><d v="2024-01-01T00:00:00"/></sharedItems></cacheField><cacheField name="V"><sharedItems/><fieldGroup base="0"><rangePr startNum="0" endNum="10" groupInterval="5"/><groupItems><s v="0-4"/></groupItems></fieldGroup></cacheField></cacheFields></pivotCacheDefinition>"#;
+const GOOD_CACHE: &str = r#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cacheSource type="worksheet"><worksheetSource ref="A1:B3"/></cacheSource><cacheFields count="2"><cacheField name="K"><sharedItems count="2"><s v="x"/><n v="2"/><m/><b v="1"/><d v="2024-01-01T00:00:00"/></sharedItems></cacheField><cacheField name="V"><sharedItems/><fieldGroup base="0"><rangePr groupBy="seconds" startNum="0" endNum="10" groupInterval="5"/><groupItems><s v="0-4"/></groupItems></fieldGroup></cacheField></cacheFields></pivotCacheDefinition>"#;
 
 #[test]
 fn hostile_pivot_parts_warn_not_panic() {
@@ -838,7 +838,7 @@ fn hostile_pivot_parts_warn_not_panic() {
         r#"<notAPivot/>"#,
         r#"<pivotTableDefinition name="P" cacheId="1"/>"#,
         r#"<pivotTableDefinition name="P" cacheId="1"><location ref="nonsense"/></pivotTableDefinition>"#,
-        r#"<pivotTableDefinition name="" cacheId="9"><location ref="$D$3:$F$9"/><pivotFields count="1"><pivotField axis="axisRow" sortType="descending"><items><item x="99" h="1" sd="0"/><item x="-4"/><item t="default"/></items></pivotField></pivotFields><rowFields><field x="0"/><field x="4294967295"/><field x="-2"/><field x="77"/></rowFields><colFields><field x="1"/></colFields><pageFields><pageField fld="0" item="9999"/><pageField fld="-1"/><pageField fld="55"/></pageFields><dataFields><dataField fld="1" subtotal="bogus" showDataAs="index" numFmtId="99999"/><dataField fld="12"/><dataField name="E" fld="0"><extLst><ext><dataField pivotShowAs="percentOfParent"/></ext></extLst></dataField></dataFields></pivotTableDefinition>"#,
+        r#"<pivotTableDefinition name="" cacheId="9"><location ref="$D$3:$F$9"/><pivotFields count="1"><pivotField axis="axisRow" sortType="descending"><items><item x="99" h="1" sd="0"/><item x="-4"/><item t="default"/></items></pivotField></pivotFields><rowFields><field x="0"/><field x="4294967295"/><field x="-2"/><field x="77"/></rowFields><colFields><field x="1"/></colFields><pageFields><pageField fld="0" item="9999"/><pageField fld="-1"/><pageField fld="55"/></pageFields><dataFields><dataField fld="1" subtotal="bogus" showDataAs="bogusShowAs" numFmtId="9999"/><dataField fld="12"/><dataField name="E" fld="0"><extLst><ext><dataField pivotShowAs="bogusExtShowAs"/></ext></extLst></dataField></dataFields></pivotTableDefinition>"#,
     ];
     let caches = [
         None,
@@ -869,7 +869,7 @@ fn hostile_pivot_parts_warn_not_panic() {
     assert!(pt.values.iter().any(|v| v.func == PivotFunc::Sum && v.source_col == "V"));
     assert!(report.warnings.iter().any(|w| w.contains("bogus")), "{:?}", report.warnings);
     assert!(report.warnings.iter().any(|w| w.contains("grouping")), "{:?}", report.warnings);
-    assert!(report.warnings.iter().any(|w| w.contains("index")), "{:?}", report.warnings);
+    assert!(report.warnings.iter().any(|w| w.contains("bogusShowAs")), "{:?}", report.warnings);
 }
 
 /// #2159: a field repeated on the axes or as a page field is used once (each use walks the
@@ -4309,6 +4309,289 @@ fn an_empty_calculated_items_list_leaves_the_pivot_refreshable() {
     assert_eq!(wb.sheet(0).unwrap().pivots[0].import.unrefreshable, None, "{:?}", report.warnings);
 }
 
+/// GEOAPP-1893: all 15 Show Values As modes, baseField/baseItem, numeric range grouping, and manual
+/// item grouping round-trip cleanly through OOXML without warnings.
+#[test]
+fn geoapp_1893_show_as_modes_and_numeric_manual_grouping_round_trip() {
+    use gridcraft_model::{PivotBaseField, PivotBaseItem, PivotManualGroup, PivotNumericGroup};
+    let bf_region = || Some(PivotBaseField { source_col: "Region".into(), date_group: PivotDateGroup::None });
+    let bf_product = || Some(PivotBaseField { source_col: "Product".into(), date_group: PivotDateGroup::None });
+    let mut wb = workbook();
+    let all_modes = [
+        (PivotShowAs::Normal, None, None),
+        (PivotShowAs::PercentOfGrandTotal, None, None),
+        (PivotShowAs::PercentOfColumnTotal, None, None),
+        (PivotShowAs::PercentOfRowTotal, None, None),
+        (PivotShowAs::PercentOfParentRowTotal, None, None),
+        (PivotShowAs::PercentOfParentColumnTotal, None, None),
+        (PivotShowAs::PercentOfParentTotal, bf_region(), None),
+        (PivotShowAs::DifferenceFrom, bf_region(), Some(PivotBaseItem::Item("East".into()))),
+        (PivotShowAs::PercentDifferenceFrom, bf_region(), Some(PivotBaseItem::Previous)),
+        (PivotShowAs::PercentOf, bf_region(), Some(PivotBaseItem::Next)),
+        (PivotShowAs::RunningTotal, bf_product(), None),
+        (PivotShowAs::PercentRunningTotal, bf_region(), None),
+        (PivotShowAs::RankSmallestToLargest, bf_region(), None),
+        (PivotShowAs::Rank, bf_product(), None),
+        (PivotShowAs::Index, None, None),
+    ];
+    let values: Vec<PivotValue> = all_modes
+        .iter()
+        .enumerate()
+        .map(|(i, (show_as, base_field, base_item))| PivotValue {
+            source_col: "Sales".into(),
+            func: PivotFunc::Sum,
+            name: format!("Mode{i}"),
+            show_as: *show_as,
+            base_field: base_field.clone(),
+            base_item: base_item.clone(),
+            number_format: None,
+        })
+        .collect();
+    let report = wb.sheet_mut(1).unwrap();
+    report.pivots.clear();
+    report.pivots.push(PivotTable {
+        id: 1,
+        name: "AllShowAs".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![PivotField { source_col: "Region".into(), ..PivotField::default() }],
+        columns: vec![PivotField { source_col: "Product".into(), ..PivotField::default() }],
+        values,
+        ..PivotTable::default()
+    });
+    report.pivots.push(PivotTable {
+        id: 2,
+        name: "NumManual".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A20"),
+        rows: vec![
+            PivotField {
+                source_col: "Units".into(),
+                numeric_group: Some(PivotNumericGroup { start: 0.0, end: 20.0, step: 5.0 }),
+                ..PivotField::default()
+            },
+            PivotField {
+                source_col: "Region".into(),
+                caption: Some("Region2".into()),
+                manual_groups: vec![PivotManualGroup { name: "Coastal".into(), items: vec!["East".into(), "North".into()] }],
+                ..PivotField::default()
+            },
+        ],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        ..PivotTable::default()
+    });
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let (back, rep) = read_xlsx(&bytes).unwrap();
+    assert!(rep.warnings.iter().all(|w| !w.to_lowercase().contains("pivot")), "{:?}", rep.warnings);
+    let pivots = &back.sheet(1).unwrap().pivots;
+    assert_eq!(pivots.len(), 2);
+    for (i, (expected_mode, expected_bf, expected_bi)) in all_modes.iter().enumerate() {
+        let v = &pivots[0].values[i];
+        assert_eq!(v.show_as, *expected_mode, "mode {i}");
+        assert_eq!(v.base_field, *expected_bf, "base_field {i}");
+        assert_eq!(v.base_item, *expected_bi, "base_item {i}");
+    }
+    assert_eq!(pivots[1].rows[0].numeric_group, Some(PivotNumericGroup { start: 0.0, end: 20.0, step: 5.0 }));
+    assert_eq!(pivots[1].rows[1].caption.as_deref(), Some("Region2"));
+    assert_eq!(pivots[1].rows[1].manual_groups, vec![PivotManualGroup { name: "Coastal".into(), items: vec!["East".into(), "North".into()] }]);
+}
+
+/// GEOAPP-1893 review fixes (High #1, #5, #6):
+/// - Large numeric range (0..100000 by 1) with few rows emits only observed buckets (no 100k XML blowup).
+/// - Unresolved baseField/baseItem writes -1 / sentinel (never silently binds to field 0 / item 0).
+/// - Reordered `<pivotField><items>` resolves baseItem against `<items>` index (not raw cache order).
+/// - Flat manual group with `caption: None` preserves `caption: None` and Unicode case-insensitivity on round-trip.
+/// - Simultaneous filters on multi-level date fields and multi-level date `PivotBaseField` both survive round-trip.
+#[test]
+fn geoapp_1893_review_hardening_round_trip() {
+    use gridcraft_model::{PivotBaseField, PivotBaseItem, PivotManualGroup, PivotNumericGroup};
+
+    // 1. High #1: 100k-bucket numeric group (0..=99_999 by 1 -> 100,000 buckets) with few observed
+    //    rows must NOT emit 100,002 <s/> elements, and must still round-trip its numeric_group.
+    let mut wb = workbook();
+    let report = wb.sheet_mut(1).unwrap();
+    report.pivots.clear();
+    report.pivots.push(PivotTable {
+        id: 1,
+        name: "BigNumericRange".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![PivotField {
+            source_col: "Units".into(),
+            numeric_group: Some(PivotNumericGroup { start: 0.0, end: 99_999.0, step: 1.0 }),
+            ..PivotField::default()
+        }],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        ..PivotTable::default()
+    });
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let cache_xml = String::from_utf8(parts["xl/pivotCache/pivotCacheDefinition1.xml"].clone()).unwrap();
+    let s_count = cache_xml.matches("<s v=\"").count();
+    assert!(s_count < 64, "expected bounded <groupItems>, got {s_count} <s/> entries");
+    let (back, _) = read_xlsx(&bytes).unwrap();
+    assert_eq!(back.sheet(1).unwrap().pivots[0].rows[0].numeric_group, Some(PivotNumericGroup { start: 0.0, end: 99_999.0, step: 1.0 }));
+    // Over-cap range (100,001 buckets) is rejected by is_valid() and not emitted.
+    assert!(!PivotNumericGroup { start: 0.0, end: 100_000.0, step: 1.0 }.is_valid());
+
+    // 2. High #6: Unresolved baseField/baseItem -> baseField="-1", baseItem="1048832" (round-trips as None);
+    //    reordered item_order resolves baseItem against `<pivotField><items>`, and flat manual group keeps caption: None.
+    let mut wb2 = workbook();
+    let report2 = wb2.sheet_mut(1).unwrap();
+    report2.pivots.clear();
+    report2.pivots.push(PivotTable {
+        id: 1,
+        name: "BaseAndFlatManual".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![
+            PivotField {
+                source_col: "Region".into(),
+                item_order: vec!["West".into(), "South".into(), "North".into(), "East".into()],
+                ..PivotField::default()
+            },
+            PivotField {
+                source_col: "Product".into(),
+                caption: None,
+                manual_groups: vec![PivotManualGroup { name: "Fruit".into(), items: vec!["A".into(), "B".into()] }],
+                ..PivotField::default()
+            },
+        ],
+        values: vec![
+            PivotValue {
+                source_col: "Sales".into(),
+                func: PivotFunc::Sum,
+                name: "DiffEast".into(),
+                show_as: PivotShowAs::DifferenceFrom,
+                base_field: Some(PivotBaseField { source_col: "Region".into(), date_group: PivotDateGroup::None }),
+                base_item: Some(PivotBaseItem::Item("East".into())),
+                number_format: None,
+            },
+            PivotValue {
+                source_col: "Sales".into(),
+                func: PivotFunc::Sum,
+                name: "MissingBase".into(),
+                show_as: PivotShowAs::DifferenceFrom,
+                base_field: Some(PivotBaseField { source_col: "NoSuchField".into(), date_group: PivotDateGroup::None }),
+                base_item: Some(PivotBaseItem::Item("NoSuchItem".into())),
+                number_format: None,
+            },
+        ],
+        ..PivotTable::default()
+    });
+    let bytes2 = write_xlsx(&wb2).unwrap();
+    let parts2 = unzip(&bytes2);
+    let table_xml2 = String::from_utf8(parts2["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+    assert!(table_xml2.contains(r#"baseField="-1" baseItem="1048832""#), "{table_xml2}");
+    let (back2, _) = read_xlsx(&bytes2).unwrap();
+    let pt2 = &back2.sheet(1).unwrap().pivots[0];
+    assert_eq!(pt2.values[0].base_field, Some(PivotBaseField { source_col: "Region".into(), date_group: PivotDateGroup::None }));
+    assert_eq!(pt2.values[0].base_item, Some(PivotBaseItem::Item("East".into())));
+    assert_eq!(pt2.values[1].base_field, None);
+    assert_eq!(pt2.values[1].base_item, None);
+    assert_eq!(pt2.rows[1].caption, None, "flat manual group must keep caption: None");
+
+    // 3. High #5 & PivotBaseField: simultaneous filters on multi-level date fields + distinct Years/Months base_field survive round-trip.
+    let mut wb3 = workbook();
+    let report3 = wb3.sheet_mut(1).unwrap();
+    report3.pivots.clear();
+    report3.pivots.push(PivotTable {
+        id: 1,
+        name: "MultiDateFilters".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![
+            PivotField { source_col: "Date".into(), caption: Some("Years".into()), date_group: PivotDateGroup::Years, ..PivotField::default() },
+            PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Months, ..PivotField::default() },
+        ],
+        values: vec![PivotValue {
+            source_col: "Sales".into(),
+            func: PivotFunc::Sum,
+            name: "RunByMonths".into(),
+            show_as: PivotShowAs::RunningTotal,
+            base_field: Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Months }),
+            ..PivotValue::default()
+        }],
+        filters: vec![
+            PivotFilter {
+                source_col: "Date".into(),
+                selected: Some(vec!["2025".into()]),
+                date_group: PivotDateGroup::Years,
+                ..PivotFilter::default()
+            },
+            PivotFilter {
+                source_col: "Date".into(),
+                selected: Some(vec!["Jan".into()]),
+                date_group: PivotDateGroup::Months,
+                ..PivotFilter::default()
+            },
+        ],
+        ..PivotTable::default()
+    });
+    let bytes3 = write_xlsx(&wb3).unwrap();
+    let (back3, _) = read_xlsx(&bytes3).unwrap();
+    let pt3 = &back3.sheet(1).unwrap().pivots[0];
+    assert_eq!(pt3.filters.len(), 2, "both multi-level date filters must survive round-trip: {:?}", pt3.filters);
+    assert_eq!(pt3.values[0].base_field, Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Months }));
+}
+
+/// GEOAPP-1893 R2 Medium #4: PivotTables sharing a source with different/absent numeric or manual
+/// groupings must not share a pivot cache.
+#[test]
+fn geoapp_1893_can_share_rejects_mismatched_numeric_and_manual_groupings() {
+    use gridcraft_model::{PivotManualGroup, PivotNumericGroup};
+
+    let mut wb = workbook();
+    let report = wb.sheet_mut(1).unwrap();
+    report.pivots.clear();
+    report.pivots.push(PivotTable {
+        id: 1,
+        name: "NumGrouped".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![PivotField {
+            source_col: "Units".into(),
+            numeric_group: Some(PivotNumericGroup { start: 0.0, end: 20.0, step: 5.0 }),
+            ..PivotField::default()
+        }],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        ..PivotTable::default()
+    });
+    report.pivots.push(PivotTable {
+        id: 2,
+        name: "Ungrouped".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A20"),
+        rows: vec![PivotField { source_col: "Units".into(), ..PivotField::default() }],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        ..PivotTable::default()
+    });
+    report.pivots.push(PivotTable {
+        id: 3,
+        name: "ManualGrouped".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A35"),
+        rows: vec![PivotField {
+            source_col: "Region".into(),
+            manual_groups: vec![PivotManualGroup { name: "Coastal".into(), items: vec!["East".into(), "North".into()] }],
+            ..PivotField::default()
+        }],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        ..PivotTable::default()
+    });
+    assert!(!crate::pivot::can_share(&wb, &wb, &[(1, 0), (1, 1)], &[]));
+    assert!(!crate::pivot::can_share(&wb, &wb, &[(1, 1), (1, 2)], &[]));
+    let bytes = write_xlsx(&wb).unwrap();
+    let (back, rep) = read_xlsx(&bytes).unwrap();
+    assert!(rep.warnings.iter().all(|w| !w.to_lowercase().contains("pivot")), "{:?}", rep.warnings);
+    let pivots = &back.sheet(1).unwrap().pivots;
+    assert_eq!(pivots.len(), 3);
+    assert_eq!(pivots[0].rows[0].numeric_group, Some(PivotNumericGroup { start: 0.0, end: 20.0, step: 5.0 }));
+    assert_eq!(pivots[1].rows[0].numeric_group, None);
+    assert_eq!(pivots[2].rows[0].manual_groups.len(), 1);
+}
+
 /// GEOAPP-1895 (H18): hidden-item filters on multiple date-grouped levels of the same source
 /// column (e.g. Years + Months on `Date`) must not collide during XLSX import.
 #[test]
@@ -4328,6 +4611,7 @@ fn multi_level_date_grouped_filters_round_trip_without_collision() {
             selected_keys: None,
             hidden: true,
             date_group: PivotDateGroup::Years,
+            ..PivotFilter::default()
         },
         PivotFilter {
             source_col: "Date".into(),
@@ -4335,6 +4619,7 @@ fn multi_level_date_grouped_filters_round_trip_without_collision() {
             selected_keys: None,
             hidden: true,
             date_group: PivotDateGroup::Months,
+            ..PivotFilter::default()
         },
         PivotFilter {
             source_col: "Channel".into(),
@@ -4342,6 +4627,7 @@ fn multi_level_date_grouped_filters_round_trip_without_collision() {
             selected_keys: None,
             hidden: false,
             date_group: PivotDateGroup::None,
+            ..PivotFilter::default()
         },
     ];
 
@@ -4486,10 +4772,11 @@ fn show_as_base_field_and_item_resolve_through_pivot_field_items() {
         "",
     );
     let (wb, report) = read_xlsx(&raw).unwrap();
-    assert!(report.warnings.iter().any(|w| w.contains("show-values-as percent is not supported")), "{:?}", report.warnings);
+    assert!(report.warnings.iter().all(|w| !w.contains("show-values-as")), "{:?}", report.warnings);
     let vals = &wb.sheet(0).unwrap().pivots[0].values;
     assert_eq!(vals[0].base_field, Some(PivotBaseField { source_col: "K".into(), date_group: PivotDateGroup::None }));
     assert_eq!(vals[0].base_item, Some(PivotBaseItem::Previous));
+    assert_eq!(vals[1].show_as, PivotShowAs::PercentOf);
     assert_eq!(vals[1].base_field, Some(PivotBaseField { source_col: "K".into(), date_group: PivotDateGroup::None }));
     assert_eq!(vals[1].base_item, Some(PivotBaseItem::Item("beta".into())));
     assert_eq!(vals[2].base_field, Some(PivotBaseField { source_col: "K".into(), date_group: PivotDateGroup::None }));
@@ -6006,4 +6293,602 @@ fn model_calculated_items_round_trip_through_xlsx() {
     let got = &back.sheet(0).unwrap().pivots[0];
     assert_eq!(got.import.unrefreshable, None);
     assert_eq!(got.calculated_items, vec![PivotCalcItem { field: "Region".into(), name: "Coasts".into(), formula: "=East+West".into() }]);
+}
+
+/// GEOAPP-1893 R3 M5: nested and malformed `<discretePr>` manual groups must emit warnings
+/// (`pt.import.losses = true`) and never bind `source_col` to a non-existent base column.
+#[test]
+fn geoapp_1893_r3_m5_nested_and_malformed_discrete_pr_warns_with_losses() {
+    use gridcraft_model::PivotManualGroup;
+
+    let mut wb = workbook();
+    let report = wb.sheet_mut(1).unwrap();
+    report.pivots.clear();
+    report.pivots.push(PivotTable {
+        id: 1,
+        name: "Manual".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![PivotField {
+            source_col: "Region".into(),
+            caption: Some("Region2".into()),
+            manual_groups: vec![PivotManualGroup { name: "Coastal".into(), items: vec!["East".into(), "North".into()] }],
+            ..PivotField::default()
+        }],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        ..PivotTable::default()
+    });
+    let base_bytes = write_xlsx(&wb).unwrap();
+
+    // Case 1: Malformed <discretePr> (out-of-range group index -> empty extracted groups).
+    let mut malformed_parts = unzip(&base_bytes);
+    let cache_key = "xl/pivotCache/pivotCacheDefinition1.xml".to_string();
+    let cache_xml = String::from_utf8(malformed_parts[&cache_key].clone()).unwrap();
+    let bad_discrete = cache_xml.replace(r#"<x v="0"/>"#, r#"<x v="99"/>"#).replace(r#"<x v="1"/>"#, r#"<x v="99"/>"#);
+    assert_ne!(bad_discrete, cache_xml);
+    malformed_parts.insert(cache_key.clone(), bad_discrete.into_bytes());
+    let refs: Vec<(&str, &[u8])> = malformed_parts.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let (back_malformed, rep_malformed) = read_xlsx(&super::make_zip(&refs)).unwrap();
+    assert!(rep_malformed.warnings.iter().any(|w| w.contains("grouping")), "expected grouping warning: {:?}", rep_malformed.warnings);
+    let pt_malformed = &back_malformed.sheet(1).unwrap().pivots[0];
+    assert!(pt_malformed.import.losses, "malformed <discretePr> must mark import.losses = true");
+    assert!(pt_malformed.rows[0].manual_groups.is_empty());
+    assert_eq!(pt_malformed.rows[0].source_col, "Region");
+
+    // Case 2: Nested <discretePr> (Region3 points base="6" to non-database manual group Region2).
+    let mut nested_parts = unzip(&base_bytes);
+    let pt_key = "xl/pivotTables/pivotTable1.xml".to_string();
+    let cache_xml2 = String::from_utf8(nested_parts[&cache_key].clone()).unwrap();
+    let nested_field = r#"<cacheField name="Region3" numFmtId="0" databaseField="0"><fieldGroup base="6"><discretePr count="2"><x v="0"/><x v="0"/></discretePr><groupItems count="1"><s v="Super"/></groupItems></fieldGroup></cacheField>"#;
+    let cache_xml2 = cache_xml2
+        .replace(r#"<cacheFields count="7">"#, r#"<cacheFields count="8">"#)
+        .replace("</cacheFields>", &format!("{nested_field}</cacheFields>"));
+    nested_parts.insert(cache_key, cache_xml2.into_bytes());
+    let pt_xml = String::from_utf8(nested_parts[&pt_key].clone()).unwrap();
+    let pt_xml = pt_xml
+        .replace(r#"<pivotFields count="7">"#, r#"<pivotFields count="8">"#)
+        .replace("</pivotFields>", r#"<pivotField axis="axisRow" showAll="0"/></pivotFields>"#)
+        .replace(r#"<rowFields count="1"><field x="6"/></rowFields>"#, r#"<rowFields count="1"><field x="7"/></rowFields>"#);
+    nested_parts.insert(pt_key, pt_xml.into_bytes());
+    let refs2: Vec<(&str, &[u8])> = nested_parts.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let (back_nested, rep_nested) = read_xlsx(&super::make_zip(&refs2)).unwrap();
+    assert!(rep_nested.warnings.iter().any(|w| w.contains("Region3")), "expected nested group warning: {:?}", rep_nested.warnings);
+    let pt_nested = &back_nested.sheet(1).unwrap().pivots[0];
+    assert!(pt_nested.import.losses, "nested <discretePr> must mark import.losses = true");
+    assert!(pt_nested.rows.is_empty(), "nested <discretePr> must not bind source_col to non-database Region2: {:?}", pt_nested.rows);
+}
+
+/// GEOAPP-1893 R4 L1: unplaced hidden-item filters on malformed `<discretePr>` manual groups
+/// must be ignored with a warning rather than falling through to the ungrouped base field.
+#[test]
+fn geoapp_1893_r4_l1_unplaced_filter_on_malformed_discrete_pr_ignored() {
+    use gridcraft_model::PivotManualGroup;
+
+    let mut wb = workbook();
+    let report = wb.sheet_mut(1).unwrap();
+    report.pivots.clear();
+    report.pivots.push(PivotTable {
+        id: 1,
+        name: "Manual".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![PivotField {
+            source_col: "Region".into(),
+            caption: Some("Region2".into()),
+            manual_groups: vec![PivotManualGroup { name: "Coastal".into(), items: vec!["East".into(), "North".into()] }],
+            ..PivotField::default()
+        }],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        ..PivotTable::default()
+    });
+    let base_bytes = write_xlsx(&wb).unwrap();
+    let mut parts = unzip(&base_bytes);
+    let cache_key = "xl/pivotCache/pivotCacheDefinition1.xml".to_string();
+    let pt_key = "xl/pivotTables/pivotTable1.xml".to_string();
+
+    // Corrupt <discretePr> so extract_manual_groups returns None even though g.discrete is non-empty.
+    let cache_xml = String::from_utf8(parts[&cache_key].clone()).unwrap();
+    let bad_discrete = cache_xml.replace(r#"<x v="0"/>"#, r#"<x v="99"/>"#).replace(r#"<x v="1"/>"#, r#"<x v="99"/>"#);
+    assert_ne!(bad_discrete, cache_xml);
+    parts.insert(cache_key, bad_discrete.into_bytes());
+
+    // Unplace field 6 (Region2) from rows and add hidden items on its pivotField so read_unplaced_filters sees it.
+    let pt_xml = String::from_utf8(parts[&pt_key].clone()).unwrap();
+    let pt_xml = pt_xml.replace(r#"<rowFields count="1"><field x="6"/></rowFields>"#, r#"<rowFields count="1"><field x="0"/></rowFields>"#);
+    let start = pt_xml.find(r#"<pivotField axis="axisRow""#).expect("expected row pivotField");
+    let tail = &pt_xml[start..];
+    let close = tail.find("</pivotField>").map(|p| p + "</pivotField>".len()).or_else(|| tail.find("/>").map(|p| p + 2)).unwrap();
+    let pt_xml = format!(
+        r#"{}<pivotField showAll="0"><items count="2"><item x="0"/><item x="1" h="1"/></items></pivotField>{}"#,
+        &pt_xml[..start],
+        &tail[close..]
+    );
+    parts.insert(pt_key, pt_xml.into_bytes());
+
+    let refs: Vec<(&str, &[u8])> = parts.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let (back, rep) = read_xlsx(&super::make_zip(&refs)).unwrap();
+    assert!(
+        rep.warnings.iter().any(|w| w.contains("filter on grouped field") && w.contains("not supported and was ignored")),
+        "expected ignored unplaced grouped filter warning: {:?}",
+        rep.warnings
+    );
+    let pt_back = &back.sheet(1).unwrap().pivots[0];
+    assert!(pt_back.filters.is_empty(), "malformed <discretePr> unplaced filter must not attach to base column: {:?}", pt_back.filters);
+}
+
+#[test]
+fn geoapp_1893_h19_unplaced_date_group_base_field_round_trip_and_cache_sharing() {
+    // 1. pt.rows = [Region, Date/Months] (no Date/Years on axes/filters), while values reference
+    //    base_field = Date/Years with both Next and concrete Item("2024") across 2 round-trips.
+    let mut wb = workbook();
+    let report = wb.sheet_mut(1).unwrap();
+    report.pivots.clear();
+    report.pivots.push(PivotTable {
+        id: 1,
+        name: "UnplacedYearsBase".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![field("Region"), PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Months, ..PivotField::default() }],
+        values: vec![
+            PivotValue {
+                source_col: "Sales".into(),
+                func: PivotFunc::Sum,
+                name: "Next Year".into(),
+                show_as: PivotShowAs::DifferenceFrom,
+                base_field: Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Years }),
+                base_item: Some(PivotBaseItem::Next),
+                ..PivotValue::default()
+            },
+            PivotValue {
+                source_col: "Sales".into(),
+                func: PivotFunc::Sum,
+                name: "Vs 2024".into(),
+                show_as: PivotShowAs::PercentDifferenceFrom,
+                base_field: Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Years }),
+                base_item: Some(PivotBaseItem::Item("2024".into())),
+                ..PivotValue::default()
+            },
+        ],
+        ..PivotTable::default()
+    });
+
+    let bytes1 = write_xlsx(&wb).unwrap();
+    let parts1 = unzip(&bytes1);
+    let cache1 = String::from_utf8(parts1["xl/pivotCache/pivotCacheDefinition1.xml"].clone()).unwrap();
+    assert!(cache1.contains(r#"groupBy="years""#), "expected derived Years <cacheField> in cache XML: {cache1}");
+    assert!(cache1.contains(r#"groupBy="months""#), "expected base Months <cacheField> in cache XML: {cache1}");
+
+    let (back1, rep1) = read_xlsx(&bytes1).unwrap();
+    assert!(rep1.warnings.iter().all(|w| !w.to_lowercase().contains("pivot")), "{:?}", rep1.warnings);
+    let bytes2 = write_xlsx(&back1).unwrap();
+    let (back2, rep2) = read_xlsx(&bytes2).unwrap();
+    assert!(rep2.warnings.iter().all(|w| !w.to_lowercase().contains("pivot")), "{:?}", rep2.warnings);
+
+    for (pass, wb_back) in [("pass1", &back1), ("pass2", &back2)] {
+        let pt = &wb_back.sheet(1).unwrap().pivots[0];
+        assert_eq!(pt.rows[1].date_group, PivotDateGroup::Months, "{pass}: row Date must stay Months");
+        assert_eq!(
+            pt.values[0].base_field,
+            Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Years }),
+            "{pass}: Next Year.base_field must stay Date/Years"
+        );
+        assert_eq!(pt.values[0].base_item, Some(PivotBaseItem::Next), "{pass}: Next Year.base_item must stay Next");
+        assert_eq!(
+            pt.values[1].base_field,
+            Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Years }),
+            "{pass}: Vs 2024.base_field must stay Date/Years"
+        );
+        assert_eq!(pt.values[1].base_item, Some(PivotBaseItem::Item("2024".into())), "{pass}: Vs 2024.base_item must stay 2024");
+    }
+
+    // 2. Reverse case: pt.rows = [Region, Date/Years], value references finer base_field = Date/Months.
+    let mut wb_rev = workbook();
+    let report_rev = wb_rev.sheet_mut(1).unwrap();
+    report_rev.pivots.clear();
+    report_rev.pivots.push(PivotTable {
+        id: 1,
+        name: "UnplacedMonthsBase".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![field("Region"), PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Years, ..PivotField::default() }],
+        values: vec![PivotValue {
+            source_col: "Sales".into(),
+            func: PivotFunc::Sum,
+            name: "Prev Month".into(),
+            show_as: PivotShowAs::DifferenceFrom,
+            base_field: Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Months }),
+            base_item: Some(PivotBaseItem::Previous),
+            ..PivotValue::default()
+        }],
+        ..PivotTable::default()
+    });
+    let rev_bytes1 = write_xlsx(&wb_rev).unwrap();
+    let (rev_back1, _) = read_xlsx(&rev_bytes1).unwrap();
+    let rev_bytes2 = write_xlsx(&rev_back1).unwrap();
+    let (rev_back2, _) = read_xlsx(&rev_bytes2).unwrap();
+    for (pass, wb_back) in [("rev1", &rev_back1), ("rev2", &rev_back2)] {
+        let pt = &wb_back.sheet(1).unwrap().pivots[0];
+        assert_eq!(pt.rows[1].date_group, PivotDateGroup::Years, "{pass}: row Date must stay Years");
+        assert_eq!(
+            pt.values[0].base_field,
+            Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Months }),
+            "{pass}: Prev Month.base_field must stay Date/Months"
+        );
+        assert_eq!(pt.values[0].base_item, Some(PivotBaseItem::Previous), "{pass}: Prev Month.base_item must stay Previous");
+    }
+
+    // 3. can_share: two PivotTables on the same source that differ only in v.base_field date grouping
+    //    must NOT share one cache with conflicting base date groupings.
+    let mut wb_share = workbook();
+    let report_share = wb_share.sheet_mut(1).unwrap();
+    report_share.pivots.clear();
+    let make_pt = |id: u32, name: &str, anchor: &str, dg: PivotDateGroup| PivotTable {
+        id,
+        name: name.into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at(anchor),
+        rows: vec![field("Region")],
+        values: vec![PivotValue {
+            source_col: "Sales".into(),
+            func: PivotFunc::Sum,
+            name: "Delta".into(),
+            show_as: PivotShowAs::DifferenceFrom,
+            base_field: Some(PivotBaseField { source_col: "Date".into(), date_group: dg }),
+            base_item: Some(PivotBaseItem::Previous),
+            ..PivotValue::default()
+        }],
+        ..PivotTable::default()
+    };
+    report_share.pivots.push(make_pt(1, "ByMonths", "A3", PivotDateGroup::Months));
+    report_share.pivots.push(make_pt(2, "ByYears", "G3", PivotDateGroup::Years));
+    assert!(
+        !crate::pivot::can_share(&wb_share, &wb_share, &[(1, 0), (1, 1)], &[]),
+        "can_share must reject tables whose v.base_field date groupings conflict"
+    );
+    let share_bytes = write_xlsx(&wb_share).unwrap();
+    let share_parts = unzip(&share_bytes);
+    let cache_count = share_parts.keys().filter(|k| k.starts_with("xl/pivotCache/pivotCacheDefinition") && k.ends_with(".xml")).count();
+    assert_eq!(cache_count, 2, "tables differing in v.base_field date_group must get separate pivot caches");
+    let (share_back, _) = read_xlsx(&share_bytes).unwrap();
+    let pts_back = &share_back.sheet(1).unwrap().pivots;
+    assert_eq!(pts_back[0].values[0].base_field, Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Months }));
+    assert_eq!(pts_back[1].values[0].base_field, Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Years }));
+}
+
+/// Neon R6 H1: unplaced date-grouped `v.base_field` must never mutate a non-date-grouped base
+/// column (ungrouped, numeric-grouped, manual-grouped, or slicer-filtered), and `can_share` must
+/// treat a column with non-date-grouped usage as `PivotDateGroup::None`.
+#[test]
+fn geoapp_1893_r6_h1_non_date_grouped_base_fields_and_can_share() {
+    use gridcraft_model::{PivotBaseField, PivotBaseItem, PivotManualGroup, PivotNumericGroup, Slicer, SlicerCrossFilter, SlicerPivot, SlicerSource};
+
+    let years_val = || PivotValue {
+        source_col: "Sales".into(),
+        func: PivotFunc::Sum,
+        name: "Next Year".into(),
+        show_as: PivotShowAs::DifferenceFrom,
+        base_field: Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Years }),
+        base_item: Some(PivotBaseItem::Next),
+        ..PivotValue::default()
+    };
+
+    // 1. Ungrouped Date on rows + Date/Years base_field -> Date stays ungrouped, Years is derived.
+    let mut wb_ungrouped = workbook();
+    wb_ungrouped.sheet_mut(1).unwrap().pivots.clear();
+    wb_ungrouped.sheet_mut(1).unwrap().pivots.push(PivotTable {
+        id: 1,
+        name: "UngroupedWithYearsBase".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![field("Date")],
+        values: vec![years_val()],
+        ..PivotTable::default()
+    });
+    let bytes1 = write_xlsx(&wb_ungrouped).unwrap();
+    let parts1 = unzip(&bytes1);
+    let cache1 = String::from_utf8(parts1["xl/pivotCache/pivotCacheDefinition1.xml"].clone()).unwrap();
+    assert!(cache1.contains(r#"<cacheField name="Years" numFmtId="14" databaseField="0">"#), "{cache1}");
+    assert!(cache1.contains(r#"groupBy="years""#), "{cache1}");
+    let (back1, rep1) = read_xlsx(&bytes1).unwrap();
+    assert!(rep1.warnings.iter().all(|w| !w.to_lowercase().contains("pivot")), "{:?}", rep1.warnings);
+    let (back2, rep2) = read_xlsx(&write_xlsx(&back1).unwrap()).unwrap();
+    assert!(rep2.warnings.iter().all(|w| !w.to_lowercase().contains("pivot")), "{:?}", rep2.warnings);
+    for (pass, wb_b) in [("pass1", &back1), ("pass2", &back2)] {
+        let pt = &wb_b.sheet(1).unwrap().pivots[0];
+        assert_eq!(pt.rows[0].source_col, "Date", "{pass}");
+        assert_eq!(pt.rows[0].date_group, PivotDateGroup::None, "{pass}: ungrouped Date must not turn into Years");
+        assert_eq!(pt.values[0].base_field, Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Years }), "{pass}");
+    }
+
+    // 2. Numeric-grouped Date on rows + Date/Years base_field -> numeric group + Date/Years both survive 2x round-trip.
+    let ng = PivotNumericGroup { start: 45200.0, end: 45800.0, step: 200.0 };
+    let mut wb_num = workbook();
+    wb_num.sheet_mut(1).unwrap().pivots.clear();
+    wb_num.sheet_mut(1).unwrap().pivots.push(PivotTable {
+        id: 1,
+        name: "NumericDateWithYearsBase".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![PivotField { source_col: "Date".into(), numeric_group: Some(ng), ..PivotField::default() }],
+        values: vec![years_val()],
+        ..PivotTable::default()
+    });
+    let (num_back1, num_rep1) = read_xlsx(&write_xlsx(&wb_num).unwrap()).unwrap();
+    assert!(num_rep1.warnings.iter().all(|w| !w.to_lowercase().contains("pivot")), "{:?}", num_rep1.warnings);
+    let (num_back2, num_rep2) = read_xlsx(&write_xlsx(&num_back1).unwrap()).unwrap();
+    assert!(num_rep2.warnings.iter().all(|w| !w.to_lowercase().contains("pivot")), "{:?}", num_rep2.warnings);
+    for (pass, wb_b) in [("num1", &num_back1), ("num2", &num_back2)] {
+        let pt = &wb_b.sheet(1).unwrap().pivots[0];
+        assert_eq!(pt.rows[0].numeric_group, Some(ng), "{pass}: numeric_group must survive");
+        assert_eq!(pt.rows[0].date_group, PivotDateGroup::None, "{pass}");
+        assert_eq!(pt.values[0].base_field, Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Years }), "{pass}");
+    }
+
+    // 3. Manual-grouped Date on rows + Date/Years base_field -> manual groups + Date/Years both survive 2x round-trip.
+    let mgs = vec![PivotManualGroup { name: "Early".into(), items: vec![date(2024, 1, 5).to_string(), date(2024, 2, 9).to_string()] }];
+    let mut wb_man = workbook();
+    wb_man.sheet_mut(1).unwrap().pivots.clear();
+    wb_man.sheet_mut(1).unwrap().pivots.push(PivotTable {
+        id: 1,
+        name: "ManualDateWithYearsBase".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![PivotField { source_col: "Date".into(), manual_groups: mgs.clone(), ..PivotField::default() }],
+        values: vec![years_val()],
+        ..PivotTable::default()
+    });
+    let (man_back1, man_rep1) = read_xlsx(&write_xlsx(&wb_man).unwrap()).unwrap();
+    assert!(man_rep1.warnings.iter().all(|w| !w.to_lowercase().contains("pivot")), "{:?}", man_rep1.warnings);
+    let (man_back2, man_rep2) = read_xlsx(&write_xlsx(&man_back1).unwrap()).unwrap();
+    assert!(man_rep2.warnings.iter().all(|w| !w.to_lowercase().contains("pivot")), "{:?}", man_rep2.warnings);
+    for (pass, wb_b) in [("man1", &man_back1), ("man2", &man_back2)] {
+        let pt = &wb_b.sheet(1).unwrap().pivots[0];
+        assert_eq!(pt.rows[0].manual_groups, mgs, "{pass}: manual_groups must survive");
+        assert_eq!(pt.rows[0].date_group, PivotDateGroup::None, "{pass}");
+        assert_eq!(pt.values[0].base_field, Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Years }), "{pass}");
+    }
+
+    // 4. Slicer-filtered Date (no axis/filter date grouping) + Date/Years base_field -> slicer stays ungrouped, Years derived.
+    let mut wb_slicer = workbook();
+    let report_sl = wb_slicer.sheet_mut(1).unwrap();
+    report_sl.pivots.clear();
+    report_sl.pivots.push(PivotTable {
+        id: 1,
+        name: "SlicerDateWithYearsBase".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![field("Region")],
+        values: vec![years_val()],
+        ..PivotTable::default()
+    });
+    report_sl.slicers.push(Slicer {
+        id: 1,
+        source: SlicerSource::Pivot {
+            pivots: vec![SlicerPivot { sheet: "Report".into(), name: "SlicerDateWithYearsBase".into(), id: None }],
+            field: "Date".into(),
+            sort: PivotSort::Asc,
+            cross_filter: SlicerCrossFilter::ShowItemsWithDataAtTop,
+            show_missing: true,
+        },
+        caption: "Date".into(),
+        anchor: Anchor { cell: at("H1"), dx: 0.0, dy: 0.0, width: 180.0, height: 240.0, mode: AnchorMode::default() },
+        columns: 1,
+        name: "Date".into(),
+        style: String::new(),
+        row_height: None,
+        imported_cache: Default::default(),
+    });
+    let sl_bytes = write_xlsx(&wb_slicer).unwrap();
+    let sl_parts = unzip(&sl_bytes);
+    let sl_cache = String::from_utf8(sl_parts["xl/pivotCache/pivotCacheDefinition1.xml"].clone()).unwrap();
+    assert!(sl_cache.contains(r#"<cacheField name="Years" numFmtId="14" databaseField="0">"#), "{sl_cache}");
+    let (sl_back, sl_rep) = read_xlsx(&sl_bytes).unwrap();
+    assert!(sl_rep.warnings.iter().all(|w| !w.to_lowercase().contains("slicer") && !w.to_lowercase().contains("pivot")), "{:?}", sl_rep.warnings);
+    assert_eq!(sl_back.sheet(1).unwrap().slicers.len(), 1);
+    assert_eq!(
+        sl_back.sheet(1).unwrap().pivots[0].values[0].base_field,
+        Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Years })
+    );
+
+    // 5. can_share must NOT merge an ungrouped Date table (even with Date/Years base_field) with a Date/Years table.
+    let mut wb_cs = workbook();
+    let report_cs = wb_cs.sheet_mut(1).unwrap();
+    report_cs.pivots.clear();
+    report_cs.pivots.push(PivotTable {
+        id: 1,
+        name: "UngroupedPlusBase".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![field("Date")],
+        values: vec![years_val()],
+        ..PivotTable::default()
+    });
+    report_cs.pivots.push(PivotTable {
+        id: 2,
+        name: "GroupedYears".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("G3"),
+        rows: vec![PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Years, ..PivotField::default() }],
+        values: vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }],
+        ..PivotTable::default()
+    });
+    assert!(
+        !crate::pivot::can_share(&wb_cs, &wb_cs, &[(1, 0), (1, 1)], &[]),
+        "can_share must return false when table 0 uses ungrouped Date + Date/Years base_field and table 1 groups Date by Years"
+    );
+    // Also when table 0 uses ungrouped Date alone and table 1 only uses Date/Years via v.base_field.
+    wb_cs.sheet_mut(1).unwrap().pivots[0].values[0].base_field = None;
+    wb_cs.sheet_mut(1).unwrap().pivots[1].rows = vec![field("Region")];
+    wb_cs.sheet_mut(1).unwrap().pivots[1].values = vec![years_val()];
+    assert!(
+        !crate::pivot::can_share(&wb_cs, &wb_cs, &[(1, 0), (1, 1)], &[]),
+        "can_share must return false when table 0 uses ungrouped Date and table 1 uses Date/Years base_field"
+    );
+}
+
+/// Neon R6 M1: `group_base_field` must stop immediately at `database == true` (never walking past a
+/// database field) and return `None` when a `fieldGroup/@base` chain terminates at a non-database field.
+#[test]
+fn geoapp_1893_r6_m1_group_base_field_database_first_and_non_database_terminal() {
+    use gridcraft_model::PivotBaseField;
+
+    // Start from a valid workbook with Date/Months rows + Date/Years base_field.
+    let mut wb = workbook();
+    wb.sheet_mut(1).unwrap().pivots.clear();
+    wb.sheet_mut(1).unwrap().pivots.push(PivotTable {
+        id: 1,
+        name: "M1Check".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: vec![field("Region"), PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Months, ..PivotField::default() }],
+        values: vec![PivotValue {
+            source_col: "Sales".into(),
+            func: PivotFunc::Sum,
+            name: "Next Year".into(),
+            show_as: PivotShowAs::DifferenceFrom,
+            base_field: Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Years }),
+            base_item: Some(PivotBaseItem::Next),
+            ..PivotValue::default()
+        }],
+        ..PivotTable::default()
+    });
+    let base_bytes = write_xlsx(&wb).unwrap();
+
+    // 1. Chain ending at a non-database terminal cacheField must NOT resolve to the terminal's name.
+    let mut parts_nondb = unzip(&base_bytes);
+    let cache_key = "xl/pivotCache/pivotCacheDefinition1.xml".to_string();
+    let cache_xml = String::from_utf8(parts_nondb.remove(&cache_key).unwrap()).unwrap();
+    // Add a non-database orphan field at the end and point Years' base to it.
+    let old_count = cache_xml.split("<cacheFields count=\"").nth(1).unwrap().split('"').next().unwrap().parse::<usize>().unwrap();
+    let orphan_idx = old_count;
+    let mut mutated_cache =
+        cache_xml.replacen(&format!("<cacheFields count=\"{old_count}\">"), &format!("<cacheFields count=\"{}\">", old_count + 1), 1);
+    let years_pos = mutated_cache.find("<cacheField name=\"Years\"").unwrap();
+    let years_tail = &mutated_cache[years_pos..];
+    let base_start = years_tail.find("base=\"").unwrap() + years_pos;
+    let base_end = mutated_cache[base_start + 6..].find('"').unwrap() + base_start + 6;
+    mutated_cache.replace_range(base_start..=base_end, &format!("base=\"{orphan_idx}\""));
+    mutated_cache =
+        mutated_cache.replacen("</cacheFields>", "<cacheField name=\"OrphanNonDb\" numFmtId=\"0\" databaseField=\"0\"/></cacheFields>", 1);
+    parts_nondb.insert(cache_key.clone(), mutated_cache.into_bytes());
+    let refs_nondb: Vec<(&str, &[u8])> = parts_nondb.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let (back_nondb, _) = read_xlsx(&super::make_zip(&refs_nondb)).unwrap();
+    assert_eq!(
+        back_nondb.sheet(1).unwrap().pivots[0].values[0].base_field,
+        None,
+        "group_base_field must return None when chain ends at a non-database terminal cacheField"
+    );
+
+    // 2. Database field with a mismatched `fieldGroup/@base="0"` (pointing to Region) must stop at
+    //    `Date` (`database == true`) rather than walking past it to `Region`.
+    let mut parts_db = unzip(&base_bytes);
+    let cache_xml2 = String::from_utf8(parts_db.remove(&cache_key).unwrap()).unwrap();
+    let date_pos = cache_xml2.find("<cacheField name=\"Date\"").unwrap();
+    let date_fg_pos = cache_xml2[date_pos..].find("<fieldGroup").unwrap() + date_pos;
+    let db_base_start = cache_xml2[date_fg_pos..].find("base=\"").unwrap() + date_fg_pos;
+    let db_base_end = cache_xml2[db_base_start + 6..].find('"').unwrap() + db_base_start + 6;
+    let mut mutated_db = cache_xml2.clone();
+    mutated_db.replace_range(db_base_start..=db_base_end, "base=\"0\"");
+    parts_db.insert(cache_key, mutated_db.into_bytes());
+    let refs_db: Vec<(&str, &[u8])> = parts_db.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let (back_db, _) = read_xlsx(&super::make_zip(&refs_db)).unwrap();
+    let pt_db = &back_db.sheet(1).unwrap().pivots[0];
+    assert_eq!(pt_db.rows[1].source_col, "Date", "database field Date must not walk past f.database == true to Region");
+    assert_eq!(pt_db.rows[1].date_group, PivotDateGroup::Months);
+    assert_eq!(
+        pt_db.values[0].base_field,
+        Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Years }),
+        "Years derived from database Date must stop at Date, not walk past it to Region"
+    );
+}
+
+/// Neon R7 M3: `Date/Years` rows + a `Date` slicer filtered to `2024` + an unplaced finer
+/// `Date/Months` value `base_field`: the slicer's base cache field stays grouped by years (so the
+/// slicer filter survives), Months is a derived `databaseField="0"` field the data field points
+/// at, and `can_share` agrees with the cache this writes.
+#[test]
+fn geoapp_1893_r7_m3_slicer_date_level_keeps_base_field_and_finer_base_field_is_derived() {
+    use gridcraft_model::{PivotBaseField, PivotBaseItem, Slicer, SlicerCrossFilter, SlicerPivot, SlicerSource};
+
+    let months_val = PivotValue {
+        source_col: "Sales".into(),
+        func: PivotFunc::Sum,
+        name: "Vs Prev Month".into(),
+        show_as: PivotShowAs::DifferenceFrom,
+        base_field: Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Months }),
+        base_item: Some(PivotBaseItem::Previous),
+        ..PivotValue::default()
+    };
+    let years_rows = || vec![PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Years, ..PivotField::default() }];
+    let year_filter =
+        PivotFilter { source_col: "Date".into(), selected: Some(vec!["2024".into()]), date_group: PivotDateGroup::Years, ..PivotFilter::default() };
+    let mut wb = workbook();
+    let report = wb.sheet_mut(1).unwrap();
+    report.pivots.clear();
+    report.pivots.push(PivotTable {
+        id: 1,
+        name: "YearsWithMonthsBase".into(),
+        source: "Data!$A$1:$F$9".into(),
+        anchor: at("A3"),
+        rows: years_rows(),
+        values: vec![months_val.clone()],
+        filters: vec![year_filter.clone()],
+        ..PivotTable::default()
+    });
+    report.slicers.push(Slicer {
+        id: 1,
+        source: SlicerSource::Pivot {
+            pivots: vec![SlicerPivot { sheet: "Report".into(), name: "YearsWithMonthsBase".into(), id: None }],
+            field: "Date".into(),
+            sort: PivotSort::Asc,
+            cross_filter: SlicerCrossFilter::ShowItemsWithDataAtTop,
+            show_missing: true,
+        },
+        caption: "Date".into(),
+        anchor: Anchor { cell: at("H1"), dx: 0.0, dy: 0.0, width: 180.0, height: 240.0, mode: AnchorMode::default() },
+        columns: 1,
+        name: "Date".into(),
+        style: String::new(),
+        row_height: None,
+        imported_cache: Default::default(),
+    });
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let cache = String::from_utf8(parts["xl/pivotCache/pivotCacheDefinition1.xml"].clone()).unwrap();
+    let date_field = cache.split("<cacheField ").find(|f| f.starts_with(r#"name="Date""#)).unwrap();
+    assert!(date_field.contains(r#"groupBy="years""#), "the slicer's base field keeps the axis level: {cache}");
+    assert!(cache.contains(r#"<cacheField name="Months" numFmtId="14" databaseField="0">"#), "{cache}");
+    assert!(cache.contains(r#"groupBy="months""#), "{cache}");
+
+    let (back1, rep1) = read_xlsx(&bytes).unwrap();
+    assert!(rep1.warnings.iter().all(|w| !w.to_lowercase().contains("slicer") && !w.to_lowercase().contains("pivot")), "{:?}", rep1.warnings);
+    let (back2, rep2) = read_xlsx(&write_xlsx(&back1).unwrap()).unwrap();
+    assert!(rep2.warnings.iter().all(|w| !w.to_lowercase().contains("slicer") && !w.to_lowercase().contains("pivot")), "{:?}", rep2.warnings);
+    for (pass, wb_b) in [("pass1", &back1), ("pass2", &back2)] {
+        let sh = wb_b.sheet(1).unwrap();
+        assert_eq!(sh.slicers.len(), 1, "{pass}");
+        let pt = &sh.pivots[0];
+        assert_eq!(pt.rows[0].date_group, PivotDateGroup::Years, "{pass}");
+        let f = pt.filters.iter().find(|f| f.source_col == "Date").unwrap_or_else(|| panic!("{pass}: slicer filter lost: {:?}", pt.filters));
+        assert_eq!(f.selected.as_deref(), Some(&["2024".to_string()][..]), "{pass}: slicer filter must survive");
+        assert_eq!(pt.values[0].base_field, Some(PivotBaseField { source_col: "Date".into(), date_group: PivotDateGroup::Months }), "{pass}");
+        assert_eq!(pt.values[0].base_item, Some(PivotBaseItem::Previous), "{pass}");
+    }
+
+    // can_share: a second Date/Years table sharing the slicer agrees on the base level (Years)
+    // whether or not it names the finer base field; a Date/Months table doesn't.
+    let slicer_fields = ["Date".to_string()];
+    let mut wb_cs = wb.clone();
+    let mut second = wb_cs.sheet(1).unwrap().pivots[0].clone();
+    second.id = 2;
+    second.name = "YearsOnly".into();
+    second.anchor = at("A20");
+    second.values = vec![PivotValue { source_col: "Sales".into(), func: PivotFunc::Sum, name: "Sum of Sales".into(), ..PivotValue::default() }];
+    wb_cs.sheet_mut(1).unwrap().pivots.push(second);
+    assert!(crate::pivot::can_share(&wb_cs, &wb_cs, &[(1, 0), (1, 1)], &slicer_fields), "both tables group the slicer column by years");
+    let pt2 = &mut wb_cs.sheet_mut(1).unwrap().pivots[1];
+    pt2.rows = vec![PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Months, ..PivotField::default() }];
+    pt2.filters.clear();
+    assert!(!crate::pivot::can_share(&wb_cs, &wb_cs, &[(1, 0), (1, 1)], &slicer_fields), "Years vs Months base levels must not share");
 }

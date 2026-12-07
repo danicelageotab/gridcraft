@@ -47,7 +47,7 @@ impl OutCell {
     }
 }
 
-/// `(col, source_col, item_label, collapsed)` attached to a [`Line`].
+/// `(col, field_header, item_label, collapsed)` attached to a [`Line`].
 pub(super) type LineToggle = (usize, String, String, bool);
 
 /// Per-value-field chart rows and category cells when Σ Values sits on rows.
@@ -305,7 +305,7 @@ impl Ctx<'_> {
                 && !node.children.is_empty()
                 && let Some(field) = field
             {
-                toggles.push((col, field.source_col.clone(), label.clone(), collapsed));
+                toggles.push((col, field.header().to_string(), label.clone(), collapsed));
             }
             let pushed = !leaf && outline && field.is_some_and(|f| f.repeat_labels);
             if leaf && !values_below {
@@ -472,7 +472,7 @@ impl Ctx<'_> {
                 && !node.children.is_empty()
                 && let Some(field) = field
             {
-                toggles.push((col, field.source_col.clone(), label.clone(), collapsed));
+                toggles.push((col, field.header().to_string(), label.clone(), collapsed));
             }
             if depth + 1 >= n || collapsed || node.children.is_empty() {
                 if values_below {
