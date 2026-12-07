@@ -1,4 +1,4 @@
-//! Automate > Macros in the window: recording (with "Recording · 7 steps" and Stop in the status
+//! Automate › Macros in the window: recording (with "Recording · 7 steps" and Stop in the status
 //! bar), running a macro and answering its questions (approve it, make room for its output), the
 //! Macros dialog (macros, Automate scripts and a file's VBA macros), the VBA Code viewer, Macro
 //! Options, the Record Macro dialog and macro shortcuts (Ctrl+Shift+letter, ⌘⇧letter on a Mac).
