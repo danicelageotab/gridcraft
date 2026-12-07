@@ -1,7 +1,7 @@
 use super::frame::Bx;
 use super::trend::supports_trendline;
 use super::{
-    Chart, ChartData, ChartKind, Ctx, DOWN, HAlign, LABEL_SIZE, MAX_CATS, MAX_SERIES, MAX_TRENDLINES, Prim, Rgba, TEXT, Theme, UP, VAlign, auto_name,
+    Chart, ChartData, ChartKind, Ctx, DOWN, HAlign, MAX_CATS, MAX_SERIES, MAX_TRENDLINES, Prim, Rgba, TEXT, Theme, UP, VAlign, auto_name,
     series_color,
 };
 use gridcraft_model::LegendPos;
@@ -213,12 +213,13 @@ pub(super) fn draw_swatch(ctx: &mut Ctx, sw: Swatch, x: f32, yc: f32, s: f32, co
 }
 
 pub(super) fn draw_legend(ctx: &mut Ctx, entries: &[StyledEntry], pos: LegendPos, area: Bx) -> Bx {
-    let size = LABEL_SIZE;
+    let st = ctx.styles.legend.clone();
+    let size = st.size;
     let row_h = size * 1.6;
     let s = size * 0.8;
     let gap = 4.0;
     let spacing = size * 1.3;
-    let item_w = |ctx: &Ctx, e: &StyledEntry| swatch_w(e.3, s) + gap + ctx.tw(&e.0, size);
+    let item_w = |ctx: &Ctx, e: &StyledEntry| swatch_w(e.3, s) + gap + ctx.tw_styled(&e.0, &st);
     match pos {
         LegendPos::None => area,
         LegendPos::Top | LegendPos::Bottom => {
@@ -242,19 +243,30 @@ pub(super) fn draw_legend(ctx: &mut Ctx, entries: &[StyledEntry], pos: LegendPos
             }
             let lh = rows.len() as f32 * row_h;
             let y0 = if pos == LegendPos::Bottom { area.bottom() - lh } else { area.y };
+            let mut min_x = area.right();
+            let mut max_x = area.x;
             for (ri, row) in rows.iter().enumerate() {
                 let total: f32 = row.iter().map(|(_, w)| w).sum::<f32>() + spacing * row.len().saturating_sub(1) as f32;
-                let mut x = area.x + (area.w - total).max(0.0) / 2.0;
+                let mut x = match st.align.unwrap_or(HAlign::Center) {
+                    HAlign::Left => area.x,
+                    HAlign::Center => area.x + (area.w - total).max(0.0) / 2.0,
+                    HAlign::Right => (area.right() - total).max(area.x),
+                };
+                min_x = min_x.min(x);
+                max_x = max_x.max((x + total).min(area.right()));
                 let yc = y0 + ri as f32 * row_h + row_h / 2.0;
                 for &(i, iw) in row {
                     if let Some(e) = entries.get(i) {
                         draw_swatch(ctx, e.3, x, yc, s, e.1, e.2);
                         let sx = swatch_w(e.3, s) + gap;
-                        let t = ctx.fit(&e.0, size, (iw - sx).max(0.0) + 0.5);
-                        ctx.text(x + sx, yc, &t, size, TEXT, (HAlign::Left, VAlign::Middle));
+                        let t = ctx.fit_styled(&e.0, &st, (iw - sx).max(0.0) + 0.5);
+                        ctx.text_styled(x + sx, yc, &t, &st, st.color, (HAlign::Left, VAlign::Middle));
                     }
                     x += iw + spacing;
                 }
+            }
+            if max_x > min_x {
+                ctx.push_region(gridcraft_model::ChartElement::Legend, min_x - 4.0, y0 - 2.0, (max_x - min_x) + 8.0, lh + 4.0);
             }
             let used = lh + 4.0;
             if pos == LegendPos::Bottom { Bx { h: area.h - used, ..area } } else { Bx { y: area.y + used, h: area.h - used, ..area } }
@@ -273,14 +285,21 @@ pub(super) fn draw_legend(ctx: &mut Ctx, entries: &[StyledEntry], pos: LegendPos
             let max_rows = ((area.h / row_h).floor() as usize).max(1);
             let n = entries.len().min(max_rows);
             let lh = n as f32 * row_h;
-            let y0 = area.y + (area.h - lh).max(0.0) / 2.0;
+            let y0 = match st.valign.unwrap_or(VAlign::Middle) {
+                VAlign::Top => area.y,
+                VAlign::Middle => area.y + (area.h - lh).max(0.0) / 2.0,
+                VAlign::Bottom => (area.bottom() - lh).max(area.y),
+            };
             let x0 = if pos == LegendPos::Right { area.right() - colw } else { area.x };
             for (i, e) in entries.iter().take(n).enumerate() {
                 let yc = y0 + i as f32 * row_h + row_h / 2.0;
                 draw_swatch(ctx, e.3, x0, yc, s, e.1, e.2);
                 let sx = swatch_w(e.3, s) + gap;
-                let t = ctx.fit(&e.0, size, (colw - sx).max(0.0) + 0.5);
-                ctx.text(x0 + sx, yc, &t, size, TEXT, (HAlign::Left, VAlign::Middle));
+                let t = ctx.fit_styled(&e.0, &st, (colw - sx).max(0.0) + 0.5);
+                ctx.text_styled(x0 + sx, yc, &t, &st, st.color, (HAlign::Left, VAlign::Middle));
+            }
+            if n > 0 {
+                ctx.push_region(gridcraft_model::ChartElement::Legend, x0 - 4.0, y0 - 2.0, colw + 8.0, lh + 4.0);
             }
             let used = colw + 8.0;
             if pos == LegendPos::Right { Bx { w: area.w - used, ..area } } else { Bx { x: area.x + used, w: area.w - used, ..area } }

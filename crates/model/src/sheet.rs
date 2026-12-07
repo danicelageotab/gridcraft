@@ -1161,6 +1161,7 @@ mod tests {
                 pivot_label_formats: Default::default(),
                 area_style: Default::default(),
                 user_shapes: Default::default(),
+                element_styles: Default::default(),
             }),
             ObjKind::Image => s.images.push(Image { id, anchor, data: Arc::new(vec![]), mime: String::new(), alt: String::new() }),
             ObjKind::Shape | ObjKind::Equation => s.shapes.push(Shape {

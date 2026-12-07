@@ -3,12 +3,12 @@
 use std::borrow::Cow;
 use std::f32::consts::{PI, TAU};
 
-use gridcraft_model::{Chart, ChartKind, LineDash, QuartileMethod, Theme, TrendlineKind};
+use gridcraft_model::{Chart, ChartElement, ChartKind, LineDash, QuartileMethod, ShapeTextAlign, ShapeTextAnchor, Theme, TrendlineKind};
 
 use crate::axis::{Fmt, Scale, clean, nice_scale};
 use crate::resolve::{MAX_POINTS, MAX_SERIES, MAX_TRENDLINES, points_per_series, resolve_user_shape, series_color};
 use crate::trend::{auto_name, fit_trendline, moving_average};
-use crate::{ChartData, HAlign, Measure, Prim, Rgba, SeriesData, UserShapeData, VAlign};
+use crate::{ChartData, ChartRegion, HAlign, Measure, Prim, RenderedChart, Rgba, SeriesData, UserShapeData, VAlign};
 mod cartesian;
 mod frame;
 mod kinds;
@@ -52,9 +52,143 @@ const MIN_BAR_PX: f32 = 0.25;
 /// capped instead of the chart dropping rings wholesale.
 pub(crate) const MAX_WEDGES: usize = 2_048;
 
+#[derive(Clone, Debug)]
+pub(super) struct TextStyle {
+    pub(super) font: Option<String>,
+    pub(super) size: f32,
+    pub(super) bold: bool,
+    pub(super) italic: bool,
+    pub(super) underline: bool,
+    pub(super) color: Rgba,
+    pub(super) explicit_color: bool,
+    pub(super) align: Option<HAlign>,
+    pub(super) valign: Option<VAlign>,
+}
+
+impl TextStyle {
+    pub(super) fn color_or(&self, fallback: Rgba) -> Rgba {
+        if self.explicit_color { self.color } else { fallback }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ResolvedStyles {
+    pub(super) title: TextStyle,
+    pub(super) legend: TextStyle,
+    pub(super) x_axis: TextStyle,
+    pub(super) y_axis: TextStyle,
+    pub(super) y2_axis: TextStyle,
+    pub(super) x_axis_title: TextStyle,
+    pub(super) y_axis_title: TextStyle,
+    pub(super) data_table: TextStyle,
+    pub(super) data_labels_default: TextStyle,
+    pub(super) series_labels: Vec<TextStyle>,
+}
+
+fn map_halign(a: ShapeTextAlign) -> HAlign {
+    match a {
+        ShapeTextAlign::Left => HAlign::Left,
+        ShapeTextAlign::Center => HAlign::Center,
+        ShapeTextAlign::Right => HAlign::Right,
+    }
+}
+
+fn map_valign(a: ShapeTextAnchor) -> VAlign {
+    match a {
+        ShapeTextAnchor::Top => VAlign::Top,
+        ShapeTextAnchor::Middle => VAlign::Middle,
+        ShapeTextAnchor::Bottom => VAlign::Bottom,
+    }
+}
+
+fn resolve_style(chart: &Chart, data: &ChartData, element: ChartElement, default_size: f32, default_color: Rgba) -> TextStyle {
+    let eff = chart.effective_text_style(element);
+    let c = &data.element_text_colors;
+    let resolved_color = match element {
+        ChartElement::ChartArea | ChartElement::PlotArea => c.chart_area,
+        ChartElement::ChartTitle => c.title.or(c.chart_area),
+        ChartElement::Legend => c.legend.or(c.chart_area),
+        ChartElement::XAxis => c.x_axis.or(c.chart_area),
+        ChartElement::YAxis => c.y_axis.or(c.chart_area),
+        ChartElement::Y2Axis => c.y2_axis.or(c.chart_area),
+        ChartElement::XAxisTitle => c.x_axis_title.or(c.chart_area),
+        ChartElement::YAxisTitle => c.y_axis_title.or(c.chart_area),
+        ChartElement::DataTable => c.data_table.or(c.chart_area),
+        ChartElement::DataLabels(i) | ChartElement::Series(i) => {
+            data.series.get(i).and_then(|s| s.label_text_color).or(c.data_labels).or(c.chart_area)
+        }
+    }
+    .or_else(|| eff.color.as_ref().and_then(|col| col.resolve(&Theme::default())).map(|[r, g, b]| [r, g, b, 0xFF]));
+    let size = eff.size.filter(|s| s.is_finite() && *s > 0.0).map(|s| s.clamp(4.0, 200.0)).unwrap_or(default_size);
+    TextStyle {
+        font: eff.font.filter(|f| !f.trim().is_empty()),
+        size,
+        bold: eff.bold.unwrap_or(false),
+        italic: eff.italic.unwrap_or(false),
+        underline: eff.underline.unwrap_or(false),
+        color: resolved_color.unwrap_or(default_color),
+        explicit_color: resolved_color.is_some(),
+        align: eff.align.map(map_halign),
+        valign: eff.valign.map(map_valign),
+    }
+}
+
+impl ResolvedStyles {
+    fn new(chart: &Chart, data: &ChartData, h: f32) -> Self {
+        let default_title_size = TITLE_SIZE.min(h * 0.12).max(4.0);
+        let title = resolve_style(chart, data, ChartElement::ChartTitle, default_title_size, TEXT);
+        let legend = resolve_style(chart, data, ChartElement::Legend, LABEL_SIZE, TEXT);
+        let x_axis = resolve_style(chart, data, ChartElement::XAxis, LABEL_SIZE, TEXT);
+        let y_axis = resolve_style(chart, data, ChartElement::YAxis, LABEL_SIZE, TEXT);
+        let y2_axis = resolve_style(chart, data, ChartElement::Y2Axis, LABEL_SIZE, TEXT);
+        let x_axis_title = resolve_style(chart, data, ChartElement::XAxisTitle, AXIS_TITLE_SIZE, TEXT);
+        let y_axis_title = resolve_style(chart, data, ChartElement::YAxisTitle, AXIS_TITLE_SIZE, TEXT);
+        let data_table = resolve_style(chart, data, ChartElement::DataTable, LABEL_SIZE, TEXT);
+        let data_labels_default = resolve_style(chart, data, ChartElement::DataLabels(usize::MAX), LABEL_SIZE, TEXT);
+        let series_labels = (0..data.series.len()).map(|i| resolve_style(chart, data, ChartElement::DataLabels(i), LABEL_SIZE, TEXT)).collect();
+        Self { title, legend, x_axis, y_axis, y2_axis, x_axis_title, y_axis_title, data_table, data_labels_default, series_labels }
+    }
+
+    pub(super) fn data_label(&self, series_idx: usize) -> &TextStyle {
+        self.series_labels.get(series_idx).unwrap_or(&self.data_labels_default)
+    }
+}
+
 struct Ctx<'a> {
     out: Vec<Prim>,
+    regions: Vec<ChartRegion>,
     m: &'a dyn Measure,
+    styles: ResolvedStyles,
+}
+
+#[cfg(test)]
+impl<'a> Ctx<'a> {
+    pub(super) fn for_test(m: &'a dyn Measure) -> Self {
+        let default_style = |size| TextStyle {
+            font: None,
+            size,
+            bold: false,
+            italic: false,
+            underline: false,
+            color: TEXT,
+            explicit_color: false,
+            align: None,
+            valign: None,
+        };
+        let styles = ResolvedStyles {
+            title: default_style(TITLE_SIZE),
+            legend: default_style(LABEL_SIZE),
+            x_axis: default_style(LABEL_SIZE),
+            y_axis: default_style(LABEL_SIZE),
+            y2_axis: default_style(LABEL_SIZE),
+            x_axis_title: default_style(AXIS_TITLE_SIZE),
+            y_axis_title: default_style(AXIS_TITLE_SIZE),
+            data_table: default_style(LABEL_SIZE),
+            data_labels_default: default_style(LABEL_SIZE),
+            series_labels: Vec::new(),
+        };
+        Self { out: Vec::new(), regions: Vec::new(), m, styles }
+    }
 }
 
 #[cfg(test)]
@@ -66,21 +200,21 @@ impl Ctx<'_> {
         let w = self.m.text_width(s, size, false);
         if w.is_finite() { w.max(0.0) } else { 0.0 }
     }
-    /// `s` shortened with an ellipsis to fit `maxw`; empty when not even one character fits.
-    ///
-    /// Binary search over the number of kept characters (at most 400 are tried), about nine
-    /// `Measure` calls instead of one per character. It assumes the width of `prefix + "…"` does not
-    /// shrink as the prefix grows, which holds for per-character advance sums (`ApproxMeasure`, the
-    /// PDF metrics) and for the UI's text layout up to kerning of a few hundredths of a point; with
-    /// such a non-monotone measure the result may differ from the old linear scan by a character.
-    /// A label with a line break is not monotone (the ellipsis moves to a new line and the widest
-    /// line can get shorter), so it takes the linear scan, longest prefix first.
+    fn tw_styled(&self, s: &str, st: &TextStyle) -> f32 {
+        let w = self.m.text_width_styled(s, st.size, st.bold, st.italic, st.font.as_deref());
+        if w.is_finite() { w.max(0.0) } else { 0.0 }
+    }
     fn fit(&self, s: &str, size: f32, maxw: f32) -> String {
-        if self.tw(s, size) <= maxw {
+        self.fit_with(s, maxw, |t| self.tw(t, size))
+    }
+    fn fit_styled(&self, s: &str, st: &TextStyle, maxw: f32) -> String {
+        self.fit_with(s, maxw, |t| self.tw_styled(t, st))
+    }
+    /// `s` shortened with an ellipsis to fit `maxw`; empty when not even one character fits.
+    fn fit_with(&self, s: &str, maxw: f32, measure: impl Fn(&str) -> f32) -> String {
+        if measure(s) <= maxw {
             return s.to_string();
         }
-        // Byte offset where each of the first 400 characters starts; a prefix of `k` characters
-        // (k < number of characters, so the offset exists) ends at `starts[k]`.
         let starts: Vec<usize> = s.char_indices().map(|(i, _)| i).take(400).collect();
         let top = starts.len().saturating_sub(1);
         let fits = |k: usize| -> bool {
@@ -88,7 +222,7 @@ impl Ctx<'_> {
             let mut t = String::with_capacity(end + 3);
             t.push_str(s.get(..end).unwrap_or(""));
             t.push('…');
-            self.tw(&t, size) <= maxw
+            measure(&t) <= maxw
         };
         if s.contains('\n') {
             let k = (1..=top).rev().find(|&k| fits(k));
@@ -109,7 +243,62 @@ impl Ctx<'_> {
         if s.is_empty() {
             return;
         }
-        self.out.push(Prim::Text { x, y, text: s.to_string(), size, color, bold: false, align, valign, rotation: 0.0 });
+        self.out.push(Prim::Text {
+            x,
+            y,
+            text: s.to_string(),
+            size,
+            color,
+            bold: false,
+            italic: false,
+            underline: false,
+            font: None,
+            align,
+            valign,
+            rotation: 0.0,
+        });
+    }
+    fn text_styled(&mut self, x: f32, y: f32, s: &str, st: &TextStyle, color: Rgba, (align, valign): (HAlign, VAlign)) {
+        if s.is_empty() {
+            return;
+        }
+        self.out.push(Prim::Text {
+            x,
+            y,
+            text: s.to_string(),
+            size: st.size,
+            color,
+            bold: st.bold,
+            italic: st.italic,
+            underline: st.underline,
+            font: st.font.clone(),
+            align,
+            valign,
+            rotation: 0.0,
+        });
+    }
+    fn push_region(&mut self, element: ChartElement, x: f32, y: f32, w: f32, h: f32) {
+        if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+            self.regions.push(ChartRegion { element, x, y, w, h });
+        }
+    }
+    fn push_text_region(&mut self, element: ChartElement, x: f32, y: f32, text: &str, st: &TextStyle, (align, valign): (HAlign, VAlign)) {
+        if text.is_empty() {
+            return;
+        }
+        let tw = self.tw_styled(text, st).max(8.0);
+        let th = (st.size * 1.25).max(10.0);
+        let rx = match align {
+            HAlign::Left => x,
+            HAlign::Center => x - tw / 2.0,
+            HAlign::Right => x - tw,
+        };
+        let ry = match valign {
+            VAlign::Top => y,
+            VAlign::Middle => y - th / 2.0,
+            VAlign::Bottom => y - th,
+        };
+        self.push_region(element, rx - 3.0, ry - 2.0, tw + 6.0, th + 4.0);
     }
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Rgba, stroke: Option<(Rgba, f32)>) {
         self.out.push(Prim::Rect { x, y, w, h, fill: Some(fill), stroke, radius: 0.0 });
@@ -191,6 +380,7 @@ pub(crate) fn sanitize(d: &ChartData) -> ChartData {
         area_fill: d.area_fill,
         area_stroke: d.area_stroke,
         user_shapes: d.user_shapes.iter().take(MAX_USER_SHAPES).cloned().collect(),
+        element_text_colors: d.element_text_colors.clone(),
         series: d
             .series
             .iter()
@@ -218,6 +408,7 @@ pub(crate) fn sanitize(d: &ChartData) -> ChartData {
                 no_line: s.no_line,
                 points: normalize_points(&s.points),
                 data_labels: s.data_labels.as_ref().map(normalize_dlbls),
+                label_text_color: s.label_text_color,
             })
             .collect(),
     }
@@ -341,6 +532,9 @@ fn draw_user_shape(ctx: &mut Ctx, u: &UserShapeData, w: f32, h: f32) {
                 size,
                 color: u.text_color,
                 bold: u.bold,
+                italic: false,
+                underline: false,
+                font: None,
                 align: u.align,
                 valign: VAlign::Middle,
                 rotation: 0.0,
@@ -365,24 +559,49 @@ fn draw_user_shapes(ctx: &mut Ctx, chart: &Chart, data: &ChartData, w: f32, h: f
 
 /// Lays out and draws a chart into a `w`×`h` box at the origin. Empty for a degenerate box.
 pub fn render(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure) -> Vec<Prim> {
-    render_with_labels(chart, data, w, h, m, &ChartLabels::default())
+    render_with_regions_and_labels(chart, data, w, h, m, &ChartLabels::default()).prims
 }
 
 /// [`render`] with interface strings supplied by the UI.
 pub fn render_with_labels(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure, labels: &ChartLabels<'_>) -> Vec<Prim> {
+    render_with_regions_and_labels(chart, data, w, h, m, labels).prims
+}
+
+/// Lays out and draws a chart, returning both primitives and selectable element hit regions.
+pub fn render_with_regions(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure) -> RenderedChart {
+    render_with_regions_and_labels(chart, data, w, h, m, &ChartLabels::default())
+}
+
+/// [`render_with_regions`] with interface strings supplied by the UI.
+pub fn render_with_regions_and_labels(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure, labels: &ChartLabels<'_>) -> RenderedChart {
     if !(w.is_finite() && h.is_finite()) || w < 1.0 || h < 1.0 || w > 1e7 || h > 1e7 {
-        return vec![];
+        return RenderedChart::default();
     }
     let data = sanitized(data);
-    let mut ctx = Ctx { out: Vec::new(), m };
+    let styles = ResolvedStyles::new(chart, &data, h);
+    let mut ctx = Ctx { out: Vec::new(), regions: Vec::new(), m, styles };
+    ctx.push_region(ChartElement::ChartArea, 0.0, 0.0, w, h);
     draw_area_frame(&mut ctx, chart, &data, w, h);
     let pad = (w.min(h) * 0.04).clamp(2.0, 10.0);
     let mut area = Bx { x: pad, y: pad, w: w - 2.0 * pad, h: h - 2.0 * pad };
     if let Some(t) = chart_title(chart, &data) {
-        let size = TITLE_SIZE.min(h * 0.12).max(4.0);
-        let t = ctx.fit(&t, size, area.w);
-        ctx.text(w / 2.0, area.y, &t, size, TEXT, (HAlign::Center, VAlign::Top));
-        let used = size * 1.3 + 4.0;
+        let st = ctx.styles.title.clone();
+        let t = ctx.fit_styled(&t, &st, area.w);
+        let used = (st.size * 1.3 + 4.0).min(h * 0.45);
+        let halign = st.align.unwrap_or(HAlign::Center);
+        let valign = st.valign.unwrap_or(VAlign::Top);
+        let tx = match halign {
+            HAlign::Left => area.x,
+            HAlign::Center => w / 2.0,
+            HAlign::Right => area.right(),
+        };
+        let ty = match valign {
+            VAlign::Top => area.y,
+            VAlign::Middle => area.y + used / 2.0,
+            VAlign::Bottom => area.y + used - 2.0,
+        };
+        ctx.text_styled(tx, ty, &t, &st, st.color, (halign, valign));
+        ctx.push_text_region(ChartElement::ChartTitle, tx, ty, &t, &st, (halign, valign));
         area.y += used;
         area.h -= used;
     }
@@ -394,7 +613,17 @@ pub fn render_with_labels(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &d
         draw_kind(&mut ctx, chart, &data, area);
     }
     draw_user_shapes(&mut ctx, chart, &data, w, h);
-    finalize(ctx.out, w, h)
+    let regions = ctx
+        .regions
+        .into_iter()
+        .map(|r| {
+            let rx = r.x.clamp(0.0, w);
+            let ry = r.y.clamp(0.0, h);
+            ChartRegion { element: r.element, x: rx, y: ry, w: r.w.clamp(0.0, w - rx), h: r.h.clamp(0.0, h - ry) }
+        })
+        .filter(|r| r.w > 0.0 && r.h > 0.0)
+        .collect();
+    RenderedChart { prims: finalize(ctx.out, w, h), regions }
 }
 
 fn draw_kind(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
@@ -492,11 +721,24 @@ pub(crate) fn finalize(prims: Vec<Prim>, w: f32, h: f32) -> Vec<Prim> {
                 }
                 Some(Prim::Circle { cx: x, cy: y, r, fill, stroke: clamp_stroke(stroke) })
             }
-            Prim::Text { x, y, text, size, color, bold, align, valign, rotation } => {
+            Prim::Text { x, y, text, size, color, bold, italic, underline, font, align, valign, rotation } => {
                 if !(fin(x) && fin(y) && fin(size) && fin(rotation)) || text.is_empty() {
                     return None;
                 }
-                Some(Prim::Text { x: cx(x), y: cy(y), text, size: size.clamp(1.0, 200.0), color, bold, align, valign, rotation })
+                Some(Prim::Text {
+                    x: cx(x),
+                    y: cy(y),
+                    text,
+                    size: size.clamp(1.0, 200.0),
+                    color,
+                    bold,
+                    italic,
+                    underline,
+                    font,
+                    align,
+                    valign,
+                    rotation,
+                })
             }
         })
         .collect()

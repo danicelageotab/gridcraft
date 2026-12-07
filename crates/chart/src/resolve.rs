@@ -690,6 +690,7 @@ pub fn resolve(wb: &Workbook, sheet: usize, chart: &Chart) -> ChartData {
             no_line: s.no_line,
             points,
             data_labels,
+            label_text_color: resolve_rgba(s.label_text_style.color.as_ref(), &wb.theme),
         });
     }
     let n = series.iter().map(|s| s.values.len()).max().unwrap_or(0);
@@ -702,7 +703,20 @@ pub fn resolve(wb: &Workbook, sheet: usize, chart: &Chart) -> ChartData {
     let area_fill = if chart.area_style.no_fill { None } else { resolve_rgba(chart.area_style.fill.as_ref(), &wb.theme) };
     let area_stroke = resolve_stroke(chart.area_style.line_color.as_ref(), chart.area_style.line_width, chart.area_style.no_line, &wb.theme);
     let user_shapes = chart.user_shapes.iter().take(256).map(|u| resolve_user_shape(Some((wb, sheet)), &wb.theme, u)).collect();
-    ChartData { categories, category_levels, series, palette, area_fill, area_stroke, user_shapes }
+    let es = &chart.element_styles;
+    let element_text_colors = crate::ChartElementTextColors {
+        chart_area: resolve_rgba(es.chart_area.color.as_ref(), &wb.theme),
+        title: resolve_rgba(es.title.color.as_ref(), &wb.theme),
+        legend: resolve_rgba(es.legend.color.as_ref(), &wb.theme),
+        x_axis: resolve_rgba(es.x_axis.color.as_ref(), &wb.theme),
+        y_axis: resolve_rgba(es.y_axis.color.as_ref(), &wb.theme),
+        y2_axis: resolve_rgba(es.y2_axis.color.as_ref(), &wb.theme),
+        x_axis_title: resolve_rgba(es.x_axis_title.color.as_ref(), &wb.theme),
+        y_axis_title: resolve_rgba(es.y_axis_title.color.as_ref(), &wb.theme),
+        data_labels: resolve_rgba(es.data_labels.color.as_ref(), &wb.theme),
+        data_table: resolve_rgba(es.data_table.color.as_ref(), &wb.theme),
+    };
+    ChartData { categories, category_levels, series, palette, area_fill, area_stroke, user_shapes, element_text_colors }
 }
 
 #[cfg(test)]

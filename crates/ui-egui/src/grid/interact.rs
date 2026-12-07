@@ -163,6 +163,11 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
             && let Some((obj, _, _)) = under
         {
             app.selected_object = Some(obj);
+            if obj.kind == ObjKind::Chart && handle.is_none() {
+                app.selected_chart_element = crate::chartview::hit_chart_element(app, geo, sh, obj.id, p);
+            } else if obj.kind != ObjKind::Chart {
+                app.selected_chart_element = None;
+            }
             if resp.double_clicked() && handle.is_none() {
                 let open_target =
                     if obj.kind == ObjKind::Group { crate::chartview::hit_object(app, geo, sh, p).map_or(obj, |(leaf, _)| leaf) } else { obj };
@@ -194,6 +199,7 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
             return;
         }
         app.selected_object = None;
+        app.selected_chart_element = None;
     }
     // A right-click on a chart, picture, shape, slicer or form control opens the object's menu, not
     // the cell's under it; a right press that wobbles into a drag counts too (#2067). On a form
@@ -204,6 +210,11 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
         && let Some((obj, _)) = crate::chartview::hit(app, geo, sh, p)
     {
         app.selected_object = Some(obj);
+        if obj.kind == ObjKind::Chart {
+            app.selected_chart_element = crate::chartview::hit_chart_element(app, geo, sh, obj.id, p);
+        } else {
+            app.selected_chart_element = None;
+        }
         if obj.kind == ObjKind::Control {
             app.grid.focused_control = None;
         }

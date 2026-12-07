@@ -9576,6 +9576,7 @@ fn a_multi_level_pivot_chart_draws_one_label_per_point_after_saves() {
         pivot_label_formats: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        element_styles: Default::default(),
     });
     let labels = ["Ottawa", "Toronto", "Boston", "NYC"];
     for _ in 0..2 {

@@ -550,3 +550,97 @@ fn drawing_shape_honors_lum_mod_off_left_indent_and_line_breaks() {
     assert!((sp2.format.left_indent - 27.0).abs() < 0.05);
     assert_eq!(sp2.fill.resolve(&Workbook::new().theme), sp.fill.resolve(&wb.theme));
 }
+
+#[test]
+fn chart_element_text_styles_round_trip_through_xlsx() {
+    use gridcraft_model::{Anchor, Chart, ChartDataTable, ChartKind, ChartTextStyle, Color, LegendPos, Series, ShapeTextAlign, ShapeTextAnchor};
+
+    let mut wb = Workbook::new();
+    {
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.set_value(gridcraft_core::CellRef::new(0, 0), gridcraft_core::Value::Text("Cat".into()));
+        sh.set_value(gridcraft_core::CellRef::new(0, 1), gridcraft_core::Value::Text("Sales".into()));
+        sh.set_value(gridcraft_core::CellRef::new(1, 0), gridcraft_core::Value::Text("Q1".into()));
+        sh.set_value(gridcraft_core::CellRef::new(1, 1), gridcraft_core::Value::Number(42.0));
+    }
+
+    let mut ch = Chart {
+        id: 1,
+        kind: ChartKind::ColumnClustered,
+        anchor: Anchor { cell: gridcraft_core::CellRef::new(0, 3), width: 420.0, height: 280.0, ..Anchor::default() },
+        title: Some("Styled Title".into()),
+        legend: LegendPos::Bottom,
+        x_title: Some("Quarter".into()),
+        y_title: Some("Revenue".into()),
+        data_labels: true,
+        data_table: Some(ChartDataTable::default()),
+        series: vec![Series {
+            name: Some("Sales".into()),
+            categories: Some("Sheet1!$A$2:$A$2".into()),
+            values: "Sheet1!$B$2:$B$2".into(),
+            ..Default::default()
+        }],
+        style: 2,
+        hole_size: 75,
+        first_slice_angle: 0,
+        gridlines: true,
+        source: None,
+        by_rows: false,
+        pivot: None,
+        axis_number_formats: Default::default(),
+        pivot_label_formats: Vec::new(),
+        area_style: Default::default(),
+        user_shapes: Vec::new(),
+        element_styles: Default::default(),
+    };
+    ch.element_styles.chart_area = ChartTextStyle { font: Some("Verdana".into()), size: Some(10.0), ..Default::default() };
+    ch.element_styles.title = ChartTextStyle {
+        font: Some("Georgia".into()),
+        size: Some(18.0),
+        bold: Some(true),
+        italic: Some(true),
+        underline: Some(true),
+        color: Some(Color::Rgb(0xAA2244)),
+        align: Some(ShapeTextAlign::Right),
+        valign: Some(ShapeTextAnchor::Bottom),
+    };
+    ch.element_styles.legend =
+        ChartTextStyle { font: Some("Arial".into()), size: Some(11.0), italic: Some(true), color: Some(Color::Rgb(0x113377)), ..Default::default() };
+    ch.element_styles.x_axis = ChartTextStyle { bold: Some(true), size: Some(9.5), ..Default::default() };
+    ch.element_styles.y_axis = ChartTextStyle { color: Some(Color::Rgb(0x226622)), ..Default::default() };
+    ch.element_styles.x_axis_title = ChartTextStyle { font: Some("Tahoma".into()), align: Some(ShapeTextAlign::Left), ..Default::default() };
+    ch.element_styles.y_axis_title = ChartTextStyle { size: Some(12.0), underline: Some(true), ..Default::default() };
+    ch.element_styles.data_labels = ChartTextStyle { bold: Some(true), color: Some(Color::Rgb(0x000000)), ..Default::default() };
+    ch.element_styles.data_table = ChartTextStyle { italic: Some(true), size: Some(8.5), ..Default::default() };
+    wb.sheet_mut(0).unwrap().charts.push(ch);
+
+    let bytes = crate::write_xlsx(&wb).unwrap();
+    let (back, _) = crate::read_xlsx(&bytes).unwrap();
+    let got = &back.sheets[0].charts[0].element_styles;
+
+    assert_eq!(got.chart_area.font.as_deref(), Some("Verdana"));
+    assert_eq!(got.chart_area.size, Some(10.0));
+    assert_eq!(got.title.font.as_deref(), Some("Georgia"));
+    assert_eq!(got.title.size, Some(18.0));
+    assert_eq!(got.title.bold, Some(true));
+    assert_eq!(got.title.italic, Some(true));
+    assert_eq!(got.title.underline, Some(true));
+    assert_eq!(got.title.color, Some(Color::Rgb(0xAA2244)));
+    assert_eq!(got.title.align, Some(ShapeTextAlign::Right));
+    assert_eq!(got.title.valign, Some(ShapeTextAnchor::Bottom));
+    assert_eq!(got.legend.font.as_deref(), Some("Arial"));
+    assert_eq!(got.legend.size, Some(11.0));
+    assert_eq!(got.legend.italic, Some(true));
+    assert_eq!(got.legend.color, Some(Color::Rgb(0x113377)));
+    assert_eq!(got.x_axis.bold, Some(true));
+    assert_eq!(got.x_axis.size, Some(9.5));
+    assert_eq!(got.y_axis.color, Some(Color::Rgb(0x226622)));
+    assert_eq!(got.x_axis_title.font.as_deref(), Some("Tahoma"));
+    assert_eq!(got.x_axis_title.align, Some(ShapeTextAlign::Left));
+    assert_eq!(got.y_axis_title.size, Some(12.0));
+    assert_eq!(got.y_axis_title.underline, Some(true));
+    assert_eq!(got.data_labels.bold, Some(true));
+    assert_eq!(got.data_labels.color, Some(Color::Rgb(0x000000)));
+    assert_eq!(got.data_table.italic, Some(true));
+    assert_eq!(got.data_table.size, Some(8.5));
+}

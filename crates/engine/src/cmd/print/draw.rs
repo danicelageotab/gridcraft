@@ -135,10 +135,20 @@ pub(super) fn draw_prims(pg: &mut Page, prims: &[gridcraft_chart::Prim], xf: Xf)
                 let (px, py) = xf.p(*cx, *cy);
                 pg.circle(px, py, r * k, fill.map(blend), stroke.map(|(c, w)| (blend(c), (w * k).max(0.1))));
             }
-            Prim::Text { x, y, text, size, color, bold, align, valign, rotation } => {
-                let font = if *bold { Font::HelveticaBold } else { Font::Helvetica };
+            Prim::Text { x, y, text, size, color, bold, italic, underline, font, align, valign, rotation } => {
+                let pdf_font = {
+                    let lower = font.as_deref().unwrap_or("").to_ascii_lowercase();
+                    let fam = if lower.contains("courier") || lower.contains("mono") || lower.contains("consolas") {
+                        gridcraft_pdf::Family::Mono
+                    } else if lower.contains("times") || lower.contains("georgia") || lower.contains("cambria") || lower.contains("garamond") {
+                        gridcraft_pdf::Family::Serif
+                    } else {
+                        gridcraft_pdf::Family::Sans
+                    };
+                    Font::styled(fam, *bold, *italic)
+                };
                 let size = size * k;
-                let w = gridcraft_pdf::text_width(font, size, text);
+                let w = gridcraft_pdf::text_width(pdf_font, size, text);
                 let dx = match align {
                     H::Left => 0.0,
                     H::Center => -w / 2.0,
@@ -151,7 +161,13 @@ pub(super) fn draw_prims(pg: &mut Page, prims: &[gridcraft_chart::Prim], xf: Xf)
                 };
                 let (sn, cs) = if rotation.is_finite() { rotation.sin_cos() } else { (0.0, 1.0) };
                 let (ax, ay) = xf.p(*x, *y);
-                pg.text_rotated(Point::new(ax + dx * cs - dy * sn, ay + dx * sn + dy * cs), size, font, blend(*color), text, *rotation);
+                let ink = blend(*color);
+                pg.text_rotated(Point::new(ax + dx * cs - dy * sn, ay + dx * sn + dy * cs), size, pdf_font, ink, text, *rotation);
+                if *underline {
+                    let uy = dy + size * 0.12;
+                    let pts = [[ax + dx * cs - uy * sn, ay + dx * sn + uy * cs], [ax + (dx + w) * cs - uy * sn, ay + (dx + w) * sn + uy * cs]];
+                    pg.polyline(&pts, (size * 0.07).max(0.4), ink, &[]);
+                }
             }
         }
     }

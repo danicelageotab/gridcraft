@@ -87,7 +87,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Format Selection",
             ["Format", "Current Selection"],
             None,
-            "{chart?, series?: index, color?: hex}",
+            "{chart?, element?: chartArea|title|legend|xAxis|yAxis|y2Axis|xAxisTitle|yAxisTitle|dataLabels|series|dataTable, series?: index, color?: hex, textColor?: hex, font?: name, fontSize?: pt, bold?: bool, italic?: bool, underline?: bool, align?: left|center|right, valign?: top|middle|bottom, reset?: bool}",
             has_doc,
             format_series
         ),

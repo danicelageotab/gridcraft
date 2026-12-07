@@ -42,13 +42,22 @@ pub(super) fn add_element(s: &mut Session, p: &Json) -> Result<Json> {
                     }
                 }
             }
-            "dataLabels" => c.data_labels = on,
+            "dataLabels" => {
+                c.data_labels = on;
+                if !on {
+                    for ser in &mut c.series {
+                        ser.data_labels = None;
+                    }
+                }
+            }
             "dataTable" => crate::cmd::insert::update_data_table(c, p, Some(on))?,
             "gridlines" => c.gridlines = on,
             "axisTitles" => {
                 c.x_title = on.then(|| c.x_title.clone().unwrap_or_else(|| "Axis Title".into()));
                 c.y_title = on.then(|| c.y_title.clone().unwrap_or_else(|| "Axis Title".into()));
             }
+            "xAxisTitle" => c.x_title = on.then(|| c.x_title.clone().unwrap_or_else(|| "Axis Title".into())),
+            "yAxisTitle" => c.y_title = on.then(|| c.y_title.clone().unwrap_or_else(|| "Axis Title".into())),
             "smooth" => {
                 for s in &mut c.series {
                     s.smooth = on;
@@ -295,13 +304,198 @@ pub(super) fn move_chart(s: &mut Session, p: &Json) -> Result<Json> {
     })
 }
 
+fn parse_opt_color(v: &Json) -> Result<Option<Color>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let s = v.as_str().ok_or_else(|| bad("color", "expected hex colour string or null"))?.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    Color::from_hex(s).map(Some).ok_or_else(|| bad("color", format!("invalid hex colour: {s}")))
+}
+
+fn parse_opt_align(v: &Json) -> Result<Option<gridcraft_model::ShapeTextAlign>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let s = v.as_str().ok_or_else(|| bad("align", "expected left|center|right or null"))?.trim();
+    match s.to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok(None),
+        "left" | "l" => Ok(Some(gridcraft_model::ShapeTextAlign::Left)),
+        "center" | "ctr" => Ok(Some(gridcraft_model::ShapeTextAlign::Center)),
+        "right" | "r" => Ok(Some(gridcraft_model::ShapeTextAlign::Right)),
+        _ => Err(bad("align", format!("unknown horizontal alignment: {s}"))),
+    }
+}
+
+fn parse_opt_valign(v: &Json) -> Result<Option<gridcraft_model::ShapeTextAnchor>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let s = v.as_str().ok_or_else(|| bad("valign", "expected top|middle|bottom or null"))?.trim();
+    match s.to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok(None),
+        "top" | "t" => Ok(Some(gridcraft_model::ShapeTextAnchor::Top)),
+        "middle" | "center" | "ctr" => Ok(Some(gridcraft_model::ShapeTextAnchor::Middle)),
+        "bottom" | "b" => Ok(Some(gridcraft_model::ShapeTextAnchor::Bottom)),
+        _ => Err(bad("valign", format!("unknown vertical alignment: {s}"))),
+    }
+}
+
+fn apply_text_style_params(st: &mut gridcraft_model::ChartTextStyle, p: &Json, color_is_text: bool) -> Result<()> {
+    if bool_param(p, "reset").unwrap_or(false) {
+        *st = gridcraft_model::ChartTextStyle::default();
+    }
+    if let Some(v) = p.get("font") {
+        st.font = if v.is_null() {
+            None
+        } else {
+            let s = v.as_str().ok_or_else(|| bad("font", "expected font name string or null"))?.trim();
+            (!s.is_empty()).then(|| s.to_string())
+        };
+    }
+    if let Some(v) = p.get("fontSize") {
+        st.size = if v.is_null() {
+            None
+        } else {
+            let sz = v.as_f64().ok_or_else(|| bad("fontSize", "expected number or null"))? as f32;
+            if !sz.is_finite() || sz <= 0.0 { None } else { Some(sz.clamp(1.0, 200.0)) }
+        };
+    }
+    if let Some(v) = p.get("bold") {
+        st.bold = if v.is_null() { None } else { Some(v.as_bool().ok_or_else(|| bad("bold", "expected bool or null"))?) };
+    }
+    if let Some(v) = p.get("italic") {
+        st.italic = if v.is_null() { None } else { Some(v.as_bool().ok_or_else(|| bad("italic", "expected bool or null"))?) };
+    }
+    if let Some(v) = p.get("underline") {
+        st.underline = if v.is_null() { None } else { Some(v.as_bool().ok_or_else(|| bad("underline", "expected bool or null"))?) };
+    }
+    if let Some(v) = p.get("textColor") {
+        st.color = parse_opt_color(v)?;
+    } else if color_is_text && let Some(v) = p.get("color") {
+        st.color = parse_opt_color(v)?;
+    }
+    if let Some(v) = p.get("align") {
+        st.align = parse_opt_align(v)?;
+    }
+    if let Some(v) = p.get("valign") {
+        st.valign = parse_opt_valign(v)?;
+    }
+    Ok(())
+}
+
 pub(super) fn format_series(s: &mut Session, p: &Json) -> Result<Json> {
-    let idx = u32_param(p, "series").unwrap_or(0) as usize;
-    let color = str_param(p, "color").and_then(Color::from_hex);
+    let el_name = str_param(p, "element");
+    let series_opt = u32_param(p, "series").map(|v| v as usize);
+    let has_text_params =
+        ["font", "fontSize", "bold", "italic", "underline", "textColor", "align", "valign", "reset"].iter().any(|k| p.get(*k).is_some());
+    // Legacy call: `{chart?, series?, color?}` with no `element` and no text params.
+    if el_name.is_none() && !has_text_params {
+        let idx = series_opt.unwrap_or(0);
+        let color = str_param(p, "color").and_then(Color::from_hex);
+        return with_chart(s, p, |c| {
+            if let Some(se) = c.series.get_mut(idx) {
+                se.color = color;
+            }
+            Ok(())
+        });
+    }
+    // Element-targeted formatting (chart area, title, legend, axes, data labels, series, data table).
+    let chart_wide_dlbls = el_name.is_some_and(|e| matches!(e, "dataLabels" | "data_labels")) && series_opt.is_none();
+    let element = match el_name {
+        Some(name) => {
+            gridcraft_model::ChartElement::parse(name, series_opt).ok_or_else(|| bad("element", format!("unknown chart element: {name}")))?
+        }
+        None => match series_opt {
+            Some(i) => gridcraft_model::ChartElement::Series(i),
+            None => gridcraft_model::ChartElement::ChartArea,
+        },
+    };
     with_chart(s, p, |c| {
-        if let Some(se) = c.series.get_mut(idx) {
-            se.color = color;
+        if let gridcraft_model::ChartElement::Series(idx) = element {
+            if let Some(v) = p.get("color") {
+                let fill = parse_opt_color(v)?;
+                if let Some(se) = c.series.get_mut(idx) {
+                    se.color = fill;
+                }
+            }
+            if has_text_params && let Some(st) = c.element_text_style_mut(element) {
+                apply_text_style_params(st, p, false)?;
+            }
+            return Ok(());
+        }
+        if chart_wide_dlbls {
+            apply_text_style_params(&mut c.element_styles.data_labels, p, true)?;
+            return Ok(());
+        }
+        if let Some(st) = c.element_text_style_mut(element) {
+            apply_text_style_params(st, p, true)?;
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod format_selection_tests {
+    use crate::Session;
+    use gridcraft_model::{Color, ShapeTextAlign, ShapeTextAnchor};
+    use serde_json::json;
+
+    #[test]
+    fn format_selection_updates_and_resets_chart_element_text_styles_with_undo() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [["Q", "Sales"], ["Q1", 10], ["Q2", 20]]})).unwrap();
+        s.execute("selection.set", json!({"range": "A1:B3"})).unwrap();
+        let id = s.execute("insert.chart", json!({"type": "column"})).unwrap()["chart"].as_u64().unwrap() as u32;
+
+        s.execute(
+            "chart.formatSelection",
+            json!({
+                "chart": id,
+                "element": "title",
+                "font": "Georgia",
+                "fontSize": 20,
+                "bold": true,
+                "italic": true,
+                "underline": true,
+                "textColor": "#CC2233",
+                "align": "left",
+                "valign": "bottom"
+            }),
+        )
+        .unwrap();
+
+        let st = &s.doc().unwrap().wb.active().unwrap().charts[0].element_styles.title;
+        assert_eq!(st.font.as_deref(), Some("Georgia"));
+        assert_eq!(st.size, Some(20.0));
+        assert_eq!(st.bold, Some(true));
+        assert_eq!(st.italic, Some(true));
+        assert_eq!(st.underline, Some(true));
+        assert_eq!(st.color, Some(Color::Rgb(0xCC2233)));
+        assert_eq!(st.align, Some(ShapeTextAlign::Left));
+        assert_eq!(st.valign, Some(ShapeTextAnchor::Bottom));
+
+        // Reset clears overrides back to default and undo restores them.
+        s.execute("chart.formatSelection", json!({"chart": id, "element": "title", "reset": true})).unwrap();
+        assert!(s.doc().unwrap().wb.active().unwrap().charts[0].element_styles.title.is_default());
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().wb.active().unwrap().charts[0].element_styles.title.font.as_deref(), Some("Georgia"));
+    }
+
+    #[test]
+    fn add_element_can_individually_remove_axis_titles() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [["Q", "Sales"], ["Q1", 10], ["Q2", 20]]})).unwrap();
+        s.execute("selection.set", json!({"range": "A1:B3"})).unwrap();
+        let id = s.execute("insert.chart", json!({"type": "column"})).unwrap()["chart"].as_u64().unwrap() as u32;
+        s.execute("chart.set", json!({"chart": id, "xTitle": "Quarter", "yTitle": "Revenue"})).unwrap();
+        s.execute("chart.addElement", json!({"chart": id, "element": "xAxisTitle", "on": false})).unwrap();
+        let ch = &s.doc().unwrap().wb.active().unwrap().charts[0];
+        assert_eq!(ch.x_title, None);
+        assert_eq!(ch.y_title.as_deref(), Some("Revenue"));
+    }
 }

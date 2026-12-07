@@ -188,7 +188,24 @@ pub(super) fn chart_design(app: &mut SheetApp, ui: &mut Ui) {
             }
         }
     });
-    if big_button(ui, Icon::Settings, "Format\nPane", "Format Chart pane", false).clicked() {
+    if let Some(ch) = app.session.active().and_then(|d| d.wb.active()).and_then(|sh| sh.charts.iter().find(|c| c.id == id).cloned()) {
+        let cur_el = app.selected_chart_element_or_area();
+        let cur_label = SheetApp::chart_element_label(&ch, cur_el);
+        ui.vertical(|ui| {
+            ui.label(egui::RichText::new("Current Selection").small().color(Tokens::get(ui.ctx()).text_dim));
+            egui::ComboBox::from_id_salt(("ribbon.chart_element", id)).selected_text(&cur_label).width(145.0).show_ui(ui, |ui| {
+                for el in SheetApp::chart_selectable_elements(&ch) {
+                    let lbl = SheetApp::chart_element_label(&ch, el);
+                    if ui.selectable_label(cur_el == el, lbl).clicked() {
+                        app.selected_chart_element = Some(el);
+                    }
+                }
+            });
+            if ui.button("Format Selection").clicked() {
+                app.grid.pane = Some("formatChart".into());
+            }
+        });
+    } else if big_button(ui, Icon::Settings, "Format\nPane", "Format Chart pane", false).clicked() {
         app.grid.pane = Some("formatChart".into());
     }
     let __k = big_button(ui, Icon::TextBox, "Chart\nTitle", "Edit chart title", false);
@@ -201,5 +218,6 @@ pub(super) fn chart_design(app: &mut SheetApp, ui: &mut Ui) {
     if __k.clicked() {
         act(app, "chart.delete", json!({"chart": id}));
         app.selected_object = None;
+        app.selected_chart_element = None;
     }
 }

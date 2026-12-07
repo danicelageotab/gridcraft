@@ -97,6 +97,7 @@ pub(crate) fn build_pivot_chart(s: &Session, si: usize, pi: usize, kind: ChartKi
         pivot_label_formats: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        element_styles: Default::default(),
     })
 }
 

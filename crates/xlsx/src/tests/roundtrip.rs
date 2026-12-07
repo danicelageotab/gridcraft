@@ -441,6 +441,7 @@ fn sample() -> Workbook {
         pivot_label_formats: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        element_styles: Default::default(),
     };
     for kind in [
         ChartKind::ColumnClustered,
@@ -3152,6 +3153,7 @@ fn issue_778_xlsx_xml_import_save_reopen_roundtrip() {
         pivot_label_formats: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        element_styles: Default::default(),
     });
     wb.sheets[0] = Arc::new(s);
 

@@ -2,8 +2,10 @@
 //! equations and slicers). Painting and hit-testing live in `chartview`.
 
 use egui::{CursorIcon, Pos2, Rect, Vec2};
-use gridcraft_engine::model::{ObjKind, ObjRef, ShapeKind, Sheet};
-use serde_json::json;
+use gridcraft_engine::model::{
+    Chart, ChartElement, Color, HAlign, LegendPos, ObjKind, ObjRef, ShapeKind, ShapeTextAlign, ShapeTextAnchor, Sheet, Style, Underline, VAlign,
+};
+use serde_json::{Map, Value as Json, json};
 
 use crate::SheetApp;
 
@@ -159,19 +161,271 @@ impl SheetApp {
         self.selected_object.filter(|o| o.kind == ObjKind::Chart).map(|o| o.id)
     }
 
+    /// The selected chart sub-element, defaulting to `ChartArea` when a chart is selected.
+    pub fn selected_chart_element_or_area(&self) -> ChartElement {
+        self.selected_chart_element.unwrap_or(ChartElement::ChartArea)
+    }
+
+    /// Display label for a chart element (used in the Format pane header, selector and menus).
+    pub fn chart_element_label(ch: &Chart, el: ChartElement) -> String {
+        match el {
+            ChartElement::ChartArea => "Chart Area".to_string(),
+            ChartElement::PlotArea => "Plot Area".to_string(),
+            ChartElement::ChartTitle => "Chart Title".to_string(),
+            ChartElement::Legend => "Legend".to_string(),
+            ChartElement::XAxis => "Horizontal Axis".to_string(),
+            ChartElement::YAxis => "Vertical Axis".to_string(),
+            ChartElement::Y2Axis => "Secondary Vertical Axis".to_string(),
+            ChartElement::XAxisTitle => "Horizontal Axis Title".to_string(),
+            ChartElement::YAxisTitle => "Vertical Axis Title".to_string(),
+            ChartElement::DataLabels(i) => {
+                if ch.series.len() <= 1 {
+                    "Data Labels".to_string()
+                } else {
+                    format!("Series {} Data Labels", i + 1)
+                }
+            }
+            ChartElement::Series(i) => {
+                let name = ch.series.get(i).and_then(|s| s.name.as_deref()).filter(|n| !n.is_empty());
+                match name {
+                    Some(n) => format!("Series {} ({n})", i + 1),
+                    None => format!("Series {}", i + 1),
+                }
+            }
+            ChartElement::DataTable => "Data Table".to_string(),
+        }
+    }
+
+    /// Default font size (pt) shown for an unstyled chart element.
+    pub fn chart_element_default_size(el: ChartElement) -> f32 {
+        match el {
+            ChartElement::ChartTitle => 14.0,
+            ChartElement::XAxisTitle | ChartElement::YAxisTitle => 10.0,
+            _ => 9.0,
+        }
+    }
+
+    /// All selectable elements currently present on `ch`, in logical order.
+    pub fn chart_selectable_elements(ch: &Chart) -> Vec<ChartElement> {
+        let mut out = vec![ChartElement::ChartArea, ChartElement::ChartTitle];
+        if ch.legend != LegendPos::None {
+            out.push(ChartElement::Legend);
+        }
+        out.push(ChartElement::XAxis);
+        out.push(ChartElement::YAxis);
+        if ch.series.iter().any(|s| s.secondary) {
+            out.push(ChartElement::Y2Axis);
+        }
+        if ch.x_title.is_some() {
+            out.push(ChartElement::XAxisTitle);
+        }
+        if ch.y_title.is_some() {
+            out.push(ChartElement::YAxisTitle);
+        }
+        if ch.data_labels || ch.series.iter().any(|s| s.data_labels.is_some()) {
+            if ch.series.len() <= 1 {
+                out.push(ChartElement::DataLabels(0));
+            } else {
+                for i in 0..ch.series.len() {
+                    if ch.data_labels || ch.series[i].data_labels.is_some() {
+                        out.push(ChartElement::DataLabels(i));
+                    }
+                }
+            }
+        }
+        if ch.data_table.is_some() {
+            out.push(ChartElement::DataTable);
+        }
+        for i in 0..ch.series.len() {
+            out.push(ChartElement::Series(i));
+        }
+        out
+    }
+
+    /// Builds the `chart.formatSelection` JSON payload identifying `chart_id` and `el`.
+    pub fn chart_element_params(chart_id: u32, el: ChartElement) -> Map<String, Json> {
+        let mut m = Map::new();
+        m.insert("chart".into(), json!(chart_id));
+        let key = match el {
+            ChartElement::ChartArea => "chartArea",
+            ChartElement::PlotArea => "plotArea",
+            ChartElement::ChartTitle => "title",
+            ChartElement::Legend => "legend",
+            ChartElement::XAxis => "xAxis",
+            ChartElement::YAxis => "yAxis",
+            ChartElement::Y2Axis => "y2Axis",
+            ChartElement::XAxisTitle => "xAxisTitle",
+            ChartElement::YAxisTitle => "yAxisTitle",
+            ChartElement::DataLabels(i) => {
+                m.insert("series".into(), json!(i));
+                "dataLabels"
+            }
+            ChartElement::Series(i) => {
+                m.insert("series".into(), json!(i));
+                "series"
+            }
+            ChartElement::DataTable => "dataTable",
+        };
+        m.insert("element".into(), json!(key));
+        m
+    }
+
+    /// Active style reflected in the Home ribbon when a chart (or chart element) is selected.
+    pub fn chart_element_active_style(&self) -> Option<Style> {
+        if self.editor.is_some() {
+            return None;
+        }
+        let id = self.selected_chart()?;
+        let ch = self.session.active()?.wb.active()?.charts.iter().find(|c| c.id == id)?;
+        let el = self.selected_chart_element_or_area();
+        let eff = ch.effective_text_style(el);
+        let mut st = Style::default();
+        st.font.name = eff.font.unwrap_or_else(|| "Calibri".to_string());
+        st.font.size = eff.size.unwrap_or_else(|| Self::chart_element_default_size(el));
+        st.font.bold = eff.bold.unwrap_or(matches!(el, ChartElement::ChartTitle));
+        st.font.italic = eff.italic.unwrap_or(false);
+        st.font.underline = if eff.underline.unwrap_or(false) { Underline::Single } else { Underline::None };
+        st.font.color = eff.color.unwrap_or(Color::Auto);
+        st.align.h = match eff.align {
+            Some(ShapeTextAlign::Left) => HAlign::Left,
+            Some(ShapeTextAlign::Center) => HAlign::Center,
+            Some(ShapeTextAlign::Right) => HAlign::Right,
+            None if matches!(el, ChartElement::ChartTitle | ChartElement::XAxisTitle | ChartElement::YAxisTitle) => HAlign::Center,
+            None => HAlign::Left,
+        };
+        st.align.v = match eff.valign {
+            Some(ShapeTextAnchor::Top) => VAlign::Top,
+            Some(ShapeTextAnchor::Middle) => VAlign::Center,
+            Some(ShapeTextAnchor::Bottom) => VAlign::Bottom,
+            None => VAlign::Center,
+        };
+        Some(st)
+    }
+
+    /// Routes Home tab Font/Alignment commands and keyboard shortcuts (`Ctrl+B/I/U`) to the
+    /// selected chart element when a chart is selected and no cell editor is open.
+    pub fn try_format_selected_chart(&mut self, id: &str, params: &Json) -> bool {
+        if self.editor.is_some() {
+            return false;
+        }
+        let Some(chart_id) = self.selected_chart() else { return false };
+        let Some(st) = self.chart_element_active_style() else { return false };
+        let el = self.selected_chart_element_or_area();
+        let mut m = Self::chart_element_params(chart_id, el);
+        const SIZES: &[f32] = &[6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 26.0, 28.0, 36.0, 48.0, 72.0];
+        match id {
+            "home.fontName" => {
+                let Some(name) = params.get("name").and_then(Json::as_str) else { return false };
+                m.insert("font".into(), json!(name));
+            }
+            "home.fontSize" => {
+                let Some(sz) = params.get("size").and_then(Json::as_f64) else { return false };
+                m.insert("fontSize".into(), json!(sz));
+            }
+            "home.increaseFontSize" => {
+                let cur = st.font.size;
+                let next = SIZES.iter().copied().find(|&s| s > cur + 0.01).unwrap_or((cur + 2.0).min(200.0));
+                m.insert("fontSize".into(), json!(next));
+            }
+            "home.decreaseFontSize" => {
+                let cur = st.font.size;
+                let prev = SIZES.iter().copied().rev().find(|&s| s < cur - 0.01).unwrap_or((cur - 1.0).max(4.0));
+                m.insert("fontSize".into(), json!(prev));
+            }
+            "home.bold" => {
+                m.insert("bold".into(), json!(!st.font.bold));
+            }
+            "home.italic" => {
+                m.insert("italic".into(), json!(!st.font.italic));
+            }
+            "home.underline" => {
+                let cur = st.font.underline != Underline::None;
+                m.insert("underline".into(), json!(!cur));
+            }
+            "home.fontColor" => {
+                let Some(c) = params.get("color").and_then(Json::as_str) else { return false };
+                if c.eq_ignore_ascii_case("auto") || c.eq_ignore_ascii_case("none") || c.is_empty() {
+                    m.insert("textColor".into(), Json::Null);
+                } else {
+                    m.insert("textColor".into(), json!(c));
+                }
+            }
+            "home.alignLeft" => {
+                m.insert("align".into(), json!("left"));
+            }
+            "home.alignCenter" => {
+                m.insert("align".into(), json!("center"));
+            }
+            "home.alignRight" => {
+                m.insert("align".into(), json!("right"));
+            }
+            "home.alignTop" => {
+                m.insert("valign".into(), json!("top"));
+            }
+            "home.alignMiddle" => {
+                m.insert("valign".into(), json!("middle"));
+            }
+            "home.alignBottom" => {
+                m.insert("valign".into(), json!("bottom"));
+            }
+            "home.fillColor" if matches!(el, ChartElement::Series(_)) => {
+                let Some(c) = params.get("color").and_then(Json::as_str) else { return false };
+                if c.eq_ignore_ascii_case("auto") || c.eq_ignore_ascii_case("none") || c.is_empty() {
+                    m.insert("color".into(), Json::Null);
+                } else {
+                    m.insert("color".into(), json!(c));
+                }
+            }
+            _ => return false,
+        }
+        self.run_or_alert("chart.formatSelection", Json::Object(m));
+        true
+    }
+
+    /// Removes a deletable chart sub-element (title, legend, axis title, data labels, data table).
+    /// Returns false when `el` is not individually removable (e.g. `ChartArea`, axes, series).
+    pub fn delete_selected_chart_element(&mut self, chart_id: u32, el: ChartElement) -> bool {
+        let element = match el {
+            ChartElement::ChartTitle => "title",
+            ChartElement::Legend => "legend",
+            ChartElement::XAxisTitle => "xAxisTitle",
+            ChartElement::YAxisTitle => "yAxisTitle",
+            ChartElement::DataLabels(_) => "dataLabels",
+            ChartElement::DataTable => "dataTable",
+            _ => return false,
+        };
+        self.run_or_alert("chart.addElement", json!({"chart": chart_id, "element": element, "on": false}));
+        self.selected_chart_element = Some(ChartElement::ChartArea);
+        true
+    }
+
     /// Selects the object with id `id` on the active sheet, whatever its kind; `None` (or an id
     /// that is not there) clears the selection.
     pub fn select_object_id(&mut self, id: Option<u32>) {
         self.selected_object = id.and_then(|id| self.session.active().and_then(|d| d.wb.active()).and_then(|sh| sh.object_ref(id)));
+        if self.selected_chart().is_none() {
+            self.selected_chart_element = None;
+        }
     }
 
-    /// Deletes the selected object (Delete and Backspace). False when nothing on the active
-    /// sheet is selected, so the key clears cells instead.
+    /// Deletes the selected object (Delete and Backspace). When a removable chart sub-element is
+    /// selected, removes only that element (like Excel) instead of the whole chart. False when
+    /// nothing on the active sheet is selected, so the key clears cells instead.
     pub fn delete_selected_object(&mut self) -> bool {
-        let Some(o) = self.selected_object.take() else { return false };
+        let Some(o) = self.selected_object else { return false };
         if !self.session.active().and_then(|d| d.wb.active()).is_some_and(|sh| sh.has_object(o)) {
+            self.selected_object = None;
+            self.selected_chart_element = None;
             return false;
         }
+        if o.kind == ObjKind::Chart
+            && let Some(el) = self.selected_chart_element
+            && self.delete_selected_chart_element(o.id, el)
+        {
+            return true;
+        }
+        self.selected_object = None;
+        self.selected_chart_element = None;
         self.run_or_alert("object.delete", json!({"kind": o.kind.name(), "id": o.id}));
         true
     }
@@ -179,10 +433,28 @@ impl SheetApp {
     /// Drops the selection when its object is gone from the active sheet (deleted, undone, or
     /// another sheet or workbook became active).
     pub fn prune_selected_object(&mut self) {
-        if let Some(o) = self.selected_object
-            && !self.session.active().and_then(|d| d.wb.active()).is_some_and(|sh| sh.has_object(o))
-        {
-            self.selected_object = None;
+        if let Some(o) = self.selected_object {
+            let chart_opt = self.session.active().and_then(|d| d.wb.active()).and_then(|sh| {
+                if !sh.has_object(o) {
+                    return None;
+                }
+                Some(if o.kind == ObjKind::Chart { sh.charts.iter().find(|c| c.id == o.id).map(|c| c.series.len()) } else { None })
+            });
+            let Some(series_len) = chart_opt else {
+                self.selected_object = None;
+                self.selected_chart_element = None;
+                return;
+            };
+            if o.kind != ObjKind::Chart {
+                self.selected_chart_element = None;
+            } else if let Some(n) = series_len
+                && let Some(ChartElement::Series(i) | ChartElement::DataLabels(i)) = self.selected_chart_element
+                && i >= n
+            {
+                self.selected_chart_element = Some(ChartElement::ChartArea);
+            }
+        } else {
+            self.selected_chart_element = None;
         }
     }
 }

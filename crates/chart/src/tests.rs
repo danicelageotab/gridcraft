@@ -64,6 +64,7 @@ fn chart(kind: ChartKind) -> Chart {
         pivot_label_formats: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        element_styles: Default::default(),
     }
 }
 
@@ -2946,5 +2947,98 @@ fn narrow_style_9_bars_retain_visible_fill() {
 
         assert_eq!(narrow_bars.len(), count, "Direct unmerged path must emit all {count} bars individually for {kind:?}");
         assert!(narrow_bars.iter().all(Option::is_none), "Narrow style 9 bars must omit the 1 px white outline: {narrow_bars:?}");
+    }
+}
+
+#[test]
+fn render_with_regions_exposes_hit_targets_and_element_styles() {
+    use gridcraft_model::{ChartElement, ChartTextStyle, Color, ShapeTextAlign, ShapeTextAnchor};
+
+    let mut c = chart(ChartKind::ColumnClustered);
+    c.title = Some("Quarterly Revenue".into());
+    c.legend = LegendPos::Bottom;
+    c.x_title = Some("Quarter".into());
+    c.y_title = Some("USD".into());
+    c.data_labels = true;
+    c.element_styles.chart_area = ChartTextStyle { font: Some("Georgia".into()), ..Default::default() };
+    c.element_styles.title = ChartTextStyle {
+        font: Some("Arial".into()),
+        size: Some(18.0),
+        bold: Some(true),
+        italic: Some(true),
+        underline: Some(true),
+        color: Some(Color::Rgb(0xCC2233)),
+        align: Some(ShapeTextAlign::Left),
+        valign: Some(ShapeTextAnchor::Top),
+    };
+    c.element_styles.legend = ChartTextStyle { size: Some(11.0), italic: Some(true), color: Some(Color::Rgb(0x115599)), ..Default::default() };
+    c.element_styles.x_axis = ChartTextStyle { bold: Some(true), size: Some(10.0), ..Default::default() };
+
+    let mut data = ChartData {
+        categories: vec!["Q1".into(), "Q2".into(), "Q3".into()],
+        series: vec![series("North", &[10.0, 25.0, 18.0], [0x44, 0x72, 0xC4, 0xFF], ChartKind::ColumnClustered)],
+        ..ChartData::default()
+    };
+    data.element_text_colors.title = Some([0xCC, 0x22, 0x33, 0xFF]);
+    data.element_text_colors.legend = Some([0x11, 0x55, 0x99, 0xFF]);
+
+    let rendered = render_with_regions(&c, &data, 480.0, 320.0, &ApproxMeasure);
+
+    // Hit regions exist for all visible elements and hit_test finds them at their centers.
+    for expected in [
+        ChartElement::ChartTitle,
+        ChartElement::Legend,
+        ChartElement::XAxis,
+        ChartElement::YAxis,
+        ChartElement::XAxisTitle,
+        ChartElement::YAxisTitle,
+        ChartElement::DataLabels(0),
+        ChartElement::Series(0),
+    ] {
+        let bounds = rendered.element_bounds(expected).unwrap_or_else(|| panic!("missing region for {expected:?}"));
+        let cx = bounds.x + bounds.w / 2.0;
+        let cy = bounds.y + bounds.h / 2.0;
+        let hit = rendered.hit_test(cx, cy);
+        assert!(hit.is_some(), "expected hit at center of {expected:?}");
+        if matches!(expected, ChartElement::ChartTitle | ChartElement::Legend | ChartElement::XAxisTitle | ChartElement::YAxisTitle) {
+            assert_eq!(hit, Some(expected), "center of {expected:?} should hit itself");
+        }
+    }
+
+    // Title text carries its explicit font, size, bold, italic, underline, colour, and Left alignment.
+    let title_prim = rendered.prims.iter().find(|p| matches!(p, Prim::Text { text, .. } if text == "Quarterly Revenue")).expect("title text prim");
+    match title_prim {
+        Prim::Text { x, size, color, bold, italic, underline, font, align, .. } => {
+            assert_eq!(font.as_deref(), Some("Arial"));
+            assert!((*size - 18.0).abs() < 0.01);
+            assert!(*bold && *italic && *underline);
+            assert_eq!(*color, [0xCC, 0x22, 0x33, 0xFF]);
+            assert_eq!(*align, HAlign::Left);
+            assert!(*x < 100.0, "left-aligned title should sit near left margin, got x={x}");
+        }
+        _ => unreachable!(),
+    }
+
+    // Legend inherits ChartArea font ("Georgia") while using its own size, italic, and colour.
+    let legend_prim = rendered.prims.iter().find(|p| matches!(p, Prim::Text { text, .. } if text == "North")).expect("legend text prim");
+    match legend_prim {
+        Prim::Text { size, color, italic, font, .. } => {
+            assert_eq!(font.as_deref(), Some("Georgia"));
+            assert!((*size - 11.0).abs() < 0.01);
+            assert!(*italic);
+            assert_eq!(*color, [0x11, 0x55, 0x99, 0xFF]);
+        }
+        _ => unreachable!(),
+    }
+
+    // X-axis tick label uses bold + 10pt + inherited Georgia font.
+    let x_tick = rendered.prims.iter().find(|p| matches!(p, Prim::Text { text, .. } if text == "Q1")).expect("x-axis tick prim");
+    match x_tick {
+        Prim::Text { size, bold, font, .. } => {
+            assert_eq!(font.as_deref(), Some("Georgia"));
+            assert!((*size - 10.0).abs() < 0.01);
+            assert!(*bold);
+        }
+        _ => unreachable!(),
     }
 }

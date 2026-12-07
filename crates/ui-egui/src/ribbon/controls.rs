@@ -7,6 +7,9 @@ pub(super) fn sep(ui: &mut Ui) {
 }
 
 pub(super) fn active_style(app: &SheetApp) -> Style {
+    if let Some(st) = app.chart_element_active_style() {
+        return st;
+    }
     app.session
         .active()
         .and_then(|d| {
@@ -22,6 +25,9 @@ pub(super) fn theme_colors(app: &SheetApp) -> [u32; 12] {
 
 /// Runs a command from a ribbon click (menu-style: no params may open a dialog).
 pub(super) fn act(app: &mut SheetApp, id: &str, params: serde_json::Value) {
+    if app.try_format_selected_chart(id, &params) {
+        return;
+    }
     app.run_or_alert(id, params);
     if app.dialog.is_none()
         && app.backstage.is_none()

@@ -1,4 +1,4 @@
-use gridcraft_model::DataLabelPos;
+use gridcraft_model::{ChartElement, DataLabelPos};
 
 use super::frame::{Bx, CatAxis, ValAxis, frame, on, value_range};
 use super::kinds::format_point_label;
@@ -6,8 +6,8 @@ use super::legend::cat_label;
 use super::lines::{decimate_area, draw_markers, draw_runs};
 use super::trend::{draw_trend_labels, draw_trendlines, max_backward, max_forward, max_forward_slots, supports_trendline};
 use super::{
-    Chart, ChartData, ChartKind, Ctx, Fmt, HAlign, LABEL_SIZE, MAX_CATS, MAX_LABELS, MAX_LINE_PTS, MAX_MARKERS, MIN_BAR_PX, Prim, Rgba, Scale,
-    SeriesData, TEXT, VAlign, WHITE, axis_fmt, clean, nice_scale,
+    Chart, ChartData, ChartKind, Ctx, Fmt, HAlign, MAX_CATS, MAX_LABELS, MAX_LINE_PTS, MAX_MARKERS, MIN_BAR_PX, Prim, Rgba, Scale, SeriesData, TEXT,
+    VAlign, WHITE, axis_fmt, clean, nice_scale,
 };
 
 // ---------------------------------------------------------------- cartesian (column/bar/line/area/combo)
@@ -199,6 +199,7 @@ fn bar_style(s: &SeriesData, j: usize, style_stroke: Option<(Rgba, f32)>) -> (Op
 }
 
 struct BarLabelCtx {
+    series_idx: usize,
     horizontal: bool,
     stacked: bool,
     pos: DataLabelPos,
@@ -213,6 +214,7 @@ struct BarLabelCtx {
 }
 
 fn draw_bar_label(ctx: &mut Ctx, bl: &BarLabelCtx, text: &str) {
+    let st = ctx.styles.data_label(bl.series_idx).clone();
     let lo = bl.pb.min(bl.pt);
     let hi = bl.pb.max(bl.pt);
     let len = hi - lo;
@@ -222,49 +224,79 @@ fn draw_bar_label(ctx: &mut Ctx, bl: &BarLabelCtx, text: &str) {
         DataLabelPos::Auto => DataLabelPos::OutsideEnd,
         p => p,
     };
-    if bl.horizontal {
+    let (x, y, fallback, default_h, default_v) = if bl.horizontal {
         let y = bl.c + bl.nslots * bl.bw / 2.0 - (bl.k + 0.5) * bl.bw;
         match effective {
-            DataLabelPos::Center => ctx.text(mid, y, text, LABEL_SIZE, on(bl.fill), (HAlign::Center, VAlign::Middle)),
-            DataLabelPos::InsideEnd if len >= ctx.tw(text, LABEL_SIZE) + 6.0 => {
+            DataLabelPos::Center => (mid, y, on(bl.fill), HAlign::Center, VAlign::Middle),
+            DataLabelPos::InsideEnd if len >= ctx.tw_styled(text, &st) + 6.0 => {
                 if bl.val >= 0.0 {
-                    ctx.text(hi - 4.0, y, text, LABEL_SIZE, on(bl.fill), (HAlign::Right, VAlign::Middle));
+                    (hi - 4.0, y, on(bl.fill), HAlign::Right, VAlign::Middle)
                 } else {
-                    ctx.text(lo + 4.0, y, text, LABEL_SIZE, on(bl.fill), (HAlign::Left, VAlign::Middle));
+                    (lo + 4.0, y, on(bl.fill), HAlign::Left, VAlign::Middle)
                 }
             }
-            DataLabelPos::InsideBase if len >= ctx.tw(text, LABEL_SIZE) + 6.0 => {
+            DataLabelPos::InsideBase if len >= ctx.tw_styled(text, &st) + 6.0 => {
                 if bl.val >= 0.0 {
-                    ctx.text(lo + 4.0, y, text, LABEL_SIZE, on(bl.fill), (HAlign::Left, VAlign::Middle));
+                    (lo + 4.0, y, on(bl.fill), HAlign::Left, VAlign::Middle)
                 } else {
-                    ctx.text(hi - 4.0, y, text, LABEL_SIZE, on(bl.fill), (HAlign::Right, VAlign::Middle));
+                    (hi - 4.0, y, on(bl.fill), HAlign::Right, VAlign::Middle)
                 }
             }
-            _ if bl.val >= 0.0 => ctx.text(hi + 3.0, y, text, LABEL_SIZE, TEXT, (HAlign::Left, VAlign::Middle)),
-            _ => ctx.text(lo - 3.0, y, text, LABEL_SIZE, TEXT, (HAlign::Right, VAlign::Middle)),
+            _ if bl.val >= 0.0 => (hi + 3.0, y, TEXT, HAlign::Left, VAlign::Middle),
+            _ => (lo - 3.0, y, TEXT, HAlign::Right, VAlign::Middle),
         }
     } else {
         let x = bl.c - bl.nslots * bl.bw / 2.0 + (bl.k + 0.5) * bl.bw;
         match effective {
-            DataLabelPos::Center => ctx.text(x, mid, text, LABEL_SIZE, on(bl.fill), (HAlign::Center, VAlign::Middle)),
-            DataLabelPos::InsideEnd if len >= LABEL_SIZE + 6.0 => {
+            DataLabelPos::Center => (x, mid, on(bl.fill), HAlign::Center, VAlign::Middle),
+            DataLabelPos::InsideEnd if len >= st.size + 6.0 => {
                 if bl.val >= 0.0 {
-                    ctx.text(x, lo + 4.0, text, LABEL_SIZE, on(bl.fill), (HAlign::Center, VAlign::Top));
+                    (x, lo + 4.0, on(bl.fill), HAlign::Center, VAlign::Top)
                 } else {
-                    ctx.text(x, hi - 4.0, text, LABEL_SIZE, on(bl.fill), (HAlign::Center, VAlign::Bottom));
+                    (x, hi - 4.0, on(bl.fill), HAlign::Center, VAlign::Bottom)
                 }
             }
-            DataLabelPos::InsideBase if len >= LABEL_SIZE + 6.0 => {
+            DataLabelPos::InsideBase if len >= st.size + 6.0 => {
                 if bl.val >= 0.0 {
-                    ctx.text(x, hi - 4.0, text, LABEL_SIZE, on(bl.fill), (HAlign::Center, VAlign::Bottom));
+                    (x, hi - 4.0, on(bl.fill), HAlign::Center, VAlign::Bottom)
                 } else {
-                    ctx.text(x, lo + 4.0, text, LABEL_SIZE, on(bl.fill), (HAlign::Center, VAlign::Top));
+                    (x, lo + 4.0, on(bl.fill), HAlign::Center, VAlign::Top)
                 }
             }
-            _ if bl.val >= 0.0 => ctx.text(x, lo - 2.0, text, LABEL_SIZE, TEXT, (HAlign::Center, VAlign::Bottom)),
-            _ => ctx.text(x, hi + 2.0, text, LABEL_SIZE, TEXT, (HAlign::Center, VAlign::Top)),
+            _ if bl.val >= 0.0 => (x, lo - 2.0, TEXT, HAlign::Center, VAlign::Bottom),
+            _ => (x, hi + 2.0, TEXT, HAlign::Center, VAlign::Top),
         }
+    };
+    let color = st.color_or(fallback);
+    let align = (st.align.unwrap_or(default_h), st.valign.unwrap_or(default_v));
+    ctx.text_styled(x, y, text, &st, color, align);
+    ctx.push_text_region(ChartElement::DataLabels(bl.series_idx), x, y, text, &st, align);
+}
+
+fn push_bar_region(ctx: &mut Ctx, series_idx: usize, horizontal: bool, c: f32, lo: f32, len: f32, bw: f32, nslots: f32, k: f32) {
+    let w = bw.max(4.0);
+    let l = len.max(4.0);
+    if horizontal {
+        let y = c + nslots * bw / 2.0 - (k + 1.0) * bw;
+        ctx.push_region(ChartElement::Series(series_idx), lo, y, l, w);
+    } else {
+        let x = c - nslots * bw / 2.0 + k * bw;
+        ctx.push_region(ChartElement::Series(series_idx), x, lo, w, l);
     }
+}
+
+fn push_point_regions(ctx: &mut Ctx, series_idx: usize, pts: &[Option<[f32; 2]>]) {
+    let step = (pts.len() / 64).max(1);
+    for p in pts.iter().step_by(step).flatten() {
+        ctx.push_region(ChartElement::Series(series_idx), p[0] - 6.0, p[1] - 6.0, 12.0, 12.0);
+    }
+}
+
+fn draw_point_label(ctx: &mut Ctx, series_idx: usize, x: f32, y: f32, text: &str) {
+    let st = ctx.styles.data_label(series_idx).clone();
+    let align = (st.align.unwrap_or(HAlign::Center), st.valign.unwrap_or(VAlign::Bottom));
+    ctx.text_styled(x, y, text, &st, st.color, align);
+    ctx.push_text_region(ChartElement::DataLabels(series_idx), x, y, text, &st, align);
 }
 
 fn series_spans(data: &ChartData, fams: &[Fam], sec: &[bool], ncat: usize) -> Vec<Vec<Option<(f64, f64)>>> {
@@ -487,7 +519,7 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
                             && let Some(v) = s.values.get(j).copied().flatten()
                             && let Some(lbl) = format_point_label(chart, data, s, j, v, None)
                         {
-                            area_labels.push((c, vpos(t, &sc) - 5.0, lbl));
+                            area_labels.push((i, c, vpos(t, &sc) - 5.0, lbl));
                         }
                     }
                     if top.len() == 1 {
@@ -499,6 +531,14 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
                     }
                     let poly = decimate_area(top, base, MAX_LINE_PTS * 2);
                     if poly.len() >= 3 {
+                        let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+                        for pt in &poly {
+                            x0 = x0.min(pt[0]);
+                            y0 = y0.min(pt[1]);
+                            x1 = x1.max(pt[0]);
+                            y1 = y1.max(pt[1]);
+                        }
+                        ctx.push_region(ChartElement::Series(i), x0, y0, x1 - x0, y1 - y0);
                         ctx.out.push(Prim::Polygon { pts: poly, fill: s.color, stroke: None });
                     }
                 }
@@ -511,6 +551,7 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
                     let style_stroke = (chart.style == 9).then_some((WHITE, 1.0));
                     let mut sink = BarSink::new(bw, horizontal, s.color, nslots, k);
                     let pos = s.data_labels.as_ref().map_or(DataLabelPos::Auto, |d| d.pos);
+                    let region_step = (row.len() / 64).max(1);
                     for (j, sp) in row.iter().enumerate() {
                         let Some((b, t)) = sp else { continue };
                         let (pb, pt) = (vpos(*b, &sc), vpos(*t, &sc));
@@ -521,6 +562,9 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
                         let style = bar_style(s, j, style_stroke);
                         let fill = style.0;
                         sink.bar(ctx, cull, c, lo, len, style);
+                        if j % region_step == 0 {
+                            push_bar_region(ctx, i, horizontal, c, lo, len, bw, nslots, k);
+                        }
                         if labels_on
                             && let Some(v) = s.values.get(j).copied().flatten()
                             && let Some(lbl) = format_point_label(chart, data, s, j, v, None)
@@ -528,6 +572,7 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
                             draw_bar_label(
                                 ctx,
                                 &BarLabelCtx {
+                                    series_idx: i,
                                     horizontal,
                                     stacked: fam != Fam::Col,
                                     pos,
@@ -553,20 +598,21 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
                     if has_markers(k) && cw >= 3.0 {
                         draw_markers(ctx, pts.iter().flatten().copied(), 3.5, s.color);
                     }
+                    push_point_regions(ctx, i, &pts);
                     if labels_on {
                         for (j, p) in pts.iter().enumerate() {
                             if let (Some(p), Some(v)) = (p, s.values.get(j).copied().flatten())
                                 && let Some(lbl) = format_point_label(chart, data, s, j, v, None)
                             {
-                                ctx.text(p[0], p[1] - 5.0, &lbl, LABEL_SIZE, TEXT, (HAlign::Center, VAlign::Bottom));
+                                draw_point_label(ctx, i, p[0], p[1] - 5.0, &lbl);
                             }
                         }
                     }
                 }
             }
         }
-        for (x, y, t) in area_labels.drain(..) {
-            ctx.text(x, y, &t, LABEL_SIZE, TEXT, (HAlign::Center, VAlign::Bottom));
+        for (si, x, y, t) in area_labels.drain(..) {
+            draw_point_label(ctx, si, x, y, &t);
         }
     }
     // Trendlines on top: x is the category number 1..n.
@@ -631,7 +677,7 @@ pub(super) fn scatter(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) 
     let map = |(x, y): (f64, f64)| [plot.x + xs.frac(x) * plot.w, plot.bottom() - ys.frac(y) * plot.h];
     let bubble = chart.kind == ChartKind::Bubble;
     let rmax = plot.w.min(plot.h) * 0.12;
-    for (s, pts) in data.series.iter().zip(&all) {
+    for (si, (s, pts)) in data.series.iter().zip(&all).enumerate() {
         let px: Vec<Option<[f32; 2]>> = pts.iter().map(|p| p.map(map)).collect();
         if bubble {
             let sizes = s.sizes.as_deref().unwrap_or(&[]);
@@ -664,13 +710,14 @@ pub(super) fn scatter(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) 
                 draw_markers(ctx, px.iter().flatten().copied(), 3.5, s.color);
             }
         }
+        push_point_regions(ctx, si, &px);
         let show_labels = (chart.data_labels || s.data_labels.as_ref().is_some_and(|d| d.shows_any())) && pts.len() <= MAX_LABELS;
         if show_labels {
             for (j, (p, raw)) in px.iter().zip(pts).enumerate() {
                 if let (Some(p), Some((_, y))) = (p, raw)
                     && let Some(lbl) = format_point_label(chart, data, s, j, *y, None)
                 {
-                    ctx.text(p[0], p[1] - 6.0, &lbl, LABEL_SIZE, TEXT, (HAlign::Center, VAlign::Bottom));
+                    draw_point_label(ctx, si, p[0], p[1] - 6.0, &lbl);
                 }
             }
         }

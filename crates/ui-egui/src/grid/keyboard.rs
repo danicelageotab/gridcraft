@@ -140,7 +140,16 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
                     Key::Delete => app.run_or_alert("edit.clearContents", json!({})),
                     Key::Backspace if app.delete_selected_object() => {}
                     Key::Backspace => clear_and_edit(app),
-                    Key::Escape if app.selected_object.is_some() => app.selected_object = None,
+                    Key::Escape
+                        if app.selected_chart().is_some()
+                            && app.selected_chart_element.is_some_and(|e| e != gridcraft_engine::model::ChartElement::ChartArea) =>
+                    {
+                        app.selected_chart_element = Some(gridcraft_engine::model::ChartElement::ChartArea);
+                    }
+                    Key::Escape if app.selected_object.is_some() => {
+                        app.selected_object = None;
+                        app.selected_chart_element = None;
+                    }
                     Key::Escape => cancel_pending_and_selection_mode(app),
                     Key::Space if !cmd && !shift && is_checkbox(sh, app) => app.run_or_alert("cell.toggleCheckbox", json!({})),
                     // F8 Extend Selection, Shift+F8 Add or Remove Selection: each toggles its mode.

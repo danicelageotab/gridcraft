@@ -104,6 +104,9 @@ pub fn shortcut(app: &mut SheetApp, key: Key, m: Modifiers) {
         _ => None,
     };
     if let Some((id, p)) = id {
+        if app.try_format_selected_chart(id, &p) {
+            return;
+        }
         app.run_or_alert(id, p);
         app.grid.ensure_visible = true;
     }

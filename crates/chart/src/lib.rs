@@ -20,12 +20,15 @@ mod trend;
 #[cfg(test)]
 mod tests;
 
-pub use gridcraft_model::{Chart, ChartKind, LegendPos, SparklineKind, Trendline, TrendlineKind};
+pub use gridcraft_model::{Chart, ChartElement, ChartKind, ChartTextStyle, LegendPos, SparklineKind, Trendline, TrendlineKind};
 use serde::{Deserialize, Serialize};
 
 pub use axis::{Scale, format_number, nice_scale};
 pub use raster::rasterize;
-pub use render::{ChartLabels, Swatch, legend_entries, legend_entries_with, render, render_with_labels, supports_trendline};
+pub use render::{
+    ChartLabels, Swatch, legend_entries, legend_entries_with, render, render_with_labels, render_with_regions, render_with_regions_and_labels,
+    supports_trendline,
+};
 pub use resolve::{default_palette, has_volatile_series, resolve, series_color, series_name};
 pub use sparkline::render_sparkline;
 
@@ -97,6 +100,12 @@ pub enum Prim {
         size: f32,
         color: Rgba,
         bold: bool,
+        #[serde(default)]
+        italic: bool,
+        #[serde(default)]
+        underline: bool,
+        #[serde(default)]
+        font: Option<String>,
         align: HAlign,
         valign: VAlign,
         rotation: f32,
@@ -106,6 +115,12 @@ pub enum Prim {
 /// Measures text width (the UI passes real font metrics; tests use a fixed-width approximation).
 pub trait Measure {
     fn text_width(&self, text: &str, size: f32, bold: bool) -> f32;
+
+    /// Measures `text` with optional typeface and italic style.
+    fn text_width_styled(&self, text: &str, size: f32, bold: bool, italic: bool, _font: Option<&str>) -> f32 {
+        let w = self.text_width(text, size, bold);
+        if italic { w * 1.03 } else { w }
+    }
 }
 
 /// Fixed-width approximation: `0.55 × size` per character (bold 10% wider).
@@ -119,6 +134,66 @@ impl Measure for ApproxMeasure {
     }
 }
 
+/// Bounding box (in chart coordinates) of a selectable chart sub-element.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChartRegion {
+    pub element: ChartElement,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl ChartRegion {
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+}
+
+/// Output of [`render_with_regions`]: drawing primitives and selectable element hit regions.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RenderedChart {
+    pub prims: Vec<Prim>,
+    /// Hit regions ordered coarse-to-fine; [`Self::hit_test`] picks the topmost hit.
+    pub regions: Vec<ChartRegion>,
+}
+
+impl RenderedChart {
+    /// Returns the topmost selectable chart element at chart-local `(px, py)`.
+    pub fn hit_test(&self, px: f32, py: f32) -> Option<ChartElement> {
+        self.regions.iter().rev().find(|r| r.contains(px, py)).map(|r| r.element)
+    }
+
+    /// Union bounding box of all drawn regions belonging to `element`.
+    pub fn element_bounds(&self, element: ChartElement) -> Option<ChartRegion> {
+        let mut iter = self.regions.iter().filter(|r| r.element == element);
+        let first = *iter.next()?;
+        let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x + first.w, first.y + first.h);
+        for r in iter {
+            x0 = x0.min(r.x);
+            y0 = y0.min(r.y);
+            x1 = x1.max(r.x + r.w);
+            y1 = y1.max(r.y + r.h);
+        }
+        Some(ChartRegion { element, x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) })
+    }
+}
+
+/// Theme-resolved text colours for chart elements (computed by [`resolve`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartElementTextColors {
+    pub chart_area: Option<Rgba>,
+    pub title: Option<Rgba>,
+    pub legend: Option<Rgba>,
+    pub x_axis: Option<Rgba>,
+    pub y_axis: Option<Rgba>,
+    pub y2_axis: Option<Rgba>,
+    pub x_axis_title: Option<Rgba>,
+    pub y_axis_title: Option<Rgba>,
+    pub data_labels: Option<Rgba>,
+    pub data_table: Option<Rgba>,
+}
 /// Resolved per-point style override (`<c:dPt><c:spPr>`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -172,6 +247,9 @@ pub struct ChartData {
     /// Resolved chart-relative shapes / callouts (`<c:userShapes>`).
     #[serde(default)]
     pub user_shapes: Vec<UserShapeData>,
+    /// Theme-resolved text colours for chart elements.
+    #[serde(default)]
+    pub element_text_colors: ChartElementTextColors,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -210,6 +288,9 @@ pub struct SeriesData {
     /// Structured data label settings (`<c:dLbls>` and per-point `<c:dLbl>`).
     #[serde(default)]
     pub data_labels: Option<gridcraft_model::DataLabels>,
+    /// Theme-resolved text colour for this series' data labels.
+    #[serde(default)]
+    pub label_text_color: Option<Rgba>,
 }
 
 impl SeriesData {
@@ -244,6 +325,7 @@ impl Default for SeriesData {
             no_line: false,
             points: vec![],
             data_labels: None,
+            label_text_color: None,
         }
     }
 }
