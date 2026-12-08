@@ -2441,6 +2441,10 @@ fn chart_area_style_respects_no_fill_no_line_and_explicit_colors() {
     styled.area_style =
         ChartAreaStyle { fill: Some(Color::Rgb(0xEEF5FF)), line_color: Some(Color::Rgb(0x112233)), line_width: Some(2.0), ..Default::default() };
     assert_eq!(bg_rects(&styled), vec![(Some([0xEE, 0xF5, 0xFF, 0xFF]), Some(([0x11, 0x22, 0x33, 0xFF], 2.0)))]);
+
+    let mut custom_width = chart(ChartKind::Doughnut);
+    custom_width.area_style = ChartAreaStyle { line_width: Some(2.5), ..Default::default() };
+    assert_eq!(bg_rects(&custom_width), vec![(Some([0xFF, 0xFF, 0xFF, 0xFF]), Some(([0xD9, 0xD9, 0xD9, 0xFF], 2.5)))]);
 }
 
 #[test]

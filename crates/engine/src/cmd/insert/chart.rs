@@ -1,6 +1,7 @@
 use super::{
-    Anchor, CellRef, Chart, ChartKind, EngineError, Json, LegendPos, MAX_COLS, MAX_ROWS, RangeRef, Result, Series, Session, Sheet, anchor_mode_param,
-    bad, block, bool_param, cell_param_on, edit, f64_param, json, size_cap, split_sheet, str_param, target_ranges, target_sheet, u32_param,
+    Anchor, CellRef, Chart, ChartKind, Color, EngineError, Json, LegendPos, MAX_COLS, MAX_ROWS, RangeRef, Result, Series, Session, Sheet,
+    anchor_mode_param, bad, block, bool_param, cell_param_on, edit, f64_param, json, size_cap, split_sheet, str_param, target_ranges, target_sheet,
+    u32_param,
 };
 
 #[cfg(test)]
@@ -396,6 +397,88 @@ fn find_chart(s: &Session, p: &Json) -> Result<(usize, usize)> {
     idx.map(|i| (sheet, i)).ok_or_else(|| bad("chart", "no such chart"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AreaPaint {
+    Auto,
+    None,
+    Color(Color),
+}
+
+fn parse_area_paint(p: &Json, key: &str) -> Result<Option<AreaPaint>> {
+    let Some(v) = p.get(key) else { return Ok(None) };
+    if v.is_null() {
+        return Ok(Some(AreaPaint::Auto));
+    }
+    let Some(s) = v.as_str() else {
+        return Err(bad(key, "expected \"auto\", \"none\", or \"#RRGGBB\""));
+    };
+    if s.eq_ignore_ascii_case("auto") {
+        Ok(Some(AreaPaint::Auto))
+    } else if s.eq_ignore_ascii_case("none") {
+        Ok(Some(AreaPaint::None))
+    } else if let Some(color) = Color::from_hex(s) {
+        Ok(Some(AreaPaint::Color(color)))
+    } else {
+        Err(bad(key, "expected \"auto\", \"none\", or \"#RRGGBB\""))
+    }
+}
+
+fn parse_border_width(p: &Json) -> Result<Option<Option<f32>>> {
+    let Some(v) = p.get("borderWidth") else { return Ok(None) };
+    if v.is_null() {
+        return Ok(Some(None));
+    }
+    match v.as_f64() {
+        Some(w) if w.is_finite() && w > 0.0 => Ok(Some(Some((w as f32).clamp(0.25, 20.0)))),
+        _ => Err(bad("borderWidth", "expected a positive number or null")),
+    }
+}
+
+fn apply_area_style(c: &mut Chart, fill: Option<AreaPaint>, border: Option<AreaPaint>, border_width: Option<Option<f32>>) {
+    if let Some(fill) = fill {
+        match fill {
+            AreaPaint::Auto => {
+                c.area_style.no_fill = false;
+                c.area_style.fill = None;
+            }
+            AreaPaint::None => {
+                c.area_style.no_fill = true;
+                c.area_style.fill = None;
+            }
+            AreaPaint::Color(color) => {
+                c.area_style.no_fill = false;
+                c.area_style.fill = Some(color);
+            }
+        }
+    }
+    if let Some(border) = border {
+        match border {
+            AreaPaint::Auto => {
+                c.area_style.no_line = false;
+                c.area_style.line_color = None;
+                c.area_style.line_width = None;
+            }
+            AreaPaint::None => {
+                c.area_style.no_line = true;
+                c.area_style.line_color = None;
+                c.area_style.line_width = None;
+            }
+            AreaPaint::Color(color) => {
+                c.area_style.no_line = false;
+                c.area_style.line_color = Some(color);
+            }
+        }
+    }
+    if border != Some(AreaPaint::None)
+        && let Some(width) = border_width
+    {
+        c.area_style.line_width = width;
+        if width.is_some() {
+            c.area_style.no_line = false;
+        }
+    }
+}
+
 pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
     let (si, ci) = find_chart(s, p)?;
     let at = cell_param_on(s, p, "at", si)?;
@@ -407,6 +490,9 @@ pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
             _ => Err(bad("quartiles", "expected exclusive or inclusive")),
         })
         .transpose()?;
+    let fill = parse_area_paint(p, "fill")?;
+    let border = parse_area_paint(p, "border")?;
+    let border_width = parse_border_width(p)?;
     let opt_font = |key: &str| -> Result<Option<Option<f32>>> {
         match p.get(key) {
             None => Ok(None),
@@ -549,6 +635,7 @@ pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
         if let Some(v) = f64_param(p, "dy") {
             c.anchor.dy = v as f32;
         }
+        apply_area_style(c, fill, border, border_width);
         Ok(Json::Null)
     })
 }

@@ -505,11 +505,7 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
             continue;
         }
         let start = p.add(egui::Shape::Noop);
-        // Soft shadow + white card, unless the chart area explicitly has noFill (transparent).
-        if !ch.area_style.no_fill {
-            p.rect_filled(r.translate(vec2(0.0, 1.5)), 2.0, Color32::from_black_alpha(18));
-            p.rect_filled(r, 0.0, Tokens::get(p.ctx()).grid_bg);
-        }
+        paint_chart_card_bg(p, r, &ch.area_style);
         let (prims, regions) = chart_prims(app, p, geo.z, wb, si, ci, ch);
         let clip = p.with_clip_rect(r.intersect(p.clip_rect()));
         paint_prims(&clip, r.min, &prims, geo.z);
@@ -556,6 +552,16 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
     }
 
     painted
+}
+
+/// Paints the chart card's soft shadow and grid background unless suppressed by `no_fill` / `no_line`.
+fn paint_chart_card_bg(p: &Painter, r: Rect, st: &gridcraft_engine::model::ChartAreaStyle) {
+    if !st.no_fill {
+        if !st.no_line {
+            p.rect_filled(r.translate(vec2(0.0, 1.5)), 2.0, Color32::from_black_alpha(18));
+        }
+        p.rect_filled(r, 0.0, Tokens::get(p.ctx()).grid_bg);
+    }
 }
 
 /// Geometry of a slicer's parts within its screen rect.
