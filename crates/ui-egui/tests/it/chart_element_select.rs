@@ -143,3 +143,127 @@ fn clicking_chart_legend_selects_and_deletes_only_legend() {
     assert_eq!(h.state().selected_object, Some(ObjRef::new(ObjKind::Chart, id)));
     assert_eq!(h.state().selected_chart_element, Some(ChartElement::ChartArea));
 }
+
+#[test]
+fn delete_on_non_removable_sub_element_keeps_chart_and_per_series_data_labels_delete_only_target() {
+    let (mut h, id) = chart_harness();
+    h.state_mut().select_object_id(Some(id));
+
+    // Pressing Delete/Backspace on non-removable sub-elements must NOT delete the chart.
+    for el in [ChartElement::XAxis, ChartElement::YAxis, ChartElement::Series(0), ChartElement::PlotArea] {
+        h.state_mut().selected_chart_element = Some(el);
+        assert!(h.state_mut().delete_selected_object(), "Delete must stay consumed for {el:?}");
+        assert!(
+            h.state().session.active().unwrap().wb.active().unwrap().charts.iter().any(|c| c.id == id),
+            "chart must survive Delete on non-removable {el:?}"
+        );
+    }
+
+    // Deleting DataLabels(0) removes only Series 0's labels while Series 1 keeps its labels.
+    h.state_mut().selected_chart_element = Some(ChartElement::DataLabels(0));
+    assert!(h.state_mut().delete_selected_object());
+    let ch = h.state().session.active().unwrap().wb.active().unwrap().charts.iter().find(|c| c.id == id).expect("chart survives");
+    assert!(ch.data_labels);
+    assert!(ch.series[0].data_labels.as_ref().is_some_and(|d| d.delete));
+    assert!(ch.series[1].data_labels.is_none());
+
+    // Only ChartArea (or None) deletes the whole chart.
+    h.state_mut().selected_chart_element = Some(ChartElement::ChartArea);
+    assert!(h.state_mut().delete_selected_object());
+    assert!(h.state().session.active().unwrap().wb.active().unwrap().charts.is_empty());
+}
+
+#[test]
+fn unstyled_chart_title_bold_default_matches_renderer() {
+    let (mut h, id) = chart_harness();
+    h.state_mut().select_object_id(Some(id));
+    h.state_mut().selected_chart_element = Some(ChartElement::ChartTitle);
+    let active = h.state().chart_element_active_style().unwrap();
+    assert!(!active.font.bold, "unstyled ChartTitle UI bold state must match unbold renderer default");
+    let d = h.state().session.active().unwrap();
+    let si = d.wb.active_sheet();
+    let ch = d.wb.active().unwrap().charts.iter().find(|c| c.id == id).unwrap();
+    let prims = gridcraft_chart::render(ch, &gridcraft_chart::resolve(&d.wb, si, ch), ch.anchor.width, ch.anchor.height, &ApproxMeasure);
+    let title_prim = prims.iter().find(|p| matches!(p, Prim::Text { text, .. } if text == "Sales Overview")).unwrap();
+    let Prim::Text { bold, .. } = title_prim else { panic!("title text") };
+    assert_eq!(active.font.bold, *bold);
+}
+
+#[test]
+fn rtl_hit_chart_element_maps_screen_x_without_reversing_chart() {
+    let (mut h, id) = chart_harness();
+    h.state_mut().session.execute("chart.set", json!({"chart": id, "legend": "right"})).unwrap();
+    {
+        let d = h.state_mut().session.doc_mut().unwrap();
+        let si = d.wb.active_sheet();
+        std::sync::Arc::make_mut(&mut d.wb).sheet_mut(si).unwrap().right_to_left = true;
+    }
+    h.run_steps(2);
+
+    let app = h.state();
+    let d = app.session.active().unwrap();
+    let si = d.wb.active_sheet();
+    let sh = d.wb.active().unwrap();
+    let ch = sh.charts.iter().find(|c| c.id == id).unwrap();
+    let geo = gridcraft_ui_egui::grid::Geo::new(sh, app.grid.rect.unwrap(), app.view().scroll);
+    assert!(geo.rtl);
+    let logical_rect = gridcraft_ui_egui::chartview::object_rect(&geo, sh, ObjRef::new(ObjKind::Chart, id)).unwrap();
+    let screen_rect = geo.mirror_rect(logical_rect);
+    let data = gridcraft_chart::resolve(&d.wb, si, ch);
+    let rendered = gridcraft_chart::render_with_regions(ch, &data, ch.anchor.width, ch.anchor.height, &ApproxMeasure);
+
+    // Legend sits on the right side of the chart visually; its mirrored logical x must hit Legend.
+    let leg = rendered.element_bounds(ChartElement::Legend).expect("legend bounds");
+    let screen_pt = egui::pos2(screen_rect.left() + (leg.x + leg.w / 2.0) * geo.z, screen_rect.top() + (leg.y + leg.h / 2.0) * geo.z);
+    let logical_pt = geo.mirror_pos(screen_pt);
+    assert_eq!(gridcraft_ui_egui::chartview::hit_chart_element(app, &geo, sh, id, logical_pt), Some(ChartElement::Legend));
+
+    // YAxis sits on the left side of the chart visually; its mirrored logical x must hit YAxis.
+    let yax = rendered.element_bounds(ChartElement::YAxis).expect("yaxis bounds");
+    let y_screen = egui::pos2(screen_rect.left() + (yax.x + yax.w / 2.0) * geo.z, screen_rect.top() + (yax.y + yax.h / 2.0) * geo.z);
+    assert_eq!(gridcraft_ui_egui::chartview::hit_chart_element(app, &geo, sh, id, geo.mirror_pos(y_screen)), Some(ChartElement::YAxis));
+}
+
+#[test]
+fn funnel_y_axis_survives_prune_and_chart_switch_escape_sync_axis_focus() {
+    let (mut h, id_a) = chart_harness();
+    let id_b = h.state_mut().session.execute("insert.chart", json!({"type": "funnel", "at": "K2"})).unwrap()["chart"].as_u64().unwrap() as u32;
+    h.run_steps(2);
+
+    // Selecting XAxis on chart A sets chart_axis_focus and chart_axis_expand.
+    h.state_mut().select_object_id(Some(id_a));
+    let ch_a = h.state().session.active().unwrap().wb.active().unwrap().charts.iter().find(|c| c.id == id_a).unwrap().clone();
+    h.state_mut().select_chart_element(&ch_a, ChartElement::XAxis);
+    assert_eq!(h.state().selected_chart_element, Some(ChartElement::XAxis));
+    assert_eq!(h.state().grid.chart_axis_focus, Some((id_a, gridcraft_ui_egui::grid::ChartAxisTarget::X)));
+    assert!(h.state().grid.chart_axis_expand);
+
+    // Switching chart A -> chart B resets selected_chart_element and chart_axis_focus.
+    h.state_mut().select_object_id(Some(id_b));
+    assert_eq!(h.state().selected_chart(), Some(id_b));
+    assert_eq!(h.state().selected_chart_element, None);
+    assert_eq!(h.state().grid.chart_axis_focus, None);
+    assert!(!h.state().grid.chart_axis_expand);
+
+    // Funnel YAxis stays selected across prune_selected_object() (not pruned back to ChartArea).
+    let ch_b = h.state().session.active().unwrap().wb.active().unwrap().charts.iter().find(|c| c.id == id_b).unwrap().clone();
+    h.state_mut().select_chart_element(&ch_b, ChartElement::YAxis);
+    h.state_mut().prune_selected_object();
+    assert_eq!(h.state().selected_chart_element, Some(ChartElement::YAxis));
+    assert_eq!(h.state().grid.chart_axis_focus, None);
+
+    // Back on chart A, Escape clears both sub-element selection and chart_axis_focus.
+    h.state_mut().select_object_id(Some(id_a));
+    h.state_mut().select_chart_element(&ch_a, ChartElement::XAxis);
+    h.input_mut().events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(2);
+    assert_eq!(h.state().selected_chart_element, Some(ChartElement::ChartArea));
+    assert_eq!(h.state().grid.chart_axis_focus, None);
+    assert!(!h.state().grid.chart_axis_expand);
+}

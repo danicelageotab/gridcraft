@@ -3406,3 +3406,100 @@ fn whitespace_only_titles_reserve_margin_without_drawing_text() {
         render(&spaced, &data, 400.0, 260.0, &ApproxMeasure).into_iter().any(|p| matches!(p, Prim::Text { text, .. } if text.trim().is_empty()));
     assert!(!blank_text, "whitespace-only titles must not emit blank text primitives");
 }
+
+#[test]
+fn non_standard_chart_kinds_expose_series_plot_regions_and_treemap_alignment() {
+    use gridcraft_model::ShapeTextAlign;
+    // Doughnut: PlotArea present, outer rings do not cover inner rings in hit-testing.
+    let mut doughnut = chart(ChartKind::Doughnut);
+    doughnut.title = None;
+    doughnut.legend = LegendPos::None;
+    doughnut.hole_size = 30;
+    let d_data = ChartData {
+        categories: vec!["A".into(), "B".into()],
+        series: vec![
+            series("Inner", &[40.0, 60.0], [0x44, 0x72, 0xC4, 0xFF], ChartKind::Doughnut),
+            series("Outer", &[30.0, 70.0], [0xED, 0x7D, 0x31, 0xFF], ChartKind::Doughnut),
+        ],
+        ..ChartData::default()
+    };
+    let rd = render_with_regions(&doughnut, &d_data, 360.0, 260.0, &ApproxMeasure);
+    assert!(rd.element_bounds(ChartElement::PlotArea).is_some(), "doughnut must emit PlotArea");
+    let inner_b = rd.element_bounds(ChartElement::Series(0)).expect("inner doughnut series");
+    let outer_b = rd.element_bounds(ChartElement::Series(1)).expect("outer doughnut series");
+    assert_eq!(rd.hit_test(inner_b.x + inner_b.w / 2.0, inner_b.y + 4.0), Some(ChartElement::Series(0)));
+    assert_eq!(rd.hit_test(outer_b.x + outer_b.w / 2.0, outer_b.y + 2.0), Some(ChartElement::Series(1)));
+
+    // Treemap: emits Series(0), and Center/Right labels draw inside each tile (not left of b.x).
+    for align in [ShapeTextAlign::Center, ShapeTextAlign::Right] {
+        let mut tm = chart(ChartKind::Treemap);
+        tm.title = None;
+        tm.legend = LegendPos::None;
+        tm.element_styles.data_labels.align = Some(align);
+        let tm_data = ChartData {
+            categories: vec!["Alpha".into(), "Beta".into()],
+            series: vec![series("S", &[60.0, 40.0], [0x44, 0x72, 0xC4, 0xFF], ChartKind::Treemap)],
+            ..ChartData::default()
+        };
+        let rtm = render_with_regions(&tm, &tm_data, 360.0, 240.0, &ApproxMeasure);
+        assert!(rtm.element_bounds(ChartElement::Series(0)).is_some(), "treemap must emit Series(0)");
+        let tile_rect = rtm
+            .prims
+            .iter()
+            .find_map(|p| match p {
+                Prim::Rect { x, y, w, h, fill: Some(_), stroke: Some(([0xFF, 0xFF, 0xFF, 0xFF], _)), .. } => Some((*x, *y, *w, *h)),
+                _ => None,
+            })
+            .expect("first treemap tile");
+        let label_prim = rtm.prims.iter().find(|p| matches!(p, Prim::Text { text, .. } if text == "Alpha")).expect("treemap label");
+        let Prim::Text { x, .. } = label_prim else { panic!("text") };
+        assert!(*x > tile_rect.0 + 10.0 && *x <= tile_rect.0 + tile_rect.2, "treemap {align:?} anchor x={x} outside tile {tile_rect:?}");
+        let dl = rtm.element_bounds(ChartElement::DataLabels(0)).expect("treemap data label region");
+        assert!(dl.x >= tile_rect.0 - 4.0, "treemap {align:?} label region {dl:?} must stay inside tile {tile_rect:?}");
+    }
+
+    // Radar: emits PlotArea and Series(i).
+    let radar = chart(ChartKind::Radar);
+    let r_data = ChartData {
+        categories: vec!["A".into(), "B".into(), "C".into(), "D".into()],
+        series: vec![
+            series("S1", &[20.0, 40.0, 60.0, 80.0], [0x44, 0x72, 0xC4, 0xFF], ChartKind::Radar),
+            series("S2", &[70.0, 50.0, 30.0, 10.0], [0xED, 0x7D, 0x31, 0xFF], ChartKind::Radar),
+        ],
+        ..ChartData::default()
+    };
+    let rr = render_with_regions(&radar, &r_data, 360.0, 260.0, &ApproxMeasure);
+    assert!(rr.element_bounds(ChartElement::PlotArea).is_some(), "radar must emit PlotArea");
+    assert!(rr.element_bounds(ChartElement::Series(0)).is_some(), "radar must emit Series(0)");
+    assert!(rr.element_bounds(ChartElement::Series(1)).is_some(), "radar must emit Series(1)");
+
+    // Box & Whisker: emits Series(i) for every series.
+    let bw = chart(ChartKind::BoxWhisker);
+    let bw_data = ChartData {
+        series: vec![
+            series("G1", &[10.0, 20.0, 30.0, 40.0, 50.0], [0x44, 0x72, 0xC4, 0xFF], ChartKind::BoxWhisker),
+            series("G2", &[15.0, 25.0, 35.0, 45.0, 55.0], [0xED, 0x7D, 0x31, 0xFF], ChartKind::BoxWhisker),
+        ],
+        ..ChartData::default()
+    };
+    let rbw = render_with_regions(&bw, &bw_data, 360.0, 260.0, &ApproxMeasure);
+    assert!(rbw.element_bounds(ChartElement::Series(0)).is_some(), "box_whisker must emit Series(0)");
+    assert!(rbw.element_bounds(ChartElement::Series(1)).is_some(), "box_whisker must emit Series(1)");
+
+    // Stock (OHLC 4-series): emits Series(0..4).
+    let stock = chart(ChartKind::Stock);
+    let st_data = ChartData {
+        categories: vec!["D1".into(), "D2".into()],
+        series: vec![
+            series("Open", &[100.0, 110.0], [0x44, 0x72, 0xC4, 0xFF], ChartKind::Stock),
+            series("High", &[120.0, 125.0], [0xED, 0x7D, 0x31, 0xFF], ChartKind::Stock),
+            series("Low", &[90.0, 95.0], [0xA5, 0xA5, 0xA5, 0xFF], ChartKind::Stock),
+            series("Close", &[115.0, 100.0], [0xFF, 0xC0, 0x00, 0xFF], ChartKind::Stock),
+        ],
+        ..ChartData::default()
+    };
+    let rst = render_with_regions(&stock, &st_data, 360.0, 260.0, &ApproxMeasure);
+    for si in 0..4 {
+        assert!(rst.element_bounds(ChartElement::Series(si)).is_some(), "stock must emit Series({si})");
+    }
+}

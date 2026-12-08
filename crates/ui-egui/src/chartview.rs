@@ -888,7 +888,7 @@ pub fn hit_chart_element(app: &SheetApp, geo: &Geo, sh: &Sheet, chart_id: u32, p
         return None;
     }
     let z = geo.z.max(0.01);
-    let lx = (p.x - r.left()) / z;
+    let lx = if geo.rtl { (r.right() - p.x) / z } else { (p.x - r.left()) / z };
     let ly = (p.y - r.top()) / z;
     let regions = app
         .session
@@ -910,6 +910,17 @@ pub fn hit_chart_element(app: &SheetApp, geo: &Geo, sh: &Sheet, chart_id: u32, p
 /// The primary axis (`x_axis` / `y_axis` of `ch`) that the axis element `el` draws, if `el` is
 /// one: on horizontal bar charts the category axis is the vertical one.
 pub(crate) fn axis_target_for_chart(ch: &gridcraft_engine::model::Chart, el: ChartElement) -> Option<crate::grid::ChartAxisTarget> {
+    if matches!(
+        ch.kind,
+        gridcraft_chart::ChartKind::Pie
+            | gridcraft_chart::ChartKind::Doughnut
+            | gridcraft_chart::ChartKind::Sunburst
+            | gridcraft_chart::ChartKind::Treemap
+            | gridcraft_chart::ChartKind::Funnel
+            | gridcraft_chart::ChartKind::Radar
+    ) {
+        return None;
+    }
     match (el, ch.is_horizontal_bar()) {
         (ChartElement::XAxis, false) | (ChartElement::YAxis, true) => Some(crate::grid::ChartAxisTarget::X),
         (ChartElement::YAxis, false) | (ChartElement::XAxis, true) => Some(crate::grid::ChartAxisTarget::Y),

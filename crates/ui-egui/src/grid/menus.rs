@@ -1085,6 +1085,7 @@ pub(super) fn object_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
                         "ui:formatChartArea" => {
                             app.selected_chart_element = Some(gridcraft_engine::model::ChartElement::ChartArea);
                             app.grid.chart_axis_focus = None;
+                            app.grid.chart_axis_expand = false;
                             app.grid.pane = Some("formatChart".into());
                         }
                         "ui:deleteChartElement" => {
@@ -1099,6 +1100,8 @@ pub(super) fn object_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
                             app.run_or_alert("object.delete", json!({"kind": kind, "id": id}));
                             app.selected_object = None;
                             app.selected_chart_element = None;
+                            app.grid.chart_axis_focus = None;
+                            app.grid.chart_axis_expand = false;
                         }
                     }
                 }

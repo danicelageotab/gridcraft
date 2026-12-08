@@ -253,6 +253,11 @@ fn selection(app: &mut SheetApp, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let sel = obj.is_some() && app.selected_object == obj;
             if ui.selectable_label(sel, it["name"].as_str().unwrap_or("")).clicked() {
+                if app.selected_object != obj {
+                    app.selected_chart_element = None;
+                    app.grid.chart_axis_focus = None;
+                    app.grid.chart_axis_expand = false;
+                }
                 app.selected_object = obj;
             }
             if ui.small_button("▲").on_hover_text("Bring Forward").clicked() {
@@ -299,10 +304,7 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
             for el in SheetApp::chart_selectable_elements(&chart) {
                 let lbl = SheetApp::chart_element_label(&chart, el);
                 if ui.selectable_label(selected_el == el, lbl).clicked() {
-                    app.selected_chart_element = Some(el);
-                    let axis = crate::chartview::axis_target_for_chart(&chart, el);
-                    app.grid.chart_axis_focus = axis.map(|ax| (id, ax));
-                    app.grid.chart_axis_expand = axis.is_some();
+                    app.select_chart_element(&chart, el);
                 }
             }
         });
@@ -522,7 +524,7 @@ fn format_chart_element_style(
     let default_size = SheetApp::chart_element_default_size(el);
     let cur_font = eff.font.as_deref().unwrap_or("Calibri");
     let cur_size = eff.size.unwrap_or(default_size);
-    let cur_bold = eff.bold.unwrap_or(matches!(el, ChartElement::ChartTitle));
+    let cur_bold = eff.bold.unwrap_or(false);
     let cur_italic = eff.italic.unwrap_or(false);
     let cur_underline = eff.underline.unwrap_or(false);
     let cur_align = eff.align;

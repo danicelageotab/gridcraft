@@ -216,6 +216,8 @@ fn select_object(app: &mut SheetApp, p: &Json) -> Outcome {
     let Some(id) = p.get("id").and_then(Json::as_u64) else {
         app.selected_object = None;
         app.selected_chart_element = None;
+        app.grid.chart_axis_focus = None;
+        app.grid.chart_axis_expand = false;
         return ok(Json::Null);
     };
     let Some(sh) = app.session.active().and_then(|d| d.wb.active()) else { return err("no document") };
@@ -230,6 +232,8 @@ fn select_object(app: &mut SheetApp, p: &Json) -> Outcome {
     });
     app.selected_object = Some(o);
     app.selected_chart_element = if o.kind == ObjKind::Chart { Some(gridcraft_engine::model::ChartElement::ChartArea) } else { None };
+    app.grid.chart_axis_focus = None;
+    app.grid.chart_axis_expand = false;
     ok(json!({"selected": o, "rect": rect.map(|r| [r.left(), r.top(), r.width(), r.height()])}))
 }
 

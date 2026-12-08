@@ -142,13 +142,18 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
                     Key::Backspace => clear_and_edit(app),
                     Key::Escape
                         if app.selected_chart().is_some()
-                            && app.selected_chart_element.is_some_and(|e| e != gridcraft_engine::model::ChartElement::ChartArea) =>
+                            && (app.selected_chart_element.is_some_and(|e| e != gridcraft_engine::model::ChartElement::ChartArea)
+                                || app.grid.chart_axis_focus.is_some()) =>
                     {
                         app.selected_chart_element = Some(gridcraft_engine::model::ChartElement::ChartArea);
+                        app.grid.chart_axis_focus = None;
+                        app.grid.chart_axis_expand = false;
                     }
                     Key::Escape if app.selected_object.is_some() => {
                         app.selected_object = None;
                         app.selected_chart_element = None;
+                        app.grid.chart_axis_focus = None;
+                        app.grid.chart_axis_expand = false;
                     }
                     Key::Escape => cancel_pending_and_selection_mode(app),
                     Key::Space if !cmd && !shift && is_checkbox(sh, app) => app.run_or_alert("cell.toggleCheckbox", json!({})),

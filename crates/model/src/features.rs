@@ -888,25 +888,34 @@ impl ChartElement {
     /// Parses a command/API element name, optionally combined with a 0-based `series` index.
     pub fn parse(name: &str, series: Option<usize>) -> Option<Self> {
         let (base, inline_idx) = match name.split_once(':') {
-            Some((head, tail)) => (head, tail.parse::<usize>().ok()),
+            Some((head, tail)) => (head, Some(tail.parse::<usize>().ok()?)),
             None => (name, None),
         };
-        let idx = series.or(inline_idx).unwrap_or(0);
-        match base {
-            "chartArea" | "chart_area" => Some(Self::ChartArea),
-            "plotArea" | "plot_area" => Some(Self::PlotArea),
-            "title" | "chartTitle" | "chart_title" => Some(Self::ChartTitle),
-            "legend" => Some(Self::Legend),
-            "xAxis" | "x_axis" | "catAxis" | "horizontalAxis" => Some(Self::XAxis),
-            "yAxis" | "y_axis" | "valAxis" | "verticalAxis" => Some(Self::YAxis),
-            "y2Axis" | "y2_axis" | "secondaryVerticalAxis" => Some(Self::Y2Axis),
-            "xAxisTitle" | "x_axis_title" | "horizontalAxisTitle" => Some(Self::XAxisTitle),
-            "yAxisTitle" | "y_axis_title" | "verticalAxisTitle" => Some(Self::YAxisTitle),
-            "dataLabels" | "data_labels" => Some(Self::DataLabels(idx)),
-            "series" => Some(Self::Series(idx)),
-            "dataTable" | "data_table" => Some(Self::DataTable),
-            _ => None,
+        if let (Some(a), Some(b)) = (series, inline_idx)
+            && a != b
+        {
+            return None;
         }
+        let idx = series.or(inline_idx).unwrap_or(0);
+        let el = match base {
+            "chartArea" | "chart_area" => Self::ChartArea,
+            "plotArea" | "plot_area" => Self::PlotArea,
+            "title" | "chartTitle" | "chart_title" => Self::ChartTitle,
+            "legend" => Self::Legend,
+            "xAxis" | "x_axis" | "catAxis" | "horizontalAxis" => Self::XAxis,
+            "yAxis" | "y_axis" | "valAxis" | "verticalAxis" => Self::YAxis,
+            "y2Axis" | "y2_axis" | "secondaryVerticalAxis" => Self::Y2Axis,
+            "xAxisTitle" | "x_axis_title" | "horizontalAxisTitle" => Self::XAxisTitle,
+            "yAxisTitle" | "y_axis_title" | "verticalAxisTitle" => Self::YAxisTitle,
+            "dataLabels" | "data_labels" => return Some(Self::DataLabels(idx)),
+            "series" => return Some(Self::Series(idx)),
+            "dataTable" | "data_table" => Self::DataTable,
+            _ => return None,
+        };
+        if inline_idx.is_some() {
+            return None;
+        }
+        Some(el)
     }
 
     /// Canonical command key (`element` parameter of `chart.formatSelection`).
@@ -1136,6 +1145,8 @@ pub struct PivotSeriesStyle {
     pub points: Vec<DataPointStyle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_labels: Option<DataLabels>,
+    #[serde(default, skip_serializing_if = "ChartTextStyle::is_default")]
+    pub label_text_style: ChartTextStyle,
 }
 
 impl PivotSeriesStyle {
@@ -1153,6 +1164,7 @@ impl PivotSeriesStyle {
             trendlines: s.trendlines.clone(),
             points: s.points.clone(),
             data_labels: s.data_labels.clone(),
+            label_text_style: s.label_text_style.clone(),
         };
         (!style.is_empty()).then_some(style)
     }
@@ -1174,6 +1186,7 @@ impl PivotSeriesStyle {
         s.trendlines.clone_from(&self.trendlines);
         s.points.clone_from(&self.points);
         s.data_labels.clone_from(&self.data_labels);
+        s.label_text_style.clone_from(&self.label_text_style);
     }
 }
 

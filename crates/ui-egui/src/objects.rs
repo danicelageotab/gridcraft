@@ -143,6 +143,11 @@ impl SheetApp {
     /// Double-click on an object: selects it and opens what edits it (a text box in place, the
     /// Format Chart pane, the equation editor).
     pub fn open_object(&mut self, o: ObjRef) -> OpenAction {
+        if self.selected_object != Some(o) {
+            self.selected_chart_element = None;
+            self.grid.chart_axis_focus = None;
+            self.grid.chart_axis_expand = false;
+        }
         self.selected_object = Some(o);
         let action = self.session.active().and_then(|d| d.wb.active()).map_or(OpenAction::Select, |sh| open_action(sh, o));
         match action {
@@ -165,6 +170,14 @@ impl SheetApp {
     /// The selected chart sub-element, defaulting to `ChartArea` when a chart is selected.
     pub fn selected_chart_element_or_area(&self) -> ChartElement {
         self.selected_chart_element.unwrap_or(ChartElement::ChartArea)
+    }
+
+    /// Selects sub-element `el` on chart `ch` and keeps `chart_axis_focus`/`chart_axis_expand` in sync.
+    pub fn select_chart_element(&mut self, ch: &Chart, el: ChartElement) {
+        self.selected_chart_element = Some(el);
+        let axis = crate::chartview::axis_target_for_chart(ch, el);
+        self.grid.chart_axis_focus = axis.map(|ax| (ch.id, ax));
+        self.grid.chart_axis_expand = axis.is_some();
     }
 
     /// Display label for a chart element (used in the Format pane header, selector and menus).
@@ -242,6 +255,8 @@ impl SheetApp {
                     out.push(ChartElement::YAxisTitle);
                 }
             }
+        } else if ch.kind == ChartKind::Funnel {
+            out.push(ChartElement::YAxis);
         }
         let series_has_labels = |i: usize| ch.series.get(i).is_some_and(|s| s.data_labels.as_ref().map_or(ch.data_labels, DataLabels::shows_any));
         if ch.series.len() <= 1 {
@@ -304,7 +319,7 @@ impl SheetApp {
         let mut st = Style::default();
         st.font.name = eff.font.unwrap_or_else(|| "Calibri".to_string());
         st.font.size = eff.size.unwrap_or_else(|| Self::chart_element_default_size(el));
-        st.font.bold = eff.bold.unwrap_or(matches!(el, ChartElement::ChartTitle));
+        st.font.bold = eff.bold.unwrap_or(false);
         st.font.italic = eff.italic.unwrap_or(false);
         st.font.underline = if eff.underline.unwrap_or(false) { Underline::Single } else { Underline::None };
         st.font.color = eff.color.unwrap_or(Color::Auto);
@@ -408,47 +423,70 @@ impl SheetApp {
     /// Removes a deletable chart sub-element (title, legend, axis title, data labels, data table).
     /// Returns false when `el` is not individually removable (e.g. `ChartArea`, axes, series).
     pub fn delete_selected_chart_element(&mut self, chart_id: u32, el: ChartElement) -> bool {
-        let element = match el {
-            ChartElement::ChartTitle => "title",
-            ChartElement::Legend => "legend",
-            ChartElement::XAxisTitle => "xAxisTitle",
-            ChartElement::YAxisTitle => "yAxisTitle",
-            ChartElement::DataLabels(_) => "dataLabels",
-            ChartElement::DataTable => "dataTable",
+        let params = match el {
+            ChartElement::ChartTitle => json!({"chart": chart_id, "element": "title", "on": false}),
+            ChartElement::Legend => json!({"chart": chart_id, "element": "legend", "on": false}),
+            ChartElement::XAxisTitle => json!({"chart": chart_id, "element": "xAxisTitle", "on": false}),
+            ChartElement::YAxisTitle => json!({"chart": chart_id, "element": "yAxisTitle", "on": false}),
+            ChartElement::DataLabels(i) => {
+                let has_series = self
+                    .session
+                    .active()
+                    .and_then(|d| d.wb.active())
+                    .and_then(|sh| sh.charts.iter().find(|c| c.id == chart_id))
+                    .is_some_and(|ch| i < ch.series.len());
+                if has_series {
+                    json!({"chart": chart_id, "element": "dataLabels", "series": i, "on": false})
+                } else {
+                    json!({"chart": chart_id, "element": "dataLabels", "on": false})
+                }
+            }
+            ChartElement::DataTable => json!({"chart": chart_id, "element": "dataTable", "on": false}),
             _ => return false,
         };
-        self.run_or_alert("chart.addElement", json!({"chart": chart_id, "element": element, "on": false}));
+        self.run_or_alert("chart.addElement", params);
         self.selected_chart_element = Some(ChartElement::ChartArea);
+        self.grid.chart_axis_focus = None;
+        self.grid.chart_axis_expand = false;
         true
     }
 
     /// Selects the object with id `id` on the active sheet, whatever its kind; `None` (or an id
     /// that is not there) clears the selection.
     pub fn select_object_id(&mut self, id: Option<u32>) {
+        let prev = self.selected_object;
         self.selected_object = id.and_then(|id| self.session.active().and_then(|d| d.wb.active()).and_then(|sh| sh.object_ref(id)));
-        if self.selected_chart().is_none() {
+        if self.selected_object != prev {
             self.selected_chart_element = None;
+            self.grid.chart_axis_focus = None;
+            self.grid.chart_axis_expand = false;
         }
     }
 
-    /// Deletes the selected object (Delete and Backspace). When a removable chart sub-element is
-    /// selected, removes only that element (like Excel) instead of the whole chart. False when
-    /// nothing on the active sheet is selected, so the key clears cells instead.
+    /// Deletes the selected object (Delete and Backspace). When a chart sub-element is selected,
+    /// removes only that element when removable (like Excel) and never falls through to delete the
+    /// whole chart. Only `None` or `Some(ChartArea)` deletes the chart. False when nothing on the
+    /// active sheet is selected, so the key clears cells instead.
     pub fn delete_selected_object(&mut self) -> bool {
         let Some(o) = self.selected_object else { return false };
         if !self.session.active().and_then(|d| d.wb.active()).is_some_and(|sh| sh.has_object(o)) {
             self.selected_object = None;
             self.selected_chart_element = None;
+            self.grid.chart_axis_focus = None;
+            self.grid.chart_axis_expand = false;
             return false;
         }
         if o.kind == ObjKind::Chart
             && let Some(el) = self.selected_chart_element
-            && self.delete_selected_chart_element(o.id, el)
+            && el != ChartElement::ChartArea
         {
+            let _ = self.delete_selected_chart_element(o.id, el);
             return true;
         }
         self.selected_object = None;
         self.selected_chart_element = None;
+        self.grid.chart_axis_focus = None;
+        self.grid.chart_axis_expand = false;
         self.run_or_alert("object.delete", json!({"kind": o.kind.name(), "id": o.id}));
         true
     }
@@ -467,11 +505,13 @@ impl SheetApp {
                 self.selected_object = None;
                 self.selected_chart_element = None;
                 self.grid.chart_axis_focus = None;
+                self.grid.chart_axis_expand = false;
                 return;
             };
             if o.kind != ObjKind::Chart {
                 self.selected_chart_element = None;
                 self.grid.chart_axis_focus = None;
+                self.grid.chart_axis_expand = false;
             } else if let Some(ch) = chart {
                 let valid = Self::chart_selectable_elements(&ch);
                 if let Some(el) = self.selected_chart_element
@@ -482,11 +522,13 @@ impl SheetApp {
                 }
                 if self.grid.chart_axis_focus.is_some_and(|(cid, _)| cid != ch.id || !Self::chart_has_axes(ch.kind)) {
                     self.grid.chart_axis_focus = None;
+                    self.grid.chart_axis_expand = false;
                 }
             }
         } else {
             self.selected_chart_element = None;
             self.grid.chart_axis_focus = None;
+            self.grid.chart_axis_expand = false;
         }
     }
 }

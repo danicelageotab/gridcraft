@@ -583,12 +583,13 @@ pub(super) fn doughnut(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx)
     if r < 2.0 {
         return;
     }
+    ctx.push_region(ChartElement::PlotArea, area.x, area.y, area.w, area.h);
     let hole = f32::from(chart.hole_size.clamp(10, 90)) / 100.0;
     let ri = r * hole;
     let thick = (r - ri) / nser as f32;
     let band = thick.max(1.0);
     let start = (chart.first_slice_angle % 360) as f32 * TAU / 360.0;
-    let rings: Vec<(&SeriesData, f32, f32)> = data
+    let rings: Vec<(usize, &SeriesData, f32, f32)> = data
         .series
         .iter()
         .take(nser)
@@ -596,15 +597,18 @@ pub(super) fn doughnut(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx)
         .filter_map(|(si, s)| {
             let outer = (r - (nser - 1 - si) as f32 * band).min(r);
             let inner = (r - (nser - si) as f32 * band).max(ri);
-            (outer - inner >= 1.0).then_some((s, outer, inner))
+            (outer - inner >= 1.0).then_some((si, s, outer, inner))
         })
         .collect();
+    // Push outer-to-inner so inner rings win hit-testing over larger outer ring bounding boxes.
+    for &(si, _, outer, _) in rings.iter().rev() {
+        ctx.push_region(ChartElement::Series(si), cx - outer, cy - outer, outer * 2.0, outer * 2.0);
+    }
     let mut budget = MAX_WEDGES;
     let mut labels = Vec::new();
-    for (k, (s, outer, inner)) in rings.iter().enumerate() {
-        ctx.push_region(ChartElement::Series(k), cx - outer, cy - outer, outer * 2.0, outer * 2.0);
+    for (k, &(si, s, outer, inner)) in rings.iter().enumerate() {
         let default_stroke = if outer - inner > 1.0 { Some((WHITE, 1.5)) } else { None };
-        let ring = Ring { cx, cy, outer: *outer, inner: *inner };
+        let ring = Ring { cx, cy, outer, inner };
         let vals: Vec<f64> = s.values.iter().take(MAX_CATS).map(|v| v.map(f64::abs).unwrap_or(0.0)).collect();
         let cap = (budget / (rings.len() - k)).max(1);
         let slices = largest_slices(&vals, cap);
@@ -629,14 +633,14 @@ pub(super) fn doughnut(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx)
                 {
                     let mid = a + sweep / 2.0;
                     let rr = (outer + inner) / 2.0;
-                    let st = ctx.styles.data_label(k);
+                    let st = ctx.styles.data_label(si);
                     let tw = ctx.tw_styled(&t, st);
                     let room = sweep * rr;
                     let fits = tw <= room.max(outer - inner) * 1.15 && room >= st.size * 0.75;
                     if pos != DataLabelPos::OutsideEnd && fits {
                         let c = if fill[3] == 0 { DARK_TEXT } else { on(fill) };
                         labels.push(SliceLabel {
-                            series_idx: k,
+                            series_idx: si,
                             x: cx + rr * mid.sin(),
                             y: cy - rr * mid.cos(),
                             text: t,
@@ -645,7 +649,7 @@ pub(super) fn doughnut(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx)
                             leader: None,
                         });
                     } else if matches!(pos, DataLabelPos::OutsideEnd | DataLabelPos::BestFit) || leader_lines {
-                        labels.push(place_outside_label(k, area, &ring, mid, t, tw, leader_lines));
+                        labels.push(place_outside_label(si, area, &ring, mid, t, tw, leader_lines));
                     }
                 }
             }
@@ -738,17 +742,29 @@ pub(super) fn treemap(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) 
     let f = label_fmt(s);
     let st = ctx.styles.data_label(0).clone();
     ctx.push_region(ChartElement::PlotArea, area.x, area.y, area.w, area.h);
-    for (j, v, b) in squarify(&items, area) {
+    let tiles = squarify(&items, area);
+    let region_step = (tiles.len() / 64).max(1);
+    for (idx, (j, v, b)) in tiles.into_iter().enumerate() {
         let fill = point_color(data, j);
         ctx.rect(b.x, b.y, b.w, b.h, fill, Some((WHITE, 1.5)));
+        if idx % region_step == 0 {
+            ctx.push_region(ChartElement::Series(0), b.x, b.y, b.w, b.h);
+        }
         if b.w > 24.0 && b.h > st.size * 1.6 {
             let name = ctx.fit_styled(&cat_label(data, j), &st, b.w - 8.0);
             let color = st.color_or(on(fill));
-            ctx.text_styled(b.x + 4.0, b.y + 4.0, &name, &st, color, (st.align.unwrap_or(HAlign::Left), VAlign::Top));
-            ctx.push_text_region(ChartElement::DataLabels(0), b.x + 4.0, b.y + 4.0, &name, &st, (HAlign::Left, VAlign::Top));
+            let halign = st.align.unwrap_or(HAlign::Left);
+            let tx = match halign {
+                HAlign::Left => b.x + 4.0,
+                HAlign::Center => b.cx(),
+                HAlign::Right => b.right() - 4.0,
+            };
+            ctx.text_styled(tx, b.y + 4.0, &name, &st, color, (halign, VAlign::Top));
+            ctx.push_text_region(ChartElement::DataLabels(0), tx, b.y + 4.0, &name, &st, (halign, VAlign::Top));
             if chart.data_labels && b.h > st.size * 3.2 {
                 let t = ctx.fit_styled(&f.format(v, None), &st, b.w - 8.0);
-                ctx.text_styled(b.x + 4.0, b.y + 4.0 + st.size * 1.4, &t, &st, color, (st.align.unwrap_or(HAlign::Left), VAlign::Top));
+                ctx.text_styled(tx, b.y + 4.0 + st.size * 1.4, &t, &st, color, (halign, VAlign::Top));
+                ctx.push_text_region(ChartElement::DataLabels(0), tx, b.y + 4.0 + st.size * 1.4, &t, &st, (halign, VAlign::Top));
             }
         }
     }
@@ -768,6 +784,7 @@ pub(super) fn radar(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
         return;
     }
     let (cx, cy) = (area.cx(), area.cy());
+    ctx.push_region(ChartElement::PlotArea, cx - r, cy - r, r * 2.0, r * 2.0);
     let (lo, hi) = value_range(data.series.iter().flat_map(|s| s.values.iter().flatten().copied())).unwrap_or((0.0, 0.0));
     let sc = nice_scale(lo, hi, true);
     let f = axis_fmt(chart.axis_number_formats.y.as_deref(), data);
@@ -819,8 +836,12 @@ pub(super) fn radar(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
         ctx.text_styled(p[0], p[1], &t, &xst, xst.color, (align, valign));
         ctx.push_text_region(ChartElement::XAxis, p[0], p[1], &t, &xst, (align, valign));
     }
-    for s in &data.series {
+    for (si, s) in data.series.iter().enumerate() {
         let mut pts: Vec<[f32; 2]> = (0..ncat).map(|j| pt(ang(j), sc.frac(s.values.get(j).copied().flatten().unwrap_or(sc.min)) * r)).collect();
+        let region_step = (pts.len() / 64).max(1);
+        for p in pts.iter().step_by(region_step) {
+            ctx.push_region(ChartElement::Series(si), p[0] - 6.0, p[1] - 6.0, 12.0, 12.0);
+        }
         if let Some(p) = pts.first().copied() {
             pts.push(p);
         }
@@ -880,6 +901,9 @@ pub(super) fn box_whisker(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: 
         ctx.hline(c - bw / 4.0, c + bw / 4.0, vy(wlo), s.color, 1.25);
         let (yt, yb) = (vy(q3), vy(q1));
         ctx.rect(c - bw / 2.0, yt, bw, (yb - yt).max(0.5), s.color, None);
+        let top = vy(whi).min(yt);
+        let bot = vy(wlo).max(yb);
+        ctx.push_region(ChartElement::Series(i), c - bw / 2.0, top, bw.max(8.0), (bot - top).max(8.0));
         ctx.hline(c - bw / 2.0, c + bw / 2.0, vy(med), WHITE, 1.5);
         let (mx, my, d) = (c, vy(mean), 3.0);
         ctx.line(vec![[mx - d, my - d], [mx + d, my + d]], WHITE, 1.25);
@@ -905,35 +929,61 @@ pub(super) fn stock(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
     if !plot.ok() {
         return;
     }
-    let ser = |k: usize| data.series.get(k);
-    let (open, high, low, close) = match data.series.len() {
+    let (open_i, high_i, low_i, close_i) = match data.series.len() {
         0 => return,
-        1 => (None, None, None, ser(0)),
-        2 => (None, ser(0), ser(1), None),
-        3 => (None, ser(0), ser(1), ser(2)),
-        _ => (ser(0), ser(1), ser(2), ser(3)),
+        1 => (None, None, None, Some(0)),
+        2 => (None, Some(0), Some(1), None),
+        3 => (None, Some(0), Some(1), Some(2)),
+        _ => (Some(0), Some(1), Some(2), Some(3)),
     };
-    let get = |s: Option<&SeriesData>, j: usize| s.and_then(|s| s.values.get(j).copied().flatten());
+    let get = |si: Option<usize>, j: usize| si.and_then(|k| data.series.get(k)).and_then(|s| s.values.get(j).copied().flatten());
     let cw = plot.w / ncat as f32;
     let tick = (cw * 0.25).max(1.0);
     let vy = |v: f64| plot.bottom() - ys.frac(v) * plot.h;
+    let region_step = (ncat / 64).max(1);
     for j in 0..ncat {
         let c = plot.x + (j as f32 + 0.5) * cw;
-        if let (Some(h), Some(l)) = (get(high, j), get(low, j)) {
-            ctx.vline(c, vy(h), vy(l), STOCK, 1.25);
+        let record = j % region_step == 0;
+        if let (Some(h), Some(l)) = (get(high_i, j), get(low_i, j)) {
+            let (yh, yl) = (vy(h), vy(l));
+            ctx.vline(c, yh, yl, STOCK, 1.25);
+            if record {
+                let (y0, y1) = (yh.min(yl), yh.max(yl));
+                let mid = (y0 + y1) / 2.0;
+                if let Some(hi) = high_i {
+                    ctx.push_region(ChartElement::Series(hi), c - 4.0, y0, 8.0, (mid - y0).max(4.0));
+                }
+                if let Some(lo) = low_i {
+                    ctx.push_region(ChartElement::Series(lo), c - 4.0, mid, 8.0, (y1 - mid).max(4.0));
+                }
+            }
         }
-        match (get(open, j), get(close, j)) {
+        match (get(open_i, j), get(close_i, j)) {
             (Some(o), Some(cl)) => {
                 let (yo, yc) = (vy(o), vy(cl));
                 let bw = (cw * 0.5).max(1.0);
                 let fill = if cl >= o { WHITE } else { STOCK };
                 ctx.rect(c - bw / 2.0, yo.min(yc), bw, (yo - yc).abs().max(0.75), fill, Some((STOCK, 1.0)));
+                if record {
+                    let rw = bw.max(8.0);
+                    let mid = (yo + yc) / 2.0;
+                    if let Some(oi) = open_i {
+                        ctx.push_region(ChartElement::Series(oi), c - rw / 2.0, yo.min(mid), rw, (yo - mid).abs().max(4.0));
+                    }
+                    if let Some(ci) = close_i {
+                        ctx.push_region(ChartElement::Series(ci), c - rw / 2.0, yc.min(mid), rw, (yc - mid).abs().max(4.0));
+                    }
+                }
             }
             (None, Some(cl)) => {
-                if high.is_some() {
-                    ctx.hline(c, c + tick, vy(cl), STOCK, 1.25);
+                let yc = vy(cl);
+                if high_i.is_some() {
+                    ctx.hline(c, c + tick, yc, STOCK, 1.25);
                 } else {
-                    ctx.out.push(Prim::Circle { cx: c, cy: vy(cl), r: 2.5, fill: Some(STOCK), stroke: None });
+                    ctx.out.push(Prim::Circle { cx: c, cy: yc, r: 2.5, fill: Some(STOCK), stroke: None });
+                }
+                if record && let Some(ci) = close_i {
+                    ctx.push_region(ChartElement::Series(ci), c - 4.0, yc - 4.0, (tick + 6.0).max(8.0), 8.0);
                 }
             }
             _ => {}

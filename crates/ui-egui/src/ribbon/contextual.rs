@@ -197,11 +197,12 @@ pub(super) fn chart_design(app: &mut SheetApp, ui: &mut Ui) {
                 for el in SheetApp::chart_selectable_elements(&ch) {
                     let lbl = SheetApp::chart_element_label(&ch, el);
                     if ui.selectable_label(cur_el == el, lbl).clicked() {
-                        app.selected_chart_element = Some(el);
+                        app.select_chart_element(&ch, el);
                     }
                 }
             });
             if ui.button("Format Selection").clicked() {
+                app.grid.chart_axis_expand = app.grid.chart_axis_focus.is_some_and(|(cid, _)| cid == id);
                 app.grid.pane = Some("formatChart".into());
             }
         });
@@ -219,5 +220,7 @@ pub(super) fn chart_design(app: &mut SheetApp, ui: &mut Ui) {
         act(app, "chart.delete", json!({"chart": id}));
         app.selected_object = None;
         app.selected_chart_element = None;
+        app.grid.chart_axis_focus = None;
+        app.grid.chart_axis_expand = false;
     }
 }

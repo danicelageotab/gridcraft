@@ -27,6 +27,7 @@ pub(super) fn add_element(s: &mut Session, p: &Json) -> Result<Json> {
     let el = str_param(p, "element").unwrap_or("title").to_string();
     let on = bool_param(p, "on").unwrap_or(true);
     let pos = str_param(p, "position").map(str::to_string);
+    let label_series = if el == "dataLabels" { parse_opt_series(p)? } else { None };
     with_chart(s, p, |c| {
         match el.as_str() {
             "title" => c.title = if on { c.title.clone().filter(|t| !t.is_empty()).or(Some("Chart Title".into())) } else { Some(String::new()) },
@@ -42,14 +43,7 @@ pub(super) fn add_element(s: &mut Session, p: &Json) -> Result<Json> {
                     }
                 }
             }
-            "dataLabels" => {
-                c.data_labels = on;
-                if !on {
-                    for ser in &mut c.series {
-                        ser.data_labels = None;
-                    }
-                }
-            }
+            "dataLabels" => apply_data_labels_toggle(c, label_series, on)?,
             "dataTable" => crate::cmd::insert::update_data_table(c, p, Some(on))?,
             "gridlines" => c.gridlines = on,
             "axisTitles" => {
@@ -343,58 +337,187 @@ fn parse_opt_valign(v: &Json) -> Result<Option<gridcraft_model::ShapeTextAnchor>
     }
 }
 
-fn apply_text_style_params(st: &mut gridcraft_model::ChartTextStyle, p: &Json, color_is_text: bool) -> Result<()> {
-    if bool_param(p, "reset").unwrap_or(false) {
-        *st = gridcraft_model::ChartTextStyle::default();
+fn parse_opt_series(p: &Json) -> Result<Option<usize>> {
+    let Some(v) = p.get("series") else { return Ok(None) };
+    if v.is_null() {
+        return Ok(None);
     }
-    if let Some(v) = p.get("font") {
-        st.font = if v.is_null() {
-            None
-        } else {
-            let s = v.as_str().ok_or_else(|| bad("font", "expected font name string or null"))?.trim();
-            (!s.is_empty()).then(|| s.to_string())
-        };
-    }
-    if let Some(v) = p.get("fontSize") {
-        st.size = if v.is_null() {
-            None
-        } else {
-            let sz = v.as_f64().ok_or_else(|| bad("fontSize", "expected number or null"))? as f32;
-            if !sz.is_finite() || sz <= 0.0 { None } else { Some(sz.clamp(1.0, 200.0)) }
-        };
-    }
-    if let Some(v) = p.get("bold") {
-        st.bold = if v.is_null() { None } else { Some(v.as_bool().ok_or_else(|| bad("bold", "expected bool or null"))?) };
-    }
-    if let Some(v) = p.get("italic") {
-        st.italic = if v.is_null() { None } else { Some(v.as_bool().ok_or_else(|| bad("italic", "expected bool or null"))?) };
-    }
-    if let Some(v) = p.get("underline") {
-        st.underline = if v.is_null() { None } else { Some(v.as_bool().ok_or_else(|| bad("underline", "expected bool or null"))?) };
-    }
-    if let Some(v) = p.get("textColor") {
-        st.color = parse_opt_color(v)?;
-    } else if color_is_text && let Some(v) = p.get("color") {
-        st.color = parse_opt_color(v)?;
-    }
-    if let Some(v) = p.get("align") {
-        st.align = parse_opt_align(v)?;
-    }
-    if let Some(v) = p.get("valign") {
-        st.valign = parse_opt_valign(v)?;
+    let n = v.as_u64().ok_or_else(|| bad("series", "expected non-negative integer series index"))?;
+    usize::try_from(n).map(Some).map_err(|_| bad("series", "series index out of range"))
+}
+
+fn apply_data_labels_toggle(c: &mut Chart, series: Option<usize>, on: bool) -> Result<()> {
+    let Some(si) = series else {
+        c.data_labels = on;
+        for ser in &mut c.series {
+            if !on || ser.data_labels.as_ref().is_some_and(|d| d.delete) {
+                ser.data_labels = None;
+            }
+        }
+        return Ok(());
+    };
+    let Some(ser) = c.series.get_mut(si) else {
+        return Err(bad("chart.addElement", "no such series"));
+    };
+    if on {
+        ser.data_labels = if c.data_labels { None } else { Some(gridcraft_model::DataLabels { show_val: true, ..Default::default() }) };
+    } else if c.data_labels {
+        ser.data_labels = Some(gridcraft_model::DataLabels { delete: true, ..Default::default() });
+        if c.series.iter().all(|s| s.data_labels.as_ref().is_some_and(|d| !d.shows_any())) {
+            c.data_labels = false;
+            for s in &mut c.series {
+                if s.data_labels.as_ref().is_some_and(|d| d.delete) {
+                    s.data_labels = None;
+                }
+            }
+        }
+    } else {
+        ser.data_labels = None;
     }
     Ok(())
 }
 
+#[derive(Default)]
+struct TextStylePatch {
+    reset: bool,
+    font: Option<Option<String>>,
+    size: Option<Option<f32>>,
+    bold: Option<Option<bool>>,
+    italic: Option<Option<bool>>,
+    underline: Option<Option<bool>>,
+    color: Option<Option<Color>>,
+    align: Option<Option<gridcraft_model::ShapeTextAlign>>,
+    valign: Option<Option<gridcraft_model::ShapeTextAnchor>>,
+}
+
+impl TextStylePatch {
+    fn parse(p: &Json, color_is_text: bool) -> Result<Self> {
+        let reset = match p.get("reset") {
+            None => false,
+            Some(v) => v.as_bool().ok_or_else(|| bad("reset", "expected bool"))?,
+        };
+        let font = match p.get("font") {
+            None => None,
+            Some(v) if v.is_null() => Some(None),
+            Some(v) => {
+                let s = v.as_str().ok_or_else(|| bad("font", "expected font name string or null"))?.trim();
+                Some((!s.is_empty()).then(|| s.to_string()))
+            }
+        };
+        let size = match p.get("fontSize") {
+            None => None,
+            Some(v) if v.is_null() => Some(None),
+            Some(v) => {
+                let sz = v.as_f64().ok_or_else(|| bad("fontSize", "expected positive number or null"))?;
+                if !sz.is_finite() || sz <= 0.0 || !(sz as f32).is_finite() {
+                    return Err(bad("fontSize", "font size must be a finite positive number"));
+                }
+                Some(Some((sz as f32).clamp(1.0, 200.0)))
+            }
+        };
+        let parse_opt_bool = |key: &str| -> Result<Option<Option<bool>>> {
+            match p.get(key) {
+                None => Ok(None),
+                Some(v) if v.is_null() => Ok(Some(None)),
+                Some(v) => Ok(Some(Some(v.as_bool().ok_or_else(|| bad(key, "expected bool or null"))?))),
+            }
+        };
+        let bold = parse_opt_bool("bold")?;
+        let italic = parse_opt_bool("italic")?;
+        let underline = parse_opt_bool("underline")?;
+        let color = if let Some(v) = p.get("textColor") {
+            Some(parse_opt_color(v)?)
+        } else if color_is_text && let Some(v) = p.get("color") {
+            Some(parse_opt_color(v)?)
+        } else {
+            None
+        };
+        let align = p.get("align").map(parse_opt_align).transpose()?;
+        let valign = p.get("valign").map(parse_opt_valign).transpose()?;
+        Ok(Self { reset, font, size, bold, italic, underline, color, align, valign })
+    }
+
+    fn apply(self, st: &mut gridcraft_model::ChartTextStyle) {
+        if self.reset {
+            *st = gridcraft_model::ChartTextStyle::default();
+        }
+        if let Some(v) = self.font {
+            st.font = v;
+        }
+        if let Some(v) = self.size {
+            st.size = v;
+        }
+        if let Some(v) = self.bold {
+            st.bold = v;
+        }
+        if let Some(v) = self.italic {
+            st.italic = v;
+        }
+        if let Some(v) = self.underline {
+            st.underline = v;
+        }
+        if let Some(v) = self.color {
+            st.color = v;
+        }
+        if let Some(v) = self.align {
+            st.align = v;
+        }
+        if let Some(v) = self.valign {
+            st.valign = v;
+        }
+    }
+}
+
+fn sync_axis_style(
+    c: &mut Chart,
+    element: gridcraft_model::ChartElement,
+    label_align: bool,
+    reset: bool,
+    size: Option<Option<f32>>,
+    align: Option<Option<gridcraft_model::ShapeTextAlign>>,
+) {
+    let Some(ax) = c.element_axis_style_mut(element) else { return };
+    if reset {
+        ax.font_size = None;
+        if label_align {
+            ax.align = None;
+        }
+    }
+    if let Some(sz) = size {
+        ax.font_size = sz.and_then(gridcraft_model::AxisStyle::clamp_font_size);
+    }
+    if let Some(al) = align {
+        ax.align = al.map(gridcraft_model::AxisLabelAlign::from_text_align);
+    }
+    if let Some(st) = c.element_text_style_mut(element) {
+        st.size = None;
+        if label_align {
+            st.align = None;
+        }
+    }
+}
+
 pub(super) fn format_series(s: &mut Session, p: &Json) -> Result<Json> {
-    let el_name = str_param(p, "element");
-    let series_opt = u32_param(p, "series").map(|v| v as usize);
+    let el_name = match p.get("element") {
+        None => None,
+        Some(v) if v.is_null() => None,
+        Some(v) => Some(v.as_str().ok_or_else(|| bad("element", "expected chart element name string"))?),
+    };
+    let series_opt = parse_opt_series(p)?;
     let has_text_params =
         ["font", "fontSize", "bold", "italic", "underline", "textColor", "align", "valign", "reset"].iter().any(|k| p.get(*k).is_some());
+    let (si, ci) = find_chart(s, p)?;
+    let series_len = s.doc()?.wb.sheet(si).and_then(|sh| sh.charts.get(ci)).ok_or_else(|| bad("chart", "no such chart"))?.series.len();
     // Legacy call: `{chart?, series?, color?}` with no `element` and no text params.
     if el_name.is_none() && !has_text_params {
         let idx = series_opt.unwrap_or(0);
-        let color = str_param(p, "color").and_then(Color::from_hex);
+        if idx >= series_len {
+            return Err(bad("series", format!("series index {idx} out of range")));
+        }
+        let color = match p.get("color") {
+            Some(v) => parse_opt_color(v)?,
+            None => None,
+        };
         return with_chart(s, p, |c| {
             if let Some(se) = c.series.get_mut(idx) {
                 se.color = color;
@@ -413,51 +536,47 @@ pub(super) fn format_series(s: &mut Session, p: &Json) -> Result<Json> {
             None => gridcraft_model::ChartElement::ChartArea,
         },
     };
+    let checked_series = match element {
+        gridcraft_model::ChartElement::Series(idx) => Some(idx),
+        gridcraft_model::ChartElement::DataLabels(idx) if !chart_wide_dlbls => Some(idx),
+        _ => series_opt,
+    };
+    if let Some(idx) = checked_series
+        && idx >= series_len
+    {
+        return Err(bad("series", format!("series index {idx} out of range")));
+    }
+    let is_series = matches!(element, gridcraft_model::ChartElement::Series(_));
+    let series_fill = if is_series { p.get("color").map(parse_opt_color).transpose()? } else { None };
+    let patch = if !is_series || has_text_params { Some(TextStylePatch::parse(p, !is_series)?) } else { None };
     with_chart(s, p, |c| {
         if let gridcraft_model::ChartElement::Series(idx) = element {
-            if let Some(v) = p.get("color") {
-                let fill = parse_opt_color(v)?;
-                if let Some(se) = c.series.get_mut(idx) {
-                    se.color = fill;
-                }
+            if let Some(fill) = series_fill
+                && let Some(se) = c.series.get_mut(idx)
+            {
+                se.color = fill;
             }
-            if has_text_params && let Some(st) = c.element_text_style_mut(element) {
-                apply_text_style_params(st, p, false)?;
+            if let Some(patch) = patch
+                && let Some(st) = c.element_text_style_mut(element)
+            {
+                patch.apply(st);
             }
             return Ok(());
         }
+        let Some(patch) = patch else { return Ok(()) };
         if chart_wide_dlbls {
-            apply_text_style_params(&mut c.element_styles.data_labels, p, true)?;
+            patch.apply(&mut c.element_styles.data_labels);
             return Ok(());
         }
         let label_align = c.element_has_label_align(element);
+        let size_set = patch.size;
+        let align_set = label_align.then_some(patch.align).flatten();
+        let reset = patch.reset;
         let Some(st) = c.element_text_style_mut(element) else { return Ok(()) };
-        apply_text_style_params(st, p, true)?;
+        patch.apply(st);
         // A primary axis keeps its label size, and the bottom category axis its alignment, on
         // its `AxisStyle`, which the axis format controls and `c:txPr` / `c:lblAlgn` share.
-        let size = p.get("fontSize").map(|_| st.size);
-        let align = (label_align && p.get("align").is_some()).then_some(st.align);
-        let reset = bool_param(p, "reset").unwrap_or(false);
-        if let Some(ax) = c.element_axis_style_mut(element) {
-            if reset {
-                ax.font_size = None;
-                if label_align {
-                    ax.align = None;
-                }
-            }
-            if let Some(sz) = size {
-                ax.font_size = sz.and_then(gridcraft_model::AxisStyle::clamp_font_size);
-            }
-            if let Some(al) = align {
-                ax.align = al.map(gridcraft_model::AxisLabelAlign::from_text_align);
-            }
-            if let Some(st) = c.element_text_style_mut(element) {
-                st.size = None;
-                if label_align {
-                    st.align = None;
-                }
-            }
-        }
+        sync_axis_style(c, element, label_align, reset, size_set, align_set);
         Ok(())
     })
 }
@@ -552,5 +671,64 @@ mod format_selection_tests {
 
         s.execute("chart.formatSelection", json!({"chart": id, "element": "yAxis", "reset": true})).unwrap();
         assert_eq!(s.doc().unwrap().wb.active().unwrap().charts[0].x_axis.font_size, None);
+    }
+
+    #[test]
+    fn format_selection_rejects_invalid_params_atomically() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [["Q", "North", "South"], ["Q1", 10, 20], ["Q2", 30, 40]]})).unwrap();
+        s.execute("selection.set", json!({"range": "A1:C3"})).unwrap();
+        let id = s.execute("insert.chart", json!({"type": "column"})).unwrap()["chart"].as_u64().unwrap() as u32;
+        s.execute("chart.formatSelection", json!({"chart": id, "element": "title", "fontSize": 16, "bold": false})).unwrap();
+        s.execute("chart.formatSelection", json!({"chart": id, "series": 0, "color": "#112233"})).unwrap();
+
+        // Non-positive or invalid fontSize must fail without resetting existing size.
+        for bad_sz in [json!(0), json!(-4), json!(0.0), json!("12")] {
+            assert!(s.execute("chart.formatSelection", json!({"chart": id, "element": "title", "fontSize": bad_sz})).is_err());
+        }
+        assert_eq!(s.doc().unwrap().wb.active().unwrap().charts[0].element_styles.title.size, Some(16.0));
+
+        // Negative, non-integer, and OOB series indices must fail in both legacy and element modes.
+        for bad_series in [json!(-1), json!(1.5), json!(2), json!("0")] {
+            assert!(s.execute("chart.formatSelection", json!({"chart": id, "series": bad_series, "color": "#FF0000"})).is_err());
+            assert!(s.execute("chart.formatSelection", json!({"chart": id, "element": "series", "series": bad_series, "bold": true})).is_err());
+        }
+
+        // Malformed inline element indices must be rejected instead of falling back to series 0.
+        for bad_el in ["series:abc", "series:-1", "dataLabels:bad", "title:0", "series:99", "dataLabels:99"] {
+            assert!(s.execute("chart.formatSelection", json!({"chart": id, "element": bad_el, "bold": true})).is_err(), "{bad_el} must fail");
+        }
+
+        // Invalid hex colour in legacy branch must fail without clearing the existing series fill.
+        assert!(s.execute("chart.formatSelection", json!({"chart": id, "series": 0, "color": "not-a-hex"})).is_err());
+        assert_eq!(s.doc().unwrap().wb.active().unwrap().charts[0].series[0].color, Some(Color::Rgb(0x112233)));
+
+        // Atomicity: valid bold + invalid valign must leave bold untouched.
+        assert!(s.execute("chart.formatSelection", json!({"chart": id, "element": "title", "bold": true, "valign": "diagonal"})).is_err());
+        assert_eq!(s.doc().unwrap().wb.active().unwrap().charts[0].element_styles.title.bold, Some(false));
+    }
+
+    #[test]
+    fn add_element_removes_single_series_data_labels_without_wiping_siblings() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [["Q", "North", "South"], ["Q1", 10, 20], ["Q2", 30, 40]]})).unwrap();
+        s.execute("selection.set", json!({"range": "A1:C3"})).unwrap();
+        let id = s.execute("insert.chart", json!({"type": "column"})).unwrap()["chart"].as_u64().unwrap() as u32;
+        s.execute("chart.set", json!({"chart": id, "dataLabels": true})).unwrap();
+
+        // Deleting series 0's data labels keeps chart-wide flag on and leaves series 1 visible.
+        s.execute("chart.addElement", json!({"chart": id, "element": "dataLabels", "series": 0, "on": false})).unwrap();
+        let ch = &s.doc().unwrap().wb.active().unwrap().charts[0];
+        assert!(ch.data_labels);
+        assert!(ch.series[0].data_labels.as_ref().is_some_and(|d| d.delete && !d.shows_any()));
+        assert!(ch.series[1].data_labels.is_none());
+
+        // Deleting the last remaining series clears the chart-wide flag cleanly.
+        s.execute("chart.addElement", json!({"chart": id, "element": "dataLabels", "series": 1, "on": false})).unwrap();
+        let ch = &s.doc().unwrap().wb.active().unwrap().charts[0];
+        assert!(!ch.data_labels);
+        assert!(ch.series.iter().all(|ser| ser.data_labels.is_none()));
     }
 }
