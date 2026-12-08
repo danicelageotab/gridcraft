@@ -13,6 +13,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "macro.list", "List Macros", [], None, "{} → [{name, description, shortcut?, steps, inputs: [names], onConflict, permissions}]", has_doc, list),
         cmd!(query "macro.get", "Get Macro", [], None, "{name} → the macro: {v, name, description, shortcut?, inputs, steps, output, permissions}", has_doc, get),
         cmd!(
+            query "macro.vba",
+            "View VBA Code",
+            [],
+            None,
+            "{} → {modules: [{name, kind: standard|document|class|form, code, macros: [{name, line}], error?}], error?}: the code of the workbook's VBA project, to read (GridCraft keeps the project when it saves and never runs it); `macros` are the Subs Excel's Macros dialog lists, `line` 0-based in `code`; no modules without a project, and `error` when the project or a module can't be read",
+            has_doc,
+            vba
+        ),
+        cmd!(
             "macro.save",
             "Save Macro",
             [],
@@ -92,6 +101,29 @@ fn list(s: &mut Session, _: &Json) -> Result<Json> {
             })
             .collect(),
     ))
+}
+
+/// `macro.vba`: the workbook's VBA project, read to be shown.
+fn vba(s: &mut Session, _: &Json) -> Result<Json> {
+    let Some(bin) = &s.doc()?.wb.vba_project else { return Ok(json!({"modules": []})) };
+    Ok(match gridcraft_xlsx::read_vba_project(bin) {
+        Ok(modules) => json!({"modules": modules
+            .iter()
+            .map(|m| {
+                let mut o = json!({
+                    "name": m.name,
+                    "kind": m.kind.key(),
+                    "code": m.code,
+                    "macros": m.macros.iter().map(|x| json!({"name": x.name, "line": x.line})).collect::<Vec<_>>(),
+                });
+                if let Some(e) = &m.error {
+                    o["error"] = json!(e);
+                }
+                o
+            })
+            .collect::<Vec<_>>()}),
+        Err(e) => json!({"modules": [], "error": e}),
+    })
 }
 
 fn get(s: &mut Session, p: &Json) -> Result<Json> {

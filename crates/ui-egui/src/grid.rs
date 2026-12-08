@@ -449,6 +449,10 @@ pub struct GridState {
     pub header_drag_base: Vec<String>,
     /// What the macro step editor shows on the grid (Check, debugging).
     pub macro_overlay: Option<crate::macro_editor::MacroOverlay>,
+    /// Chart axis currently focused (`(chart_id, axis)`), set by clicking axis labels on a chart.
+    pub chart_axis_focus: Option<(u32, ChartAxisTarget)>,
+    /// One-shot signal telling Format Chart Area to expand the focused axis section.
+    pub chart_axis_expand: bool,
 }
 
 /// Excel's keyboard selection modes, shown in the status bar. In Extend mode (F8) arrow keys and
@@ -462,6 +466,13 @@ pub enum SelectionMode {
     Off,
     Extend,
     Add,
+}
+
+/// Which axis of a chart is focused for formatting (clicking the X or Y axis labels).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChartAxisTarget {
+    X,
+    Y,
 }
 
 impl SelectionMode {

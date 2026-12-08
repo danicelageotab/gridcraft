@@ -289,29 +289,81 @@ fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Sh
 }
 
 /// Resolves and renders `ch` (chart `ci` of sheet `si`), at zoom `z`.
-fn render_chart(p: &Painter, z: f32, wb: &Workbook, si: usize, ch: &gridcraft_engine::model::Chart) -> Vec<Prim> {
+fn render_chart(p: &Painter, z: f32, wb: &Workbook, si: usize, ch: &gridcraft_engine::model::Chart) -> (Vec<Prim>, gridcraft_chart::ChartRegions) {
     #[cfg(test)]
     tests::RENDERS.with(|c| c.set(c.get() + 1));
     let data = gridcraft_chart::resolve(wb, si, ch);
     let m = EguiMeasure { painter: p, z };
     let labels = ChartLabels { cumulative: crate::i18n::current(p.ctx()).tr("Cumulative %") };
-    gridcraft_chart::render_with_labels(ch, &data, ch.anchor.width, ch.anchor.height, &m, &labels)
+    gridcraft_chart::render_with_regions(ch, &data, ch.anchor.width.max(1.0), ch.anchor.height.max(1.0), &m, &labels)
 }
 
-/// The primitives of chart `ci` of sheet `si`: from the frame cache when the workbook, zoom and
-/// screen scale are those it was rendered for, else rendered now (see [`crate::chartcache`]).
-fn chart_prims(app: &SheetApp, p: &Painter, z: f32, wb: &Arc<Workbook>, si: usize, ci: usize, ch: &gridcraft_engine::model::Chart) -> Arc<[Prim]> {
+/// The primitives and interactive regions of chart `ci` of sheet `si`: from the frame cache when
+/// the workbook, zoom and screen scale are those it was rendered for, else rendered now.
+fn chart_prims(
+    app: &SheetApp,
+    p: &Painter,
+    z: f32,
+    wb: &Arc<Workbook>,
+    si: usize,
+    ci: usize,
+    ch: &gridcraft_engine::model::Chart,
+) -> (Arc<[Prim]>, gridcraft_chart::ChartRegions) {
     // Only the active document's own workbook is cached: anything else cannot be tied to a uid.
     let Some(d) = app.session.active().filter(|d| Arc::ptr_eq(&d.wb, wb)) else {
-        return render_chart(p, z, wb, si, ch).into();
+        let (prims, regions) = render_chart(p, z, wb, si, ch);
+        return (prims.into(), regions);
     };
     // A series that calls NOW or RAND, directly or through a defined name, must be evaluated
     // again on every paint.
     if gridcraft_chart::has_volatile_series(wb, si, ch) {
-        return render_chart(p, z, wb, si, ch).into();
+        let (prims, regions) = render_chart(p, z, wb, si, ch);
+        return (prims.into(), regions);
     }
     let mut cache = app.chart_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.get(d.uid, wb, si, ci, (z, p.ctx().pixels_per_point()), || render_chart(p, z, wb, si, ch))
+    cache.get_with_regions(d.uid, wb, si, ci, (z, p.ctx().pixels_per_point()), || render_chart(p, z, wb, si, ch))
+}
+
+/// Which axis label strip (if any) sheet-space point `p` landed on inside chart `chart_id`.
+pub fn chart_axis_at(app: &SheetApp, geo: &Geo, sh: &Sheet, chart_id: u32, p: Pos2) -> Option<crate::grid::ChartAxisTarget> {
+    if !geo.cells.contains(p) || geo.z <= 0.0 {
+        return None;
+    }
+    let (ci, ch) = sh.charts.iter().enumerate().find(|(_, c)| c.id == chart_id)?;
+    let r = anchor_rect(geo, sh, &ch.anchor);
+    if !r.contains(p) {
+        return None;
+    }
+    let regions = app
+        .session
+        .active()
+        .and_then(|d| {
+            let si = d.wb.active_sheet();
+            let cache = app.chart_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.regions(d.uid, &d.wb, si, ci).or_else(|| {
+                let data = gridcraft_chart::resolve(&d.wb, si, ch);
+                let (_, regs) = gridcraft_chart::render_with_regions(
+                    ch,
+                    &data,
+                    ch.anchor.width.max(1.0),
+                    ch.anchor.height.max(1.0),
+                    &gridcraft_chart::ApproxMeasure,
+                    &ChartLabels::default(),
+                );
+                Some(regs)
+            })
+        })
+        .unwrap_or_default();
+    let lx = (p.x - r.left()) / geo.z;
+    let ly = (p.y - r.top()) / geo.z;
+    let hit_box = |b: [f32; 4]| lx >= b[0] && lx <= b[0] + b[2] && ly >= b[1] && ly <= b[1] + b[3];
+    if regions.x_axis.is_some_and(hit_box) {
+        return Some(crate::grid::ChartAxisTarget::X);
+    }
+    if regions.y_axis.is_some_and(hit_box) {
+        return Some(crate::grid::ChartAxisTarget::Y);
+    }
+    None
 }
 
 pub(crate) fn anchor_rect(geo: &Geo, sh: &Sheet, a: &Anchor) -> Rect {
@@ -362,11 +414,10 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
     // The grid paints the active workbook: its pictures are cached under it.
     let doc = app.session.active().map_or(0, |d| d.uid);
     for sp in &sh.shapes {
-        let vis = anchor_rect(geo, sh, &sp.anchor);
-        if !vis.intersects(p.clip_rect()) {
+        let r = anchor_rect(geo, sh, &sp.anchor);
+        if !r.intersects(p.clip_rect()) {
             continue;
         }
-        let r = shape_rect(geo, sh, sp);
         let start = p.add(egui::Shape::Noop);
         let mut label = true;
         let fill = sp.fill.resolve(&wb.theme).map(theme::color32).unwrap_or(Color32::TRANSPARENT);
@@ -433,7 +484,7 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
         if sp.rotation != 0.0 {
             turn_painted(p, start, r.center(), sp.rotation);
         }
-        done(start, vis);
+        done(start, r);
     }
     for im in &sh.images {
         let r = anchor_rect(geo, sh, &im.anchor);
@@ -459,8 +510,21 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
             p.rect_filled(r.translate(vec2(0.0, 1.5)), 2.0, Color32::from_black_alpha(18));
             p.rect_filled(r, 0.0, Tokens::get(p.ctx()).grid_bg);
         }
-        let prims = chart_prims(app, p, geo.z, wb, si, ci, ch);
-        paint_prims(&p.with_clip_rect(r.intersect(p.clip_rect())), r.min, &prims, geo.z);
+        let (prims, regions) = chart_prims(app, p, geo.z, wb, si, ci, ch);
+        let clip = p.with_clip_rect(r.intersect(p.clip_rect()));
+        paint_prims(&clip, r.min, &prims, geo.z);
+        if app.selected_chart() == Some(ch.id)
+            && let Some((_, axis)) = app.grid.chart_axis_focus.filter(|(cid, _)| *cid == ch.id)
+        {
+            let b = match axis {
+                crate::grid::ChartAxisTarget::X => regions.x_axis,
+                crate::grid::ChartAxisTarget::Y => regions.y_axis,
+            };
+            if let Some([rx, ry, rw, rh]) = b {
+                let ar = Rect::from_min_size(pos2(r.left() + rx * geo.z, r.top() + ry * geo.z), vec2(rw * geo.z, rh * geo.z));
+                clip.rect_stroke(ar, 2.0, Stroke::new(1.5, Tokens::get(p.ctx()).accent), StrokeKind::Inside);
+            }
+        }
         done(start, r);
     }
     paint_slicers(app, p, geo, wb, si, sh);
@@ -696,20 +760,9 @@ pub fn chart_data_handle(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Opti
         .map(|(h, _)| (id, data.values, h))
 }
 
-/// The unturned drawing box of `sp` in logical coordinates. Group members whose own rotation is
-/// in a quarter-turn range store their axis-swapped `leaf_box` in `sp.anchor`, so swap width and
-/// height back around the centre before drawing, hit-testing or framing with `sp.rotation`.
-fn shape_rect(geo: &Geo, sh: &Sheet, sp: &gridcraft_engine::model::Shape) -> Rect {
-    let r = anchor_rect(geo, sh, &sp.anchor);
-    if sh.shape_anchor_swaps_axes(sp.id) { Rect::from_center_size(r.center(), vec2(r.height(), r.width())) } else { r }
-}
-
 /// Where object `o` sits on the sheet (logical coordinates), when it exists on `sh`.
 pub fn object_rect(geo: &Geo, sh: &Sheet, o: ObjRef) -> Option<Rect> {
-    match o.kind {
-        ObjKind::Shape | ObjKind::Equation => sh.shapes.iter().find(|s| s.id == o.id).map(|s| shape_rect(geo, sh, s)),
-        _ => sh.object_anchor(o).map(|a| anchor_rect(geo, sh, &a)),
-    }
+    sh.object_anchor(o).map(|a| anchor_rect(geo, sh, &a))
 }
 
 /// Resize handle (0..8) of the selected floating object under `p`, or `None`.
@@ -767,7 +820,7 @@ pub fn hit_object(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(Obj
         }
     }
     for s in sh.shapes.iter().rev() {
-        let r = shape_rect(geo, sh, s);
+        let r = anchor_rect(geo, sh, &s.anchor);
         if r.expand(3.0).contains(crate::frame::turn(p, r.center(), -s.rotation)) {
             let kind = if s.kind == ShapeKind::Equation { ObjKind::Equation } else { ObjKind::Shape };
             return Some((ObjRef::new(kind, s.id), r));
@@ -983,64 +1036,5 @@ pub(crate) mod tests {
         assert_eq!(shape_default_text_color(&sp, &wb), Color32::WHITE);
         sp.fill = Color::Auto;
         assert_eq!(shape_default_text_color(&sp, &wb), Color32::BLACK);
-    }
-
-    #[test]
-    fn grouped_quarter_turned_shape_unswaps_for_layout_and_hit_test() {
-        use gridcraft_engine::core::CellRef;
-        use gridcraft_engine::model::{AnchorMode, Color, DrawingGroup, DrawingRef, Shape, ShapeFormat, ShapeKind, ShapeTextAlign, ShapeTextAnchor};
-        let mut session = gridcraft_engine::Session::new();
-        session.new_workbook();
-        let mut app = SheetApp::new(session, Default::default());
-        {
-            let d = app.session.doc_mut().unwrap();
-            let sh = std::sync::Arc::make_mut(&mut d.wb).sheet_mut(0).unwrap();
-            // Turned 28×140 visual box at (100, 100), rotated 270° inside a group.
-            let anchor = Anchor { cell: CellRef::new(0, 0), dx: 100.0, dy: 100.0, width: 28.0, height: 140.0, mode: AnchorMode::MoveAndSize };
-            sh.shapes.push(Shape {
-                id: 1,
-                kind: ShapeKind::TextBox,
-                anchor,
-                fill: Color::Auto,
-                line: Color::Auto,
-                text: "Event Count".into(),
-                format: ShapeFormat {
-                    font_size: Some(9.0),
-                    align: Some(ShapeTextAlign::Center),
-                    anchor: Some(ShapeTextAnchor::Middle),
-                    no_line: true,
-                    ..Default::default()
-                },
-                rotation: 270.0,
-                math: Default::default(),
-            });
-            sh.groups.push(DrawingGroup {
-                id: 2,
-                name: "Group 1".into(),
-                anchor,
-                child_offset: (0, 0),
-                child_extent: (0, 0),
-                rotation: 0,
-                flip: (false, false),
-                member_rotations: vec![(DrawingRef::Shape(1), 16_200_000)],
-                file: None,
-                members: vec![DrawingRef::Shape(1)],
-            });
-        }
-        let wb = app.session.active().unwrap().wb.clone();
-        let sh = wb.active().unwrap();
-        let geo = Geo::new(sh, Rect::from_min_max(pos2(0.0, 0.0), pos2(600.0, 600.0)), egui::Vec2::ZERO);
-        let sp = &sh.shapes[0];
-        let vis = anchor_rect(&geo, sh, &sp.anchor);
-        let r = shape_rect(&geo, sh, sp);
-        // Center stays put; width and height unswap from the narrow vertical visual box to the wide unturned box.
-        assert_eq!(r.center(), vis.center());
-        assert_eq!(r.size(), vec2(vis.height(), vis.width()));
-        assert!((r.width() / r.height() - 5.0).abs() < 1e-4);
-        // Hit-test hits inside the vertical visual strip and misses to the side where an
-        // unrotated wide box would reach.
-        let reach = vis.height() * 0.4;
-        assert!(hit_object(&app, &geo, sh, vis.center() + vec2(0.0, -reach)).is_some());
-        assert!(hit_object(&app, &geo, sh, vis.center() + vec2(-reach, 0.0)).is_none());
     }
 }

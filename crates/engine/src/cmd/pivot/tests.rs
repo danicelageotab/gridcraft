@@ -1230,6 +1230,28 @@ fn pivot_chart_series_styles_follow_their_items_across_filters() {
 }
 
 #[test]
+fn pivot_chart_dropped_styles_do_not_collide_on_joined_dash_keys() {
+    use gridcraft_model::{Color, PivotSeriesStyle};
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Product"], "values": ["Sales"]})).unwrap();
+    s.execute("insert.pivotChart", json!({"pivot": "B5"})).unwrap();
+    let key_a = vec!["A - B".to_string(), "C".to_string()];
+    let key_b = vec!["A".to_string(), "B - C".to_string()];
+    let style_b = PivotSeriesStyle { color: Some(Color::Rgb(0xEA184D)), ..Default::default() };
+    {
+        let d = s.doc_mut().unwrap();
+        let si = d.wb.active_sheet();
+        let ch = std::sync::Arc::make_mut(&mut d.wb).sheet_mut(si).unwrap().charts.last_mut().unwrap();
+        ch.pivot_label_formats = vec![(key_a.clone(), "0.0%".to_string())];
+        ch.pivot_series_styles = vec![(key_b.clone(), style_b.clone())];
+    }
+    s.execute("pivot.refresh", json!({})).unwrap();
+    let ch = pivot_chart(&s);
+    assert_eq!(ch.pivot_label_formats, vec![(key_a, "0.0%".to_string())]);
+    assert_eq!(ch.pivot_series_styles, vec![(key_b, style_b)]);
+}
+
+#[test]
 fn pivot_chart_errors() {
     let mut s = sales();
     // No PivotTable yet.

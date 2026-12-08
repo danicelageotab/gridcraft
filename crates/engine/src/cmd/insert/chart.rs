@@ -367,6 +367,8 @@ pub fn build_chart(s: &Session, p: &Json) -> Result<(usize, Chart)> {
         by_rows,
         pivot: None,
         axis_number_formats: Default::default(),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
         pivot_series_styles: Vec::new(),
         area_style: Default::default(),
@@ -406,6 +408,56 @@ pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
             _ => Err(bad("quartiles", "expected exclusive or inclusive")),
         })
         .transpose()?;
+    let opt_font = |key: &str| -> Result<Option<Option<f32>>> {
+        match p.get(key) {
+            None => Ok(None),
+            Some(Json::Null) => Ok(Some(None)),
+            Some(v) => v
+                .as_f64()
+                .filter(|n| n.is_finite() && (4.0..=72.0).contains(n))
+                .map(|pt| Some(Some(pt as f32)))
+                .ok_or_else(|| bad(key, "expected font size in 4..=72 points or null")),
+        }
+    };
+    let x_font = opt_font("xAxisFontSize")?;
+    let y_font = opt_font("yAxisFontSize")?;
+    let x_rot = match p.get("xAxisRotation") {
+        None => None,
+        Some(Json::Null) => Some(None),
+        Some(v) => Some(Some(
+            v.as_f64()
+                .filter(|n| n.is_finite() && (-90.0..=90.0).contains(n))
+                .map(|n| n as f32)
+                .ok_or_else(|| bad("xAxisRotation", "expected angle in degrees (-90..=90) or null"))?,
+        )),
+    };
+    let x_align = match p.get("xAxisAlign") {
+        None => None,
+        Some(Json::Null) => Some(None),
+        Some(v) => match v.as_str() {
+            Some("auto") => Some(None),
+            Some("left") => Some(Some(gridcraft_model::AxisLabelAlign::Left)),
+            Some("center") => Some(Some(gridcraft_model::AxisLabelAlign::Center)),
+            Some("right") => Some(Some(gridcraft_model::AxisLabelAlign::Right)),
+            _ => return Err(bad("xAxisAlign", "expected left, center, right, auto or null")),
+        },
+    };
+    let x_skip = match p.get("xAxisLabelSkip") {
+        None => None,
+        Some(Json::Null) => Some(None),
+        Some(v) => match v.as_u64() {
+            Some(n) if n >= 1 => Some(Some((n.min(1000)) as u32)),
+            _ => return Err(bad("xAxisLabelSkip", "expected positive integer or null")),
+        },
+    };
+    let x_hide = match p.get("xAxisHideLabels") {
+        None => None,
+        Some(v) => Some(v.as_bool().ok_or_else(|| bad("xAxisHideLabels", "expected boolean"))?),
+    };
+    let y_hide = match p.get("yAxisHideLabels") {
+        None => None,
+        Some(v) => Some(v.as_bool().ok_or_else(|| bad("yAxisHideLabels", "expected boolean"))?),
+    };
     edit(s, |cx| {
         let sh = cx.sheet_mut(si)?;
         let Some(c) = sh.charts.get_mut(ci) else { return Ok(Json::Null) };
@@ -461,6 +513,27 @@ pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
         }
         if let Some(t) = p.get("yTitle") {
             c.y_title = t.as_str().map(str::to_string);
+        }
+        if let Some(sz) = x_font {
+            c.x_axis.font_size = sz;
+        }
+        if let Some(rot) = x_rot {
+            c.x_axis.rotation = rot;
+        }
+        if let Some(al) = x_align {
+            c.x_axis.align = al;
+        }
+        if let Some(skip) = x_skip {
+            c.x_axis.tick_label_skip = skip;
+        }
+        if let Some(hide) = x_hide {
+            c.x_axis.hide_labels = hide;
+        }
+        if let Some(sz) = y_font {
+            c.y_axis.font_size = sz;
+        }
+        if let Some(hide) = y_hide {
+            c.y_axis.hide_labels = hide;
         }
         if let Some(at) = at {
             c.anchor.cell = at;

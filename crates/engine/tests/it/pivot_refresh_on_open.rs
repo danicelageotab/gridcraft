@@ -295,47 +295,28 @@ fn refresh_on_open_keeps_single_value_pivot_chart_series_styles() {
 }
 
 #[test]
-fn print_pdf_unswaps_grouped_quarter_turned_shape_text_box() {
-    use gridcraft_model::{Anchor, AnchorMode, Color, DrawingGroup, DrawingRef, Shape, ShapeFormat, ShapeKind, ShapeTextAlign, ShapeTextAnchor};
+fn refresh_on_open_keeps_single_value_pivot_chart_styles_when_row_item_is_named_total() {
+    use gridcraft_model::Color;
     let mut s = Session::new();
     s.new_workbook();
+    let values = vec![json!(["Name", "Amount"]), json!(["Total", "10"]), json!(["Alpha", "20"]), json!(["Beta", "30"])];
+    s.execute("range.setValues", json!({"range": "A1", "values": values})).unwrap();
+    s.execute(
+        "insert.pivotTable",
+        json!({"source": "Sheet1!$A$1:$B$4", "destination": "Sheet1!E1", "rows": ["Name"], "values": [{"field": "Amount", "func": "sum"}]}),
+    )
+    .unwrap();
+    s.execute("insert.pivotChart", json!({"pivot": "E1"})).unwrap();
     {
         let d = s.doc_mut().unwrap();
-        let sh = std::sync::Arc::make_mut(&mut d.wb).sheet_mut(0).unwrap();
-        // Grouped 270°-rotated Y-axis title: stored at its turned 28×140 visual box.
-        let anchor = Anchor { cell: CellRef::new(2, 1), dx: 0.0, dy: 0.0, width: 28.0, height: 140.0, mode: AnchorMode::MoveAndSize };
-        sh.shapes.push(Shape {
-            id: 1,
-            kind: ShapeKind::TextBox,
-            anchor,
-            fill: Color::Auto,
-            line: Color::Auto,
-            text: "Event Count".into(),
-            format: ShapeFormat {
-                font_size: Some(9.0),
-                align: Some(ShapeTextAlign::Center),
-                anchor: Some(ShapeTextAnchor::Middle),
-                no_line: true,
-                ..Default::default()
-            },
-            rotation: 270.0,
-            math: Default::default(),
-        });
-        sh.groups.push(DrawingGroup {
-            id: 2,
-            name: "Group 1".into(),
-            anchor,
-            child_offset: (0, 0),
-            child_extent: (0, 0),
-            rotation: 0,
-            flip: (false, false),
-            member_rotations: vec![(DrawingRef::Shape(1), 16_200_000)],
-            file: None,
-            members: vec![DrawingRef::Shape(1)],
-        });
+        let ch = std::sync::Arc::make_mut(&mut d.wb).sheet_mut(0).unwrap().charts.last_mut().unwrap();
+        ch.series[0].color = Some(Color::Rgb(0xD4E9B1));
     }
-    let res = s.execute("file.exportPdf", json!({})).unwrap();
-    let pdf = io::base64_decode(res["base64"].as_str().unwrap()).unwrap();
-    let text = String::from_utf8_lossy(&pdf);
-    assert!(text.contains("(Event Count)"), "expected Event Count on a single PDF text run, not wrapped into narrow lines");
+    let saved = io::save_bytes(&s.doc().unwrap().wb, "r.xlsx").unwrap();
+    let bytes = edit_parts(&saved, "xl/charts/chart", |x| x.replace("<c:v>Sum of Amount</c:v>", "<c:v>Total</c:v>"));
+    let (wb, dirty, warnings) = open(&bytes);
+    assert!(!dirty && warnings.is_empty(), "{warnings:?}");
+    let ch = &wb.sheet(0).unwrap().charts[0];
+    assert_eq!(ch.series.len(), 1);
+    assert_eq!(ch.series[0].color, Some(Color::Rgb(0xD4E9B1)));
 }

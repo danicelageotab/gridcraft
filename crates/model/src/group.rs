@@ -91,10 +91,9 @@ pub struct DrawingGroup {
     #[serde(default, skip_serializing_if = "is_default")]
     pub rotation: i64,
     /// The rotations (`a:xfrm rot`) of the charts, pictures and shapes in the group that have
-    /// one, kept for saving. Group layout stores quarter-turned members (45°–135° or 225°–315°)
-    /// in their axis-swapped box about the centre, as Excel measures them when sizing a group;
-    /// pictures are drawn unrotated in that box, while shapes swap it back and rotate by
-    /// `Shape::rotation`.
+    /// one, kept for saving. They are drawn unrotated: in their own box, or, turned about a
+    /// quarter (45°–135° or 225°–315°), in that box swapped about its centre, as Excel measures
+    /// them when it sizes a group.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_rotations: Vec<(DrawingRef, i64)>,
     /// The source transform and member coordinates, when imported from DrawingML. This is
@@ -442,15 +441,6 @@ impl Sheet {
         }
     }
 
-    /// Whether shape `id` belongs to a group whose layout stored its `anchor` with width and
-    /// height swapped for its quarter-turn rotation (`leaf_box`). Drawing, hit-testing and
-    /// printing rotate the unturned box by `Shape::rotation` about its centre, so they swap
-    /// width and height back around the centre first.
-    pub fn shape_anchor_swaps_axes(&self, id: u32) -> bool {
-        let r = DrawingRef::Shape(id);
-        self.groups.iter().any(|g| g.member_rotations.iter().any(|&(m, rot)| m == r && crate::group_projection::leaf_swaps_axes(rot)))
-    }
-
     pub(crate) fn drawing_anchor_mut(&mut self, r: DrawingRef) -> Option<&mut Anchor> {
         match r {
             DrawingRef::Chart(id) => self.charts.iter_mut().find(|o| o.id == id).map(|o| &mut o.anchor),
@@ -623,22 +613,5 @@ mod tests {
         sh.transform_group(4, r, ObjectRect { x: r.x - 120.0, ..r });
         assert_eq!(sh.drawing_rect(DrawingRef::Group(4)).map(|r| r.x), Some(30.0));
         assert_eq!(sh.drawing_group(5).map(|g| sh.anchor_rect(&g.anchor).x), Some(0.0));
-    }
-
-    #[test]
-    fn shape_anchor_swaps_axes_only_for_grouped_quarter_turns() {
-        let mut sh = sheet_with_nested_group();
-        assert!(!sh.shape_anchor_swaps_axes(1));
-        assert!(!sh.shape_anchor_swaps_axes(99));
-        if let Some(g) = sh.groups.iter_mut().find(|g| g.id == 4) {
-            g.member_rotations = vec![
-                (DrawingRef::Shape(1), 16_200_000), // 270°
-                (DrawingRef::Shape(2), 10_800_000), // 180°
-                (DrawingRef::Shape(3), 5_400_000),  // 90°
-            ];
-        }
-        assert!(sh.shape_anchor_swaps_axes(1));
-        assert!(!sh.shape_anchor_swaps_axes(2));
-        assert!(sh.shape_anchor_swaps_axes(3));
     }
 }

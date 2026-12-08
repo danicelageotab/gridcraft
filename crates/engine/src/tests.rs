@@ -9573,6 +9573,8 @@ fn a_multi_level_pivot_chart_draws_one_label_per_point_after_saves() {
         first_slice_angle: 0,
         hole_size: 50,
         axis_number_formats: Default::default(),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
         pivot_series_styles: Vec::new(),
         area_style: Default::default(),
@@ -11341,6 +11343,54 @@ fn convert_to_number_turns_numbers_stored_as_text_into_numbers() {
     s.execute("selection.set", json!({"range": "A2"})).unwrap();
     assert_eq!(s.execute("formulas.convertToNumber", json!({})).unwrap()["converted"], 1);
     assert_eq!(value(&mut s, "A1"), json!("123"));
+}
+
+#[test]
+fn pivot_table_numeric_and_percent_text_cells_are_not_flagged_as_number_stored_as_text() {
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Asset", "RawRisk"], ["Truck 1", 0.1772], ["Truck 2", 0.0645]]})).unwrap();
+    s.execute("cell.set", json!({"cell": "C1", "input": "Collision risk"})).unwrap();
+    s.execute("cell.set", json!({"cell": "C2", "input": "=TEXT(B2,\"#,##0.00%\")"})).unwrap();
+    s.execute("cell.set", json!({"cell": "C3", "input": "=TEXT(B3,\"#,##0.00%\")"})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A1:C3", "destination": "E1", "rows": ["Asset", "Collision risk"], "layout": "tabular"}))
+        .unwrap();
+    // Ordinary percent-text constant outside the PivotTable is still flagged and quote-prefixed.
+    s.execute("cell.set", json!({"cell": "E10", "input": "'17.72%"})).unwrap();
+
+    let pivot_pct = {
+        let d = s.doc().unwrap();
+        let sh = d.wb.active().unwrap();
+        let report = sh.pivots[0].last_range.expect("pivot rendered");
+        let (at, _) =
+            sh.cells.iter_range(report).find(|(_, cell)| cell.value == Value::text("17.72%")).expect("pivot row label holds formatted percent text");
+        assert_eq!(crate::cmd::formulas::number_stored_as_text(sh, at), None, "PivotTable cell must not be flagged");
+        assert_eq!(crate::display::edit_text(&d.wb, sh, at), "17.72%", "PivotTable formula bar omits synthetic quote prefix");
+        let outside = CellRef::parse("E10").unwrap();
+        assert_eq!(crate::cmd::formulas::number_stored_as_text(sh, outside), Some(0.1772));
+        assert_eq!(crate::display::edit_text(&d.wb, sh, outside), "'17.72%");
+        at
+    };
+
+    // Convert to Number over the PivotTable itself is a no-op (does not error on PivotTable protection).
+    let only_pivot = s.execute("formulas.convertToNumber", json!({"range": pivot_pct.a1()})).unwrap();
+    assert_eq!(only_pivot["converted"], 0);
+    // Convert to Number over a range spanning both the PivotTable and an ordinary cell converts only the ordinary cell.
+    let mixed = s.execute("formulas.convertToNumber", json!({"range": "E1:G10"})).unwrap();
+    assert_eq!(mixed["converted"], 1);
+    assert_eq!(s.execute("cell.get", json!({"cell": "E10"})).unwrap()["value"], json!(0.1772));
+    assert_eq!(s.execute("cell.get", json!({"cell": pivot_pct.a1()})).unwrap()["value"], json!("17.72%"));
+
+    // Unimported PivotTable report areas are excluded the same way.
+    s.execute("cell.set", json!({"cell": "I2", "input": "'6.45%"})).unwrap();
+    {
+        let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+        wb.sheet_mut(0).unwrap().unimported_pivots.push(gridcraft_core::RangeRef::parse("I1:I4").unwrap());
+    }
+    let d = s.doc().unwrap();
+    let sh = d.wb.active().unwrap();
+    let unimported = CellRef::parse("I2").unwrap();
+    assert_eq!(crate::cmd::formulas::number_stored_as_text(sh, unimported), None);
+    assert_eq!(crate::display::edit_text(&d.wb, sh, unimported), "6.45%");
 }
 
 #[test]
@@ -13257,4 +13307,72 @@ fn xlsx_shared_aggregate_filtered_div_matches_non_shared_cells() {
     let val = |a1: &str| sh.value(CellRef::parse(a1).unwrap());
     assert_eq!([val("G30"), val("H30"), val("I30")], [Value::Number(170.0), Value::Number(1700.0), Value::Number(17000.0)]);
     assert_eq!([val("G30"), val("H30"), val("I30")], [val("G31"), val("H31"), val("I31")]);
+}
+
+#[test]
+fn chart_set_updates_and_resets_axis_style_properties() {
+    use gridcraft_model::AxisLabelAlign;
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("cell.set", json!({"cell": "A1", "value": "Asset"})).unwrap();
+    s.execute("cell.set", json!({"cell": "B1", "value": "Risk"})).unwrap();
+    s.execute("cell.set", json!({"cell": "A2", "value": "Truck 1"})).unwrap();
+    s.execute("cell.set", json!({"cell": "B2", "value": 42})).unwrap();
+    s.execute("cell.set", json!({"cell": "A3", "value": "Truck 2"})).unwrap();
+    s.execute("cell.set", json!({"cell": "B3", "value": 75})).unwrap();
+    let r = s.execute("insert.chart", json!({"range": "A1:B3", "type": "column"})).unwrap();
+    let id = r["chart"].as_u64().unwrap();
+
+    s.execute(
+        "chart.set",
+        json!({
+            "chart": id,
+            "xAxisFontSize": 8.0,
+            "xAxisRotation": -45,
+            "xAxisAlign": "left",
+            "xAxisLabelSkip": 1,
+            "xAxisHideLabels": false,
+            "yAxisFontSize": 10.5,
+            "yAxisHideLabels": true
+        }),
+    )
+    .unwrap();
+    let ch = &s.doc().unwrap().wb.active().unwrap().charts[0];
+    assert_eq!(ch.x_axis.font_size, Some(8.0));
+    assert_eq!(ch.x_axis.rotation, Some(-45.0));
+    assert_eq!(ch.x_axis.align, Some(AxisLabelAlign::Left));
+    assert_eq!(ch.x_axis.tick_label_skip, Some(1));
+    assert!(!ch.x_axis.hide_labels);
+    assert_eq!(ch.y_axis.font_size, Some(10.5));
+    assert!(ch.y_axis.hide_labels);
+
+    // Null resets optional axis properties back to Auto.
+    s.execute(
+        "chart.set",
+        json!({
+            "chart": id,
+            "xAxisFontSize": null,
+            "xAxisRotation": null,
+            "xAxisAlign": "center",
+            "xAxisLabelSkip": null,
+            "yAxisFontSize": null,
+            "yAxisHideLabels": false
+        }),
+    )
+    .unwrap();
+    let ch = &s.doc().unwrap().wb.active().unwrap().charts[0];
+    assert_eq!(ch.x_axis.font_size, None);
+    assert_eq!(ch.x_axis.rotation, None);
+    assert_eq!(ch.x_axis.align, Some(AxisLabelAlign::Center));
+    assert_eq!(ch.x_axis.tick_label_skip, None);
+    assert_eq!(ch.y_axis.font_size, None);
+    assert!(!ch.y_axis.hide_labels);
+    s.execute("chart.set", json!({"chart": id, "xAxisAlign": null})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.active().unwrap().charts[0].x_axis.align, None);
+
+    // Invalid values are rejected cleanly.
+    assert!(s.execute("chart.set", json!({"chart": id, "xAxisFontSize": 2.0})).is_err());
+    assert!(s.execute("chart.set", json!({"chart": id, "xAxisRotation": 180})).is_err());
+    assert!(s.execute("chart.set", json!({"chart": id, "xAxisAlign": "diagonal"})).is_err());
+    assert!(s.execute("chart.set", json!({"chart": id, "xAxisLabelSkip": 0})).is_err());
 }

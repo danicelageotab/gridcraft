@@ -1034,6 +1034,50 @@ pub struct AxisNumberFormats {
     /// The secondary value axis of a combo chart.
     pub y2: Option<String>,
 }
+
+/// Category-axis label alignment (`c:lblAlgn` in OOXML).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AxisLabelAlign {
+    #[default]
+    Center,
+    Left,
+    Right,
+}
+
+/// Visual formatting and label layout for one chart axis (`c:catAx` / `c:valAx` / `c:dateAx`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AxisStyle {
+    /// Explicit label font size in points (`c:txPr` `a:defRPr/@sz` / 100); `None` uses the default (9 pt).
+    pub font_size: Option<f32>,
+    /// Explicit label rotation in degrees clockwise in screen space (`-90.0..=90.0`):
+    /// `-45` tilts up-right, `-90` reads bottom-to-top (`vert270`), `+90` reads top-to-bottom (`vert`),
+    /// `0` forces horizontal. `None` = automatic (horizontal when labels fit, else angled).
+    pub rotation: Option<f32>,
+    /// Horizontal alignment of category labels (`c:lblAlgn`: `ctr`, `l`, `r`); `None` = center.
+    pub align: Option<AxisLabelAlign>,
+    /// Explicit interval between category labels (`c:tickLblSkip`): `Some(1)` shows every label; `None` = automatic.
+    pub tick_label_skip: Option<u32>,
+    /// Hide axis tick labels (`c:tickLblPos val="none"`).
+    pub hide_labels: bool,
+}
+
+impl AxisStyle {
+    /// Whether every option is at its default (automatic) setting.
+    pub fn is_default(&self) -> bool {
+        self.font_size.is_none() && self.rotation.is_none() && self.align.is_none() && self.tick_label_skip.is_none() && !self.hide_labels
+    }
+
+    /// Clamps a positive finite font size in points into a safe printable range (4–72 pt).
+    pub fn clamp_font_size(pt: f32) -> Option<f32> {
+        (pt.is_finite() && pt > 0.0).then(|| pt.clamp(4.0, 72.0))
+    }
+
+    /// Clamps a finite rotation angle in degrees into Excel's -90°..=+90° range.
+    pub fn clamp_rotation(deg: f32) -> Option<f32> {
+        deg.is_finite().then(|| deg.clamp(-90.0, 90.0))
+    }
+}
 impl Trendline {
     /// Longest forward / backward forecast kept from a file or a command, in x units. Excel's own
     /// limit is unconfirmed; the renderer additionally bounds the forecast by the plot's slot budget.
@@ -1099,6 +1143,12 @@ pub struct Chart {
     pub pivot: Option<String>,
     #[serde(default)]
     pub axis_number_formats: AxisNumberFormats,
+    /// Formatting and label layout for the horizontal (category / primary X) axis.
+    #[serde(default)]
+    pub x_axis: AxisStyle,
+    /// Formatting and label layout for the primary vertical (value / Y) axis.
+    #[serde(default)]
+    pub y_axis: AxisStyle,
     /// A PivotChart's typed data label formats by series items (column items, then the value
     /// field when there are several), as of its last refresh. A refresh that drops series keeps
     /// theirs here, so they come back with their format. Only the current series' formats are
@@ -2148,6 +2198,8 @@ mod series_kind_tests {
             by_rows: false,
             pivot: None,
             axis_number_formats: Default::default(),
+            x_axis: Default::default(),
+            y_axis: Default::default(),
             pivot_label_formats: Vec::new(),
             pivot_series_styles: Vec::new(),
             area_style: Default::default(),
@@ -2316,6 +2368,8 @@ mod tests {
             by_rows: false,
             pivot: None,
             axis_number_formats: Default::default(),
+            x_axis: Default::default(),
+            y_axis: Default::default(),
             pivot_label_formats: Default::default(),
             pivot_series_styles: Default::default(),
             area_style: Default::default(),

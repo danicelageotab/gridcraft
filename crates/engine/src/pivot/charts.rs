@@ -313,6 +313,10 @@ pub(super) struct ChartFormats {
     /// PivotChart read from a file) or for a single-value PivotChart with no column fields; see
     /// [`rebind_charts`] for when they are kept by position.
     by_position: Option<Vec<SeriesFormat>>,
+    /// Whether the chart is a single-value PivotChart with no column fields (no column filter can
+    /// swap series, so a row item matching a caption like `"Total"` must not block positional
+    /// fallback).
+    single_value: bool,
 }
 
 /// The items of the pivot's row and column fields, counting the ones a filter hides.
@@ -377,14 +381,14 @@ pub(super) fn chart_label_formats(
                 if current.iter().any(|(c, _)| same_items(c, k, value_item)) {
                     continue;
                 }
-                if let Some((_, existing)) = dropped.iter_mut().find(|(dk, _)| same_items(dk, k, value_item)) {
+                if let Some((_, existing)) = dropped.iter_mut().find(|(dk, _)| dk == k) {
                     existing.style = Some(st.clone());
                 } else {
                     dropped.push((k.clone(), SeriesFormat { label_number_format: None, style: Some(st.clone()) }));
                 }
             }
             let current_len = current.len();
-            ChartFormats { keyed: current.into_iter().chain(dropped).collect(), current: current_len, by_position }
+            ChartFormats { keyed: current.into_iter().chain(dropped).collect(), current: current_len, by_position, single_value }
         })
         .collect()
 }
@@ -442,11 +446,12 @@ pub(super) fn rebind_charts(
                         .map(|(_, f)| f)
                 })
                 .collect();
-            let by_position = fmts.by_position.as_ref().is_some_and(|p| p.len() == items.len() && matched.iter().all(Option::is_none)) && {
-                let labels = pivot_labels.get_or_insert_with(|| pivot_items(wb, pt, pivot_sheet));
-                let value_name = |x: &String| pt.values.iter().any(|v| v.name == *x);
-                !fmts.keyed.iter().take(fmts.current).any(|(k, _)| k.iter().any(|x| labels.contains(x)) || k.iter().all(value_name))
-            };
+            let by_position = fmts.by_position.as_ref().is_some_and(|p| p.len() == items.len() && matched.iter().all(Option::is_none))
+                && (fmts.single_value || {
+                    let labels = pivot_labels.get_or_insert_with(|| pivot_items(wb, pt, pivot_sheet));
+                    let value_name = |x: &String| pt.values.iter().any(|v| v.name == *x);
+                    !fmts.keyed.iter().take(fmts.current).any(|(k, _)| k.iter().any(|x| labels.contains(x)) || k.iter().all(value_name))
+                });
             let f = match (by_position, &fmts.by_position) {
                 (true, Some(p)) => p.clone(),
                 _ => matched.into_iter().map(|f| f.cloned().unwrap_or_default()).collect(),
