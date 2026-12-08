@@ -320,3 +320,69 @@ fn refresh_on_open_keeps_single_value_pivot_chart_styles_when_row_item_is_named_
     assert_eq!(ch.series.len(), 1);
     assert_eq!(ch.series[0].color, Some(Color::Rgb(0xD4E9B1)));
 }
+
+#[test]
+fn refresh_on_open_single_item_multi_select_report_filter_shows_item_label() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({
+            "range": "A1",
+            "values": [
+                ["Item", "Include", "Events"],
+                ["Alpha", "=IF(C2>0,TRUE,FALSE)", "0"],
+                ["Beta", "=IF(C3>0,TRUE,FALSE)", "0"]
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute(
+        "insert.pivotTable",
+        json!({
+            "source": "Sheet1!$A$1:$C$3",
+            "destination": "Sheet1!E1",
+            "rows": ["Item"],
+            "filters": ["Include"],
+            "values": [{"field": "Events", "func": "sum"}]
+        }),
+    )
+    .unwrap();
+    // Plain (single-select) unfiltered report filter shows "(All)" even with 1 distinct item.
+    assert_eq!(s.doc().unwrap().wb.sheet(0).unwrap().value(CellRef::parse("F1").unwrap()), Value::text("(All)"));
+
+    let saved = io::save_bytes(&s.doc().unwrap().wb, "speeding.xlsx").unwrap();
+    let bytes = edit_parts(&saved, "xl/pivotCache/pivotCacheDefinition", |x| x.replace(r#"refreshOnLoad="0""#, r#"refreshOnLoad="1""#));
+    let bytes_single = bytes.clone();
+    let bytes_multi =
+        edit_parts(&bytes, "xl/pivotTables/pivotTable", |x| x.replace(r#"axis="axisPage""#, r#"axis="axisPage" multipleItemSelectionAllowed="1""#));
+
+    // Without multipleItemSelectionAllowed="1", refresh-on-open keeps "(All)".
+    let (wb_single, _, warnings) = open(&bytes_single);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(wb_single.sheet(0).unwrap().value(CellRef::parse("F1").unwrap()), Value::text("(All)"));
+
+    // With multipleItemSelectionAllowed="1" and 1 distinct item (FALSE), Excel displays "FALSE".
+    let (mut wb_multi, _, warnings) = open(&bytes_multi);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(wb_multi.sheet(0).unwrap().value(CellRef::parse("F1").unwrap()), Value::text("FALSE"));
+
+    // Round-trip save and reopen keeps "FALSE".
+    let resaved = io::save_bytes(&wb_multi, "speeding_out.xlsx").unwrap();
+    let (wb_rt, _, warnings) = open(&resaved);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(wb_rt.sheet(0).unwrap().value(CellRef::parse("F1").unwrap()), Value::text("FALSE"));
+
+    // Once a second distinct item (TRUE) appears in the source and the pivot refreshes,
+    // both rows remain included (no false filter to FALSE) and the caption becomes "(All)".
+    wb_multi.sheet_mut(0).unwrap().cells.set(CellRef::parse("C2").unwrap(), Cell::value(Value::number(5.0)));
+    gridcraft_engine::calc::Calc::new().recalc_all(&mut wb_multi);
+    gridcraft_engine::pivot::refresh(&mut wb_multi, 0, 0, true).unwrap();
+    assert_eq!(wb_multi.sheet(0).unwrap().value(CellRef::parse("F1").unwrap()), Value::text("(All)"));
+    let grand = wb_multi.sheet(0).unwrap().pivots[0].last_range.unwrap();
+    assert_eq!(
+        wb_multi.sheet(0).unwrap().value(CellRef::new(grand.end.row, grand.start.col + 1)),
+        Value::number(5.0),
+        "new TRUE row must be included on refresh"
+    );
+}

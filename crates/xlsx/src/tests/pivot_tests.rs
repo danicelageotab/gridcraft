@@ -7224,3 +7224,69 @@ fn geoapp_1893_r7_m3_slicer_date_level_keeps_base_field_and_finer_base_field_is_
     pt2.filters.clear();
     assert!(!crate::pivot::can_share(&wb_cs, &wb_cs, &[(1, 0), (1, 1)], &slicer_fields), "Years vs Months base levels must not share");
 }
+
+#[test]
+fn page_field_multiple_item_selection_round_trips_without_page_item_attr() {
+    let mut wb = workbook();
+    {
+        let data = wb.sheet_mut(0).unwrap();
+        data.tables.clear();
+        data.cells.set(at("C1"), Cell::value(Value::text("Include")));
+        data.cells.set(at("C2"), Cell::value(Value::Bool(false)));
+        data.cells.set(at("C3"), Cell::value(Value::Bool(false)));
+    }
+    wb.sheet_mut(1).unwrap().pivots.truncate(1);
+    let cache_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" refreshOnLoad="1" recordCount="2">
+  <cacheSource type="worksheet"><worksheetSource ref="A1:D3" sheet="Data"/></cacheSource>
+  <cacheFields count="4">
+    <cacheField name="Region"><sharedItems count="2"><s v="East"/><s v="West"/></sharedItems></cacheField>
+    <cacheField name="Product"><sharedItems count="2"><s v="A"/><s v="B"/></sharedItems></cacheField>
+    <cacheField name="Include"><sharedItems count="1"><b v="0"/></sharedItems></cacheField>
+    <cacheField name="Units"><sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" minValue="3" maxValue="5"/></cacheField>
+  </cacheFields>
+</pivotCacheDefinition>"#;
+    let pt_multi = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="P" cacheId="1">
+  <location ref="A4:B6" firstHeaderRow="1" firstDataRow="1" firstDataCol="1" rowPageCount="1" colPageCount="1"/>
+  <pivotFields count="4">
+    <pivotField axis="axisRow" showAll="0"><items count="3"><item x="0"/><item x="1"/><item t="default"/></items></pivotField>
+    <pivotField showAll="0"/>
+    <pivotField axis="axisPage" multipleItemSelectionAllowed="1" showAll="0"><items count="2"><item x="0"/><item t="default"/></items></pivotField>
+    <pivotField dataField="1" showAll="0"/>
+  </pivotFields>
+  <rowFields count="1"><field x="0"/></rowFields>
+  <pageFields count="1"><pageField fld="2" hier="-1"/></pageFields>
+  <dataFields count="1"><dataField name="Sum of Units" fld="3"/></dataFields>
+</pivotTableDefinition>"#;
+
+    let back = repack_pivot1(&wb, cache_xml, pt_multi);
+    let page = back.sheet(1).unwrap().pivots[0].filters.iter().find(|f| f.source_col == "Include").expect("Include page filter");
+    assert_eq!(page.selected, None);
+    assert!(page.multiple_item_selection, "multipleItemSelectionAllowed=1 must be preserved");
+
+    // Round-trip: preserves multipleItemSelectionAllowed="1" and omits pageField/@item (MS-OE376 §2.1.806g).
+    let bytes = write_xlsx(&back).unwrap();
+    let parts = unzip(&bytes);
+    let pt_out = String::from_utf8(parts["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+    assert!(pt_out.contains(r#"axis="axisPage""#) && pt_out.contains(r#"multipleItemSelectionAllowed="1""#), "{pt_out}");
+    assert!(pt_out.contains(r#"<pageField fld="2" hier="-1"/>"#), "must not emit @item with multipleItemSelectionAllowed=1: {pt_out}");
+    let (back2, _) = read_xlsx(&bytes).unwrap();
+    let page2 = back2.sheet(1).unwrap().pivots[0].filters.iter().find(|f| f.source_col == "Include").unwrap();
+    assert_eq!(page2.selected, None);
+    assert!(page2.multiple_item_selection);
+
+    // Without multipleItemSelectionAllowed="1", the flag stays false.
+    let pt_single = pt_multi.replace(r#" multipleItemSelectionAllowed="1""#, "");
+    let back_single = repack_pivot1(&wb, cache_xml, &pt_single);
+    let page_single = back_single.sheet(1).unwrap().pivots[0].filters.iter().find(|f| f.source_col == "Include").unwrap();
+    assert!(!page_single.multiple_item_selection);
+
+    // Explicit single-item selection emits pageField/@item and omits multipleItemSelectionAllowed="1".
+    let mut explicit = back;
+    explicit.sheet_mut(1).unwrap().pivots[0].filters[0].selected = Some(vec!["FALSE".into()]);
+    let bytes_exp = write_xlsx(&explicit).unwrap();
+    let pt_exp = String::from_utf8(unzip(&bytes_exp)["xl/pivotTables/pivotTable1.xml"].clone()).unwrap();
+    assert!(pt_exp.contains(r#"<pageField fld="2" item="0" hier="-1"/>"#), "{pt_exp}");
+    assert!(!pt_exp.contains(r#"multipleItemSelectionAllowed="1""#), "{pt_exp}");
+}

@@ -2977,7 +2977,9 @@ fn write_pivot_fields(
         if !hide.is_empty() && hide.iter().all(|h| *h) {
             hide.iter_mut().for_each(|h| *h = false);
         }
-        if is_page && hide.iter().any(|h| *h) {
+        let page_filter = is_page.then(|| pages.iter().find(|(j, _)| *j == i).map(|(_, fl)| *fl)).flatten();
+        if is_page && (hide.iter().any(|h| *h) || page_filter.is_some_and(|fl| fl.multiple_item_selection && page_single_item_index(f, fl).is_none()))
+        {
             s.push_str(" multipleItemSelectionAllowed=\"1\"");
         }
         s.push_str(" showAll=\"0\"");
@@ -3135,6 +3137,23 @@ fn write_auto_sort_scope(
     s.push_str("</references></pivotArea></autoSortScope>");
 }
 
+fn page_single_item_index(cf: &CField, f: &PivotFilter) -> Option<usize> {
+    if let Some(ks) = &f.selected_keys
+        && ks.len() == 1
+        && let Some(one) = ks.first()
+    {
+        return cf.item_keys().iter().position(|k| k == one);
+    }
+    if f.selected_keys.is_none()
+        && let Some(sel) = &f.selected
+        && sel.len() == 1
+        && let Some(one) = sel.first()
+    {
+        return cf.item_labels().iter().position(|l| same(l, one));
+    }
+    None
+}
+
 fn write_page_fields(s: &mut String, c: &Cache, pages: &[(usize, &PivotFilter)]) {
     if pages.is_empty() {
         return;
@@ -3142,18 +3161,7 @@ fn write_page_fields(s: &mut String, c: &Cache, pages: &[(usize, &PivotFilter)])
     let _ = write!(s, "<pageFields count=\"{}\">", pages.len());
     for (i, f) in pages {
         let _ = write!(s, "<pageField fld=\"{i}\"");
-        if let Some(ks) = &f.selected_keys
-            && ks.len() == 1
-            && let Some(one) = ks.first()
-            && let Some(x) = c.fields.get(*i).and_then(|cf| cf.item_keys().iter().position(|k| k == one))
-        {
-            let _ = write!(s, " item=\"{x}\"");
-        } else if f.selected_keys.is_none()
-            && let Some(sel) = &f.selected
-            && sel.len() == 1
-            && let Some(one) = sel.first()
-            && let Some(x) = c.fields.get(*i).and_then(|cf| cf.item_labels().iter().position(|l| same(l, one)))
-        {
+        if let Some(x) = c.fields.get(*i).and_then(|cf| page_single_item_index(cf, f)) {
             let _ = write!(s, " item=\"{x}\"");
         }
         s.push_str(" hier=\"-1\"/>");

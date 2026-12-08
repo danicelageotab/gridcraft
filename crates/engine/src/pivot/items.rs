@@ -376,6 +376,30 @@ pub(super) fn item_label_grouped(wb: &Workbook, v: &Value, group: &CompiledGroup
     make_item(wb, v, group, fmt, false, 0).1.label
 }
 
+/// Returns the sole distinct item's display label when every source row maps to the same item key,
+/// or `None` when the source is empty or has two or more distinct items.
+pub(super) fn single_distinct_item_label(wb: &Workbook, src: &Source, col: usize, group: &CompiledGrouping<'_>, fmt: &str) -> Option<String> {
+    let mut only_key: Option<String> = None;
+    let mut only_val: Option<&Value> = None;
+    for rec in &src.rows {
+        let v = rec.get(col).unwrap_or(&Value::Empty);
+        let key = match group {
+            CompiledGrouping::None => pivot_item_key(wb.date_system, v, PivotDateGroup::None),
+            CompiledGrouping::Date(dg) => pivot_item_key(wb.date_system, v, *dg),
+            CompiledGrouping::Numeric(_) | CompiledGrouping::Manual(_) => make_item(wb, v, group, fmt, false, 0).0,
+        };
+        match &only_key {
+            None => {
+                only_key = Some(key);
+                only_val = Some(v);
+            }
+            Some(first) if *first == key => {}
+            Some(_) => return None,
+        }
+    }
+    only_val.map(|v| item_label_grouped(wb, v, group, fmt))
+}
+
 /// The Unicode lowercase label used for matching a record against a filter's selection.
 pub(super) fn item_label_key(wb: &Workbook, v: &Value, group: &CompiledGrouping<'_>, fmt: &str) -> String {
     match (v, group) {

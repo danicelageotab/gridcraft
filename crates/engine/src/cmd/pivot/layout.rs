@@ -226,6 +226,7 @@ pub(super) fn filter(s: &mut Session, p: &Json) -> Result<Json> {
                         numeric_group: af.numeric_group,
                         manual_groups: af.manual_groups.clone(),
                         field_caption: cap,
+                        multiple_item_selection: false,
                     }),
                     _ => {}
                 }

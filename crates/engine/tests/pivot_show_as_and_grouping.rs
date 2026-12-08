@@ -546,6 +546,7 @@ fn review_r2_high_2_and_medium_5_reloaded_date_filter_and_running_total_overflow
             numeric_group: None,
             manual_groups: Vec::new(),
             field_caption: None,
+            multiple_item_selection: false,
         });
     }
     s.execute("pivot.refresh", json!({})).unwrap();
