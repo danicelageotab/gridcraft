@@ -1,7 +1,8 @@
 //! A small code editor: monospace text with syntax colours, Tab to indent, Enter that keeps the
 //! indentation, and a scroll area that follows the caret. It colours Python (for code in cells,
-//! where `xl()` reads the sheet) and LaTeX (for equation source); reached as
-//! `widgets::code_editor`. The tokenizer and the key edits are pure functions, tested below.
+//! where `xl()` reads the sheet), LaTeX (for equation source) and VBA (a file's VBA project,
+//! shown read-only); reached as `widgets::code_editor`. The tokenizer and the key edits are pure
+//! functions, tested below.
 
 use std::ops::Range;
 
@@ -15,6 +16,8 @@ use crate::theme::{self, Syntax, Tokens};
 pub enum Lang {
     Python,
     Latex,
+    /// Visual Basic for Applications.
+    Vba,
     Plain,
 }
 
@@ -68,12 +71,96 @@ const PY_BUILTINS: &[&str] = &[
     "xl",
 ];
 
+/// VBA's keywords and its built-in types (VBA matches them in any case).
+const VBA_KEYWORDS: &[&str] = &[
+    "And",
+    "As",
+    "Boolean",
+    "ByRef",
+    "ByVal",
+    "Byte",
+    "Call",
+    "Case",
+    "Const",
+    "Currency",
+    "Date",
+    "Declare",
+    "Dim",
+    "Do",
+    "Double",
+    "Each",
+    "Else",
+    "ElseIf",
+    "End",
+    "Enum",
+    "Erase",
+    "Error",
+    "Exit",
+    "Explicit",
+    "False",
+    "For",
+    "Friend",
+    "Function",
+    "Get",
+    "GoTo",
+    "If",
+    "In",
+    "Integer",
+    "Is",
+    "Let",
+    "Like",
+    "Long",
+    "LongLong",
+    "LongPtr",
+    "Loop",
+    "Me",
+    "Mod",
+    "New",
+    "Next",
+    "Not",
+    "Nothing",
+    "Object",
+    "On",
+    "Option",
+    "Optional",
+    "Or",
+    "ParamArray",
+    "Preserve",
+    "Private",
+    "Property",
+    "Public",
+    "RaiseEvent",
+    "ReDim",
+    "Resume",
+    "Select",
+    "Set",
+    "Single",
+    "Static",
+    "Step",
+    "Stop",
+    "String",
+    "Sub",
+    "Then",
+    "To",
+    "True",
+    "Type",
+    "TypeOf",
+    "Until",
+    "Variant",
+    "Wend",
+    "While",
+    "With",
+    "WithEvents",
+    "Xor",
+];
+
 /// The coloured spans of `text` (byte ranges on char boundaries, in order, not overlapping).
 /// Anything not covered is plain text. Never panics, whatever the input.
 pub fn highlight(text: &str, lang: Lang) -> Vec<(Range<usize>, Token)> {
     match lang {
         Lang::Python => python(text),
         Lang::Latex => latex(text),
+        Lang::Vba => vba(text),
         Lang::Plain => Vec::new(),
     }
 }
@@ -187,6 +274,89 @@ fn latex(text: &str) -> Vec<(Range<usize>, Token)> {
                 i = j;
             }
             _ => i += 1,
+        }
+    }
+    out
+}
+
+/// VBA: `'` and `Rem` comments, `"…"` strings (`""` is a quote inside one), numbers (`&H` and
+/// `&O` too) and keywords, in any case.
+fn vba(text: &str) -> Vec<(Range<usize>, Token)> {
+    let b = text.as_bytes();
+    let line_end = |from: usize| text.get(from..).and_then(|t| t.find('\n')).map_or(b.len(), |n| from + n);
+    let mut out = Vec::new();
+    // Whether the next word starts a statement: only there is `Rem` a comment.
+    let mut statement = true;
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        match c {
+            b'\n' | b':' => {
+                statement = true;
+                i += 1;
+            }
+            b' ' | b'\t' | b'\r' => i += 1,
+            b'\'' => {
+                let end = line_end(i);
+                out.push((i..end, Token::Comment));
+                i = end;
+            }
+            b'"' => {
+                let mut j = i + 1;
+                loop {
+                    match b.get(j) {
+                        None | Some(b'\n') => break,
+                        Some(b'"') if b.get(j + 1) == Some(&b'"') => j += 2,
+                        Some(b'"') => {
+                            j += 1;
+                            break;
+                        }
+                        _ => j += 1,
+                    }
+                }
+                out.push((i..j, Token::String));
+                statement = false;
+                i = j;
+            }
+            b'&' if matches!(b.get(i + 1), Some(b'H' | b'h' | b'O' | b'o')) && b.get(i + 2).is_some_and(u8::is_ascii_alphanumeric) => {
+                let mut j = i + 2;
+                while b.get(j).is_some_and(|d| d.is_ascii_alphanumeric() || *d == b'&') {
+                    j += 1;
+                }
+                out.push((i..j, Token::Number));
+                statement = false;
+                i = j;
+            }
+            d if d.is_ascii_digit() => {
+                let mut j = i + 1;
+                while b.get(j).is_some_and(|d| d.is_ascii_digit() || *d == b'.') {
+                    j += 1;
+                }
+                out.push((i..j, Token::Number));
+                statement = false;
+                i = j;
+            }
+            // A word: letters, digits and `_`, any character past ASCII counting as a letter
+            // (`Résumé`), so it ends on a char boundary.
+            w if w.is_ascii_alphabetic() || w >= 0x80 => {
+                let mut j = i + 1;
+                while b.get(j).is_some_and(|d| d.is_ascii_alphanumeric() || *d == b'_' || *d >= 0x80) {
+                    j += 1;
+                }
+                let word = text.get(i..j).unwrap_or("");
+                if statement && word.eq_ignore_ascii_case("Rem") && b.get(j).is_none_or(|d| d.is_ascii_whitespace()) {
+                    let end = line_end(i);
+                    out.push((i..end, Token::Comment));
+                    j = end;
+                } else if VBA_KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(word)) {
+                    out.push((i..j, Token::Keyword));
+                }
+                statement = false;
+                i = j;
+            }
+            _ => {
+                statement = false;
+                i += 1;
+            }
         }
     }
     out
