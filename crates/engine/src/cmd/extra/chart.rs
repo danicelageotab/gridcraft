@@ -134,7 +134,7 @@ pub(super) fn quick_layout(s: &mut Session, p: &Json) -> Result<Json> {
             _ => (LegendPos::Right, false, true, false),
         };
         c.legend = legend;
-        c.data_labels = labels;
+        crate::cmd::insert::set_chart_data_labels(c, labels);
         c.gridlines = grid;
         if axes {
             c.x_title.get_or_insert_with(|| "Axis Title".into());
@@ -348,12 +348,7 @@ fn parse_opt_series(p: &Json) -> Result<Option<usize>> {
 
 fn apply_data_labels_toggle(c: &mut Chart, series: Option<usize>, on: bool) -> Result<()> {
     let Some(si) = series else {
-        c.data_labels = on;
-        for ser in &mut c.series {
-            if !on || ser.data_labels.as_ref().is_some_and(|d| d.delete) {
-                ser.data_labels = None;
-            }
-        }
+        crate::cmd::insert::set_chart_data_labels(c, on);
         return Ok(());
     };
     let Some(ser) = c.series.get_mut(si) else {
@@ -727,6 +722,51 @@ mod format_selection_tests {
 
         // Deleting the last remaining series clears the chart-wide flag cleanly.
         s.execute("chart.addElement", json!({"chart": id, "element": "dataLabels", "series": 1, "on": false})).unwrap();
+        let ch = &s.doc().unwrap().wb.active().unwrap().charts[0];
+        assert!(!ch.data_labels);
+        assert!(ch.series.iter().all(|ser| ser.data_labels.is_none()));
+    }
+
+    #[test]
+    fn chart_set_data_labels_restores_deleted_series_and_clears_overrides() {
+        use gridcraft_model::{DataLabelPos, DataLabels};
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [["Q", "North", "South"], ["Q1", 10, 20], ["Q2", 30, 40]]})).unwrap();
+        s.execute("selection.set", json!({"range": "A1:C3"})).unwrap();
+        let id = s.execute("insert.chart", json!({"type": "column"})).unwrap()["chart"].as_u64().unwrap() as u32;
+        s.execute("chart.set", json!({"chart": id, "dataLabels": true})).unwrap();
+        s.execute("chart.addElement", json!({"chart": id, "element": "dataLabels", "series": 0, "on": false})).unwrap();
+        // Give series 1 an explicit non-delete override to confirm `dataLabels: true` keeps it.
+        {
+            let d = s.doc_mut().unwrap();
+            let si = d.wb.active_sheet();
+            std::sync::Arc::make_mut(&mut d.wb).sheet_mut(si).unwrap().charts[0].series[1].data_labels =
+                Some(DataLabels { show_val: true, pos: DataLabelPos::InsideEnd, ..Default::default() });
+        }
+        // `chart.set {"dataLabels": true}` clears series 0's `delete: true` override so labels
+        // return while preserving series 1's explicit non-delete formatting override.
+        s.execute("chart.set", json!({"chart": id, "dataLabels": true})).unwrap();
+        let ch = &s.doc().unwrap().wb.active().unwrap().charts[0];
+        assert!(ch.data_labels);
+        assert!(ch.series[0].data_labels.is_none());
+        assert_eq!(ch.series[1].data_labels.as_ref().map(|d| d.pos), Some(DataLabelPos::InsideEnd));
+
+        // `chart.set {"dataLabels": false}` turns labels off and clears all per-series overrides.
+        s.execute("chart.addElement", json!({"chart": id, "element": "dataLabels", "series": 0, "on": false})).unwrap();
+        s.execute("chart.set", json!({"chart": id, "dataLabels": false})).unwrap();
+        let ch = &s.doc().unwrap().wb.active().unwrap().charts[0];
+        assert!(!ch.data_labels);
+        assert!(ch.series.iter().all(|ser| ser.data_labels.is_none()));
+
+        // `chart.quickLayout` shares the same reconciliation when toggling labels on/off.
+        s.execute("chart.set", json!({"chart": id, "dataLabels": true})).unwrap();
+        s.execute("chart.addElement", json!({"chart": id, "element": "dataLabels", "series": 0, "on": false})).unwrap();
+        s.execute("chart.quickLayout", json!({"chart": id, "layout": 2})).unwrap();
+        let ch = &s.doc().unwrap().wb.active().unwrap().charts[0];
+        assert!(ch.data_labels);
+        assert!(ch.series[0].data_labels.is_none());
+        s.execute("chart.quickLayout", json!({"chart": id, "layout": 1})).unwrap();
         let ch = &s.doc().unwrap().wb.active().unwrap().charts[0];
         assert!(!ch.data_labels);
         assert!(ch.series.iter().all(|ser| ser.data_labels.is_none()));

@@ -636,7 +636,7 @@ pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
             };
         }
         if let Some(v) = bool_param(p, "dataLabels") {
-            c.data_labels = v;
+            set_chart_data_labels(c, v);
         }
         if let Some(v) = bool_param(p, "gridlines") {
             c.gridlines = v;
@@ -675,6 +675,16 @@ pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
         apply_area_style(c, fill, border, border_width);
         Ok(Json::Null)
     })
+}
+
+/// Toggle chart-wide data labels and reconcile per-series overrides.
+pub(crate) fn set_chart_data_labels(c: &mut Chart, on: bool) {
+    c.data_labels = on;
+    for ser in &mut c.series {
+        if !on || ser.data_labels.as_ref().is_some_and(|d| d.delete) {
+            ser.data_labels = None;
+        }
+    }
 }
 
 /// Shared by Chart Properties and Add Chart Element; no separate UI state.
