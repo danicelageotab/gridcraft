@@ -21,6 +21,7 @@ mod cf_rules_manager;
 mod chart_axis_click;
 mod chart_data_drag;
 mod chart_data_table;
+mod chart_element_select;
 mod chart_resize;
 mod chart_source_layering;
 mod clipboard;

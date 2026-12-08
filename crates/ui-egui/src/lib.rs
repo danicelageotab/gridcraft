@@ -351,6 +351,8 @@ pub struct SheetApp {
     pub(crate) capture_geometry_from_raw: bool,
     /// The floating object selected on the sheet (chart, picture, shape, equation or slicer).
     pub selected_object: Option<gridcraft_engine::model::ObjRef>,
+    /// The chart sub-element selected inside the selected chart (title, legend, axis, series, etc.).
+    pub selected_chart_element: Option<gridcraft_engine::model::ChartElement>,
     /// Rendered charts kept between frames ([`chartcache`]).
     pub(crate) chart_cache: std::sync::Mutex<chartcache::ChartCache>,
     /// The system clipboard's text when GridCraft last copied without publishing to it (a

@@ -3,8 +3,8 @@
 
 use egui::epaint::{PathShape, PathStroke};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
-use gridcraft_chart::{ChartLabels, HAlign, Prim, VAlign};
-use gridcraft_engine::model::{Anchor, DrawingRef, ObjKind, ObjRef, Shape, ShapeKind, Sheet, Slicer, Workbook};
+use gridcraft_chart::{ChartLabels, ChartRegion, HAlign, Prim, RenderedChart, VAlign};
+use gridcraft_engine::model::{Anchor, ChartElement, DrawingRef, ObjKind, ObjRef, Shape, ShapeKind, Sheet, Slicer, Workbook};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
@@ -36,10 +36,26 @@ struct EguiMeasure<'a> {
     z: f32,
 }
 
+fn chart_font_id(px: f32, bold: bool, italic: bool, font: Option<&str>) -> FontId {
+    if let Some(name) = font.filter(|n| !n.trim().is_empty()) {
+        FontId::new(px, theme::cell_family(name, bold, italic))
+    } else if italic {
+        FontId::new(px, theme::cell_family("", bold, true))
+    } else if bold {
+        theme::ui_bold(px)
+    } else {
+        theme::ui_font(px)
+    }
+}
+
 impl gridcraft_chart::Measure for EguiMeasure<'_> {
     fn text_width(&self, text: &str, size: f32, bold: bool) -> f32 {
-        let font = if bold { theme::ui_bold(size * self.z) } else { theme::ui_font(size * self.z) };
-        self.painter.layout_no_wrap(text.to_string(), font, Color32::BLACK).size().x / self.z.max(0.01)
+        self.text_width_styled(text, size, bold, false, None)
+    }
+
+    fn text_width_styled(&self, text: &str, size: f32, bold: bool, italic: bool, font: Option<&str>) -> f32 {
+        let font_id = chart_font_id(size * self.z, bold, italic, font);
+        self.painter.layout_no_wrap(text.to_string(), font_id, Color32::BLACK).size().x / self.z.max(0.01)
     }
 }
 
@@ -136,9 +152,10 @@ pub fn paint_prims(p: &Painter, origin: Pos2, prims: &[Prim], z: f32) {
                     p.circle_stroke(pt(*cx, *cy), r * z, Stroke::new(w * z.max(0.5), rgba(*c)));
                 }
             }
-            Prim::Text { x, y, text, size, color, bold, align, valign, rotation } => {
-                let font: FontId = if *bold { theme::ui_bold(size * z) } else { theme::ui_font(size * z) };
-                let galley = p.layout_no_wrap(text.clone(), font, rgba(*color));
+            Prim::Text { x, y, text, size, color, bold, italic, underline, font, align, valign, rotation } => {
+                let font_id = chart_font_id(size * z, *bold, *italic, font.as_deref());
+                let col = rgba(*color);
+                let galley = p.layout_no_wrap(text.clone(), font_id, col);
                 let sz = galley.size();
                 let ax = match align {
                     HAlign::Left => 0.0,
@@ -151,16 +168,27 @@ pub fn paint_prims(p: &Painter, origin: Pos2, prims: &[Prim], z: f32) {
                     VAlign::Bottom => 1.0,
                 };
                 let anchor = pt(*x, *y);
+                let ul_stroke = Stroke::new((size * z * 0.07).max(0.75), col);
+                let ul_y = sz.y - (size * z * 0.08).max(0.5);
                 if *rotation == 0.0 {
-                    p.galley(pos2(anchor.x - sz.x * ax, anchor.y - sz.y * ay), galley, rgba(*color));
+                    let min = pos2(anchor.x - sz.x * ax, anchor.y - sz.y * ay);
+                    p.galley(min, galley, col);
+                    if *underline {
+                        p.line_segment([pos2(min.x, min.y + ul_y), pos2(min.x + sz.x, min.y + ul_y)], ul_stroke);
+                    }
                 } else {
                     // Rotate about the anchor: offset the galley origin by the rotated alignment.
                     let (s, c) = rotation.sin_cos();
                     let off = vec2(-sz.x * ax, -sz.y * ay);
-                    let rot = vec2(off.x * c - off.y * s, off.x * s + off.y * c);
-                    let mut shape = egui::epaint::TextShape::new(anchor + rot, galley, rgba(*color));
+                    let rot = |v: egui::Vec2| vec2(v.x * c - v.y * s, v.x * s + v.y * c);
+                    let mut shape = egui::epaint::TextShape::new(anchor + rot(off), galley, col);
                     shape.angle = *rotation;
                     p.add(shape);
+                    if *underline {
+                        let p0 = anchor + rot(vec2(off.x, off.y + ul_y));
+                        let p1 = anchor + rot(vec2(off.x + sz.x, off.y + ul_y));
+                        p.line_segment([p0, p1], ul_stroke);
+                    }
                 }
             }
         }
@@ -288,19 +316,20 @@ fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Sh
     clip.galley(pos, g, color);
 }
 
-/// Resolves and renders `ch` (chart `ci` of sheet `si`), at zoom `z`.
-fn render_chart(p: &Painter, z: f32, wb: &Workbook, si: usize, ch: &gridcraft_engine::model::Chart) -> (Vec<Prim>, gridcraft_chart::ChartRegions) {
+/// Resolves and renders `ch` (chart `ci` of sheet `si`), at zoom `z`, returning both primitives
+/// and interactive element hit regions.
+fn render_chart_full(p: &Painter, z: f32, wb: &Workbook, si: usize, ch: &gridcraft_engine::model::Chart) -> RenderedChart {
     #[cfg(test)]
     tests::RENDERS.with(|c| c.set(c.get() + 1));
     let data = gridcraft_chart::resolve(wb, si, ch);
     let m = EguiMeasure { painter: p, z };
     let labels = ChartLabels { cumulative: crate::i18n::current(p.ctx()).tr("Cumulative %") };
-    gridcraft_chart::render_with_regions(ch, &data, ch.anchor.width.max(1.0), ch.anchor.height.max(1.0), &m, &labels)
+    gridcraft_chart::render_with_regions_and_labels(ch, &data, ch.anchor.width.max(1.0), ch.anchor.height.max(1.0), &m, &labels)
 }
 
-/// The primitives and interactive regions of chart `ci` of sheet `si`: from the frame cache when
-/// the workbook, zoom and screen scale are those it was rendered for, else rendered now.
-fn chart_prims(
+/// The primitives and hit regions of chart `ci` of sheet `si`: from the frame cache when the
+/// workbook, zoom and screen scale are those it was rendered for, else rendered now.
+fn chart_rendered(
     app: &SheetApp,
     p: &Painter,
     z: f32,
@@ -308,62 +337,58 @@ fn chart_prims(
     si: usize,
     ci: usize,
     ch: &gridcraft_engine::model::Chart,
-) -> (Arc<[Prim]>, gridcraft_chart::ChartRegions) {
+) -> (Arc<[Prim]>, Arc<[ChartRegion]>) {
     // Only the active document's own workbook is cached: anything else cannot be tied to a uid.
     let Some(d) = app.session.active().filter(|d| Arc::ptr_eq(&d.wb, wb)) else {
-        let (prims, regions) = render_chart(p, z, wb, si, ch);
-        return (prims.into(), regions);
+        let r = render_chart_full(p, z, wb, si, ch);
+        return (r.prims.into(), r.regions.into());
     };
     // A series that calls NOW or RAND, directly or through a defined name, must be evaluated
     // again on every paint.
     if gridcraft_chart::has_volatile_series(wb, si, ch) {
-        let (prims, regions) = render_chart(p, z, wb, si, ch);
-        return (prims.into(), regions);
+        let r = render_chart_full(p, z, wb, si, ch);
+        return (r.prims.into(), r.regions.into());
     }
     let mut cache = app.chart_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.get_with_regions(d.uid, wb, si, ci, (z, p.ctx().pixels_per_point()), || render_chart(p, z, wb, si, ch))
+    cache.get_rendered(d.uid, wb, si, ci, (z, p.ctx().pixels_per_point()), || render_chart_full(p, z, wb, si, ch))
 }
 
-/// Which axis label strip (if any) sheet-space point `p` landed on inside chart `chart_id`.
-pub fn chart_axis_at(app: &SheetApp, geo: &Geo, sh: &Sheet, chart_id: u32, p: Pos2) -> Option<crate::grid::ChartAxisTarget> {
-    if !geo.cells.contains(p) || geo.z <= 0.0 {
-        return None;
+/// Paints a subtle selection box with corner handles around the currently selected chart element.
+fn paint_chart_element_selection(p: &Painter, origin: Pos2, z: f32, regions: &[ChartRegion], selected: ChartElement) {
+    if selected == ChartElement::ChartArea {
+        return;
     }
-    let (ci, ch) = sh.charts.iter().enumerate().find(|(_, c)| c.id == chart_id)?;
-    let r = anchor_rect(geo, sh, &ch.anchor);
-    if !r.contains(p) {
-        return None;
+    let tk = Tokens::get(p.ctx());
+    let hits: Vec<&ChartRegion> = regions.iter().filter(|r| r.element == selected).collect();
+    if hits.is_empty() {
+        return;
     }
-    let regions = app
-        .session
-        .active()
-        .and_then(|d| {
-            let si = d.wb.active_sheet();
-            let cache = app.chart_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.regions(d.uid, &d.wb, si, ci).or_else(|| {
-                let data = gridcraft_chart::resolve(&d.wb, si, ch);
-                let (_, regs) = gridcraft_chart::render_with_regions(
-                    ch,
-                    &data,
-                    ch.anchor.width.max(1.0),
-                    ch.anchor.height.max(1.0),
-                    &gridcraft_chart::ApproxMeasure,
-                    &ChartLabels::default(),
-                );
-                Some(regs)
-            })
-        })
-        .unwrap_or_default();
-    let lx = (p.x - r.left()) / geo.z;
-    let ly = (p.y - r.top()) / geo.z;
-    let hit_box = |b: [f32; 4]| lx >= b[0] && lx <= b[0] + b[2] && ly >= b[1] && ly <= b[1] + b[3];
-    if regions.x_axis.is_some_and(hit_box) {
-        return Some(crate::grid::ChartAxisTarget::X);
+    let to_screen = |reg: &ChartRegion| Rect::from_min_size(pos2(origin.x + reg.x * z, origin.y + reg.y * z), vec2(reg.w * z, reg.h * z));
+    if matches!(selected, ChartElement::Series(_) | ChartElement::DataLabels(_)) && hits.len() > 1 {
+        // Highlight individual bars/labels with small Excel-style handle dots (capped for dense series).
+        let step = (hits.len() / 32).max(1);
+        for reg in hits.iter().step_by(step) {
+            let r = to_screen(reg).expand(1.5);
+            p.rect_stroke(r, 1.0, Stroke::new(1.25, tk.accent), StrokeKind::Outside);
+            for pt in [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()] {
+                let h = Rect::from_center_size(pt, vec2(4.0, 4.0));
+                p.rect_filled(h, 0.5, Color32::WHITE);
+                p.rect_stroke(h, 0.5, Stroke::new(1.0, tk.accent), StrokeKind::Outside);
+            }
+        }
+        return;
     }
-    if regions.y_axis.is_some_and(hit_box) {
-        return Some(crate::grid::ChartAxisTarget::Y);
+    let mut bounds = to_screen(hits[0]);
+    for reg in &hits[1..] {
+        bounds = bounds.union(to_screen(reg));
     }
-    None
+    let box_rect = bounds.expand(2.5);
+    p.rect_stroke(box_rect, 1.5, Stroke::new(1.5, tk.accent), StrokeKind::Outside);
+    for corner in [box_rect.left_top(), box_rect.right_top(), box_rect.left_bottom(), box_rect.right_bottom()] {
+        let h = Rect::from_center_size(corner, vec2(5.0, 5.0));
+        p.rect_filled(h, 1.0, Color32::WHITE);
+        p.rect_stroke(h, 1.0, Stroke::new(1.0, tk.accent), StrokeKind::Outside);
+    }
 }
 
 pub(crate) fn anchor_rect(geo: &Geo, sh: &Sheet, a: &Anchor) -> Rect {
@@ -499,19 +524,14 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
         }
         let start = p.add(egui::Shape::Noop);
         paint_chart_card_bg(p, r, &ch.area_style);
-        let (prims, regions) = chart_prims(app, p, geo.z, wb, si, ci, ch);
-        let clip = p.with_clip_rect(r.intersect(p.clip_rect()));
-        paint_prims(&clip, r.min, &prims, geo.z);
-        if app.selected_chart() == Some(ch.id)
-            && let Some((_, axis)) = app.grid.chart_axis_focus.filter(|(cid, _)| *cid == ch.id)
-        {
-            let b = match axis {
-                crate::grid::ChartAxisTarget::X => regions.x_axis,
-                crate::grid::ChartAxisTarget::Y => regions.y_axis,
-            };
-            if let Some([rx, ry, rw, rh]) = b {
-                let ar = Rect::from_min_size(pos2(r.left() + rx * geo.z, r.top() + ry * geo.z), vec2(rw * geo.z, rh * geo.z));
-                clip.rect_stroke(ar, 2.0, Stroke::new(1.5, Tokens::get(p.ctx()).accent), StrokeKind::Inside);
+        let (prims, regions) = chart_rendered(app, p, geo.z, wb, si, ci, ch);
+        let chart_painter = p.with_clip_rect(r.intersect(p.clip_rect()));
+        paint_prims(&chart_painter, r.min, &prims, geo.z);
+        if app.selected_chart() == Some(ch.id) {
+            let selected =
+                app.selected_chart_element.or_else(|| app.grid.chart_axis_focus.filter(|(cid, _)| *cid == ch.id).map(|(_, ax)| axis_element(ch, ax)));
+            if let Some(el) = selected {
+                paint_chart_element_selection(&chart_painter, r.min, geo.z, &regions, el);
             }
         }
         done(start, r);
@@ -946,6 +966,69 @@ pub fn hit(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(ObjRef, Re
     match sh.outer_group(member).and_then(|g| Some((g, sh.group_anchor(g)?))) {
         Some((g, a)) => Some((ObjRef::new(ObjKind::Group, g), anchor_rect(geo, sh, &a))),
         None => Some((obj, r)),
+    }
+}
+
+/// Hit-tests which chart sub-element lies at sheet point `p` inside chart `chart_id`.
+/// Uses the cached rendered layout regions when available, else falls back to approximate layout.
+pub fn hit_chart_element(app: &SheetApp, geo: &Geo, sh: &Sheet, chart_id: u32, p: Pos2) -> Option<ChartElement> {
+    let (ci, ch) = sh.charts.iter().enumerate().find(|(_, c)| c.id == chart_id)?;
+    let r = anchor_rect(geo, sh, &ch.anchor);
+    if !r.expand(4.0).contains(p) {
+        return None;
+    }
+    let z = geo.z.max(0.01);
+    let lx = if geo.rtl { (r.right() - p.x) / z } else { (p.x - r.left()) / z };
+    let ly = (p.y - r.top()) / z;
+    let regions = app
+        .session
+        .active()
+        .and_then(|d| {
+            let si = d.wb.active_sheet();
+            let cache = app.chart_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.peek_regions(d.uid, &d.wb, si, ci)
+        })
+        .unwrap_or_else(|| {
+            let Some(d) = app.session.active() else { return Vec::new().into() };
+            let si = d.wb.active_sheet();
+            let data = gridcraft_chart::resolve(&d.wb, si, ch);
+            gridcraft_chart::render_with_regions(ch, &data, ch.anchor.width, ch.anchor.height, &gridcraft_chart::ApproxMeasure).regions.into()
+        });
+    Some(regions.iter().rev().find(|reg| reg.contains(lx, ly)).map_or(ChartElement::ChartArea, |reg| reg.element))
+}
+
+/// The primary axis (`x_axis` / `y_axis` of `ch`) that the axis element `el` draws, if `el` is
+/// one: on horizontal bar charts the category axis is the vertical one.
+pub(crate) fn axis_target_for_chart(ch: &gridcraft_engine::model::Chart, el: ChartElement) -> Option<crate::grid::ChartAxisTarget> {
+    if matches!(
+        ch.kind,
+        gridcraft_chart::ChartKind::Pie
+            | gridcraft_chart::ChartKind::Doughnut
+            | gridcraft_chart::ChartKind::Sunburst
+            | gridcraft_chart::ChartKind::Treemap
+            | gridcraft_chart::ChartKind::Funnel
+            | gridcraft_chart::ChartKind::Radar
+    ) {
+        return None;
+    }
+    match (el, ch.is_horizontal_bar()) {
+        (ChartElement::XAxis, false) | (ChartElement::YAxis, true) => Some(crate::grid::ChartAxisTarget::X),
+        (ChartElement::YAxis, false) | (ChartElement::XAxis, true) => Some(crate::grid::ChartAxisTarget::Y),
+        _ => None,
+    }
+}
+
+/// The primary axis (`x_axis` / `y_axis` of chart `chart_id`) that the axis element `el` draws,
+/// if `el` is one.
+pub(crate) fn chart_element_axis(sh: &Sheet, chart_id: u32, el: ChartElement) -> Option<crate::grid::ChartAxisTarget> {
+    axis_target_for_chart(sh.charts.iter().find(|c| c.id == chart_id)?, el)
+}
+
+/// The axis element that draws primary axis `ax` of `ch`; the inverse of [`chart_element_axis`].
+pub(crate) fn axis_element(ch: &gridcraft_engine::model::Chart, ax: crate::grid::ChartAxisTarget) -> ChartElement {
+    match (ax, ch.is_horizontal_bar()) {
+        (crate::grid::ChartAxisTarget::X, false) | (crate::grid::ChartAxisTarget::Y, true) => ChartElement::XAxis,
+        (crate::grid::ChartAxisTarget::Y, false) | (crate::grid::ChartAxisTarget::X, true) => ChartElement::YAxis,
     }
 }
 

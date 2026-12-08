@@ -249,6 +249,7 @@ fn a_renamed_pivot_table_a_pivot_chart_names_is_not_kept() {
         pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        element_styles: Default::default(),
         plot_layout: None,
     });
     sheet.pivots[0].name = "Renamed".into();

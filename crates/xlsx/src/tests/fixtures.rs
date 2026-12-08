@@ -1995,6 +1995,7 @@ fn chartex_parts_as_excel_expects_them() {
         pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        element_styles: Default::default(),
         plot_layout: None,
     });
     wb.sheets = vec![std::sync::Arc::new(sheet)];
@@ -2062,6 +2063,7 @@ fn doughnut_writes_every_series_as_a_ring_with_hole_and_angle() {
         pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        element_styles: Default::default(),
         plot_layout: None,
     });
     wb.sheets = vec![std::sync::Arc::new(sheet)];
@@ -2323,6 +2325,7 @@ fn pareto_chartex_parts() {
         pivot_series_styles: vec![],
         area_style: Default::default(),
         user_shapes: vec![],
+        element_styles: Default::default(),
         plot_layout: None,
     });
     wb.sheets = vec![std::sync::Arc::new(sheet)];
@@ -2493,6 +2496,7 @@ fn pareto_multi_series_keeps_one_hidden_column_per_extra_series() {
         pivot_series_styles: vec![],
         area_style: Default::default(),
         user_shapes: vec![],
+        element_styles: Default::default(),
         plot_layout: None,
     });
     wb.sheets = vec![std::sync::Arc::new(sheet)];

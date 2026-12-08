@@ -10,8 +10,9 @@ use craft_drawingml::style::{ColorBase, ColorRef as DmlColor, Fill as DmlFill};
 use gridcraft_core::{CellRef, RangeRef, Value, category_levels};
 use gridcraft_formula::{BinOp, Expr, Reference, SheetSel};
 use gridcraft_model::{
-    AxisLabelAlign, AxisNumberFormats, AxisStyle, Chart, ChartAreaStyle, ChartDataTable, ChartKind, Color, DataLabelOverride, DataLabelPos,
-    DataLabels, DataPointStyle, DefinedName, LegendPos, LineDash, PlotAreaLayout, Series, Trendline, TrendlineKind, Workbook, style::apply_tint,
+    AxisLabelAlign, AxisNumberFormats, AxisStyle, Chart, ChartAreaStyle, ChartDataTable, ChartElementStyles, ChartKind, ChartTextStyle, Color,
+    DataLabelOverride, DataLabelPos, DataLabels, DataPointStyle, DefinedName, LegendPos, LineDash, PlotAreaLayout, Series, ShapeTextAlign,
+    ShapeTextAnchor, Trendline, TrendlineKind, Workbook, style::apply_tint,
 };
 
 use crate::drawing::{dml_color, srgb};
@@ -163,6 +164,123 @@ fn parse_sp_pr(sp: Option<&El>) -> SpPr {
 pub(crate) fn parse_area_style(root: Option<&El>) -> ChartAreaStyle {
     let sp = parse_sp_pr(root.and_then(|r| r.child("spPr")));
     ChartAreaStyle { fill: sp.fill, no_fill: sp.no_fill, line_color: sp.line_color, line_width: sp.line_width, no_line: sp.no_line }
+}
+
+fn parse_rpr_attrs(rpr: &El, out: &mut ChartTextStyle) {
+    if let Some(sz) = rpr.attr("sz").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0) {
+        out.size = Some((sz / 100.0).clamp(1.0, 200.0));
+    }
+    if let Some(b) = rpr.attr("b") {
+        out.bold = Some(b == "1" || b.eq_ignore_ascii_case("true"));
+    }
+    if let Some(i) = rpr.attr("i") {
+        out.italic = Some(i == "1" || i.eq_ignore_ascii_case("true"));
+    }
+    if let Some(u) = rpr.attr("u") {
+        out.underline = Some(!u.eq_ignore_ascii_case("none"));
+    }
+    if let Some(c) = rpr.child("solidFill").and_then(chart_color) {
+        out.color = Some(c);
+    }
+    if let Some(tf) = rpr.child("latin").and_then(|l| l.attr("typeface")).map(str::trim).filter(|f| !f.is_empty() && !f.starts_with('+')) {
+        out.font = Some(tf.to_string());
+    }
+}
+
+fn parse_text_body(body: &El) -> ChartTextStyle {
+    let mut out = ChartTextStyle::default();
+    if let Some(anchor) = body.child("bodyPr").and_then(|b| b.attr("anchor")) {
+        out.valign = match anchor {
+            "t" => Some(ShapeTextAnchor::Top),
+            "ctr" => Some(ShapeTextAnchor::Middle),
+            "b" => Some(ShapeTextAnchor::Bottom),
+            _ => None,
+        };
+    }
+    if let Some(p) = body.child("p") {
+        if let Some(ppr) = p.child("pPr") {
+            if let Some(algn) = ppr.attr("algn") {
+                out.align = match algn {
+                    "l" => Some(ShapeTextAlign::Left),
+                    "ctr" => Some(ShapeTextAlign::Center),
+                    "r" => Some(ShapeTextAlign::Right),
+                    _ => None,
+                };
+            }
+            if let Some(def) = ppr.child("defRPr") {
+                parse_rpr_attrs(def, &mut out);
+            }
+        }
+        if let Some(rpr) = p.child("r").and_then(|r| r.child("rPr")) {
+            parse_rpr_attrs(rpr, &mut out);
+        }
+    }
+    out
+}
+
+fn parse_tx_pr(parent: Option<&El>) -> ChartTextStyle {
+    parent.and_then(|e| e.child("txPr")).map(parse_text_body).unwrap_or_default()
+}
+
+fn parse_title_style(title_el: Option<&El>) -> ChartTextStyle {
+    let Some(t) = title_el else { return ChartTextStyle::default() };
+    let tx_pr = parse_tx_pr(Some(t));
+    match t.path(&["tx", "rich"]) {
+        Some(rich) => parse_text_body(rich).merged_over(&tx_pr),
+        None => tx_pr,
+    }
+}
+
+fn rpr_xml(tag: &str, st: &ChartTextStyle, wb: &Workbook) -> String {
+    let mut attrs = String::new();
+    if let Some(sz) = st.size.filter(|v| v.is_finite() && *v > 0.0) {
+        let _ = write!(attrs, " sz=\"{}\"", (sz.clamp(1.0, 200.0) * 100.0).round() as u32);
+    }
+    if let Some(b) = st.bold {
+        let _ = write!(attrs, " b=\"{}\"", u8::from(b));
+    }
+    if let Some(i) = st.italic {
+        let _ = write!(attrs, " i=\"{}\"", u8::from(i));
+    }
+    if let Some(u) = st.underline {
+        let _ = write!(attrs, " u=\"{}\"", if u { "sng" } else { "none" });
+    }
+    let mut inner = String::new();
+    if let Some(c) = st.color.as_ref().and_then(|c| srgb(c, &wb.theme)) {
+        let _ = write!(inner, "<a:solidFill>{c}</a:solidFill>");
+    }
+    if let Some(f) = st.font.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+        let _ = write!(inner, "<a:latin typeface=\"{}\"/>", esc_attr(f));
+    }
+    if inner.is_empty() { format!("<a:{tag}{attrs}/>") } else { format!("<a:{tag}{attrs}>{inner}</a:{tag}>") }
+}
+
+fn body_pr_xml(st: &ChartTextStyle) -> String {
+    match st.valign {
+        Some(ShapeTextAnchor::Top) => "<a:bodyPr anchor=\"t\"/>".into(),
+        Some(ShapeTextAnchor::Middle) => "<a:bodyPr anchor=\"ctr\"/>".into(),
+        Some(ShapeTextAnchor::Bottom) => "<a:bodyPr anchor=\"b\"/>".into(),
+        None => "<a:bodyPr/>".into(),
+    }
+}
+
+fn ppr_align_attr(st: &ChartTextStyle) -> &'static str {
+    match st.align {
+        Some(ShapeTextAlign::Left) => " algn=\"l\"",
+        Some(ShapeTextAlign::Center) => " algn=\"ctr\"",
+        Some(ShapeTextAlign::Right) => " algn=\"r\"",
+        None => "",
+    }
+}
+
+fn tx_pr_xml(st: &ChartTextStyle, wb: &Workbook) -> String {
+    if st.is_default() {
+        return String::new();
+    }
+    let body = body_pr_xml(st);
+    let algn = ppr_align_attr(st);
+    let def_rpr = rpr_xml("defRPr", st, wb);
+    format!("<c:txPr>{body}<a:lstStyle/><a:p><a:pPr{algn}>{def_rpr}</a:pPr><a:endParaRPr lang=\"en-US\"/></a:p></c:txPr>")
 }
 
 pub(crate) fn parse_plot_layout(root: Option<&El>) -> Option<PlotAreaLayout> {
@@ -1205,6 +1323,7 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
                 no_line: sp.no_line,
                 points,
                 data_labels,
+                label_text_style: parse_tx_pr(sel.and_then(|e| e.child("dLbls"))),
             };
             // A PivotChart's series keep their cached points, sorted with them below.
             let cache = pivot.is_some().then(|| sel.map(|e| pivot_series_cache(e, budget)).unwrap_or_default());
@@ -1283,6 +1402,26 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
     let all_dlbls_explicit = !series.is_empty() && series.iter().all(|s| s.data_labels.is_some());
     let data_labels = if all_dlbls_explicit { any_dlbls } else { any_dlbls || dc.data_labels || series_labels };
     let area_style = parse_area_style(root);
+    let y2_ax = plot.and_then(|p| {
+        let sec_ids = groups.iter().map(|g| ax_ids(g)).find(|ids| !ids.is_empty() && *ids != primary_axes)?;
+        p.kids("valAx").find(|a| a.child_val("axId").is_some_and(|id| sec_ids.contains(&id)))
+    });
+    let horizontal_bar = matches!(primary_kind, ChartKind::BarClustered | ChartKind::BarStacked | ChartKind::BarStacked100);
+    let (visual_x_ax, visual_y_ax) = if horizontal_bar { (y_ax, x_ax) } else { (x_ax, y_ax) };
+    let group_dlbls_style =
+        groups.iter().filter_map(|g| g.child("dLbls")).map(|d| parse_tx_pr(Some(d))).find(|st| !st.is_default()).unwrap_or_default();
+    let element_styles = ChartElementStyles {
+        chart_area: parse_tx_pr(root),
+        title: parse_title_style(root.and_then(|r| r.path(&["chart", "title"]))),
+        legend: parse_tx_pr(root.and_then(|r| r.path(&["chart", "legend"]))),
+        x_axis: parse_tx_pr(visual_x_ax),
+        y_axis: parse_tx_pr(visual_y_ax),
+        y2_axis: parse_tx_pr(y2_ax),
+        x_axis_title: parse_title_style(x_ax.and_then(|a| a.child("title"))),
+        y_axis_title: parse_title_style(y_ax.and_then(|a| a.child("title"))),
+        data_labels: group_dlbls_style,
+        data_table: parse_tx_pr(plot.and_then(|p| p.child("dTable"))),
+    };
     let plot_layout = parse_plot_layout(root);
     let mut ch = Chart {
         id: 0,
@@ -1325,6 +1464,7 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
         pivot_series_styles: Vec::new(),
         area_style,
         user_shapes: Vec::new(),
+        element_styles,
         plot_layout,
     };
     // Series of one family are one chart; series of other families make a combination chart.
@@ -1764,10 +1904,11 @@ fn series_xml(s: &Series, idx: usize, g: G, own: ChartKind, labels: bool, wb: &W
             || dl.num_fmt.is_some()
             || !dl.points.is_empty()
     };
-    if let Some(dl) = s.data_labels.as_ref().filter(|dl| needs_series_dl(dl)) {
-        x.push_str(&dlbls_full(dl, s.label_number_format.as_deref()));
-    } else if let Some(f) = s.label_number_format.as_deref() {
-        x.push_str(&dlbls(labels, Some(f)));
+    let ser_tx_pr = tx_pr_xml(&s.label_text_style, wb);
+    if let Some(dl) = s.data_labels.as_ref().filter(|dl| needs_series_dl(dl) || !ser_tx_pr.is_empty()) {
+        x.push_str(&dlbls_full(dl, s.label_number_format.as_deref(), &ser_tx_pr));
+    } else if s.label_number_format.is_some() || !ser_tx_pr.is_empty() {
+        x.push_str(&dlbls(labels, s.label_number_format.as_deref(), &ser_tx_pr));
     }
     // Trendlines sit between dLbls and the data in CT_LineSer, CT_BarSer, CT_AreaSer,
     // CT_ScatterSer and CT_BubbleSer; pie and radar series have none.
@@ -1869,15 +2010,15 @@ fn num_fmt_xml(code: Option<&str>) -> String {
 }
 
 /// `<c:dLbls>`; a typed `fmt` comes first, as CT_DLbls orders it.
-fn dlbls(show: bool, fmt: Option<&str>) -> String {
+fn dlbls(show: bool, fmt: Option<&str>, tx_pr: &str) -> String {
     format!(
-        "<c:dLbls>{}<c:showLegendKey val=\"0\"/><c:showVal val=\"{}\"/><c:showCatName val=\"0\"/><c:showSerName val=\"0\"/><c:showPercent val=\"0\"/><c:showBubbleSize val=\"0\"/></c:dLbls>",
+        "<c:dLbls>{}{tx_pr}<c:showLegendKey val=\"0\"/><c:showVal val=\"{}\"/><c:showCatName val=\"0\"/><c:showSerName val=\"0\"/><c:showPercent val=\"0\"/><c:showBubbleSize val=\"0\"/></c:dLbls>",
         fmt.map(|f| num_fmt_xml(Some(f))).unwrap_or_default(),
         show as u8
     )
 }
 
-fn dlbls_full(dl: &DataLabels, fallback_fmt: Option<&str>) -> String {
+fn dlbls_full(dl: &DataLabels, fallback_fmt: Option<&str>, tx_pr: &str) -> String {
     if dl.delete {
         return "<c:dLbls><c:delete val=\"1\"/></c:dLbls>".into();
     }
@@ -1911,6 +2052,7 @@ fn dlbls_full(dl: &DataLabels, fallback_fmt: Option<&str>) -> String {
     if let Some(f) = dl.num_fmt.as_deref().or(fallback_fmt) {
         out.push_str(&num_fmt_xml(Some(f)));
     }
+    out.push_str(tx_pr);
     if let Some(pos) = dlbl_pos_xml(dl.pos) {
         let _ = write!(out, "<c:dLblPos val=\"{pos}\"/>");
     }
@@ -1967,7 +2109,8 @@ fn group_xml(g: G, series: &[(usize, &Series)], kinds: &[ChartKind], ch: &Chart,
         .iter()
         .map(|(i, s)| series_xml(s, *i, g, kinds.get(*i).copied().unwrap_or(ChartKind::ColumnClustered), ch.data_labels, wb, si))
         .collect();
-    let dl = dlbls(ch.data_labels, None);
+    let group_tx_pr = tx_pr_xml(&ch.element_styles.data_labels, wb);
+    let dl = dlbls(ch.data_labels, None, &group_tx_pr);
     let ax = format!("<c:axId val=\"{}\"/><c:axId val=\"{}\"/>", axes.0, axes.1);
     match g {
         G::Bar { bar, grouping } => {
@@ -2002,10 +2145,14 @@ fn group_xml(g: G, series: &[(usize, &Series)], kinds: &[ChartKind], ch: &Chart,
     }
 }
 
-fn title_xml(t: &str) -> String {
-    let mut s = String::from("<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/>");
+fn title_xml(t: &str, st: &ChartTextStyle, wb: &Workbook) -> String {
+    let body = body_pr_xml(st);
+    let algn = ppr_align_attr(st);
+    let def_rpr = rpr_xml("defRPr", st, wb);
+    let rpr = if st.is_default() { String::new() } else { rpr_xml("rPr", st, wb) };
+    let mut s = format!("<c:title><c:tx><c:rich>{body}<a:lstStyle/>");
     for line in t.split('\n') {
-        let _ = write!(s, "<a:p><a:pPr><a:defRPr/></a:pPr><a:r><a:t>{}</a:t></a:r></a:p>", esc(line));
+        let _ = write!(s, "<a:p><a:pPr{algn}>{def_rpr}</a:pPr><a:r>{rpr}<a:t>{}</a:t></a:r></a:p>", esc(line));
     }
     s.push_str("</c:rich></c:tx><c:overlay val=\"0\"/></c:title>");
     s
@@ -2019,6 +2166,8 @@ struct Ax<'a> {
     delete: bool,
     grid: bool,
     title: Option<&'a str>,
+    title_style: &'a ChartTextStyle,
+    text_style: &'a ChartTextStyle,
     crosses_max: bool,
     /// A typed number format (`None`: linked to source).
     fmt: Option<&'a str>,
@@ -2026,7 +2175,7 @@ struct Ax<'a> {
     style: Option<&'a AxisStyle>,
 }
 
-fn axis_xml(a: &Ax<'_>) -> String {
+fn axis_xml(a: &Ax<'_>, wb: &Workbook) -> String {
     let mut s = format!(
         "<c:{0}><c:axId val=\"{1}\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"{2}\"/><c:axPos val=\"{3}\"/>",
         if a.cat { "catAx" } else { "valAx" },
@@ -2038,28 +2187,38 @@ fn axis_xml(a: &Ax<'_>) -> String {
         s.push_str("<c:majorGridlines/>");
     }
     if let Some(t) = a.title {
-        s.push_str(&title_xml(t));
+        s.push_str(&title_xml(t, a.title_style, wb));
     }
     s.push_str(&num_fmt_xml(a.fmt));
     let tick_pos = if a.style.is_some_and(|st| st.hide_labels) { "none" } else { "nextTo" };
     let _ = write!(s, "<c:majorTickMark val=\"out\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"{tick_pos}\"/>");
-    if let Some(st) = a.style.filter(|st| st.font_size.is_some() || st.rotation.is_some()) {
-        s.push_str("<c:txPr>");
-        match st.rotation.and_then(AxisStyle::clamp_rotation) {
-            Some(deg) if (deg - 90.0).abs() < 0.01 => s.push_str("<a:bodyPr vert=\"vert\"/>"),
-            Some(deg) if (deg + 90.0).abs() < 0.01 => s.push_str("<a:bodyPr vert=\"vert270\"/>"),
-            Some(deg) => {
-                let _ = write!(s, "<a:bodyPr rot=\"{}\"/>", (f64::from(deg) * 60_000.0).round() as i64);
+    let has_axis_tx = a.style.is_some_and(|st| st.font_size.is_some() || st.rotation.is_some());
+    if !a.text_style.is_default() || has_axis_tx {
+        // The axis's own label size is the one the axis format controls edit; the text style
+        // only supplies it for a file that set it nowhere else.
+        let mut eff = a.text_style.clone();
+        if let Some(sz) = a.style.and_then(|st| st.font_size).and_then(AxisStyle::clamp_font_size) {
+            eff.size = Some(sz);
+        }
+        s.push_str("<c:txPr><a:bodyPr");
+        if let Some(deg) = a.style.and_then(|st| st.rotation).and_then(AxisStyle::clamp_rotation) {
+            if (deg - 90.0).abs() < 0.01 {
+                s.push_str(" vert=\"vert\"");
+            } else if (deg + 90.0).abs() < 0.01 {
+                s.push_str(" vert=\"vert270\"");
+            } else {
+                let _ = write!(s, " rot=\"{}\"", (f64::from(deg) * 60_000.0).round() as i64);
             }
-            None => s.push_str("<a:bodyPr/>"),
         }
-        s.push_str("<a:lstStyle/><a:p><a:pPr>");
-        if let Some(pt) = st.font_size.and_then(AxisStyle::clamp_font_size) {
-            let _ = write!(s, "<a:defRPr sz=\"{}\"/>", (pt * 100.0).round() as u32);
-        } else {
-            s.push_str("<a:defRPr/>");
+        match eff.valign {
+            Some(ShapeTextAnchor::Top) => s.push_str(" anchor=\"t\""),
+            Some(ShapeTextAnchor::Middle) => s.push_str(" anchor=\"ctr\""),
+            Some(ShapeTextAnchor::Bottom) => s.push_str(" anchor=\"b\""),
+            None => {}
         }
-        s.push_str("</a:pPr><a:endParaRPr lang=\"en-US\"/></a:p></c:txPr>");
+        let algn = ppr_align_attr(&eff);
+        let def_rpr = rpr_xml("defRPr", &eff, wb);
+        let _ = write!(s, "/><a:lstStyle/><a:p><a:pPr{algn}>{def_rpr}</a:pPr><a:endParaRPr lang=\"en-US\"/></a:p></c:txPr>");
     }
     let _ = write!(s, "<c:crossAx val=\"{}\"/><c:crosses val=\"{}\"/>", a.cross, if a.crosses_max { "max" } else { "autoZero" });
     if a.cat {
@@ -2175,11 +2334,17 @@ pub(crate) fn write_chart_with_user_shapes(wb: &Workbook, si: usize, ch: &Chart,
     // `None` is the automatic title; an empty title is one that was turned off.
     match &ch.title {
         Some(t) if !t.is_empty() => {
-            s.push_str(&title_xml(t));
+            s.push_str(&title_xml(t, &ch.element_styles.title, wb));
             s.push_str("<c:autoTitleDeleted val=\"0\"/>");
         }
         Some(_) => s.push_str("<c:autoTitleDeleted val=\"1\"/>"),
-        None => s.push_str("<c:autoTitleDeleted val=\"0\"/>"),
+        None => {
+            if !ch.element_styles.title.is_default() {
+                let t_tx_pr = tx_pr_xml(&ch.element_styles.title, wb);
+                let _ = write!(s, "<c:title><c:overlay val=\"0\"/>{t_tx_pr}</c:title>");
+            }
+            s.push_str("<c:autoTitleDeleted val=\"0\"/>");
+        }
     }
     let _ = write!(s, "<c:plotArea>{}", plot_layout_xml(ch.plot_layout.as_ref()));
     let all: Vec<(usize, &Series)> = ch.series.iter().enumerate().collect();
@@ -2264,31 +2429,47 @@ pub(crate) fn write_chart_with_user_shapes(wb: &Workbook, si: usize, ch: &Chart,
         Axes::Horizontal => (true, "l", "b"),
         Axes::Category => (true, "b", "l"),
     };
+    let empty_style = ChartTextStyle::default();
+    let (cat_text_style, val_text_style) = if primary_axes == Axes::Horizontal {
+        (&ch.element_styles.y_axis, &ch.element_styles.x_axis)
+    } else {
+        (&ch.element_styles.x_axis, &ch.element_styles.y_axis)
+    };
     if primary_axes != Axes::None {
-        s.push_str(&axis_xml(&Ax {
-            cat,
-            id: 1,
-            cross: 2,
-            pos: cat_pos,
-            delete: false,
-            grid: false,
-            title: ch.x_title.as_deref(),
-            crosses_max: false,
-            fmt: if primary_axes == Axes::Values { ch.axis_number_formats.x.as_deref() } else { None },
-            style: (!ch.x_axis.is_default()).then_some(&ch.x_axis),
-        }));
-        s.push_str(&axis_xml(&Ax {
-            cat: false,
-            id: 2,
-            cross: 1,
-            pos: val_pos,
-            delete: false,
-            grid: ch.gridlines,
-            title: ch.y_title.as_deref(),
-            crosses_max: false,
-            fmt: ch.axis_number_formats.y.as_deref(),
-            style: (!ch.y_axis.is_default()).then_some(&ch.y_axis),
-        }));
+        s.push_str(&axis_xml(
+            &Ax {
+                cat,
+                id: 1,
+                cross: 2,
+                pos: cat_pos,
+                delete: false,
+                grid: false,
+                title: ch.x_title.as_deref(),
+                title_style: &ch.element_styles.x_axis_title,
+                text_style: cat_text_style,
+                crosses_max: false,
+                fmt: if primary_axes == Axes::Values { ch.axis_number_formats.x.as_deref() } else { None },
+                style: (!ch.x_axis.is_default()).then_some(&ch.x_axis),
+            },
+            wb,
+        ));
+        s.push_str(&axis_xml(
+            &Ax {
+                cat: false,
+                id: 2,
+                cross: 1,
+                pos: val_pos,
+                delete: false,
+                grid: ch.gridlines,
+                title: ch.y_title.as_deref(),
+                title_style: &ch.element_styles.y_axis_title,
+                text_style: val_text_style,
+                crosses_max: false,
+                fmt: ch.axis_number_formats.y.as_deref(),
+                style: (!ch.y_axis.is_default()).then_some(&ch.y_axis),
+            },
+            wb,
+        ));
     }
     // The secondary axes: their categories (or x values) hidden, their values on the far side.
     let (cat, cat_pos, val_pos) = match family(&sec) {
@@ -2298,35 +2479,46 @@ pub(crate) fn write_chart_with_user_shapes(wb: &Workbook, si: usize, ch: &Chart,
         Axes::Category => (true, "b", "r"),
     };
     if !cat_pos.is_empty() {
-        s.push_str(&axis_xml(&Ax {
-            cat,
-            id: 3,
-            cross: 4,
-            pos: cat_pos,
-            delete: true,
-            grid: false,
-            title: None,
-            crosses_max: false,
-            fmt: None,
-            style: None,
-        }));
-        s.push_str(&axis_xml(&Ax {
-            cat: false,
-            id: 4,
-            cross: 3,
-            pos: val_pos,
-            delete: false,
-            grid: false,
-            title: None,
-            crosses_max: true,
-            fmt: ch.axis_number_formats.y2.as_deref(),
-            style: None,
-        }));
+        s.push_str(&axis_xml(
+            &Ax {
+                cat,
+                id: 3,
+                cross: 4,
+                pos: cat_pos,
+                delete: true,
+                grid: false,
+                title: None,
+                title_style: &empty_style,
+                text_style: &empty_style,
+                crosses_max: false,
+                fmt: None,
+                style: None,
+            },
+            wb,
+        ));
+        s.push_str(&axis_xml(
+            &Ax {
+                cat: false,
+                id: 4,
+                cross: 3,
+                pos: val_pos,
+                delete: false,
+                grid: false,
+                title: None,
+                title_style: &empty_style,
+                text_style: &ch.element_styles.y2_axis,
+                crosses_max: true,
+                fmt: ch.axis_number_formats.y2.as_deref(),
+                style: None,
+            },
+            wb,
+        ));
     }
     if let Some(t) = &ch.data_table {
+        let dt_tx_pr = tx_pr_xml(&ch.element_styles.data_table, wb);
         let _ = write!(
             s,
-            "<c:dTable><c:showHorzBorder val=\"{}\"/><c:showVertBorder val=\"{}\"/><c:showOutline val=\"{}\"/><c:showKeys val=\"{}\"/></c:dTable>",
+            "<c:dTable><c:showHorzBorder val=\"{}\"/><c:showVertBorder val=\"{}\"/><c:showOutline val=\"{}\"/><c:showKeys val=\"{}\"/>{dt_tx_pr}</c:dTable>",
             u8::from(t.horizontal_border),
             u8::from(t.vertical_border),
             u8::from(t.outline),
@@ -2342,10 +2534,12 @@ pub(crate) fn write_chart_with_user_shapes(wb: &Workbook, si: usize, ch: &Chart,
         LegendPos::Right => Some("r"),
     };
     if let Some(p) = pos {
-        let _ = write!(s, "<c:legend><c:legendPos val=\"{p}\"/><c:overlay val=\"0\"/></c:legend>");
+        let leg_tx_pr = tx_pr_xml(&ch.element_styles.legend, wb);
+        let _ = write!(s, "<c:legend><c:legendPos val=\"{p}\"/><c:overlay val=\"0\"/>{leg_tx_pr}</c:legend>");
     }
     let sp = area_style_xml(&ch.area_style, wb);
-    let _ = write!(s, "<c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"gap\"/></c:chart>{sp}");
+    let chart_tx_pr = tx_pr_xml(&ch.element_styles.chart_area, wb);
+    let _ = write!(s, "<c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"gap\"/></c:chart>{sp}{chart_tx_pr}");
     if let Some(rid) = user_shapes {
         let _ = write!(s, "<c:userShapes r:id=\"{rid}\"/>");
     }

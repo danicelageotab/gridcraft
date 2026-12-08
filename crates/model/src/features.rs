@@ -816,6 +816,189 @@ impl ChartAreaStyle {
     }
 }
 
+/// Text styling for a chart element (title, axis title, axis labels, legend, data labels, etc.).
+/// `None` fields inherit the element's default (or the chart area's text style).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartTextStyle {
+    /// Typeface name (e.g. "Calibri", "Arial"). `None` inherits default.
+    pub font: Option<String>,
+    /// Font size in points (`1.0..=200.0`). `None` inherits element default.
+    pub size: Option<f32>,
+    /// Bold weight. `None` inherits element default.
+    pub bold: Option<bool>,
+    /// Italic style. `None` inherits element default.
+    pub italic: Option<bool>,
+    /// Single underline. `None` inherits element default.
+    pub underline: Option<bool>,
+    /// Text fill colour (`<a:solidFill>`). `None` inherits element default.
+    pub color: Option<Color>,
+    /// Horizontal alignment (`<a:pPr algn="l|ctr|r"/>`). `None` inherits element default.
+    pub align: Option<ShapeTextAlign>,
+    /// Vertical alignment / anchor (`<a:bodyPr anchor="t|ctr|b"/>`). `None` inherits element default.
+    pub valign: Option<ShapeTextAnchor>,
+}
+
+impl ChartTextStyle {
+    pub fn is_default(&self) -> bool {
+        self.font.is_none()
+            && self.size.is_none()
+            && self.bold.is_none()
+            && self.italic.is_none()
+            && self.underline.is_none()
+            && self.color.is_none()
+            && self.align.is_none()
+            && self.valign.is_none()
+    }
+
+    /// Returns `self` with any unset fields filled from `base`.
+    pub fn merged_over(&self, base: &Self) -> Self {
+        Self {
+            font: self.font.clone().or_else(|| base.font.clone()),
+            size: self.size.or(base.size),
+            bold: self.bold.or(base.bold),
+            italic: self.italic.or(base.italic),
+            underline: self.underline.or(base.underline),
+            color: self.color.or(base.color),
+            align: self.align.or(base.align),
+            valign: self.valign.or(base.valign),
+        }
+    }
+}
+
+/// Selectable sub-element of a chart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChartElement {
+    #[default]
+    ChartArea,
+    PlotArea,
+    ChartTitle,
+    Legend,
+    XAxis,
+    YAxis,
+    Y2Axis,
+    XAxisTitle,
+    YAxisTitle,
+    DataLabels(usize),
+    Series(usize),
+    DataTable,
+}
+
+impl ChartElement {
+    /// Parses a command/API element name, optionally combined with a 0-based `series` index.
+    pub fn parse(name: &str, series: Option<usize>) -> Option<Self> {
+        let (base, inline_idx) = match name.split_once(':') {
+            Some((head, tail)) => (head, Some(tail.parse::<usize>().ok()?)),
+            None => (name, None),
+        };
+        if let (Some(a), Some(b)) = (series, inline_idx)
+            && a != b
+        {
+            return None;
+        }
+        let idx = series.or(inline_idx).unwrap_or(0);
+        let el = match base {
+            "chartArea" | "chart_area" => Self::ChartArea,
+            "plotArea" | "plot_area" => Self::PlotArea,
+            "title" | "chartTitle" | "chart_title" => Self::ChartTitle,
+            "legend" => Self::Legend,
+            "xAxis" | "x_axis" | "catAxis" | "horizontalAxis" => Self::XAxis,
+            "yAxis" | "y_axis" | "valAxis" | "verticalAxis" => Self::YAxis,
+            "y2Axis" | "y2_axis" | "secondaryVerticalAxis" => Self::Y2Axis,
+            "xAxisTitle" | "x_axis_title" | "horizontalAxisTitle" => Self::XAxisTitle,
+            "yAxisTitle" | "y_axis_title" | "verticalAxisTitle" => Self::YAxisTitle,
+            "dataLabels" | "data_labels" => return Some(Self::DataLabels(idx)),
+            "series" => return Some(Self::Series(idx)),
+            "dataTable" | "data_table" => Self::DataTable,
+            _ => return None,
+        };
+        if inline_idx.is_some() {
+            return None;
+        }
+        Some(el)
+    }
+
+    /// Canonical command key (`element` parameter of `chart.formatSelection`).
+    pub fn command_key(self) -> &'static str {
+        match self {
+            Self::ChartArea => "chartArea",
+            Self::PlotArea => "plotArea",
+            Self::ChartTitle => "title",
+            Self::Legend => "legend",
+            Self::XAxis => "xAxis",
+            Self::YAxis => "yAxis",
+            Self::Y2Axis => "y2Axis",
+            Self::XAxisTitle => "xAxisTitle",
+            Self::YAxisTitle => "yAxisTitle",
+            Self::DataLabels(_) => "dataLabels",
+            Self::Series(_) => "series",
+            Self::DataTable => "dataTable",
+        }
+    }
+
+    /// Series index for series-scoped elements (`Series` or `DataLabels`).
+    pub fn series_index(self) -> Option<usize> {
+        match self {
+            Self::DataLabels(i) | Self::Series(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    /// English display label for UI headers, menus and selectors.
+    pub fn label(self) -> String {
+        match self {
+            Self::ChartArea => "Chart Area".into(),
+            Self::PlotArea => "Plot Area".into(),
+            Self::ChartTitle => "Chart Title".into(),
+            Self::Legend => "Legend".into(),
+            Self::XAxis => "Horizontal Axis".into(),
+            Self::YAxis => "Vertical Axis".into(),
+            Self::Y2Axis => "Secondary Vertical Axis".into(),
+            Self::XAxisTitle => "Horizontal Axis Title".into(),
+            Self::YAxisTitle => "Vertical Axis Title".into(),
+            Self::DataLabels(i) => format!("Series {} Data Labels", i + 1),
+            Self::Series(i) => format!("Series {}", i + 1),
+            Self::DataTable => "Data Table".into(),
+        }
+    }
+
+    /// Whether this element owns user-editable text styling.
+    pub fn has_text_style(self) -> bool {
+        !matches!(self, Self::PlotArea)
+    }
+}
+
+/// Per-element text styling on a [`Chart`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartElementStyles {
+    pub chart_area: ChartTextStyle,
+    pub title: ChartTextStyle,
+    pub legend: ChartTextStyle,
+    pub x_axis: ChartTextStyle,
+    pub y_axis: ChartTextStyle,
+    pub y2_axis: ChartTextStyle,
+    pub x_axis_title: ChartTextStyle,
+    pub y_axis_title: ChartTextStyle,
+    pub data_labels: ChartTextStyle,
+    pub data_table: ChartTextStyle,
+}
+
+impl ChartElementStyles {
+    pub fn is_default(&self) -> bool {
+        self.chart_area.is_default()
+            && self.title.is_default()
+            && self.legend.is_default()
+            && self.x_axis.is_default()
+            && self.y_axis.is_default()
+            && self.y2_axis.is_default()
+            && self.x_axis_title.is_default()
+            && self.y_axis_title.is_default()
+            && self.data_labels.is_default()
+            && self.data_table.is_default()
+    }
+}
+
 /// Explicit plot-area placement inside a chart (`<c:plotArea><c:layout><c:manualLayout>`),
 /// in fractions of the chart's width and height (`0.0..=1.0`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -932,6 +1115,9 @@ pub struct Series {
     /// Structured data label settings (`<c:dLbls>` and per-point `<c:dLbl>`).
     #[serde(default)]
     pub data_labels: Option<DataLabels>,
+    /// Per-series data label text formatting (`<c:dLbls><c:txPr>`).
+    #[serde(default)]
+    pub label_text_style: ChartTextStyle,
 }
 
 /// Per-series formatting preserved on a PivotChart when its PivotTable refreshes.
@@ -959,6 +1145,8 @@ pub struct PivotSeriesStyle {
     pub points: Vec<DataPointStyle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_labels: Option<DataLabels>,
+    #[serde(default, skip_serializing_if = "ChartTextStyle::is_default")]
+    pub label_text_style: ChartTextStyle,
 }
 
 impl PivotSeriesStyle {
@@ -976,6 +1164,7 @@ impl PivotSeriesStyle {
             trendlines: s.trendlines.clone(),
             points: s.points.clone(),
             data_labels: s.data_labels.clone(),
+            label_text_style: s.label_text_style.clone(),
         };
         (!style.is_empty()).then_some(style)
     }
@@ -997,6 +1186,7 @@ impl PivotSeriesStyle {
         s.trendlines.clone_from(&self.trendlines);
         s.points.clone_from(&self.points);
         s.data_labels.clone_from(&self.data_labels);
+        s.label_text_style.clone_from(&self.label_text_style);
     }
 }
 
@@ -1076,6 +1266,26 @@ pub enum AxisLabelAlign {
     Center,
     Left,
     Right,
+}
+
+impl AxisLabelAlign {
+    /// The same placement as a text alignment, as the chart text format controls show it.
+    pub fn text_align(self) -> ShapeTextAlign {
+        match self {
+            Self::Center => ShapeTextAlign::Center,
+            Self::Left => ShapeTextAlign::Left,
+            Self::Right => ShapeTextAlign::Right,
+        }
+    }
+
+    /// The label alignment a text alignment sets.
+    pub fn from_text_align(a: ShapeTextAlign) -> Self {
+        match a {
+            ShapeTextAlign::Center => Self::Center,
+            ShapeTextAlign::Left => Self::Left,
+            ShapeTextAlign::Right => Self::Right,
+        }
+    }
 }
 
 /// Visual formatting and label layout for one chart axis (`c:catAx` / `c:valAx` / `c:dateAx`).
@@ -1200,6 +1410,9 @@ pub struct Chart {
     /// Chart-relative shapes / text callouts (`<c:userShapes>`).
     #[serde(default)]
     pub user_shapes: Vec<ChartUserShape>,
+    /// Per-element text formatting (font, size, bold, italic, underline, colour, alignment).
+    #[serde(default)]
+    pub element_styles: ChartElementStyles,
     /// Manual plot-area layout (`<c:plotArea><c:layout><c:manualLayout>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plot_layout: Option<PlotAreaLayout>,
@@ -1397,6 +1610,108 @@ impl Chart {
             )
         };
         eligible(self.kind) || (self.kind == ChartKind::Combo && self.series_kinds().into_iter().all(eligible))
+    }
+
+    /// The explicit text style stored directly on `element`, if that element owns one.
+    pub fn element_text_style(&self, element: ChartElement) -> Option<&ChartTextStyle> {
+        match element {
+            ChartElement::ChartArea => Some(&self.element_styles.chart_area),
+            ChartElement::PlotArea => None,
+            ChartElement::ChartTitle => Some(&self.element_styles.title),
+            ChartElement::Legend => Some(&self.element_styles.legend),
+            ChartElement::XAxis => Some(&self.element_styles.x_axis),
+            ChartElement::YAxis => Some(&self.element_styles.y_axis),
+            ChartElement::Y2Axis => Some(&self.element_styles.y2_axis),
+            ChartElement::XAxisTitle => Some(&self.element_styles.x_axis_title),
+            ChartElement::YAxisTitle => Some(&self.element_styles.y_axis_title),
+            ChartElement::DataLabels(i) | ChartElement::Series(i) => self.series.get(i).map(|s| &s.label_text_style),
+            ChartElement::DataTable => Some(&self.element_styles.data_table),
+        }
+    }
+
+    /// Mutable reference to the explicit text style stored on `element`.
+    pub fn element_text_style_mut(&mut self, element: ChartElement) -> Option<&mut ChartTextStyle> {
+        match element {
+            ChartElement::ChartArea => Some(&mut self.element_styles.chart_area),
+            ChartElement::PlotArea => None,
+            ChartElement::ChartTitle => Some(&mut self.element_styles.title),
+            ChartElement::Legend => Some(&mut self.element_styles.legend),
+            ChartElement::XAxis => Some(&mut self.element_styles.x_axis),
+            ChartElement::YAxis => Some(&mut self.element_styles.y_axis),
+            ChartElement::Y2Axis => Some(&mut self.element_styles.y2_axis),
+            ChartElement::XAxisTitle => Some(&mut self.element_styles.x_axis_title),
+            ChartElement::YAxisTitle => Some(&mut self.element_styles.y_axis_title),
+            ChartElement::DataLabels(i) | ChartElement::Series(i) => self.series.get_mut(i).map(|s| &mut s.label_text_style),
+            ChartElement::DataTable => Some(&mut self.element_styles.data_table),
+        }
+    }
+
+    /// Whether the category axis runs down the left side (horizontal bar charts), so the
+    /// horizontal axis element is the value axis and the vertical one the category axis.
+    pub fn is_horizontal_bar(&self) -> bool {
+        matches!(self.kind, ChartKind::BarClustered | ChartKind::BarStacked | ChartKind::BarStacked100)
+    }
+
+    /// Whether the primary horizontal axis holds numbers (scatter and bubble charts).
+    pub fn has_value_x_axis(&self) -> bool {
+        matches!(self.kind, ChartKind::Scatter | ChartKind::ScatterLines | ChartKind::Bubble)
+    }
+
+    /// The label layout of the primary axis drawn as `element`: `x_axis` is the category (or
+    /// scatter X) axis and `y_axis` the value axis, whichever side of the plot they are drawn on.
+    pub fn element_axis_style(&self, element: ChartElement) -> Option<&AxisStyle> {
+        match (element, self.is_horizontal_bar()) {
+            (ChartElement::XAxis, false) | (ChartElement::YAxis, true) => Some(&self.x_axis),
+            (ChartElement::YAxis, false) | (ChartElement::XAxis, true) => Some(&self.y_axis),
+            _ => None,
+        }
+    }
+
+    /// Mutable form of [`Self::element_axis_style`].
+    pub fn element_axis_style_mut(&mut self, element: ChartElement) -> Option<&mut AxisStyle> {
+        match (element, self.is_horizontal_bar()) {
+            (ChartElement::XAxis, false) | (ChartElement::YAxis, true) => Some(&mut self.x_axis),
+            (ChartElement::YAxis, false) | (ChartElement::XAxis, true) => Some(&mut self.y_axis),
+            _ => None,
+        }
+    }
+
+    /// Whether `element` is the category axis along the bottom of the plot, the one axis whose
+    /// labels `AxisStyle::align` (`c:lblAlgn`) places.
+    pub fn element_has_label_align(&self, element: ChartElement) -> bool {
+        element == ChartElement::XAxis && !self.is_horizontal_bar() && !self.has_value_x_axis()
+    }
+
+    /// Effective text style for `element`, inheriting from chart-wide data labels and chart area.
+    /// A primary axis takes its label size from its [`AxisStyle`], and the bottom category axis
+    /// its alignment, so both format controls show and edit one value.
+    pub fn effective_text_style(&self, element: ChartElement) -> ChartTextStyle {
+        let base = &self.element_styles.chart_area;
+        match element {
+            ChartElement::ChartArea | ChartElement::PlotArea => base.clone(),
+            ChartElement::DataLabels(i) | ChartElement::Series(i) => {
+                let dl_base = self.element_styles.data_labels.merged_over(base);
+                match self.series.get(i) {
+                    Some(s) => s.label_text_style.merged_over(&dl_base),
+                    None => dl_base,
+                }
+            }
+            other => {
+                let mut eff = match self.element_text_style(other) {
+                    Some(own) => own.merged_over(base),
+                    None => base.clone(),
+                };
+                if let Some(axis) = self.element_axis_style(other) {
+                    if let Some(sz) = axis.font_size.and_then(AxisStyle::clamp_font_size) {
+                        eff.size = Some(sz);
+                    }
+                    if self.element_has_label_align(other) {
+                        eff.align = axis.align.map(AxisLabelAlign::text_align);
+                    }
+                }
+                eff
+            }
+        }
     }
 }
 
@@ -2247,6 +2562,7 @@ mod series_kind_tests {
             pivot_series_styles: Vec::new(),
             area_style: Default::default(),
             user_shapes: Vec::new(),
+            element_styles: Default::default(),
             plot_layout: None,
         }
     }
@@ -2418,6 +2734,7 @@ mod tests {
             pivot_series_styles: Default::default(),
             area_style: Default::default(),
             user_shapes: Default::default(),
+            element_styles: Default::default(),
             plot_layout: None,
         };
         let mut json = serde_json::to_value(&chart).expect("serialize chart");

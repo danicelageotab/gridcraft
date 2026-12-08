@@ -1169,6 +1169,7 @@ mod tests {
                 pivot_series_styles: Default::default(),
                 area_style: Default::default(),
                 user_shapes: Default::default(),
+                element_styles: Default::default(),
                 plot_layout: None,
             }),
             ObjKind::Image => s.images.push(Image { id, anchor, data: Arc::new(vec![]), mime: String::new(), alt: String::new(), rotation: 0.0 }),

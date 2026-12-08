@@ -67,6 +67,7 @@ fn chart(kind: ChartKind) -> Chart {
         pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        element_styles: Default::default(),
         plot_layout: None,
     }
 }
@@ -2958,6 +2959,100 @@ fn narrow_style_9_bars_retain_visible_fill() {
 }
 
 #[test]
+fn render_with_regions_exposes_hit_targets_and_element_styles() {
+    use gridcraft_model::{ChartElement, ChartTextStyle, Color, ShapeTextAlign, ShapeTextAnchor};
+
+    let mut c = chart(ChartKind::ColumnClustered);
+    c.title = Some("Quarterly Revenue".into());
+    c.legend = LegendPos::Bottom;
+    c.x_title = Some("Quarter".into());
+    c.y_title = Some("USD".into());
+    c.data_labels = true;
+    c.element_styles.chart_area = ChartTextStyle { font: Some("Georgia".into()), ..Default::default() };
+    c.element_styles.title = ChartTextStyle {
+        font: Some("Arial".into()),
+        size: Some(18.0),
+        bold: Some(true),
+        italic: Some(true),
+        underline: Some(true),
+        color: Some(Color::Rgb(0xCC2233)),
+        align: Some(ShapeTextAlign::Left),
+        valign: Some(ShapeTextAnchor::Top),
+    };
+    c.element_styles.legend = ChartTextStyle { size: Some(11.0), italic: Some(true), color: Some(Color::Rgb(0x115599)), ..Default::default() };
+    c.element_styles.x_axis = ChartTextStyle { bold: Some(true), size: Some(10.0), ..Default::default() };
+
+    let mut data = ChartData {
+        categories: vec!["Q1".into(), "Q2".into(), "Q3".into()],
+        series: vec![series("North", &[10.0, 25.0, 18.0], [0x44, 0x72, 0xC4, 0xFF], ChartKind::ColumnClustered)],
+        ..ChartData::default()
+    };
+    data.element_text_colors.title = Some([0xCC, 0x22, 0x33, 0xFF]);
+    data.element_text_colors.legend = Some([0x11, 0x55, 0x99, 0xFF]);
+
+    let rendered = render_with_regions(&c, &data, 480.0, 320.0, &ApproxMeasure);
+
+    // Hit regions exist for all visible elements and hit_test finds them at their centers.
+    for expected in [
+        ChartElement::ChartTitle,
+        ChartElement::Legend,
+        ChartElement::XAxis,
+        ChartElement::YAxis,
+        ChartElement::XAxisTitle,
+        ChartElement::YAxisTitle,
+        ChartElement::DataLabels(0),
+        ChartElement::Series(0),
+    ] {
+        let bounds = rendered.element_bounds(expected).unwrap_or_else(|| panic!("missing region for {expected:?}"));
+        let cx = bounds.x + bounds.w / 2.0;
+        let cy = bounds.y + bounds.h / 2.0;
+        let hit = rendered.hit_test(cx, cy);
+        assert!(hit.is_some(), "expected hit at center of {expected:?}");
+        if matches!(expected, ChartElement::ChartTitle | ChartElement::Legend | ChartElement::XAxisTitle | ChartElement::YAxisTitle) {
+            assert_eq!(hit, Some(expected), "center of {expected:?} should hit itself");
+        }
+    }
+
+    // Title text carries its explicit font, size, bold, italic, underline, colour, and Left alignment.
+    let title_prim = rendered.prims.iter().find(|p| matches!(p, Prim::Text { text, .. } if text == "Quarterly Revenue")).expect("title text prim");
+    let Prim::Text { x, size, color, bold, italic, underline, font, align, .. } = title_prim else { panic!("title is a text prim") };
+    assert_eq!(font.as_deref(), Some("Arial"));
+    assert!((*size - 18.0).abs() < 0.01);
+    assert!(*bold && *italic && *underline);
+    assert_eq!(*color, [0xCC, 0x22, 0x33, 0xFF]);
+    assert_eq!(*align, HAlign::Left);
+    assert!(*x < 100.0, "left-aligned title should sit near left margin, got x={x}");
+
+    // Legend inherits ChartArea font ("Georgia") while using its own size, italic, and colour.
+    let legend_prim = rendered.prims.iter().find(|p| matches!(p, Prim::Text { text, .. } if text == "North")).expect("legend text prim");
+    let Prim::Text { size, color, italic, font, .. } = legend_prim else { panic!("legend entry is a text prim") };
+    assert_eq!(font.as_deref(), Some("Georgia"));
+    assert!((*size - 11.0).abs() < 0.01);
+    assert!(*italic);
+    assert_eq!(*color, [0x11, 0x55, 0x99, 0xFF]);
+
+    // X-axis tick label uses bold + 10pt + inherited Georgia font.
+    let x_tick = rendered.prims.iter().find(|p| matches!(p, Prim::Text { text, .. } if text == "Q1")).expect("x-axis tick prim");
+    let Prim::Text { size, bold, font, .. } = x_tick else { panic!("x-axis tick is a text prim") };
+    assert_eq!(font.as_deref(), Some("Georgia"));
+    assert!((*size - 10.0).abs() < 0.01);
+    assert!(*bold);
+}
+
+#[test]
+fn radar_chart_exposes_radial_y_axis_and_spoke_x_axis_regions() {
+    let c = chart(ChartKind::Radar);
+    let data = ChartData {
+        categories: vec!["Speed".into(), "Safety".into(), "Cost".into(), "Uptime".into()],
+        series: vec![series("Fleet", &[80.0, 90.0, 70.0, 85.0], [0x25, 0x63, 0xEB, 0xFF], ChartKind::Radar)],
+        ..ChartData::default()
+    };
+    let rendered = render_with_regions(&c, &data, 360.0, 260.0, &ApproxMeasure);
+    assert!(rendered.element_bounds(ChartElement::XAxis).is_some(), "radar chart should expose XAxis spoke label regions");
+    assert!(rendered.element_bounds(ChartElement::YAxis).is_some(), "radar chart should expose YAxis radial value label regions");
+}
+
+#[test]
 fn long_category_labels_auto_rotate_to_show_all_names() {
     // Reproduces GEOAPP-1964: 10 vehicle/asset names on a medium column chart used to drop most
     // X-axis labels because horizontal-only stride skipped 2 out of every 3 labels.
@@ -2972,8 +3067,9 @@ fn long_category_labels_auto_rotate_to_show_all_names() {
     c.legend = LegendPos::None;
     c.x_title = None;
     c.y_title = None;
-    let (prims, regions) = render_with_regions(&c, &data, 340.0, 240.0, &ApproxMeasure, &ChartLabels::default());
-    let x_texts: Vec<(&str, f32)> = prims
+    let rendered = render_with_regions_and_labels(&c, &data, 340.0, 240.0, &ApproxMeasure, &ChartLabels::default());
+    let x_texts: Vec<(&str, f32)> = rendered
+        .prims
         .iter()
         .filter_map(|p| match p {
             Prim::Text { text, rotation, .. } if text.starts_with("Asset ") => Some((text.as_str(), *rotation)),
@@ -2982,8 +3078,8 @@ fn long_category_labels_auto_rotate_to_show_all_names() {
         .collect();
     assert_eq!(x_texts.len(), names.len(), "All 10 asset labels should be rendered, got {x_texts:?}");
     assert!(x_texts.iter().all(|(_, rot)| *rot < -0.1), "Auto-rotated labels must tilt rather than stay horizontal: {x_texts:?}");
-    assert!(regions.x_axis.is_some(), "X-axis interactive hit region should be recorded");
-    assert!(regions.y_axis.is_some(), "Y-axis interactive hit region should be recorded");
+    assert!(rendered.element_bounds(ChartElement::XAxis).is_some(), "X-axis interactive hit region should be recorded");
+    assert!(rendered.element_bounds(ChartElement::YAxis).is_some(), "Y-axis interactive hit region should be recorded");
 }
 
 #[test]
@@ -3067,26 +3163,31 @@ fn hidden_axis_hit_regions_stay_within_own_bounds_and_edge_labels_do_not_overflo
         c.legend = LegendPos::Bottom;
         c.x_axis.hide_labels = true;
         c.y_axis.hide_labels = true;
-        let (prims, regions) = render_with_regions(&c, &data, 360.0, 240.0, &ApproxMeasure, &ChartLabels::default());
-        let legend_top = prims
+        let rendered = render_with_regions_and_labels(&c, &data, 360.0, 240.0, &ApproxMeasure, &ChartLabels::default());
+        let legend_top = rendered
+            .prims
             .iter()
             .filter_map(|p| match p {
                 Prim::Text { y, text, .. } if text == "S1" => Some(*y),
                 _ => None,
             })
             .fold(f32::INFINITY, f32::min);
-        let [rx, ry, rw, rh] = regions.x_axis.expect("x_axis region");
-        let [yx, yy, yw, yh] = regions.y_axis.expect("y_axis region");
+        let xr = rendered.element_bounds(ChartElement::XAxis).expect("horizontal axis region");
+        let yr = rendered.element_bounds(ChartElement::YAxis).expect("vertical axis region");
         if kind == ChartKind::ColumnClustered {
-            assert!(rh <= 4.5, "hidden vertical-chart x_axis height must stay clipped to its own strip, got {rh}");
-            assert!(ry + rh <= legend_top, "hidden x_axis strip must not extend into bottom legend: {} vs {legend_top}", ry + rh);
-            assert!(yw <= 4.5, "hidden vertical-chart y_axis width must stay clipped to its own strip, got {yw}");
-            assert!(yx + yw <= rx + rw);
+            assert!(xr.h <= 4.5, "hidden vertical-chart x_axis height must stay clipped to its own strip, got {}", xr.h);
+            assert!(xr.y + xr.h <= legend_top, "hidden x_axis strip must not extend into bottom legend: {} vs {legend_top}", xr.y + xr.h);
+            assert!(yr.w <= 4.5, "hidden vertical-chart y_axis width must stay clipped to its own strip, got {}", yr.w);
+            assert!(yr.x + yr.w <= xr.x + xr.w);
         } else {
-            assert!(rw <= 4.5, "hidden bar-chart x_axis width must stay clipped to its own strip, got {rw}");
-            assert!(yh <= 4.5, "hidden bar-chart y_axis height must stay clipped to its own strip, got {yh}");
-            assert!(yy + yh <= legend_top, "hidden bar y_axis strip must not extend into bottom legend: {} vs {legend_top}", yy + yh);
-            let _ = (rx, ry, yx);
+            // Horizontal bar: YAxis is the vertical category axis (left), XAxis is the horizontal value axis (bottom).
+            assert!(yr.w <= 4.5, "hidden bar-chart vertical category axis width must stay clipped to its own strip, got {}", yr.w);
+            assert!(xr.h <= 4.5, "hidden bar-chart horizontal value axis height must stay clipped to its own strip, got {}", xr.h);
+            assert!(
+                xr.y + xr.h <= legend_top,
+                "hidden bar horizontal axis strip must not extend into bottom legend: {} vs {legend_top}",
+                xr.y + xr.h
+            );
         }
     }
 
@@ -3101,10 +3202,11 @@ fn hidden_axis_hit_regions_stay_within_own_bounds_and_edge_labels_do_not_overflo
     c.x_title = None;
     c.y_title = None;
     c.x_axis = AxisStyle { rotation: Some(0.0), align: Some(AxisLabelAlign::Right), tick_label_skip: Some(3), ..AxisStyle::default() };
-    let (prims, regions) = render_with_regions(&c, &data, 320.0, 220.0, &ApproxMeasure, &ChartLabels::default());
-    let [yx, _, yw, _] = regions.y_axis.expect("y_axis region");
-    let plot_x = yx + yw;
-    let first_x = prims
+    let rendered = render_with_regions_and_labels(&c, &data, 320.0, 220.0, &ApproxMeasure, &ChartLabels::default());
+    let yr = rendered.element_bounds(ChartElement::YAxis).expect("y_axis region");
+    let plot_x = yr.x + yr.w;
+    let first_x = rendered
+        .prims
         .iter()
         .find_map(|p| match p {
             Prim::Text { x, text, size, align: HAlign::Right, .. } if text.starts_with("Very") => Some((*x, text.as_str(), *size)),
@@ -3303,4 +3405,101 @@ fn whitespace_only_titles_reserve_margin_without_drawing_text() {
     let blank_text =
         render(&spaced, &data, 400.0, 260.0, &ApproxMeasure).into_iter().any(|p| matches!(p, Prim::Text { text, .. } if text.trim().is_empty()));
     assert!(!blank_text, "whitespace-only titles must not emit blank text primitives");
+}
+
+#[test]
+fn non_standard_chart_kinds_expose_series_plot_regions_and_treemap_alignment() {
+    use gridcraft_model::ShapeTextAlign;
+    // Doughnut: PlotArea present, outer rings do not cover inner rings in hit-testing.
+    let mut doughnut = chart(ChartKind::Doughnut);
+    doughnut.title = None;
+    doughnut.legend = LegendPos::None;
+    doughnut.hole_size = 30;
+    let d_data = ChartData {
+        categories: vec!["A".into(), "B".into()],
+        series: vec![
+            series("Inner", &[40.0, 60.0], [0x44, 0x72, 0xC4, 0xFF], ChartKind::Doughnut),
+            series("Outer", &[30.0, 70.0], [0xED, 0x7D, 0x31, 0xFF], ChartKind::Doughnut),
+        ],
+        ..ChartData::default()
+    };
+    let rd = render_with_regions(&doughnut, &d_data, 360.0, 260.0, &ApproxMeasure);
+    assert!(rd.element_bounds(ChartElement::PlotArea).is_some(), "doughnut must emit PlotArea");
+    let inner_b = rd.element_bounds(ChartElement::Series(0)).expect("inner doughnut series");
+    let outer_b = rd.element_bounds(ChartElement::Series(1)).expect("outer doughnut series");
+    assert_eq!(rd.hit_test(inner_b.x + inner_b.w / 2.0, inner_b.y + 4.0), Some(ChartElement::Series(0)));
+    assert_eq!(rd.hit_test(outer_b.x + outer_b.w / 2.0, outer_b.y + 2.0), Some(ChartElement::Series(1)));
+
+    // Treemap: emits Series(0), and Center/Right labels draw inside each tile (not left of b.x).
+    for align in [ShapeTextAlign::Center, ShapeTextAlign::Right] {
+        let mut tm = chart(ChartKind::Treemap);
+        tm.title = None;
+        tm.legend = LegendPos::None;
+        tm.element_styles.data_labels.align = Some(align);
+        let tm_data = ChartData {
+            categories: vec!["Alpha".into(), "Beta".into()],
+            series: vec![series("S", &[60.0, 40.0], [0x44, 0x72, 0xC4, 0xFF], ChartKind::Treemap)],
+            ..ChartData::default()
+        };
+        let rtm = render_with_regions(&tm, &tm_data, 360.0, 240.0, &ApproxMeasure);
+        assert!(rtm.element_bounds(ChartElement::Series(0)).is_some(), "treemap must emit Series(0)");
+        let tile_rect = rtm
+            .prims
+            .iter()
+            .find_map(|p| match p {
+                Prim::Rect { x, y, w, h, fill: Some(_), stroke: Some(([0xFF, 0xFF, 0xFF, 0xFF], _)), .. } => Some((*x, *y, *w, *h)),
+                _ => None,
+            })
+            .expect("first treemap tile");
+        let label_prim = rtm.prims.iter().find(|p| matches!(p, Prim::Text { text, .. } if text == "Alpha")).expect("treemap label");
+        let Prim::Text { x, .. } = label_prim else { panic!("text") };
+        assert!(*x > tile_rect.0 + 10.0 && *x <= tile_rect.0 + tile_rect.2, "treemap {align:?} anchor x={x} outside tile {tile_rect:?}");
+        let dl = rtm.element_bounds(ChartElement::DataLabels(0)).expect("treemap data label region");
+        assert!(dl.x >= tile_rect.0 - 4.0, "treemap {align:?} label region {dl:?} must stay inside tile {tile_rect:?}");
+    }
+
+    // Radar: emits PlotArea and Series(i).
+    let radar = chart(ChartKind::Radar);
+    let r_data = ChartData {
+        categories: vec!["A".into(), "B".into(), "C".into(), "D".into()],
+        series: vec![
+            series("S1", &[20.0, 40.0, 60.0, 80.0], [0x44, 0x72, 0xC4, 0xFF], ChartKind::Radar),
+            series("S2", &[70.0, 50.0, 30.0, 10.0], [0xED, 0x7D, 0x31, 0xFF], ChartKind::Radar),
+        ],
+        ..ChartData::default()
+    };
+    let rr = render_with_regions(&radar, &r_data, 360.0, 260.0, &ApproxMeasure);
+    assert!(rr.element_bounds(ChartElement::PlotArea).is_some(), "radar must emit PlotArea");
+    assert!(rr.element_bounds(ChartElement::Series(0)).is_some(), "radar must emit Series(0)");
+    assert!(rr.element_bounds(ChartElement::Series(1)).is_some(), "radar must emit Series(1)");
+
+    // Box & Whisker: emits Series(i) for every series.
+    let bw = chart(ChartKind::BoxWhisker);
+    let bw_data = ChartData {
+        series: vec![
+            series("G1", &[10.0, 20.0, 30.0, 40.0, 50.0], [0x44, 0x72, 0xC4, 0xFF], ChartKind::BoxWhisker),
+            series("G2", &[15.0, 25.0, 35.0, 45.0, 55.0], [0xED, 0x7D, 0x31, 0xFF], ChartKind::BoxWhisker),
+        ],
+        ..ChartData::default()
+    };
+    let rbw = render_with_regions(&bw, &bw_data, 360.0, 260.0, &ApproxMeasure);
+    assert!(rbw.element_bounds(ChartElement::Series(0)).is_some(), "box_whisker must emit Series(0)");
+    assert!(rbw.element_bounds(ChartElement::Series(1)).is_some(), "box_whisker must emit Series(1)");
+
+    // Stock (OHLC 4-series): emits Series(0..4).
+    let stock = chart(ChartKind::Stock);
+    let st_data = ChartData {
+        categories: vec!["D1".into(), "D2".into()],
+        series: vec![
+            series("Open", &[100.0, 110.0], [0x44, 0x72, 0xC4, 0xFF], ChartKind::Stock),
+            series("High", &[120.0, 125.0], [0xED, 0x7D, 0x31, 0xFF], ChartKind::Stock),
+            series("Low", &[90.0, 95.0], [0xA5, 0xA5, 0xA5, 0xFF], ChartKind::Stock),
+            series("Close", &[115.0, 100.0], [0xFF, 0xC0, 0x00, 0xFF], ChartKind::Stock),
+        ],
+        ..ChartData::default()
+    };
+    let rst = render_with_regions(&stock, &st_data, 360.0, 260.0, &ApproxMeasure);
+    for si in 0..4 {
+        assert!(rst.element_bounds(ChartElement::Series(si)).is_some(), "stock must emit Series({si})");
+    }
 }

@@ -1,19 +1,10 @@
-use gridcraft_model::{AxisLabelAlign, AxisStyle};
+use gridcraft_model::{AxisLabelAlign, AxisStyle, ChartElement};
 
-use super::{AXIS, AXIS_TITLE_SIZE, Chart, ChartData, Ctx, DARK_TEXT, Fmt, GRID, HAlign, LABEL_SIZE, PI, Prim, Rgba, Scale, TEXT, VAlign, WHITE};
+use super::{AXIS, Chart, ChartData, Ctx, DARK_TEXT, Fmt, GRID, HAlign, PI, Prim, Rgba, Scale, TextStyle, VAlign, WHITE};
 
 /// Maximum number of tick labels emitted on a single axis, even when `tick_label_skip` is `Some(1)`.
 const MAX_AXIS_LABELS: usize = 512;
 
-/// Interactive sub-element bounds in chart coordinates (`[x, y, w, h]`), used for clicking an
-/// axis to open its formatting options.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ChartRegions {
-    /// Primary category / X axis label strip, if drawn (bottom on vertical charts, left on horizontal bar charts).
-    pub x_axis: Option<[f32; 4]>,
-    /// Primary value / Y axis label strip, if drawn (left on vertical charts, bottom on horizontal bar charts).
-    pub y_axis: Option<[f32; 4]>,
-}
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Bx {
     pub(super) x: f32,
@@ -61,32 +52,71 @@ pub(super) fn chart_title(chart: &Chart, data: &ChartData) -> Option<String> {
 }
 
 pub(super) fn axis_titles(ctx: &mut Ctx, chart: &Chart, mut area: Bx) -> Bx {
-    let lh = AXIS_TITLE_SIZE * 1.4 + 2.0;
-    let focus = ctx.inner_plot.unwrap_or(area);
     if let Some(raw) = chart.x_title.as_deref().filter(|t| !t.is_empty()) {
+        let st = ctx.styles.x_axis_title.clone();
+        let lh = st.size * 1.4 + 2.0;
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            let t = ctx.fit(trimmed, AXIS_TITLE_SIZE, focus.w);
-            ctx.text(focus.cx(), area.bottom(), &t, AXIS_TITLE_SIZE, TEXT, (HAlign::Center, VAlign::Bottom));
+            let focus = ctx.inner_plot.unwrap_or(area);
+            let t = ctx.fit_styled(trimmed, &st, focus.w);
+            let halign = st.align.unwrap_or(HAlign::Center);
+            let valign = st.valign.unwrap_or(VAlign::Bottom);
+            let tx = match halign {
+                HAlign::Left => focus.x,
+                HAlign::Center => focus.cx(),
+                HAlign::Right => focus.right(),
+            };
+            let ty = match valign {
+                VAlign::Top => area.bottom() - lh + 2.0,
+                VAlign::Middle => area.bottom() - lh / 2.0,
+                VAlign::Bottom => area.bottom(),
+            };
+            ctx.text_styled(tx, ty, &t, &st, st.color, (halign, valign));
+            ctx.push_text_region(ChartElement::XAxisTitle, tx, ty, &t, &st, (halign, valign));
         }
         area.h -= lh;
     }
     if let Some(raw) = chart.y_title.as_deref().filter(|t| !t.is_empty()) {
+        let st = ctx.styles.y_axis_title.clone();
+        let lh = st.size * 1.4 + 2.0;
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            let t = ctx.fit(trimmed, AXIS_TITLE_SIZE, focus.h);
+            let focus = ctx.inner_plot.unwrap_or(area);
+            let t = ctx.fit_styled(trimmed, &st, focus.h);
             if !t.is_empty() {
+                let halign = st.align.unwrap_or(HAlign::Center);
+                let valign = st.valign.unwrap_or(VAlign::Top);
+                let ty = match halign {
+                    HAlign::Left => focus.bottom(),
+                    HAlign::Center => focus.cy(),
+                    HAlign::Right => focus.y,
+                };
+                let tx = match valign {
+                    VAlign::Top => area.x,
+                    VAlign::Middle => area.x + lh / 2.0,
+                    VAlign::Bottom => area.x + lh - 2.0,
+                };
+                let span = ctx.tw_styled(&t, &st).max(16.0);
                 ctx.out.push(Prim::Text {
-                    x: area.x,
-                    y: focus.cy(),
+                    x: tx,
+                    y: ty,
                     text: t,
-                    size: AXIS_TITLE_SIZE,
-                    color: TEXT,
-                    bold: false,
-                    align: HAlign::Center,
-                    valign: VAlign::Top,
+                    size: st.size,
+                    color: st.color,
+                    bold: st.bold,
+                    italic: st.italic,
+                    underline: st.underline,
+                    font: st.font.clone(),
+                    align: halign,
+                    valign,
                     rotation: -PI / 2.0,
                 });
+                let ry = match halign {
+                    HAlign::Left => ty - span,
+                    HAlign::Center => ty - span / 2.0,
+                    HAlign::Right => ty,
+                };
+                ctx.push_region(ChartElement::YAxisTitle, area.x - 2.0, ry - 3.0, lh + 4.0, span + 6.0);
             }
         }
         area.x += lh;
@@ -127,15 +157,15 @@ impl ValAxis<'_> {
 
 /// Wraps `s` onto at most `max_lines` lines within `maxw`, breaking at spaces, hyphens or
 /// underscores and ellipsizing only the last line if it still overflows.
-pub(super) fn wrap_label(ctx: &Ctx, s: &str, size: f32, maxw: f32, max_lines: usize) -> Vec<String> {
-    if max_lines <= 1 || ctx.tw(s, size) <= maxw {
-        let fitted = ctx.fit(s, size, maxw);
+pub(super) fn wrap_label(ctx: &Ctx, s: &str, st: &TextStyle, maxw: f32, max_lines: usize) -> Vec<String> {
+    if max_lines <= 1 || ctx.tw_styled(s, st) <= maxw {
+        let fitted = ctx.fit_styled(s, st, maxw);
         return if fitted.is_empty() { vec![] } else { vec![fitted] };
     }
     let mut out = Vec::with_capacity(max_lines);
     let mut rest = s.trim();
     while !rest.is_empty() && out.len() + 1 < max_lines {
-        if ctx.tw(rest, size) <= maxw {
+        if ctx.tw_styled(rest, st) <= maxw {
             out.push(rest.to_string());
             return out;
         }
@@ -147,14 +177,14 @@ pub(super) fn wrap_label(ctx: &Ctx, s: &str, size: f32, maxw: f32, max_lines: us
                 if cand.is_empty() {
                     continue;
                 }
-                if ctx.tw(cand, size) <= maxw {
+                if ctx.tw_styled(cand, st) <= maxw {
                     split_at = Some((idx, end));
                 } else {
                     break;
                 }
             } else if matches!(ch, '-' | '_' | '/') {
                 let cand = &rest[..end];
-                if ctx.tw(cand, size) <= maxw {
+                if ctx.tw_styled(cand, st) <= maxw {
                     split_at = Some((end, end));
                 } else {
                     break;
@@ -173,7 +203,7 @@ pub(super) fn wrap_label(ctx: &Ctx, s: &str, size: f32, maxw: f32, max_lines: us
         let mut last_fit = 0usize;
         for (idx, ch) in rest.char_indices() {
             let end = idx + ch.len_utf8();
-            if ctx.tw(&rest[..end], size) <= maxw {
+            if ctx.tw_styled(&rest[..end], st) <= maxw {
                 last_fit = end;
             } else {
                 break;
@@ -186,7 +216,7 @@ pub(super) fn wrap_label(ctx: &Ctx, s: &str, size: f32, maxw: f32, max_lines: us
         rest = rest[last_fit..].trim_start();
     }
     if !rest.is_empty() {
-        let tail = ctx.fit(rest, size, maxw);
+        let tail = ctx.fit_styled(rest, st, maxw);
         if !tail.is_empty() {
             out.push(tail);
         }
@@ -205,16 +235,21 @@ struct XLabelPlan {
 struct FrameStyle<'a> {
     grid: bool,
     stub: f32,
+    /// Label layout of the category (or scatter X) axis and of the value axis.
     x: &'a AxisStyle,
     y: &'a AxisStyle,
+    /// Label text of the category axis, the value axis and the secondary value axis, styled as
+    /// the axis element each is drawn as.
+    x_text: TextStyle,
+    y_text: TextStyle,
+    y2_text: TextStyle,
     x_ls: f32,
     x_lh: f32,
-    y_ls: f32,
     y_lh: f32,
 }
 
-fn max_label_w(ctx: &Ctx, labels: &[(f64, String)], size: f32) -> f32 {
-    labels.iter().map(|(_, t)| ctx.tw(t, size)).fold(0.0f32, f32::max)
+fn max_label_w(ctx: &Ctx, labels: &[(f64, String)], st: &TextStyle) -> f32 {
+    labels.iter().map(|(_, t)| ctx.tw_styled(t, st)).fold(0.0f32, f32::max)
 }
 
 fn plan_x_layout(ctx: &Ctx, area: Bx, cat: &CatAxis, st: &FrameStyle, base_left: f32, base_right: f32, max_cat_h: f32) -> XLabelPlan {
@@ -230,14 +265,14 @@ fn plan_x_layout(ctx: &Ctx, area: Bx, cat: &CatAxis, st: &FrameStyle, base_left:
         return plan;
     }
     let est_cw = (area.w - base_left - base_right).max(1.0) / l.len() as f32;
-    let max_lw = l.iter().take(2000).map(|t| ctx.tw(t, st.x_ls)).fold(0.0f32, f32::max);
+    let max_lw = l.iter().take(2000).map(|t| ctx.tw_styled(t, &st.x_text)).fold(0.0f32, f32::max);
     plan.angle_deg = choose_x_angle(st.x, max_lw, est_cw, st.x_lh);
     if plan.angle_deg.abs() < 0.5 {
         plan.angle_deg = 0.0;
         if st.x.rotation.is_some() && max_lw + 4.0 > est_cw && est_cw >= st.x_ls * 2.5 {
             let max_allowed = ((max_cat_h - 4.0) / st.x_lh).floor().clamp(1.0, 3.0) as usize;
             plan.wrapped_lines =
-                l.iter().take(200).map(|t| wrap_label(ctx, t, st.x_ls, (est_cw - 4.0).max(st.x_ls), max_allowed).len().max(1)).max().unwrap_or(1);
+                l.iter().take(200).map(|t| wrap_label(ctx, t, &st.x_text, (est_cw - 4.0).max(st.x_ls), max_allowed).len().max(1)).max().unwrap_or(1);
             plan.cat_h = (plan.wrapped_lines as f32 * st.x_lh + 4.0).min(max_cat_h);
         }
         return plan;
@@ -248,12 +283,12 @@ fn plan_x_layout(ctx: &Ctx, area: Bx, cat: &CatAxis, st: &FrameStyle, base_left:
     if plan.angle_deg < 0.0
         && let Some(first) = l.first()
     {
-        let w0 = ctx.tw(first, st.x_ls).min(max_run);
+        let w0 = ctx.tw_styled(first, &st.x_text).min(max_run);
         plan.left = base_left.max(w0 * cos + st.x_lh * 0.5 * sin - 0.5 * est_cw + 4.0).min(area.w * 0.4);
     } else if plan.angle_deg > 0.0
         && let Some(last) = l.last()
     {
-        let wn = ctx.tw(last, st.x_ls).min(max_run);
+        let wn = ctx.tw_styled(last, &st.x_text).min(max_run);
         plan.right = base_right.max(wn * cos + st.x_lh * 0.5 * sin - 0.5 * est_cw + 4.0).min(area.w * 0.35);
     }
     plan
@@ -289,8 +324,8 @@ fn draw_vertical_x_labels(ctx: &mut Ctx, area: Bx, plot: Bx, l: &[String], outer
         for (first, end) in level_groups(level, n) {
             let (x0, x1) = (plot.x + first as f32 * cw, plot.x + end as f32 * cw);
             if let Some(t) = level.get(first).filter(|t| !t.is_empty()) {
-                let t = ctx.fit(t, st.x_ls, x1 - x0 - 2.0);
-                ctx.text((x0 + x1) / 2.0, top, &t, st.x_ls, TEXT, (HAlign::Center, VAlign::Top));
+                let t = ctx.fit_styled(t, &st.x_text, x1 - x0 - 2.0);
+                ctx.text_styled((x0 + x1) / 2.0, top, &t, &st.x_text, st.x_text.color, (HAlign::Center, VAlign::Top));
             }
             if first > 0 {
                 ctx.vline(x0, plot.bottom(), top + st.x_lh - 2.0, AXIS, 0.75);
@@ -302,7 +337,7 @@ fn draw_vertical_x_labels(ctx: &mut Ctx, area: Bx, plot: Bx, l: &[String], outer
 
 fn draw_horizontal_cat_labels(ctx: &mut Ctx, area: Bx, plot: Bx, l: &[String], cw: f32, st: &FrameStyle, wrapped_lines: usize) {
     let n = l.len().max(1);
-    let max_lw = l.iter().take(2000).map(|t| ctx.tw(t, st.x_ls)).fold(0.0f32, f32::max);
+    let max_lw = l.iter().take(2000).map(|t| ctx.tw_styled(t, &st.x_text)).fold(0.0f32, f32::max);
     let align = st.x.align.unwrap_or(AxisLabelAlign::Center);
     let wrapped = wrapped_lines > 1 && cw >= st.x_ls * 2.5;
     let min_k = n.div_ceil(MAX_AXIS_LABELS).max(1);
@@ -333,13 +368,13 @@ fn draw_horizontal_cat_labels(ctx: &mut Ctx, area: Bx, plot: Bx, l: &[String], c
             continue;
         }
         if wrapped {
-            let lines = wrap_label(ctx, t, st.x_ls, (label_w - 2.0).max(1.0).min(label_w), wrapped_lines);
+            let lines = wrap_label(ctx, t, &st.x_text, (label_w - 2.0).max(1.0).min(label_w), wrapped_lines);
             for (li, line) in lines.iter().enumerate() {
-                ctx.text(tx, plot.bottom() + 3.0 + li as f32 * st.x_lh, line, st.x_ls, TEXT, (ha, VAlign::Top));
+                ctx.text_styled(tx, plot.bottom() + 3.0 + li as f32 * st.x_lh, line, &st.x_text, st.x_text.color, (ha, VAlign::Top));
             }
         } else {
-            let fitted = ctx.fit(t, st.x_ls, label_w);
-            ctx.text(tx, plot.bottom() + 3.0, &fitted, st.x_ls, TEXT, (ha, VAlign::Top));
+            let fitted = ctx.fit_styled(t, &st.x_text, label_w);
+            ctx.text_styled(tx, plot.bottom() + 3.0, &fitted, &st.x_text, st.x_text.color, (ha, VAlign::Top));
         }
     }
 }
@@ -365,15 +400,18 @@ fn draw_rotated_cat_labels(ctx: &mut Ctx, area: Bx, plot: Bx, l: &[String], cw: 
             (area.right() - cx - st.x_lh * 0.5 * sin).max(st.x_ls)
         };
         let max_len_x = if cos > 0.05 { avail_x / cos } else { f32::INFINITY };
-        let fitted = ctx.fit(t, st.x_ls, max_len_h.min(max_len_x));
+        let fitted = ctx.fit_styled(t, &st.x_text, max_len_h.min(max_len_x));
         if !fitted.is_empty() {
             ctx.out.push(Prim::Text {
                 x: cx,
                 y: anchor_y,
                 text: fitted,
                 size: st.x_ls,
-                color: TEXT,
-                bold: false,
+                color: st.x_text.color,
+                bold: st.x_text.bold,
+                italic: st.x_text.italic,
+                underline: st.x_text.underline,
+                font: st.x_text.font.clone(),
                 align: ha,
                 valign: VAlign::Middle,
                 rotation: rad,
@@ -401,10 +439,10 @@ fn vertical_plot_layout(
         let plan = plan_x_layout(ctx, area, cat, st, base_left, base_right, max_cat_h);
         return (plan, inner);
     }
-    let base_left = if st.y.hide_labels { 4.0f32.max(st.stub) } else { (max_label_w(ctx, ylabels, st.y_ls) + 6.0).min(area.w * 0.4).max(st.stub) };
+    let base_left = if st.y.hide_labels { 4.0f32.max(st.stub) } else { (max_label_w(ctx, ylabels, &st.y_text) + 6.0).min(area.w * 0.4).max(st.stub) };
     let base_right = match (y2labels, cat) {
-        (Some(l), _) => (max_label_w(ctx, l, st.y_ls) + 6.0).min(area.w * 0.3),
-        (None, CatAxis::Numeric(s, f)) if !st.x.hide_labels => (ctx.tw(&f.format(s.max, Some(s.step)), st.x_ls) / 2.0).min(area.w * 0.2),
+        (Some(l), _) => (max_label_w(ctx, l, &st.y2_text) + 6.0).min(area.w * 0.3),
+        (None, CatAxis::Numeric(s, f)) if !st.x.hide_labels => (ctx.tw_styled(&f.format(s.max, Some(s.step)), &st.x_text) / 2.0).min(area.w * 0.2),
         _ => 4.0,
     };
     let top_pad = st.y_lh * 0.5;
@@ -421,28 +459,40 @@ fn draw_vertical_frame(ctx: &mut Ctx, area: Bx, cat: CatAxis, y: &ValAxis, y2: O
     if !plot.ok() {
         return plot;
     }
-    let x_h = (area.bottom() - plot.bottom()).max(0.0);
-    if !matches!(cat, CatAxis::Table(..)) && x_h > 0.0 {
-        ctx.regions.x_axis = Some([area.x, plot.bottom(), area.w, x_h]);
+    ctx.push_region(ChartElement::PlotArea, plot.x, plot.y, plot.w, plot.h);
+    if !matches!(cat, CatAxis::Table(..)) {
+        ctx.push_region(ChartElement::XAxis, area.x, plot.bottom(), area.w, (area.bottom() - plot.bottom()).max(0.0));
     }
-    let y_w = (plot.x - area.x).max(0.0);
-    if y_w > 0.0 {
-        ctx.regions.y_axis = Some([area.x, plot.y, y_w, plot.h]);
-    }
+    ctx.push_region(ChartElement::YAxis, area.x, plot.y, (plot.x - area.x).max(0.0), plot.h);
+    let y_ha = st.y_text.align.unwrap_or(HAlign::Right);
+    let y_va = st.y_text.valign.unwrap_or(VAlign::Middle);
+    let y_tx = match y_ha {
+        HAlign::Left => area.x + 2.0,
+        HAlign::Center => area.x + (plot.x - area.x - 4.0) / 2.0,
+        HAlign::Right => plot.x - 4.0,
+    };
     for (v, t) in ylabels {
         let yy = plot.bottom() - y.scale.frac(*v) * plot.h;
         if st.grid {
             ctx.hline(plot.x, plot.right(), yy, GRID, 0.75);
         }
         if !st.y.hide_labels {
-            ctx.text(plot.x - 4.0, yy, t, st.y_ls, TEXT, (HAlign::Right, VAlign::Middle));
+            ctx.text_styled(y_tx, yy, t, &st.y_text, st.y_text.color, (y_ha, y_va));
         }
     }
     if let (Some(a), Some(l)) = (y2, &y2labels) {
+        let ha = st.y2_text.align.unwrap_or(HAlign::Left);
+        let va = st.y2_text.valign.unwrap_or(VAlign::Middle);
+        let tx = match ha {
+            HAlign::Left => plot.right() + 4.0,
+            HAlign::Center => plot.right() + (area.right() - plot.right()) / 2.0,
+            HAlign::Right => area.right() - 2.0,
+        };
         for (v, t) in l {
             let yy = plot.bottom() - a.scale.frac(*v) * plot.h;
-            ctx.text(plot.right() + 4.0, yy, t, st.y_ls, TEXT, (HAlign::Left, VAlign::Middle));
+            ctx.text_styled(tx, yy, t, &st.y2_text, st.y2_text.color, (ha, va));
         }
+        ctx.push_region(ChartElement::Y2Axis, plot.right(), plot.y, (area.right() - plot.right()).max(0.0), plot.h);
     }
     let zero = if y.scale.min <= 0.0 && y.scale.max >= 0.0 { 0.0 } else { y.scale.min };
     let y0 = plot.bottom() - y.scale.frac(zero) * plot.h;
@@ -460,13 +510,13 @@ fn draw_numeric_x_axis(ctx: &mut Ctx, plot: Bx, s: Scale, f: &Fmt, st: &FrameSty
     if !st.x.hide_labels {
         let ticks = s.ticks();
         let labels: Vec<String> = ticks.iter().map(|v| f.format(*v, Some(s.step))).collect();
-        let lw = labels.iter().map(|t| ctx.tw(t, st.x_ls)).fold(0.0f32, f32::max);
+        let lw = labels.iter().map(|t| ctx.tw_styled(t, &st.x_text)).fold(0.0f32, f32::max);
         let slot = plot.w / ticks.len().max(1) as f32;
         let min_k = ticks.len().max(1).div_ceil(MAX_AXIS_LABELS).max(1);
         let k = st.x.tick_label_skip.map(|n| (n as usize).max(min_k)).unwrap_or_else(|| (((lw + 6.0) / slot.max(1e-3)).ceil() as usize).max(min_k));
         for (v, t) in ticks.iter().zip(&labels).step_by(k) {
             let xx = plot.x + s.frac(*v) * plot.w;
-            ctx.text(xx, plot.bottom() + 3.0, t, st.x_ls, TEXT, (HAlign::Center, VAlign::Top));
+            ctx.text_styled(xx, plot.bottom() + 3.0, t, &st.x_text, st.x_text.color, (HAlign::Center, VAlign::Top));
         }
     }
     if s.min <= 0.0 && s.max >= 0.0 {
@@ -483,30 +533,19 @@ fn horizontal_plot_layout(
     ylabels: &[(f64, String)],
     st: &FrameStyle,
 ) -> (f32, Vec<f32>, Bx) {
+    let widest = |ctx: &Ctx, l: &[String]| l.iter().take(2000).map(|t| ctx.tw_styled(t, &st.x_text)).fold(0.0f32, f32::max);
     if let Some(inner) = ctx.inner_plot {
         let avail_left = (inner.x - area.x).max(0.0);
-        let level_w: Vec<f32> = if st.x.hide_labels {
-            vec![]
-        } else {
-            outer.iter().map(|l| (l.iter().take(2000).map(|t| ctx.tw(t, st.x_ls)).fold(0.0f32, f32::max) + 6.0).min(avail_left * 0.35)).collect()
-        };
+        let level_w: Vec<f32> = if st.x.hide_labels { vec![] } else { outer.iter().map(|l| (widest(ctx, l) + 6.0).min(avail_left * 0.35)).collect() };
         let levels_w: f32 = level_w.iter().sum();
-        let lw = if st.x.hide_labels {
-            4.0
-        } else {
-            (labels.iter().take(2000).map(|t| ctx.tw(t, st.x_ls)).fold(0.0f32, f32::max) + 6.0).min((avail_left - levels_w).max(4.0))
-        };
+        let lw = if st.x.hide_labels { 4.0 } else { (widest(ctx, labels) + 6.0).min((avail_left - levels_w).max(4.0)) };
         return (lw, level_w, inner);
     }
-    let lw =
-        if st.x.hide_labels { 4.0 } else { (labels.iter().take(2000).map(|t| ctx.tw(t, st.x_ls)).fold(0.0f32, f32::max) + 6.0).min(area.w * 0.35) };
-    let level_w: Vec<f32> = if st.x.hide_labels {
-        vec![]
-    } else {
-        outer.iter().map(|l| (l.iter().take(2000).map(|t| ctx.tw(t, st.x_ls)).fold(0.0f32, f32::max) + 6.0).min(area.w * 0.15)).collect()
-    };
+    let lw = if st.x.hide_labels { 4.0 } else { (widest(ctx, labels) + 6.0).min(area.w * 0.35) };
+    let level_w: Vec<f32> = if st.x.hide_labels { vec![] } else { outer.iter().map(|l| (widest(ctx, l) + 6.0).min(area.w * 0.15)).collect() };
     let levels_w: f32 = level_w.iter().sum();
-    let right = if st.y.hide_labels { 4.0 } else { ylabels.last().map(|(_, t)| ctx.tw(t, st.y_ls) / 2.0).unwrap_or(0.0).min(area.w * 0.2) + 2.0 };
+    let right =
+        if st.y.hide_labels { 4.0 } else { ylabels.last().map(|(_, t)| ctx.tw_styled(t, &st.y_text) / 2.0).unwrap_or(0.0).min(area.w * 0.2) + 2.0 };
     let left = (lw + levels_w).max(st.stub);
     let bot = if st.y.hide_labels { 6.0 } else { st.y_lh + 6.0 };
     let plot = Bx { x: area.x + left, y: area.y + 2.0, w: area.w - left - right, h: area.h - bot };
@@ -523,15 +562,11 @@ fn draw_horizontal_frame(ctx: &mut Ctx, area: Bx, cat: CatAxis, y: &ValAxis, yla
     if !plot.ok() {
         return plot;
     }
-    let x_w = (plot.x - area.x).max(0.0);
-    if x_w > 0.0 {
-        ctx.regions.x_axis = Some([area.x, plot.y, x_w, plot.h]);
-    }
-    let y_h = (area.bottom() - plot.bottom()).max(0.0);
-    if y_h > 0.0 {
-        ctx.regions.y_axis = Some([plot.x, plot.bottom(), plot.w, y_h]);
-    }
-    let vw = max_label_w(ctx, ylabels, st.y_ls);
+    // The category axis runs down the left (the vertical axis element), the values along the bottom.
+    ctx.push_region(ChartElement::PlotArea, plot.x, plot.y, plot.w, plot.h);
+    ctx.push_region(ChartElement::YAxis, area.x, plot.y, (plot.x - area.x).max(0.0), plot.h);
+    ctx.push_region(ChartElement::XAxis, plot.x, plot.bottom(), plot.w, (area.bottom() - plot.bottom()).max(0.0));
+    let vw = max_label_w(ctx, ylabels, &st.y_text);
     let slot = plot.w / ylabels.len().max(1) as f32;
     let k = (((vw + 6.0) / slot.max(1e-3)).ceil() as usize).max(1);
     for (i, (v, t)) in ylabels.iter().enumerate() {
@@ -540,7 +575,7 @@ fn draw_horizontal_frame(ctx: &mut Ctx, area: Bx, cat: CatAxis, y: &ValAxis, yla
             ctx.vline(xx, plot.y, plot.bottom(), GRID, 0.75);
         }
         if !st.y.hide_labels && i % k == 0 {
-            ctx.text(xx, plot.bottom() + 3.0, t, st.y_ls, TEXT, (HAlign::Center, VAlign::Top));
+            ctx.text_styled(xx, plot.bottom() + 3.0, t, &st.y_text, st.y_text.color, (HAlign::Center, VAlign::Top));
         }
     }
     let zero = if y.scale.min <= 0.0 && y.scale.max >= 0.0 { 0.0 } else { y.scale.min };
@@ -558,8 +593,8 @@ fn draw_horizontal_bar_categories(ctx: &mut Ctx, plot: Bx, labels: &[String], ou
     let min_k = n.div_ceil(MAX_AXIS_LABELS).max(1);
     let k = st.x.tick_label_skip.map(|s| (s as usize).clamp(min_k, n)).unwrap_or_else(|| ((st.x_lh / ch.max(1e-3)).ceil() as usize).clamp(min_k, n));
     for (j, t) in labels.iter().enumerate().step_by(k) {
-        let t = ctx.fit(t, st.x_ls, lw - 6.0);
-        ctx.text(plot.x - 4.0, plot.bottom() - (j as f32 + 0.5) * ch, &t, st.x_ls, TEXT, (HAlign::Right, VAlign::Middle));
+        let t = ctx.fit_styled(t, &st.x_text, lw - 6.0);
+        ctx.text_styled(plot.x - 4.0, plot.bottom() - (j as f32 + 0.5) * ch, &t, &st.x_text, st.x_text.color, (HAlign::Right, VAlign::Middle));
     }
     let mut x1 = plot.x - lw;
     for (level, w) in outer.iter().zip(level_w) {
@@ -567,8 +602,8 @@ fn draw_horizontal_bar_categories(ctx: &mut Ctx, plot: Bx, labels: &[String], ou
         for (first, end) in level_groups(level, n) {
             let (y0, y1) = (plot.bottom() - end as f32 * ch, plot.bottom() - first as f32 * ch);
             if let Some(t) = level.get(first).filter(|t| !t.is_empty()) {
-                let t = ctx.fit(t, st.x_ls, w - 4.0);
-                ctx.text((x0 + x1) / 2.0, (y0 + y1) / 2.0, &t, st.x_ls, TEXT, (HAlign::Center, VAlign::Middle));
+                let t = ctx.fit_styled(t, &st.x_text, w - 4.0);
+                ctx.text_styled((x0 + x1) / 2.0, (y0 + y1) / 2.0, &t, &st.x_text, st.x_text.color, (HAlign::Center, VAlign::Middle));
             }
             if first > 0 {
                 ctx.hline(x0, plot.x, y1, AXIS, 0.75);
@@ -581,13 +616,17 @@ fn draw_horizontal_bar_categories(ctx: &mut Ctx, plot: Bx, labels: &[String], ou
 
 /// Draws gridlines, axis labels and the category axis line; returns the plot rectangle.
 pub(super) fn frame(ctx: &mut Ctx, area: Bx, cat: CatAxis, y: &ValAxis, y2: Option<&ValAxis>, horizontal: bool, chart: &Chart) -> Bx {
-    let x_ls = chart.x_axis.font_size.and_then(AxisStyle::clamp_font_size).unwrap_or(LABEL_SIZE);
-    let y_ls = chart.y_axis.font_size.and_then(AxisStyle::clamp_font_size).unwrap_or(LABEL_SIZE);
+    // Category labels are styled as the axis element they are drawn as (the bottom one, or the
+    // left one on horizontal bars); the element styles already hold each `AxisStyle` font size.
+    let (x_text, y_text) =
+        if horizontal { (ctx.styles.y_axis.clone(), ctx.styles.x_axis.clone()) } else { (ctx.styles.x_axis.clone(), ctx.styles.y_axis.clone()) };
+    let y2_text = ctx.styles.y2_axis.clone();
     let stub = match &cat {
         CatAxis::Table(_, width) => *width,
         _ => 0.0,
     };
-    let st = FrameStyle { grid: chart.gridlines, stub, x: &chart.x_axis, y: &chart.y_axis, x_ls, x_lh: x_ls * 1.4, y_ls, y_lh: y_ls * 1.4 };
+    let (x_ls, y_lh) = (x_text.size, y_text.size * 1.4);
+    let st = FrameStyle { grid: chart.gridlines, stub, x: &chart.x_axis, y: &chart.y_axis, x_text, y_text, y2_text, x_ls, x_lh: x_ls * 1.4, y_lh };
     let ylabels = y.labels();
     if horizontal { draw_horizontal_frame(ctx, area, cat, y, &ylabels, &st) } else { draw_vertical_frame(ctx, area, cat, y, y2, &ylabels, &st) }
 }

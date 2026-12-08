@@ -1230,6 +1230,39 @@ fn pivot_chart_series_styles_follow_their_items_across_filters() {
 }
 
 #[test]
+fn pivot_chart_preserves_series_label_text_style_across_refresh() {
+    use gridcraft_model::{Color, ShapeTextAlign};
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Product"], "values": ["Sales"]})).unwrap();
+    let chart_id = s.execute("insert.pivotChart", json!({"pivot": "B5"})).unwrap()["chart"].as_u64().unwrap() as u32;
+    s.execute(
+        "chart.formatSelection",
+        json!({
+            "chart": chart_id,
+            "element": "dataLabels",
+            "series": 0,
+            "font": "Georgia",
+            "fontSize": 13,
+            "bold": true,
+            "textColor": "#AA2244",
+            "align": "right"
+        }),
+    )
+    .unwrap();
+    // Filter out Apples (series 0), refresh, then unhide it — its label text style must return intact.
+    s.execute("pivot.filter", json!({"field": "Product", "selected": ["Pears", "Plums"]})).unwrap();
+    s.execute("pivot.refresh", json!({})).unwrap();
+    assert!(pivot_chart(&s).series.iter().all(|ser| ser.label_text_style.is_default()));
+    s.execute("pivot.filter", json!({"field": "Product", "selected": null})).unwrap();
+    let st = &pivot_chart(&s).series[0].label_text_style;
+    assert_eq!(st.font.as_deref(), Some("Georgia"));
+    assert_eq!(st.size, Some(13.0));
+    assert_eq!(st.bold, Some(true));
+    assert_eq!(st.color, Some(Color::Rgb(0xAA2244)));
+    assert_eq!(st.align, Some(ShapeTextAlign::Right));
+}
+
+#[test]
 fn pivot_chart_dropped_styles_do_not_collide_on_joined_dash_keys() {
     use gridcraft_model::{Color, PivotSeriesStyle};
     let mut s = sales();

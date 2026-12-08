@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
-use gridcraft_chart::{ChartRegions, Prim};
+use gridcraft_chart::{ChartRegion, Prim, RenderedChart};
 use gridcraft_engine::model::Workbook;
 
 /// Most charts kept, over all documents.
@@ -33,7 +33,7 @@ struct Entry {
     z: u32,
     ppp: u32,
     prims: Arc<[Prim]>,
-    regions: ChartRegions,
+    regions: Arc<[ChartRegion]>,
     bytes: usize,
     /// Tick of the last use; the smallest is evicted first.
     used: u64,
@@ -79,19 +79,20 @@ impl ChartCache {
         scale: (f32, f32),
         build: impl FnOnce() -> Vec<Prim>,
     ) -> Arc<[Prim]> {
-        self.get_with_regions(uid, wb, sheet, index, scale, || (build(), ChartRegions::default())).0
+        self.get_rendered(uid, wb, sheet, index, scale, || RenderedChart { prims: build(), regions: Vec::new() }).0
     }
 
-    /// Like [`Self::get`], also caching the chart's interactive sub-element regions.
-    pub(crate) fn get_with_regions(
+    /// The primitives and interactive element hit regions of chart `index` of `sheet` in document
+    /// `uid` whose workbook is `wb`, for zoom and pixels per point `(z, ppp)`.
+    pub(crate) fn get_rendered(
         &mut self,
         uid: u64,
         wb: &Arc<Workbook>,
         sheet: usize,
         index: usize,
         (z, ppp): (f32, f32),
-        build: impl FnOnce() -> (Vec<Prim>, ChartRegions),
-    ) -> (Arc<[Prim]>, ChartRegions) {
+        build: impl FnOnce() -> RenderedChart,
+    ) -> (Arc<[Prim]>, Arc<[ChartRegion]>) {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
         let doc = self.docs.entry(uid).or_insert_with(|| DocCharts { wb: Arc::downgrade(wb), charts: HashMap::new() });
@@ -109,35 +110,40 @@ impl ChartCache {
             && e.ppp == pb
         {
             e.used = tick;
-            return (e.prims.clone(), e.regions);
+            return (e.prims.clone(), e.regions.clone());
         }
         #[cfg(test)]
         {
             self.builds += 1;
         }
-        let (raw_prims, regions) = build();
-        let prims: Arc<[Prim]> = raw_prims.into();
-        let bytes = prims.iter().map(prim_bytes).fold(0usize, usize::saturating_add);
+        let rendered = build();
+        let prims: Arc<[Prim]> = rendered.prims.into();
+        let regions: Arc<[ChartRegion]> = rendered.regions.into();
+        let bytes = prims
+            .iter()
+            .map(prim_bytes)
+            .fold(0usize, usize::saturating_add)
+            .saturating_add(regions.len().saturating_mul(std::mem::size_of::<ChartRegion>()));
         let Some(doc) = self.docs.get_mut(&uid) else { return (prims, regions) };
         if let Some(old) = doc.charts.remove(&(sheet, index)) {
             self.bytes = self.bytes.saturating_sub(old.bytes);
         }
         // A chart that alone would fill a quarter of the budget is not worth keeping.
         if bytes <= MAX_BYTES / 4 {
-            doc.charts.insert((sheet, index), Entry { z: zb, ppp: pb, prims: prims.clone(), regions, bytes, used: tick });
+            doc.charts.insert((sheet, index), Entry { z: zb, ppp: pb, prims: prims.clone(), regions: regions.clone(), bytes, used: tick });
             self.bytes = self.bytes.saturating_add(bytes);
             self.evict();
         }
         (prims, regions)
     }
 
-    /// Returns the cached interactive regions for chart `index` on `sheet` of `wb`, if fresh.
-    pub(crate) fn regions(&self, uid: u64, wb: &Arc<Workbook>, sheet: usize, index: usize) -> Option<ChartRegions> {
+    /// Cached hit regions for chart `index` of `sheet` in document `uid`, if the workbook matches.
+    pub(crate) fn peek_regions(&self, uid: u64, wb: &Arc<Workbook>, sheet: usize, index: usize) -> Option<Arc<[ChartRegion]>> {
         let doc = self.docs.get(&uid)?;
         if !std::ptr::eq(doc.wb.as_ptr(), Arc::as_ptr(wb)) {
             return None;
         }
-        doc.charts.get(&(sheet, index)).map(|e| e.regions)
+        doc.charts.get(&(sheet, index)).map(|e| e.regions.clone())
     }
 
     /// Drops least recently used entries until the caps hold.

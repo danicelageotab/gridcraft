@@ -51,6 +51,32 @@ impl InteractionInput<'_> {
     }
 }
 
+fn select_clicked_chart_element(app: &mut SheetApp, geo: &Geo, sh: &Sheet, chart_id: u32, p: Pos2, was_selected: bool, primary_drag: bool) {
+    let hit_el = crate::chartview::hit_chart_element(app, geo, sh, chart_id, p);
+    // First click on an unselected chart's plot body selects the chart itself (matching Excel so
+    // click -> Delete removes the chart); a click once the chart is already selected drills into
+    // PlotArea / Series.
+    let el = if !was_selected
+        && matches!(hit_el, Some(gridcraft_engine::model::ChartElement::PlotArea | gridcraft_engine::model::ChartElement::Series(_)))
+    {
+        Some(gridcraft_engine::model::ChartElement::ChartArea)
+    } else {
+        hit_el
+    };
+    app.selected_chart_element = el;
+    if !primary_drag {
+        // A click on an axis also opens Format Chart with that axis's section expanded.
+        let axis = el.and_then(|el| crate::chartview::chart_element_axis(sh, chart_id, el));
+        app.grid.chart_axis_focus = axis.map(|ax| (chart_id, ax));
+        if axis.is_some() {
+            app.grid.chart_axis_expand = true;
+            app.grid.pane = Some("formatChart".into());
+        } else {
+            app.grid.chart_axis_expand = false;
+        }
+    }
+}
+
 pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Response, geo: &Geo, sh: &Sheet, wb: &Workbook, buttons: &Buttons<'_>) {
     // Text selection and editing must not also move the object or edit worksheet cells.
     if app.text_box_editor.is_some() || app.grid.hf_edit.is_some() || app.grid.pivot_filter.is_some() {
@@ -131,6 +157,9 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
         && let Some((id, act)) = crate::chartview::slicer_click(app, geo, sh, wb, wb.active_sheet(), p)
     {
         app.selected_object = Some(ObjRef::new(ObjKind::Slicer, id));
+        app.selected_chart_element = None;
+        app.grid.chart_axis_focus = None;
+        app.grid.chart_axis_expand = false;
         match act {
             crate::chartview::SlicerAction::Toggle(value) => {
                 app.run_or_alert("slicer.toggle", json!({"slicer": id, "value": value, "multi": mods.command || mods.ctrl}));
@@ -162,17 +191,15 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
         if let Some(p) = at
             && let Some((obj, _, _)) = under
         {
+            let prev = app.selected_object;
             app.selected_object = Some(obj);
-            if obj.kind == ObjKind::Chart && handle.is_none() && !primary_drag {
-                if let Some(axis) = crate::chartview::chart_axis_at(app, geo, sh, obj.id, p) {
-                    app.grid.chart_axis_focus = Some((obj.id, axis));
-                    app.grid.chart_axis_expand = true;
-                    app.grid.pane = Some("formatChart".into());
-                } else {
-                    app.grid.chart_axis_focus = None;
-                }
-            } else if obj.kind != ObjKind::Chart {
+            if prev != Some(obj) || obj.kind != ObjKind::Chart {
+                app.selected_chart_element = None;
                 app.grid.chart_axis_focus = None;
+                app.grid.chart_axis_expand = false;
+            }
+            if obj.kind == ObjKind::Chart && handle.is_none() {
+                select_clicked_chart_element(app, geo, sh, obj.id, p, prev == Some(obj), primary_drag);
             }
             if resp.double_clicked() && handle.is_none() {
                 let open_target =
@@ -205,7 +232,9 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
             return;
         }
         app.selected_object = None;
+        app.selected_chart_element = None;
         app.grid.chart_axis_focus = None;
+        app.grid.chart_axis_expand = false;
     }
     // A right-click on a chart, picture, shape, slicer or form control opens the object's menu, not
     // the cell's under it; a right press that wobbles into a drag counts too (#2067). On a form
@@ -215,9 +244,20 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
         && let Some(p) = if secondary_drag { pointer.press_origin().map(|p| geo.mirror_pos(p)).or(pos) } else { pos }
         && let Some((obj, _)) = crate::chartview::hit(app, geo, sh, p)
     {
+        let prev = app.selected_object;
         app.selected_object = Some(obj);
-        app.grid.chart_axis_focus =
-            if obj.kind == ObjKind::Chart { crate::chartview::chart_axis_at(app, geo, sh, obj.id, p).map(|ax| (obj.id, ax)) } else { None };
+        if prev != Some(obj) {
+            app.grid.chart_axis_expand = false;
+        }
+        if obj.kind == ObjKind::Chart {
+            let el = crate::chartview::hit_chart_element(app, geo, sh, obj.id, p);
+            app.selected_chart_element = el;
+            app.grid.chart_axis_focus = el.and_then(|el| crate::chartview::chart_element_axis(sh, obj.id, el)).map(|ax| (obj.id, ax));
+        } else {
+            app.selected_chart_element = None;
+            app.grid.chart_axis_focus = None;
+            app.grid.chart_axis_expand = false;
+        }
         if obj.kind == ObjKind::Control {
             app.grid.focused_control = None;
         }

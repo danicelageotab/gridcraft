@@ -62,6 +62,7 @@ fn literal_category_with_separators_survives_save() {
         pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        element_styles: Default::default(),
         plot_layout: None,
     });
     wb.sheets = vec![Arc::new(s)];

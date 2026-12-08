@@ -448,6 +448,7 @@ fn sample() -> Workbook {
         pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        element_styles: Default::default(),
         plot_layout: None,
     };
     for kind in [
@@ -3164,6 +3165,7 @@ fn issue_778_xlsx_xml_import_save_reopen_roundtrip() {
         pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        element_styles: Default::default(),
         plot_layout: None,
     });
     wb.sheets[0] = Arc::new(s);

@@ -1033,20 +1033,39 @@ pub(super) fn object_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
     let resp = egui::Area::new(egui::Id::unique("object_context")).fixed_pos(at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_min_width(200.0);
-            let mut items = vec![];
+            let mut items: Vec<(String, &'static str)> = vec![];
             if kind == "control" {
                 if crate::control_ui::is_button(app, id) {
-                    items.extend([("Edit Text", "ui:editText"), ("Assign Action…", "ui:assignAction")]);
+                    items.extend([("Edit Text".into(), "ui:editText"), ("Assign Action…".into(), "ui:assignAction")]);
                 }
-                items.extend([("Format Control…", "ui:formatControl"), ("-", "")]);
+                items.extend([("Format Control…".into(), "ui:formatControl"), ("-".into(), "")]);
             }
-            items.push(("Delete", "object.delete"));
-            if kind == "chart" {
-                items.push(("-", ""));
-                if app.grid.chart_axis_focus.is_some_and(|(cid, _)| cid == id) {
-                    items.push(("Format Axis…", "ui:formatAxis"));
+            let chart_sub_el =
+                if kind == "chart" { app.selected_chart_element.filter(|&e| e != gridcraft_engine::model::ChartElement::ChartArea) } else { None };
+            let chart_sub_label = chart_sub_el.and_then(|el| {
+                let ch = app.session.active()?.wb.active()?.charts.iter().find(|c| c.id == id)?;
+                Some(SheetApp::chart_element_label(ch, el))
+            });
+            if let Some(lbl) = &chart_sub_label {
+                items.push((format!("Format {lbl}…"), "ui:formatChart"));
+                if matches!(
+                    chart_sub_el,
+                    Some(
+                        gridcraft_engine::model::ChartElement::ChartTitle
+                            | gridcraft_engine::model::ChartElement::Legend
+                            | gridcraft_engine::model::ChartElement::XAxisTitle
+                            | gridcraft_engine::model::ChartElement::YAxisTitle
+                            | gridcraft_engine::model::ChartElement::DataLabels(_)
+                            | gridcraft_engine::model::ChartElement::DataTable
+                    )
+                ) {
+                    items.push((format!("Delete {lbl}"), "ui:deleteChartElement"));
                 }
-                items.extend([("Select Data…", "ui:selectData"), ("Format Chart Area…", "ui:formatChart")]);
+                items.push(("-".into(), ""));
+            }
+            items.push(("Delete".into(), "object.delete"));
+            if kind == "chart" {
+                items.extend([("-".into(), ""), ("Select Data…".into(), "ui:selectData"), ("Format Chart Area…".into(), "ui:formatChartArea")]);
             }
             let lang = crate::i18n::current(ui.ctx());
             for (label, action) in items {
@@ -1054,14 +1073,25 @@ pub(super) fn object_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
                     ui.separator();
                     continue;
                 }
-                if ui.add(egui::Button::new(lang.tr(label)).frame(false).min_size(vec2(190.0, 20.0))).clicked() {
+                if ui.add(egui::Button::new(lang.tr(&label)).frame(false).min_size(vec2(190.0, 20.0))).clicked() {
                     close = true;
                     match action {
                         "ui:selectData" => app.open_dialog("selectData", json!({"chart": id})),
-                        "ui:formatChart" => app.grid.pane = Some("formatChart".into()),
-                        "ui:formatAxis" => {
-                            app.grid.chart_axis_expand = true;
+                        "ui:formatChart" => {
+                            // "Format Horizontal Axis…" opens that axis's section, as a click on the axis does.
+                            app.grid.chart_axis_expand = app.grid.chart_axis_focus.is_some_and(|(cid, _)| cid == id);
                             app.grid.pane = Some("formatChart".into());
+                        }
+                        "ui:formatChartArea" => {
+                            app.selected_chart_element = Some(gridcraft_engine::model::ChartElement::ChartArea);
+                            app.grid.chart_axis_focus = None;
+                            app.grid.chart_axis_expand = false;
+                            app.grid.pane = Some("formatChart".into());
+                        }
+                        "ui:deleteChartElement" => {
+                            if let Some(el) = chart_sub_el {
+                                app.delete_selected_chart_element(id, el);
+                            }
                         }
                         "ui:editText" => app.open_dialog("formatControl", json!({"id": id, "textOnly": true})),
                         "ui:assignAction" => app.open_dialog("assignAction", json!({"id": id})),
@@ -1069,6 +1099,9 @@ pub(super) fn object_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
                         _ => {
                             app.run_or_alert("object.delete", json!({"kind": kind, "id": id}));
                             app.selected_object = None;
+                            app.selected_chart_element = None;
+                            app.grid.chart_axis_focus = None;
+                            app.grid.chart_axis_expand = false;
                         }
                     }
                 }

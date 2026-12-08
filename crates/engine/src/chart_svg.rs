@@ -88,7 +88,7 @@ fn prims_svg_within(prims: &[Prim], w: f32, h: f32, style: &str, budget: usize) 
                 paint(&mut out, *fill, *stroke);
                 out.push_str("/>");
             }
-            Prim::Text { x, y, text, size, color, bold, align, valign, rotation } => {
+            Prim::Text { x, y, text, size, color, bold, italic, underline, font, align, valign, rotation } => {
                 // Baseline offsets as in the PDF export.
                 let dy = match valign {
                     VAlign::Top => size * 0.78,
@@ -101,8 +101,17 @@ fn prims_svg_within(prims: &[Prim], w: f32, h: f32, style: &str, budget: usize) 
                     HAlign::Right => "end",
                 };
                 let _ = write!(out, "<text x=\"{}\" y=\"{}\" font-size=\"{}\" text-anchor=\"{anchor}\"", num(*x), num(y + dy), num(*size));
+                if let Some(f) = font.as_deref().filter(|f| !f.trim().is_empty()) {
+                    let _ = write!(out, " font-family=\"{}\"", esc(f));
+                }
                 if *bold {
                     out.push_str(" font-weight=\"bold\"");
+                }
+                if *italic {
+                    out.push_str(" font-style=\"italic\"");
+                }
+                if *underline {
+                    out.push_str(" text-decoration=\"underline\"");
                 }
                 if rotation.is_finite() && *rotation != 0.0 {
                     let _ = write!(out, " transform=\"rotate({} {} {})\"", num(rotation.to_degrees()), num(*x), num(*y));
@@ -196,6 +205,9 @@ mod tests {
                 size: 10.0,
                 color: red,
                 bold: true,
+                italic: false,
+                underline: false,
+                font: None,
                 align: HAlign::Center,
                 valign: VAlign::Top,
                 rotation: -1.5,
