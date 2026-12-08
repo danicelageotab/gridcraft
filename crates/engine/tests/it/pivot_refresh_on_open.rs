@@ -320,3 +320,38 @@ fn refresh_on_open_keeps_single_value_pivot_chart_styles_when_row_item_is_named_
     assert_eq!(ch.series.len(), 1);
     assert_eq!(ch.series[0].color, Some(Color::Rgb(0xD4E9B1)));
 }
+
+#[test]
+fn refresh_on_open_keeps_grand_total_label_on_zero_value_tabular_pivot() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({"range": "A1", "values": [
+            ["Vehicle", "Average Speed"],
+            ["Van A", 14.9],
+            ["Van B", 20.1],
+            ["Van C", 0.0]
+        ]}),
+    )
+    .unwrap();
+    s.execute(
+        "insert.pivotTable",
+        json!({
+            "source": "Sheet1!$A$1:$B$4",
+            "destination": "Sheet1!D2",
+            "rows": ["Vehicle", "Average Speed"]
+        }),
+    )
+    .unwrap();
+    s.execute("pivot.layout", json!({"layout": "tabular", "subtotals": "none"})).unwrap();
+    let saved = io::save_bytes(&s.doc().unwrap().wb, "r.xlsx").unwrap();
+    let (wb, dirty, warnings) = open(&saved);
+    assert!(!dirty && warnings.is_empty(), "{warnings:?}");
+    let sh = wb.sheet(0).unwrap();
+    assert_eq!(sh.value(CellRef::parse("D2").unwrap()), Value::text("Vehicle"));
+    assert_eq!(sh.value(CellRef::parse("E2").unwrap()), Value::text("Average Speed"));
+    assert_eq!(sh.value(CellRef::parse("D6").unwrap()), Value::text("Grand Total"));
+    assert_eq!(sh.value(CellRef::parse("E6").unwrap()), Value::Empty);
+    assert_eq!(sh.pivots[0].last_range, Some(gridcraft_core::RangeRef::parse("D2:E6").unwrap()));
+}

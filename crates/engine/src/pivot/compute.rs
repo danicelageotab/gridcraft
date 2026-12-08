@@ -231,7 +231,7 @@ fn aggregate_record(
         data.row_set.insert(row_path);
         data.col_set.insert(col_path);
         let col_vals = if input.pt.values_on_rows && input.vals.len() > 1 { 1 } else { input.vals.len() };
-        let grand = input.pt.grand_totals_rows && !input.vals.is_empty();
+        let grand = input.pt.grand_totals_rows;
         if !input.cols.is_empty() && data_cols_exceed_sheet(data.col_leaves.len(), grand, col_vals) {
             return Err("The PivotTable report will not fit on the sheet.".into());
         }
@@ -1304,8 +1304,8 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
         } else {
             ctx.flatten(&row_tree, 0, None, &mut Vec::new(), &mut Vec::new(), &mut lines);
         }
-        // With only Σ Values in Rows its items are the totals already; zero-value pivots have no totals.
-        if pt.grand_totals_cols && !rows.is_empty() && k > 0 {
+        // With only Σ Values in Rows its items are the totals already.
+        if pt.grand_totals_cols && !rows.is_empty() {
             let grand = |text: String, vi: Option<usize>| Line {
                 kind: LineKind::Grand,
                 leaf: false,
@@ -1328,7 +1328,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
         specs.push(ColSpec { kind: ColKind::Leaf, path: vec![], vi: None });
     } else {
         flatten_cols(&col_tree, 0, None, cvpos, k, &col_fields, &col_items, pt, &mut Vec::new(), &mut specs);
-        if pt.grand_totals_rows && k > 0 {
+        if pt.grand_totals_rows {
             if cvpos.is_some() {
                 for v_idx in 0..k {
                     specs.push(ColSpec { kind: ColKind::Grand, path: vec![], vi: Some(v_idx) });
