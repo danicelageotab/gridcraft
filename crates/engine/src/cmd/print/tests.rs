@@ -840,6 +840,7 @@ fn charts_and_images_are_drawn() {
         data: png.into(),
         mime: "image/png".into(),
         alt: String::new(),
+        rotation: 0.0,
     });
     let charts = s.doc().unwrap().wb.active().unwrap().charts.len();
     let (pdf, _) = pdf_of(&mut s, json!({}));
@@ -912,6 +913,7 @@ fn picture_copies_across_pages_stay_within_the_image_budget() {
         data: std::sync::Arc::new(png.clone()),
         mime: "image/png".into(),
         alt: String::new(),
+        rotation: 0.0,
     });
     // `set_picture` gives C1 the cell value `draw_block` needs to reach the picture at all.
     sh.set_picture(CellRef::new(0, 2), std::sync::Arc::new(CellPicture { data: png, mime: "image/png".into(), alt: String::new() }));
@@ -2313,6 +2315,82 @@ fn full_row_and_full_column_merges_do_not_explode_print_pagination() {
     assert_eq!(lay_col.area.end.col, 4, "full-col merge area col extent: {:?}", lay_col.area);
     assert_eq!(lay_col.area.end.row, 4, "full-col merge must not expand area to 1048576: {:?}", lay_col.area);
     assert_eq!(lay_col.pages.len(), 1, "full-col merge sheet should paginate to 1 page, not explode to MAX_PAGES");
+}
+
+#[test]
+fn rotated_and_grouped_quarter_turned_images_and_shapes_print_rotated() {
+    use gridcraft_model::{DrawingGroup, DrawingRef, Shape, ShapeKind};
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("cell.set", json!({"cell": "A1", "input": "Header"})).unwrap();
+    let mut png = Vec::new();
+    let img = image::RgbaImage::from_raw(2, 2, vec![20, 120, 200, 255, 20, 120, 200, 255, 20, 120, 200, 255, 20, 120, 200, 255]).unwrap();
+    image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let d = s.doc_mut().unwrap();
+    let wb = std::sync::Arc::make_mut(&mut d.wb);
+    let sh_id = wb.next_object_id();
+    let im_id = wb.next_object_id();
+    let grp_id = wb.next_object_id();
+    let sh = wb.sheet_mut(0).unwrap();
+    // Quarter-turned (270 deg) text box inside a group: stored anchor is the turned 27 x 145 box.
+    sh.shapes.push(Shape {
+        id: sh_id,
+        kind: ShapeKind::TextBox,
+        anchor: Anchor { cell: CellRef::new(1, 1), dx: 0.0, dy: 0.0, width: 27.0, height: 145.0, mode: gridcraft_model::AnchorMode::MoveAndSize },
+        fill: Color::Rgb(0xDDEEFF),
+        line: Color::Rgb(0x112233),
+        text: "Vertical".into(),
+        text_link: None,
+        format: Default::default(),
+        rotation: 270.0,
+        math: Default::default(),
+    });
+    // Quarter-turned (90 deg) picture inside the same group: stored anchor is the turned 40 x 80 box.
+    sh.images.push(Image {
+        id: im_id,
+        anchor: Anchor { cell: CellRef::new(1, 3), dx: 0.0, dy: 0.0, width: 40.0, height: 80.0, mode: gridcraft_model::AnchorMode::MoveAndSize },
+        data: png.into(),
+        mime: "image/png".into(),
+        alt: String::new(),
+        rotation: 90.0,
+    });
+    sh.groups.push(DrawingGroup {
+        id: grp_id,
+        name: "G".into(),
+        anchor: Anchor { cell: CellRef::new(1, 1), dx: 0.0, dy: 0.0, width: 260.0, height: 150.0, mode: gridcraft_model::AnchorMode::MoveAndSize },
+        child_offset: (0, 0),
+        child_extent: (1, 1),
+        flip: (false, false),
+        rotation: 0,
+        member_rotations: vec![(DrawingRef::Shape(sh_id), 16_200_000), (DrawingRef::Image(im_id), 5_400_000)],
+        members: vec![DrawingRef::Shape(sh_id), DrawingRef::Image(im_id)],
+        file: None,
+    });
+    let (pdf, _) = pdf_of(&mut s, json!({}));
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(text.contains("/Subtype /Image"), "expected image XObject");
+    // At 90 deg CW: cm matrix has a=0, b=-w, c=h, d=0 (non-zero off-diagonals instead of `w 0 0 h`).
+    let cm_line = text.lines().find(|l| l.contains(" cm /Im1 Do Q")).expect("image draw operator");
+    let nums: Vec<f32> = cm_line.strip_prefix("q ").unwrap().split_whitespace().take(6).map(|t| t.parse::<f32>().unwrap()).collect();
+    assert!(nums[0].abs() < 0.01 && nums[3].abs() < 0.01, "expected 90-deg rotated cm, got {cm_line}");
+    assert!(nums[1] < -50.0 && nums[2] > 20.0, "expected unswapped w>h rotated 90 deg (b=-w, c=h), got {cm_line}");
+}
+
+#[test]
+fn a_turned_shape_prints_on_the_page_its_turned_box_reaches() {
+    // A 300 x 10 bar in row 8 turned 90 deg stands 300 tall about its centre, so it reaches
+    // well past the row break before row 11 although its unturned box stays above it.
+    let mut s = s();
+    let id = s.execute("insert.shape", json!({"kind": "rectangle", "at": "B8", "width": 300, "height": 10, "fill": "#FF0000"})).unwrap()["shape"]
+        .as_u64()
+        .unwrap();
+    s.execute("pageLayout.pageSetup", json!({"printArea": "A1:H30", "rowBreaks": [11]})).unwrap();
+    let upright = pdf_pages(&mut s);
+    assert!(upright[0].contains("1 0 0 rg") && !upright[1].contains("1 0 0 rg"), "the upright bar prints on page 1 only");
+    s.execute("object.move", json!({"kind": "shape", "id": id, "at": "B8", "rotation": 90})).unwrap();
+    let turned = pdf_pages(&mut s);
+    assert_eq!(turned.len(), 2);
+    assert!(turned.iter().all(|page| page.contains("1 0 0 rg")), "the turned bar prints on both pages");
 }
 
 #[test]

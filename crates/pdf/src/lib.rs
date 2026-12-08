@@ -1051,6 +1051,12 @@ impl Page {
     /// `(x, y, w, h)`. Malformed or oversized buffers are ignored, and so are images that do not
     /// fit in what is left of the document's image budget ([`Page::image_room`]).
     pub fn image_rgba(&mut self, destination: Rect, rgba: &[u8], pixel_size: [u32; 2]) {
+        self.image_rgba_rotated(destination, rgba, pixel_size, 0.0);
+    }
+
+    /// Draws an RGBA image into `destination`, rotated `angle_rad` radians clockwise about the
+    /// box's centre.
+    pub fn image_rgba_rotated(&mut self, destination: Rect, rgba: &[u8], pixel_size: [u32; 2], angle_rad: f32) {
         let Rect { x, y, width: w, height: h } = destination;
         let [pw, ph] = pixel_size;
         let px = pw as u64 * ph as u64;
@@ -1118,7 +1124,20 @@ impl Page {
                 idx
             }
         };
-        let s = format!("q {} 0 0 {} {} {} cm /Im{} Do Q", n(w), n(h), n(x), n(self.y(y + h)), idx + 1);
+        let s = if !angle_rad.is_finite() || angle_rad == 0.0 {
+            format!("q {} 0 0 {} {} {} cm /Im{} Do Q", n(w), n(h), n(x), n(self.y(y + h)), idx + 1)
+        } else {
+            let (sn, cs) = angle_rad.sin_cos();
+            let cx = x + w / 2.0;
+            let cy_pdf = self.y(y + h / 2.0);
+            let a = w * cs;
+            let b = -w * sn;
+            let c = h * sn;
+            let d = h * cs;
+            let e = cx - (a + c) / 2.0;
+            let f = cy_pdf - (b + d) / 2.0;
+            format!("q {} {} {} {} {} {} cm /Im{} Do Q", n(a), n(b), n(c), n(d), n(e), n(f), idx + 1)
+        };
         self.op(&s);
     }
 }

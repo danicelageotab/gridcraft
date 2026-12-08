@@ -197,16 +197,25 @@ pub(super) fn draw_objects(pg: &mut Page, wb: &Workbook, si: usize, sh: &Sheet, 
         let h = r.3 as f32;
         (b.text_x(ox, w), oy, w, h)
     };
+    // The box a quarter-turned group member is drawn in, from the turned box it stores.
+    let swap_box = |(x, y, w, h): (f64, f64, f64, f64)| (x + (w - h) / 2.0, y + (h - w) / 2.0, h, w);
+    // What a box covers turned `deg` clockwise about its centre: a turned object crossing a
+    // page break prints on every page that part of it reaches.
+    let turned_bounds = |(x, y, w, h): (f64, f64, f64, f64), deg: f32| {
+        let (s, c) = f64::from(deg).to_radians().sin_cos();
+        let (tw, th) = (w * c.abs() + h * s.abs(), w * s.abs() + h * c.abs());
+        (x + (w - tw) / 2.0, y + (h - th) / 2.0, tw, th)
+    };
     pg.save();
     pg.clip_rect(b.text_x(bx, bw), by, bw, bh);
     draw_sparklines(pg, wb, si, sh, b, block);
     for shp in &sh.shapes {
         let r = anchor_printed_rect(b, sh, &shp.anchor);
-        if !visible(r) {
-            continue;
-        }
-        let (x, y, w, h) = place(r);
         if shp.kind == ShapeKind::Equation {
+            if !visible(r) {
+                continue;
+            }
+            let (x, y, w, h) = place(r);
             let ink = rgb_of(shp.line, wb).unwrap_or([0, 0, 0]);
             match shp.math.get(&shp.text) {
                 Some(Ok(list)) => crate::cmd::equation::draw_pdf(pg, list, (x, y, w, h), crate::cmd::equation::PADDING * b.k, ink),
@@ -225,20 +234,28 @@ pub(super) fn draw_objects(pg: &mut Page, wb: &Workbook, si: usize, sh: &Sheet, 
             }
             continue;
         }
-        draw_shape(pg, wb, si, shp, b, (x, y, w, h));
+        let turn = sh.drawn_turn(gridcraft_model::DrawingRef::Shape(shp.id), shp.rotation);
+        let r = if turn.swaps_axes { swap_box(r) } else { r };
+        if !visible(turned_bounds(r, turn.deg)) {
+            continue;
+        }
+        draw_shape(pg, wb, si, shp, b, place(r), turn.deg);
     }
     for (imi, im) in sh.images.iter().enumerate() {
+        let turn = sh.drawn_turn(gridcraft_model::DrawingRef::Image(im.id), im.rotation);
         let r = anchor_printed_rect(b, sh, &im.anchor);
-        if !visible(r) {
+        let r = if turn.swaps_axes { swap_box(r) } else { r };
+        if !visible(turned_bounds(r, turn.deg)) {
             continue;
         }
         let (x, y, w, h) = place(r);
+        let angle = turn.deg.to_radians();
         // About 150 dpi is plenty for print.
         let (mw, mh) = (((w / 72.0) * 150.0).ceil().clamp(1.0, 4000.0) as u32, ((h / 72.0) * 150.0).ceil().clamp(1.0, 4000.0) as u32);
         let room = pg.image_room();
         if let Some(decoded) = pics.get(PicKey::Floating(si, imi), || decode_image(&im.data, mw, mh, room)) {
             let (px, pw, ph) = &*decoded;
-            pg.image_rgba(Rect::new(x, y, w, h), px, [*pw, *ph]);
+            pg.image_rgba_rotated(Rect::new(x, y, w, h), px, [*pw, *ph], angle);
         }
     }
     for (chi, ch) in sh.charts.iter().enumerate() {
@@ -288,10 +305,12 @@ fn draw_sparklines(pg: &mut Page, wb: &Workbook, si: usize, sh: &Sheet, b: &Bloc
     }
 }
 
-fn draw_shape(pg: &mut Page, wb: &Workbook, si: usize, shp: &gridcraft_model::Shape, b: &Block, (x, y, w, h): (f32, f32, f32, f32)) {
+/// Draws shape `shp` in the printed box `(x, y, w, h)`, turned `deg` degrees clockwise about
+/// its centre.
+fn draw_shape(pg: &mut Page, wb: &Workbook, si: usize, shp: &gridcraft_model::Shape, b: &Block, (x, y, w, h): (f32, f32, f32, f32), deg: f32) {
     let fill = rgb_of(shp.fill, wb);
     let line = rgb_of(shp.line, wb).filter(|_| !shp.format.no_line).map(|c| (c, (0.75 * b.k).max(0.25)));
-    let angle = if shp.rotation.is_finite() { shp.rotation.to_radians() } else { 0.0 };
+    let angle = deg.to_radians();
     let (sn, cs) = angle.sin_cos();
     let (cx, cy) = (x + w / 2.0, y + h / 2.0);
     let turn = |[px, py]: [f32; 2]| {

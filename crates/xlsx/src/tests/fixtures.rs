@@ -1809,11 +1809,12 @@ fn a_member_turned_a_quarter_is_placed_at_its_turned_box_and_keeps_its_rotation(
     let s = wb.sheet(0).unwrap();
     // T's turned box: child x -304800 + (1381125 - 257175) / 2 = 257175 (27 px), 27 × 145 px.
     assert!(near_box(shape_box(s, "T"), (27.0, 21.0, 27.0, 145.0)), "{:?}", shape_box(s, "T"));
-    assert_eq!(
-        rep.warnings.iter().filter(|w| w.contains("rotated")).collect::<Vec<_>>(),
-        vec!["a rotated picture or shape in a group is drawn without its rotation"]
-    );
-    let t = s.shapes.iter().find(|sh| sh.text == "T").unwrap().id;
+    // Rotated shapes in a group are drawn rotated, so no warning is emitted.
+    assert!(rep.warnings.iter().all(|w| !w.contains("rotated")), "unexpected rotation warning: {:?}", rep.warnings);
+    let t_shape = s.shapes.iter().find(|sh| sh.text == "T").unwrap();
+    assert_eq!(t_shape.rotation, 270.0);
+    assert!(s.drawn_turn(DrawingRef::Shape(t_shape.id), t_shape.rotation).swaps_axes);
+    let t = t_shape.id;
     assert_eq!(s.groups[0].member_rotations, vec![(DrawingRef::Shape(t), 16200000)]);
 
     // Saved: the group keeps its anchor, box and child box, and T its own box and rotation.
@@ -1837,6 +1838,81 @@ fn a_member_turned_a_quarter_is_placed_at_its_turned_box_and_keeps_its_rotation(
     assert!(near_box(shape_box(b, "T"), shape_box(s, "T")), "{:?}", shape_box(b, "T"));
     let bt = b.shapes.iter().find(|sh| sh.text == "T").unwrap().id;
     assert_eq!(b.groups[0].member_rotations, vec![(DrawingRef::Shape(bt), 16200000)]);
+}
+
+#[test]
+fn rotated_pictures_ungrouped_and_grouped_preserve_rotation_without_warning() {
+    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82";
+    let drawing = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>152400</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>4</xdr:col><xdr:colOff>152400</xdr:colOff><xdr:row>11</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+        <xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="2" name="G"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>
+          <xdr:grpSpPr><a:xfrm><a:off x="152400" y="190500"/><a:ext cx="2438400" cy="1905000"/><a:chOff x="152400" y="190500"/><a:chExt cx="2438400" cy="1905000"/></a:xfrm></xdr:grpSpPr>
+          <xdr:pic><xdr:nvPicPr><xdr:cNvPr id="3" name="P90" descr="turned"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm rot="5400000"><a:off x="152400" y="190500"/><a:ext cx="1143000" cy="571500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>
+          <xdr:pic><xdr:nvPicPr><xdr:cNvPr id="4" name="P30" descr="tilted"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm rot="1800000"><a:off x="152400" y="952500"/><a:ext cx="952500" cy="571500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>
+        </xdr:grpSp><xdr:clientData/></xdr:twoCellAnchor>
+      <xdr:twoCellAnchor><xdr:from><xdr:col>6</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>8</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>5</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+        <xdr:pic><xdr:nvPicPr><xdr:cNvPr id="5" name="Solo" descr="solo"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm rot="2700000"><a:off x="0" y="0"/><a:ext cx="1219200" cy="762000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>
+        <xdr:clientData/></xdr:twoCellAnchor>
+    </xdr:wsDr>"#;
+    let draw_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/></Relationships>"#;
+    let ct = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>"#;
+    let wb_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
+    let wb_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let sheet = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData/><drawing r:id="rId1"/></worksheet>"#;
+    let sheet_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#;
+    let bytes = crate::tests::make_zip(&[
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", rels.as_bytes()),
+        ("xl/workbook.xml", wb_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+        ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()),
+        ("xl/drawings/drawing1.xml", drawing.as_bytes()),
+        ("xl/drawings/_rels/drawing1.xml.rels", draw_rels.as_bytes()),
+        ("xl/media/image1.png", png),
+    ]);
+    let (wb, rep) = read_xlsx(&bytes).unwrap();
+    assert!(rep.warnings.iter().all(|w| !w.contains("rotated")), "unexpected warnings: {:?}", rep.warnings);
+    let s = wb.sheet(0).unwrap();
+    let p90 = s.images.iter().find(|im| im.alt == "turned").unwrap();
+    let p30 = s.images.iter().find(|im| im.alt == "tilted").unwrap();
+    let solo = s.images.iter().find(|im| im.alt == "solo").unwrap();
+    assert_eq!(p90.rotation, 90.0);
+    assert_eq!(p30.rotation, 30.0);
+    assert_eq!(solo.rotation, 45.0);
+    assert!(s.drawn_turn(DrawingRef::Image(p90.id), p90.rotation).swaps_axes);
+    assert!(!s.drawn_turn(DrawingRef::Image(p30.id), p30.rotation).swaps_axes);
+    assert!(!s.drawn_turn(DrawingRef::Image(solo.id), solo.rotation).swaps_axes);
+
+    let saved = crate::write_xlsx(&wb).unwrap();
+    let (back, back_rep) = read_xlsx(&saved).unwrap();
+    assert!(back_rep.warnings.iter().all(|w| !w.contains("rotated")), "unexpected warnings on reopen: {:?}", back_rep.warnings);
+    let bs = back.sheet(0).unwrap();
+    assert_eq!(bs.images.iter().find(|im| im.alt == "turned").unwrap().rotation, 90.0);
+    assert_eq!(bs.images.iter().find(|im| im.alt == "tilted").unwrap().rotation, 30.0);
+    assert_eq!(bs.images.iter().find(|im| im.alt == "solo").unwrap().rotation, 45.0);
+}
+
+#[test]
+fn rotated_ink_in_a_group_still_reports_unrotated_warning() {
+    // Ink strokes are not drawn rotated, so a rotated ink member in a group must still warn.
+    let drawing = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>6</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+        <xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="2" name="G"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>
+          <xdr:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2438400" cy="1143000"/><a:chOff x="0" y="0"/><a:chExt cx="2438400" cy="1143000"/></a:xfrm></xdr:grpSpPr>
+          <xdr:sp><xdr:nvSpPr><xdr:cNvPr id="3" name="Ink 1"/><xdr:cNvSpPr/></xdr:nvSpPr>
+            <xdr:spPr><a:xfrm rot="5400000"><a:off x="100000" y="100000"/><a:ext cx="952500" cy="476250"/></a:xfrm><a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="r" b="b"/><a:pathLst><a:path w="100" h="50" fill="none"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="100" y="50"/></a:lnTo></a:path></a:pathLst></a:custGeom><a:noFill/><a:ln w="28575" cap="flat"><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:miter/></a:ln></xdr:spPr>
+          </xdr:sp>
+        </xdr:grpSp><xdr:clientData/></xdr:twoCellAnchor>
+    </xdr:wsDr>"#;
+    let (wb, rep) = read_xlsx(&with_drawing(drawing)).unwrap();
+    assert_eq!(wb.sheet(0).unwrap().shapes[0].kind, gridcraft_model::ShapeKind::Ink);
+    assert!(
+        rep.warnings.iter().any(|w| w.contains("a rotated picture or shape in a group is drawn without its rotation")),
+        "expected warning for rotated ink in group, got {:?}",
+        rep.warnings
+    );
 }
 
 #[test]

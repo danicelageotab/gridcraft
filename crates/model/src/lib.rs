@@ -31,7 +31,7 @@ pub use cell::{Cell, CellPicture, DataTable, Formula};
 pub use drawing_file::{DrawingFile, DrawingMarker, DrawingPlacement};
 pub use features::*;
 pub use geometry::{Geometry, SavedSheetGeometry};
-pub use group::{DrawingGroup, DrawingRef, GroupFile, GroupFileMember, MAX_GROUP_DEPTH, ObjectRect, rotates};
+pub use group::{DrawingGroup, DrawingRef, DrawnTurn, GroupFile, GroupFileMember, MAX_GROUP_DEPTH, ObjectRect, rotates};
 pub use group_projection::{ChildTransform, GroupProjection, group_child_box, group_quarter_turn, group_unturned_box};
 pub use line_follow::FloatingRef;
 pub use macros::*;

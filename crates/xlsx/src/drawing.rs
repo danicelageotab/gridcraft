@@ -234,6 +234,15 @@ fn xfrm_rot(xf: Option<&El>) -> i64 {
     xf.and_then(|x| x.attr_i64("rot")).unwrap_or(0)
 }
 
+/// Clockwise rotation in degrees from an object's `a:xfrm` `rot` attribute (60000ths of a degree).
+fn xfrm_rotation_deg(obj: &El) -> f32 {
+    obj_xfrm(obj)
+        .and_then(|x| x.attr("rot"))
+        .and_then(|r| r.parse::<f64>().ok())
+        .filter(|r| r.is_finite())
+        .map_or(0.0, |r| ((r / 60000.0).rem_euclid(360.0)) as f32)
+}
+
 fn child_transform(xf: Option<&El>) -> Option<ChildTransform> {
     Some(ChildTransform {
         off: xfrm_int_pair(xf, "off", "x", "y")?,
@@ -512,7 +521,8 @@ fn read_object_inner(
                 }
             }
             let mime = picture_mime(kept.kept, &target, &data);
-            sheet.images.push(Image { id, anchor, data: data.into(), mime, alt });
+            let rotation = xfrm_rotation_deg(obj);
+            sheet.images.push(Image { id, anchor, data: data.into(), mime, alt, rotation });
             note_link(cx, part, obj, DrawingRef::Image(id));
             Ok(Some(DrawingRef::Image(id)))
         }
@@ -640,7 +650,14 @@ fn read_object_inner(
                 Some(0) => {}
                 Some(_) => cx.warn("a rotated group was laid out turned, but its pictures and shapes aren't drawn rotated"),
             }
-            if member_rotations.iter().any(|&(_, r)| rotates(r)) {
+            let member_drawn_rotated = |m: DrawingRef| match m {
+                DrawingRef::Image(_) => true,
+                DrawingRef::Shape(sid) => {
+                    sheet.shapes.iter().find(|sh| sh.id == sid).is_some_and(|sh| !matches!(sh.kind, ShapeKind::Ink | ShapeKind::Equation))
+                }
+                _ => false,
+            };
+            if member_rotations.iter().any(|&(m, r)| rotates(r) && !member_drawn_rotated(m)) {
                 cx.warn("a rotated picture or shape in a group is drawn without its rotation");
             }
             if flip.0 || flip.1 {
@@ -792,7 +809,7 @@ fn read_user_shapes(
                     let alt = obj.path(&["nvPicPr", "cNvPr"]).and_then(|c| c.attr("descr")).unwrap_or("").to_string();
                     let id = cx.next_object_id();
                     let mime = picture_mime(kept, &target, &data);
-                    let img = Image { id, anchor: sub_anchor, data: data.into(), mime, alt };
+                    let img = Image { id, anchor: sub_anchor, data: data.into(), mime, alt, rotation: xfrm_rotation_deg(obj) };
                     mirrored_images.push((id, crate::passthrough::fingerprint_image(&img)));
                     sheet.images.push(img);
                 }
@@ -902,12 +919,7 @@ fn read_shape(obj: &El, anchor: Anchor, grouped: bool) -> Option<Shape> {
     let text_link = obj.attr("textlink").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let mut format = read_text_format(obj.child("txBody"));
     format.no_line = ln.is_some_and(|l| l.child("noFill").is_some());
-    let rotation = sp
-        .child("xfrm")
-        .and_then(|x| x.attr("rot"))
-        .and_then(|r| r.parse::<f64>().ok())
-        .filter(|r| r.is_finite())
-        .map_or(0.0, |r| ((r / 60000.0).rem_euclid(360.0)) as f32);
+    let rotation = xfrm_rotation_deg(obj);
     Some(Shape { id: 0, kind, anchor, fill, line, text, text_link, format, rotation, math: Default::default() })
 }
 
@@ -1678,6 +1690,7 @@ pub fn write_drawing(
         let name = sheet.drawing_names.get(&reference).map(|(_, name)| name.as_str());
         let rot = match o {
             Obj::Shape(sh) => (f64::from(sh.rotation.rem_euclid(360.0)) * 60000.0).round() as i64,
+            Obj::Image(im, _) => (f64::from(im.rotation.rem_euclid(360.0)) * 60000.0).round() as i64,
             _ => 0,
         };
         let start = out.s.len();

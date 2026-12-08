@@ -31,7 +31,7 @@ impl ChildTransform {
     }
 }
 
-fn leaf_swaps_axes(rotation: i64) -> bool {
+pub(crate) fn leaf_swaps_axes(rotation: i64) -> bool {
     let rot = rotation.rem_euclid(21_600_000);
     (2_700_000..8_100_000).contains(&rot) || (13_500_000..18_900_000).contains(&rot)
 }

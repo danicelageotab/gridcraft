@@ -91,9 +91,10 @@ pub struct DrawingGroup {
     #[serde(default, skip_serializing_if = "is_default")]
     pub rotation: i64,
     /// The rotations (`a:xfrm rot`) of the charts, pictures and shapes in the group that have
-    /// one, kept for saving. They are drawn unrotated: in their own box, or, turned about a
-    /// quarter (45°–135° or 225°–315°), in that box swapped about its centre, as Excel measures
-    /// them when it sizes a group.
+    /// one, kept for saving. Group layout stores quarter-turned members (45°–135° or 225°–315°)
+    /// in their axis-swapped box about the centre, as Excel measures them when sizing a group;
+    /// [`Sheet::drawn_turn`] tells how shapes and pictures are drawn from that box, while
+    /// other member kinds are drawn unrotated in it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_rotations: Vec<(DrawingRef, i64)>,
     /// The source transform and member coordinates, when imported from DrawingML. This is
@@ -118,6 +119,14 @@ pub fn rotates(rot: i64) -> bool {
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
+}
+
+/// How a picture or shape is drawn from its stored anchor: turned `deg` degrees clockwise
+/// about the anchor's centre, after swapping the anchor's width and height when `swaps_axes`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawnTurn {
+    pub deg: f32,
+    pub swaps_axes: bool,
 }
 
 /// A floating object's box on the sheet, in points from the sheet's top-left corner.
@@ -261,6 +270,37 @@ impl Sheet {
     /// The group directly holding `r`.
     pub fn parent_group(&self, r: DrawingRef) -> Option<u32> {
         self.groups.iter().find(|g| g.members.contains(&r)).map(|g| g.id)
+    }
+
+    /// How picture or shape `r`, with its own rotation `own` (degrees clockwise), is drawn
+    /// from its stored anchor. A direct group member turned a quarter (45°–135° or 225°–315°)
+    /// stores the axis-swapped box from `ChildTransform::leaf_box`, so it swaps back before
+    /// turning. Inside a group laid out turned (an exact quarter turn of it or of any group
+    /// around it) the stored box already holds the turned layout, and the member is drawn in
+    /// it unturned, as the open warning about that group reports.
+    pub fn drawn_turn(&self, r: DrawingRef, own: f32) -> DrawnTurn {
+        let unturned = DrawnTurn { deg: 0.0, swaps_axes: false };
+        let deg = if own.is_finite() { own } else { 0.0 };
+        if deg == 0.0 {
+            return unturned;
+        }
+        let Some(parent) = self.groups.iter().find(|g| g.members.contains(&r)) else { return DrawnTurn { deg, swaps_axes: false } };
+        let mut seen = vec![parent.id];
+        let mut g = parent;
+        for _ in 0..MAX_GROUP_DEPTH {
+            if crate::group_projection::group_quarter_turn(g.rotation).is_some_and(|q| q != 0) {
+                return unturned;
+            }
+            match self.groups.iter().find(|p| p.members.contains(&DrawingRef::Group(g.id))) {
+                Some(p) if !seen.contains(&p.id) => {
+                    seen.push(p.id);
+                    g = p;
+                }
+                _ => break,
+            }
+        }
+        let swaps_axes = parent.member_rotations.iter().find(|(m, _)| *m == r).is_some_and(|&(_, rot)| crate::group_projection::leaf_swaps_axes(rot));
+        DrawnTurn { deg, swaps_axes }
     }
 
     /// The outermost group holding `r` (`None` when `r` isn't grouped).
@@ -614,5 +654,53 @@ mod tests {
         sh.transform_group(4, r, ObjectRect { x: r.x - 120.0, ..r });
         assert_eq!(sh.drawing_rect(DrawingRef::Group(4)).map(|r| r.x), Some(30.0));
         assert_eq!(sh.drawing_group(5).map(|g| sh.anchor_rect(&g.anchor).x), Some(0.0));
+    }
+
+    /// Shape 2 turned 90° in group 5, itself in group 4 (`sheet_with_nested_group`'s layout).
+    fn nested(inner_rot: i64, outer_rot: i64) -> Sheet {
+        let mut sh = Sheet::new("S");
+        for (id, members, rotation, member_rotations) in [
+            (5, vec![DrawingRef::Shape(3), DrawingRef::Shape(2)], inner_rot, vec![(DrawingRef::Shape(2), 5_400_000)]),
+            (4, vec![DrawingRef::Shape(1), DrawingRef::Group(5)], outer_rot, Vec::new()),
+        ] {
+            sh.groups.push(DrawingGroup {
+                id,
+                name: String::new(),
+                anchor: Anchor::default(),
+                child_offset: (0, 0),
+                child_extent: (1, 1),
+                flip: (false, false),
+                rotation,
+                member_rotations,
+                members,
+                file: None,
+            });
+        }
+        sh
+    }
+
+    #[test]
+    fn a_quarter_turned_member_swaps_back_unless_a_group_around_it_is_laid_out_turned() {
+        let leaf = DrawingRef::Shape(2);
+        assert_eq!(nested(0, 0).drawn_turn(leaf, 90.0), DrawnTurn { deg: 90.0, swaps_axes: true });
+        // A turn that is not an exact quarter does not turn the layout either.
+        assert_eq!(nested(1_800_000, 0).drawn_turn(leaf, 90.0), DrawnTurn { deg: 90.0, swaps_axes: true });
+        let unturned = DrawnTurn { deg: 0.0, swaps_axes: false };
+        for (inner, outer) in [(5_400_000, 0), (0, 5_400_000), (0, 16_200_000), (0, 10_800_000), (-5_400_000, 5_400_000)] {
+            assert_eq!(nested(inner, outer).drawn_turn(leaf, 90.0), unturned, "inner {inner} outer {outer}");
+        }
+        // Unrotated or ungrouped members keep their own turn without a swap.
+        assert_eq!(nested(0, 0).drawn_turn(leaf, 0.0), unturned);
+        assert_eq!(nested(0, 0).drawn_turn(leaf, f32::NAN), unturned);
+        assert_eq!(nested(0, 0).drawn_turn(DrawingRef::Shape(9), 30.0), DrawnTurn { deg: 30.0, swaps_axes: false });
+    }
+
+    #[test]
+    fn a_group_cycle_ends_the_walk_up() {
+        let mut sh = nested(0, 0);
+        if let Some(g) = sh.groups.iter_mut().find(|g| g.id == 5) {
+            g.members.push(DrawingRef::Group(4));
+        }
+        assert_eq!(sh.drawn_turn(DrawingRef::Shape(2), 90.0), DrawnTurn { deg: 90.0, swaps_axes: true });
     }
 }

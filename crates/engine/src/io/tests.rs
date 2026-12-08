@@ -278,7 +278,7 @@ fn open_places_drawings_over_the_rows_it_fits_on_both_profiles() {
             let sh = wb.sheet_mut(0).unwrap();
             let read = sh.rect_anchor(placement_box(sh, &placement), mode);
             let heights = [sh.row_height(0), sh.row_height(3)];
-            sh.images.push(Image { id: 1, anchor: read, data: vec![1].into(), mime: "image/png".into(), alt: String::new() });
+            sh.images.push(Image { id: 1, anchor: read, data: vec![1].into(), mime: "image/png".into(), alt: String::new(), rotation: 0.0 });
             sh.drawing_files.insert(DrawingRef::Image(1), DrawingFile { anchor: read, placement: placement.clone() });
             fit_imported_rows(&mut wb);
             let sh = wb.sheet(0).unwrap();
@@ -395,7 +395,7 @@ fn open_places_a_group_over_the_rows_it_fits() {
         let sh = wb.sheet_mut(0).unwrap();
         let read = sh.rect_anchor(placement_box(sh, &placement), AnchorMode::MoveAndSize);
         let extent = (emu(100), emu(100));
-        sh.images.push(Image { id: 1, anchor: read, data: vec![1].into(), mime: "image/png".into(), alt: String::new() });
+        sh.images.push(Image { id: 1, anchor: read, data: vec![1].into(), mime: "image/png".into(), alt: String::new(), rotation: 0.0 });
         let member = GroupFileMember {
             reference: DrawingRef::Image(1),
             anchor: read,
@@ -1256,6 +1256,7 @@ fn html_export_embeds_images_as_data_uris() {
         data: vec![1, 2, 3].into(),
         mime: "image/png".into(),
         alt: "a \"logo\"".into(),
+        rotation: 0.0,
     });
     let html = to_html(&wb, 0).unwrap();
     assert!(
@@ -1278,6 +1279,7 @@ fn html_export_places_images_at_their_anchor_using_sheet_geometry() {
         data: vec![1].into(),
         mime: "image/png".into(),
         alt: String::new(),
+        rotation: 0.0,
     });
     sh.set_value(CellRef::new(1, 1), gridcraft_core::Value::Number(1.0));
     let html = to_html(&wb, 0).unwrap();
@@ -1304,6 +1306,7 @@ fn book_with_picture(anchor: &str, cell_at: (u32, u32)) -> Workbook {
         data: vec![1].into(),
         mime: "image/png".into(),
         alt: String::new(),
+        rotation: 0.0,
     });
     wb
 }

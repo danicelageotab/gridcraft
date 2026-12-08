@@ -372,6 +372,79 @@ pub(crate) fn anchor_rect(geo: &Geo, sh: &Sheet, a: &Anchor) -> Rect {
     Rect::from_min_size(pos2(x, y), vec2(a.width * geo.z, a.height.max(1.0) * geo.z))
 }
 
+/// Swap a rectangle's width and height while keeping its centre fixed.
+pub(crate) fn swap_rect_about_center(r: Rect) -> Rect {
+    Rect::from_center_size(r.center(), vec2(r.height(), r.width()))
+}
+
+/// Axis-aligned bounding rectangle of `r` after turning `deg` degrees clockwise about its centre.
+fn rotated_bounds(r: Rect, deg: f32) -> Rect {
+    if !deg.is_finite() || deg == 0.0 {
+        return r;
+    }
+    let c = r.center();
+    Rect::from_points(&[
+        crate::frame::turn(r.left_top(), c, deg),
+        crate::frame::turn(r.right_top(), c, deg),
+        crate::frame::turn(r.right_bottom(), c, deg),
+        crate::frame::turn(r.left_bottom(), c, deg),
+    ])
+}
+
+/// The unturned box `anchor` is drawn in, and the turn it is drawn at (see `Sheet::drawn_turn`).
+fn drawn_frame(geo: &Geo, sh: &Sheet, anchor: &Anchor, turn: gridcraft_engine::model::DrawnTurn) -> (Rect, f32) {
+    let r = anchor_rect(geo, sh, anchor);
+    (if turn.swaps_axes { swap_rect_about_center(r) } else { r }, turn.deg)
+}
+
+/// [`drawn_frame`] of shape `sp`.
+fn shape_frame(geo: &Geo, sh: &Sheet, sp: &gridcraft_engine::model::Shape) -> (Rect, f32) {
+    drawn_frame(geo, sh, &sp.anchor, sh.drawn_turn(DrawingRef::Shape(sp.id), sp.rotation))
+}
+
+/// [`drawn_frame`] of picture `im`.
+fn image_frame(geo: &Geo, sh: &Sheet, im: &gridcraft_engine::model::Image) -> (Rect, f32) {
+    drawn_frame(geo, sh, &im.anchor, sh.drawn_turn(DrawingRef::Image(im.id), im.rotation))
+}
+
+/// Draw a textured quad for `r` turned `deg` degrees clockwise about its centre.
+fn paint_rotated_image(p: &Painter, tex: egui::TextureId, r: Rect, deg: f32) {
+    let c = r.center();
+    let mut mesh = egui::Mesh::with_texture(tex);
+    for (pt, uv) in
+        [(r.left_top(), pos2(0.0, 0.0)), (r.right_top(), pos2(1.0, 0.0)), (r.right_bottom(), pos2(1.0, 1.0)), (r.left_bottom(), pos2(0.0, 1.0))]
+    {
+        mesh.vertices.push(egui::epaint::Vertex { pos: crate::frame::turn(pt, c, deg), uv, color: Color32::WHITE });
+    }
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    p.add(egui::Shape::mesh(mesh));
+}
+
+/// Paint every visible floating picture on `sh`, turning rotated ones about their unturned centre.
+fn paint_floating_images(p: &Painter, geo: &Geo, sh: &Sheet, doc: u64, mut done: impl FnMut(egui::layers::ShapeIdx, Rect)) {
+    for im in &sh.images {
+        let r = anchor_rect(geo, sh, &im.anchor);
+        let (draw_r, rot) = image_frame(geo, sh, im);
+        if !rotated_bounds(draw_r, rot).intersects(p.clip_rect()) {
+            continue;
+        }
+        let start = p.add(egui::Shape::Noop);
+        if let Some(tex) = crate::floating_pictures::texture(p.ctx(), doc, im, draw_r) {
+            if rot != 0.0 {
+                paint_rotated_image(p, tex.id(), draw_r, rot);
+            } else {
+                p.image(tex.id(), draw_r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+        } else {
+            p.rect_filled(draw_r, 0.0, Tokens::get(p.ctx()).sheet_track);
+            if rot != 0.0 {
+                turn_painted(p, start, draw_r.center(), rot);
+            }
+        }
+        done(start, r);
+    }
+}
+
 /// The shapes one floating object painted (indices into the painter's layer) and its logical
 /// rectangle, so a right-to-left sheet can move it as a whole instead of mirroring it.
 pub(crate) struct PaintedObject {
@@ -418,19 +491,7 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
             done(start, r);
         }
     }
-    for im in &sh.images {
-        let r = anchor_rect(geo, sh, &im.anchor);
-        if !r.intersects(p.clip_rect()) {
-            continue;
-        }
-        let start = p.add(egui::Shape::Noop);
-        if let Some(tex) = crate::floating_pictures::texture(p.ctx(), doc, im, r) {
-            p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-        } else {
-            p.rect_filled(r, 0.0, Tokens::get(p.ctx()).sheet_track);
-        }
-        done(start, r);
-    }
+    paint_floating_images(p, geo, sh, doc, &mut done);
     for (ci, ch) in sh.charts.iter().enumerate() {
         let r = anchor_rect(geo, sh, &ch.anchor);
         if !r.intersects(p.clip_rect()) {
@@ -475,12 +536,13 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
     // right-to-left sheet.
     if let Some(o) = app.selected_object
         && let Some(r) = object_rect(geo, sh, o)
-        && r.intersects(p.clip_rect())
     {
-        let start = p.add(egui::Shape::Noop);
         let (deg, rotates, resizes) = frame_of(sh, o);
-        crate::frame::paint(p, r, deg, rotates, resizes);
-        done(start, r);
+        if rotated_bounds(r, deg).intersects(p.clip_rect()) {
+            let start = p.add(egui::Shape::Noop);
+            crate::frame::paint(p, r, deg, rotates, resizes);
+            done(start, r);
+        }
     }
 
     painted
@@ -489,7 +551,8 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
 fn paint_shape(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Workbook, si: usize, sp: &Shape) -> Option<(egui::layers::ShapeIdx, Rect)> {
     let sh = wb.sheet(si)?;
     let r = anchor_rect(geo, sh, &sp.anchor);
-    if !r.intersects(p.clip_rect()) {
+    let (draw_r, rot) = shape_frame(geo, sh, sp);
+    if !rotated_bounds(draw_r, rot).intersects(p.clip_rect()) {
         return None;
     }
     let start = p.add(egui::Shape::Noop);
@@ -500,30 +563,34 @@ fn paint_shape(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Workbook, si: usize,
         // WordArt is only its text (no fill or outline of its own).
         ShapeKind::WordArt => {}
         ShapeKind::Rectangle | ShapeKind::TextBox => {
-            p.rect_filled(r, 0.0, fill);
-            p.rect_stroke(r, 0.0, Stroke::new(1.0, line), StrokeKind::Inside);
+            p.rect_filled(draw_r, 0.0, fill);
+            p.rect_stroke(draw_r, 0.0, Stroke::new(1.0, line), StrokeKind::Inside);
         }
         ShapeKind::RoundedRectangle => {
-            p.rect_filled(r, 10.0 * geo.z, fill);
-            p.rect_stroke(r, 10.0 * geo.z, Stroke::new(1.0, line), StrokeKind::Inside);
+            p.rect_filled(draw_r, 10.0 * geo.z, fill);
+            p.rect_stroke(draw_r, 10.0 * geo.z, Stroke::new(1.0, line), StrokeKind::Inside);
         }
         ShapeKind::Ellipse => {
             let pts: Vec<Pos2> = (0..64)
                 .map(|i| {
                     let a = i as f32 / 64.0 * std::f32::consts::TAU;
-                    pos2(r.center().x + r.width() / 2.0 * a.cos(), r.center().y + r.height() / 2.0 * a.sin())
+                    pos2(draw_r.center().x + draw_r.width() / 2.0 * a.cos(), draw_r.center().y + draw_r.height() / 2.0 * a.sin())
                 })
                 .collect();
             p.add(PathShape::convex_polygon(pts, fill, Stroke::new(1.0, line)));
         }
         ShapeKind::Triangle => {
-            p.add(PathShape::convex_polygon(vec![pos2(r.center().x, r.top()), r.right_bottom(), r.left_bottom()], fill, Stroke::new(1.0, line)));
+            p.add(PathShape::convex_polygon(
+                vec![pos2(draw_r.center().x, draw_r.top()), draw_r.right_bottom(), draw_r.left_bottom()],
+                fill,
+                Stroke::new(1.0, line),
+            ));
         }
         ShapeKind::Ink => {
             let pt = gridcraft_engine::cmd::draw::ink_width(sp);
             let w = pt * geo.z;
             let pts: Vec<Pos2> =
-                gridcraft_engine::cmd::draw::ink_points(sp).iter().map(|q| pos2(r.left() + q[0] * geo.z, r.top() + q[1] * geo.z)).collect();
+                gridcraft_engine::cmd::draw::ink_points(sp).iter().map(|q| pos2(draw_r.left() + q[0] * geo.z, draw_r.top() + q[1] * geo.z)).collect();
             if pts.len() >= 2 {
                 let col = ink_color(line, pt);
                 p.add(PathShape::line(pts, PathStroke::new(w, col)));
@@ -533,20 +600,20 @@ fn paint_shape(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Workbook, si: usize,
         ShapeKind::Icon => {
             if let Some(icon) = crate::icons::from_name(&sp.text) {
                 let t = Tokens::get(p.ctx());
-                crate::icons::paint_on_sheet(p, r, icon, if fill == Color32::TRANSPARENT { t.cell_text } else { fill });
+                crate::icons::paint_on_sheet(p, draw_r, icon, if fill == Color32::TRANSPARENT { t.cell_text } else { fill });
             }
             label = false;
         }
         ShapeKind::Equation => {
-            crate::equation::paint_shape(p, r, sp, wb, geo.z);
+            crate::equation::paint_shape(p, draw_r, sp, wb, geo.z);
             label = false;
         }
         ShapeKind::Line | ShapeKind::Arrow => {
-            p.line_segment([r.left_top(), r.right_bottom()], Stroke::new(2.0, line));
+            p.line_segment([draw_r.left_top(), draw_r.right_bottom()], Stroke::new(2.0, line));
             if sp.kind == ShapeKind::Arrow {
-                let d = (r.right_bottom() - r.left_top()).normalized();
+                let d = (draw_r.right_bottom() - draw_r.left_top()).normalized();
                 let n = vec2(-d.y, d.x);
-                let tip = r.right_bottom();
+                let tip = draw_r.right_bottom();
                 p.add(PathShape::convex_polygon(vec![tip, tip - d * 10.0 + n * 5.0, tip - d * 10.0 - n * 5.0], line, Stroke::NONE));
             }
         }
@@ -554,11 +621,11 @@ fn paint_shape(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Workbook, si: usize,
     if label && !app.editing_text_box(sp.id) {
         let text = gridcraft_engine::display::shape_text(wb, si, sp);
         if !text.is_empty() {
-            paint_shape_text(p, wb, sp, &text, r, geo.z);
+            paint_shape_text(p, wb, sp, &text, draw_r, geo.z);
         }
     }
-    if sp.rotation != 0.0 {
-        turn_painted(p, start, r.center(), sp.rotation);
+    if rot != 0.0 {
+        turn_painted(p, start, draw_r.center(), rot);
     }
     Some((start, r))
 }
@@ -687,9 +754,28 @@ pub fn slicer_click(app: &mut SheetApp, geo: &Geo, sh: &Sheet, wb: &Workbook, si
 /// The selected object's turn in degrees, and whether its frame shows a rotation handle and
 /// resize handles (an ink stroke shows neither).
 pub fn frame_of(sh: &Sheet, o: ObjRef) -> (f32, bool, bool) {
-    match sh.shapes.iter().find(|s| o.kind == ObjKind::Shape && s.id == o.id) {
-        Some(s) => (s.rotation, s.kind != ShapeKind::Ink, s.kind != ShapeKind::Ink),
-        None => (0.0, false, true),
+    match o.kind {
+        ObjKind::Shape => match sh.shapes.iter().find(|s| s.id == o.id) {
+            Some(s) => (sh.drawn_turn(DrawingRef::Shape(s.id), s.rotation).deg, s.kind != ShapeKind::Ink, s.kind != ShapeKind::Ink),
+            None => (0.0, false, true),
+        },
+        ObjKind::Image => match sh.images.iter().find(|im| im.id == o.id) {
+            Some(im) => (sh.drawn_turn(DrawingRef::Image(im.id), im.rotation).deg, false, true),
+            None => (0.0, false, true),
+        },
+        _ => (0.0, false, true),
+    }
+}
+
+/// Whether object `o`'s stored anchor holds its drawn box with width and height swapped (a
+/// quarter-turned group member, see `Sheet::drawn_turn`).
+pub(crate) fn frame_swaps_axes(sh: &Sheet, o: ObjRef) -> bool {
+    match o.kind {
+        ObjKind::Shape | ObjKind::Equation => {
+            sh.shapes.iter().find(|s| s.id == o.id).is_some_and(|s| sh.drawn_turn(DrawingRef::Shape(s.id), s.rotation).swaps_axes)
+        }
+        ObjKind::Image => sh.images.iter().find(|im| im.id == o.id).is_some_and(|im| sh.drawn_turn(DrawingRef::Image(im.id), im.rotation).swaps_axes),
+        _ => false,
     }
 }
 
@@ -777,7 +863,11 @@ pub fn chart_data_handle(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Opti
 
 /// Where object `o` sits on the sheet (logical coordinates), when it exists on `sh`.
 pub fn object_rect(geo: &Geo, sh: &Sheet, o: ObjRef) -> Option<Rect> {
-    sh.object_anchor(o).map(|a| anchor_rect(geo, sh, &a))
+    match o.kind {
+        ObjKind::Shape | ObjKind::Equation => sh.shapes.iter().find(|s| s.id == o.id).map(|s| shape_frame(geo, sh, s).0),
+        ObjKind::Image => sh.images.iter().find(|im| im.id == o.id).map(|im| image_frame(geo, sh, im).0),
+        _ => sh.object_anchor(o).map(|a| anchor_rect(geo, sh, &a)),
+    }
 }
 
 /// Resize handle (0..8) of the selected floating object under `p`, or `None`.
@@ -829,16 +919,16 @@ pub fn hit_object(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(Obj
         }
     }
     for im in sh.images.iter().rev() {
-        let r = anchor_rect(geo, sh, &im.anchor);
-        if r.contains(p) {
-            return Some((ObjRef::new(ObjKind::Image, im.id), r));
+        let (draw_r, rot) = image_frame(geo, sh, im);
+        if draw_r.contains(crate::frame::turn(p, draw_r.center(), -rot)) {
+            return Some((ObjRef::new(ObjKind::Image, im.id), draw_r));
         }
     }
     for s in sh.shapes.iter().rev() {
-        let r = anchor_rect(geo, sh, &s.anchor);
-        if r.expand(3.0).contains(crate::frame::turn(p, r.center(), -s.rotation)) {
+        let (draw_r, rot) = shape_frame(geo, sh, s);
+        if draw_r.expand(3.0).contains(crate::frame::turn(p, draw_r.center(), -rot)) {
             let kind = if s.kind == ShapeKind::Equation { ObjKind::Equation } else { ObjKind::Shape };
-            return Some((ObjRef::new(kind, s.id), r));
+            return Some((ObjRef::new(kind, s.id), draw_r));
         }
     }
     None
@@ -1052,5 +1142,138 @@ pub(crate) mod tests {
         assert_eq!(shape_default_text_color(&sp, &wb), Color32::WHITE);
         sp.fill = Color::Auto;
         assert_eq!(shape_default_text_color(&sp, &wb), Color32::BLACK);
+    }
+
+    #[test]
+    fn grouped_quarter_turned_shape_and_picture_paint_and_hit_inside_turned_box() {
+        use gridcraft_engine::model::{Color, DrawingGroup, Image, Shape, ShapeKind};
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82".to_vec();
+        {
+            let d = app.session.doc_mut().unwrap();
+            let wb = Arc::make_mut(&mut d.wb);
+            let sh = wb.sheet_mut(0).unwrap();
+            // Grouped TextBox turned 270 deg: stored anchor is the turned 27 x 145 box at (100, 40).
+            sh.shapes.push(Shape {
+                id: 10,
+                kind: ShapeKind::TextBox,
+                anchor: Anchor {
+                    cell: gridcraft_engine::core::CellRef::new(0, 0),
+                    dx: 100.0,
+                    dy: 40.0,
+                    width: 27.0,
+                    height: 145.0,
+                    mode: Default::default(),
+                },
+                fill: Color::Rgb(0xDDEEFF),
+                line: Color::Rgb(0x112233),
+                text: "Vertical label".into(),
+                text_link: None,
+                format: Default::default(),
+                rotation: 270.0,
+                math: Default::default(),
+            });
+            // Grouped Picture turned 90 deg: stored anchor is the turned 30 x 120 box at (200, 40).
+            sh.images.push(Image {
+                id: 11,
+                anchor: Anchor {
+                    cell: gridcraft_engine::core::CellRef::new(0, 0),
+                    dx: 200.0,
+                    dy: 40.0,
+                    width: 30.0,
+                    height: 120.0,
+                    mode: Default::default(),
+                },
+                data: png.into(),
+                mime: "image/png".into(),
+                alt: "Rotated".into(),
+                rotation: 90.0,
+            });
+            sh.groups.push(DrawingGroup {
+                id: 12,
+                name: "G".into(),
+                anchor: Anchor {
+                    cell: gridcraft_engine::core::CellRef::new(0, 0),
+                    dx: 100.0,
+                    dy: 40.0,
+                    width: 130.0,
+                    height: 145.0,
+                    mode: Default::default(),
+                },
+                child_offset: (0, 0),
+                child_extent: (1, 1),
+                flip: (false, false),
+                rotation: 0,
+                member_rotations: vec![(DrawingRef::Shape(10), 16_200_000), (DrawingRef::Image(11), 5_400_000)],
+                members: vec![DrawingRef::Shape(10), DrawingRef::Image(11)],
+                file: None,
+            });
+        }
+        let wb = app.session.active().unwrap().wb.clone();
+        let sh = wb.sheet(0).unwrap();
+        let geo = Geo::new(sh, Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0)), egui::Vec2::ZERO);
+        let sr = anchor_rect(&geo, sh, &sh.shapes[0].anchor);
+        let ir = anchor_rect(&geo, sh, &sh.images[0].anchor);
+        // Hit-testing: points inside the tall 27 x 145 shape box (near top/bottom) hit it;
+        // points to its left/right (where a double-swapped 145 x 27 box would protrude) miss!
+        assert_eq!(hit_object(&app, &geo, sh, pos2(sr.center().x, sr.top() + 10.0)).map(|(o, _)| o.id), Some(10));
+        assert_eq!(hit_object(&app, &geo, sh, pos2(sr.center().x, sr.bottom() - 10.0)).map(|(o, _)| o.id), Some(10));
+        assert_eq!(hit_object(&app, &geo, sh, pos2(sr.left() - 30.0, sr.center().y)), None);
+        // Same for the 30 x 120 rotated picture.
+        assert_eq!(hit_object(&app, &geo, sh, pos2(ir.center().x, ir.top() + 10.0)).map(|(o, _)| o.id), Some(11));
+        assert_eq!(hit_object(&app, &geo, sh, pos2(ir.center().x, ir.bottom() - 10.0)).map(|(o, _)| o.id), Some(11));
+        assert_eq!(hit_object(&app, &geo, sh, pos2(ir.left() - 30.0, ir.center().y)), None);
+        // Selection frame & handles use the unswapped box so rotating by `frame_of` lands on `sr`/`ir`.
+        let so = ObjRef::new(ObjKind::Shape, 10);
+        let s_obj_r = object_rect(&geo, sh, so).unwrap();
+        assert_eq!(s_obj_r.center(), sr.center());
+        assert_eq!(s_obj_r.size(), vec2(sr.height(), sr.width()));
+        app.selected_object = Some(so);
+        assert!(selected_handle(&app, &geo, sh, sr.left_top()).is_some(), "expected corner handle at turned top-left {sr:?}");
+        let io = ObjRef::new(ObjKind::Image, 11);
+        let i_obj_r = object_rect(&geo, sh, io).unwrap();
+        assert_eq!(i_obj_r.center(), ir.center());
+        assert_eq!(i_obj_r.size(), vec2(ir.height(), ir.width()));
+        app.selected_object = Some(io);
+        assert!(selected_handle(&app, &geo, sh, ir.left_top()).is_some(), "expected corner handle at turned top-left {ir:?}");
+        app.selected_object = None;
+        // Paint and inspect the visual bounding boxes of the painted shape & picture.
+        let ctx = egui::Context::default();
+        ctx.set_fonts(theme::pinned_font_definitions());
+        let mut shape_bounds = None;
+        let mut image_bounds = None;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let p = ui.painter().with_clip_rect(geo.cells);
+                let painted = paint_objects(&mut app, &p, &geo, &wb, 0, sh);
+                assert_eq!(painted.len(), 2);
+                ctx.graphics(|g| {
+                    let shapes: Vec<_> = g.get(p.layer_id()).unwrap().all_entries().collect();
+                    let bounds_of = |range: std::ops::Range<usize>| {
+                        let mut b = Rect::NOTHING;
+                        for cs in &shapes[range] {
+                            let vb = cs.shape.visual_bounding_rect();
+                            if vb.is_finite() {
+                                b = b.union(vb);
+                            }
+                        }
+                        b
+                    };
+                    shape_bounds = Some(bounds_of(painted[0].shapes.clone()));
+                    image_bounds = Some(bounds_of(painted[1].shapes.clone()));
+                });
+            });
+            out.textures_delta.clear();
+        }
+        let sb = shape_bounds.unwrap();
+        let ib = image_bounds.unwrap();
+        // Shape stays within its turned box `sr` (narrow & tall), NOT double-swapped (wide & short).
+        assert!((sb.width() - sr.width()).abs() < 2.0 && (sb.height() - sr.height()).abs() < 2.0, "shape bounds={sb:?} sr={sr:?}");
+        assert!((sb.center() - sr.center()).length() < 2.0, "shape center={:?} sr={sr:?}", sb.center());
+        // Picture stays within its turned box `ir` (narrow & tall), NOT double-swapped (wide & short).
+        assert!((ib.width() - ir.width()).abs() < 2.0 && (ib.height() - ir.height()).abs() < 2.0, "image bounds={ib:?} ir={ir:?}");
+        assert!((ib.center() - ir.center()).length() < 2.0, "image center={:?} ir={ir:?}", ib.center());
     }
 }

@@ -1356,9 +1356,17 @@ fn drag_object(app: &mut SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) {
     let [x0, y0, x1, y1] = match handle {
         Some(hd) if frame_deg != 0.0 => {
             let fh = crate::frame::Handle { x: hd.sides().0, y: hd.sides().1 };
-            let r0 = Rect::from_min_max(pos2(x0, y0), pos2(x0 + w, y0 + h));
+            let stored = Rect::from_min_max(pos2(x0, y0), pos2(x0 + w, y0 + h));
             let min = crate::objects::min_size(sh, obj);
-            let r = crate::frame::resized_turned_by_min(r0, frame_deg, fh, d, min, false);
+            // A quarter-turned group member stores its turned box: resize the box it is drawn
+            // in along that box's own axes (with the minimum swapped to match), then store it
+            // turned again, so the drag scales its group along the axis the handle shows.
+            let r = if crate::chartview::frame_swaps_axes(sh, obj) {
+                let drawn = crate::chartview::swap_rect_about_center(stored);
+                crate::chartview::swap_rect_about_center(crate::frame::resized_turned_by_min(drawn, frame_deg, fh, d, vec2(min.y, min.x), false))
+            } else {
+                crate::frame::resized_turned_by_min(stored, frame_deg, fh, d, min, false)
+            };
             let (nx, ny) = (r.min.x.max(0.0), r.min.y.max(0.0));
             [nx, ny, r.max.x.max(nx + min.x), r.max.y.max(ny + min.y)]
         }

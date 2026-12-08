@@ -243,6 +243,7 @@ fn an_svg_companion_goes_under_its_own_picture_beside_a_control_stand_in() {
         data: std::sync::Arc::new(png),
         mime: "image/png".into(),
         alt: String::new(),
+        rotation: 0.0,
     });
     let p = std::sync::Arc::make_mut(sh.preserved.as_mut().expect("the stand-in is kept"));
     assert!(p.control_proxies.is_some(), "the fixture has a control stand-in");

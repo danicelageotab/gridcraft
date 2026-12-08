@@ -1410,6 +1410,9 @@ pub struct Image {
     pub data: std::sync::Arc<Vec<u8>>,
     pub mime: String,
     pub alt: String,
+    /// Clockwise rotation in degrees (DrawingML `a:xfrm rot`, 60000ths of a degree).
+    #[serde(default)]
+    pub rotation: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

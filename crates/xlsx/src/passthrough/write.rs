@@ -1318,13 +1318,14 @@ fn finish_fingerprint(h: sha2::Sha256) -> u128 {
 /// Deterministic fingerprint of a mirrored chart `userShapes` picture (anchor, bytes, mime, alt).
 pub(crate) fn fingerprint_image(img: &gridcraft_model::Image) -> u128 {
     use sha2::Digest as _;
-    let gridcraft_model::Image { id: _, anchor, data, mime, alt } = img;
+    let gridcraft_model::Image { id: _, anchor, data, mime, alt, rotation } = img;
     let mut h = sha2::Sha256::new();
     h.update(b"chart-user-image:v1");
     hash_anchor(&mut h, anchor);
     hash_bytes(&mut h, data);
     hash_bytes(&mut h, mime.as_bytes());
     hash_bytes(&mut h, alt.as_bytes());
+    hash_f32(&mut h, *rotation);
     finish_fingerprint(h)
 }
 
