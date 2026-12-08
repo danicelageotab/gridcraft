@@ -167,11 +167,12 @@ pub(crate) fn parse_area_style(root: Option<&El>) -> ChartAreaStyle {
 
 pub(crate) fn parse_plot_layout(root: Option<&El>) -> Option<PlotAreaLayout> {
     let ml = root?.path(&["chart", "plotArea", "layout", "manualLayout"])?;
-    let num = |tag: &str| ml.child_val(tag).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && (*v as f32).is_finite());
-    let x = num("x");
-    let y = num("y");
-    let w = num("w").filter(|v| *v > 0.0);
-    let h = num("h").filter(|v| *v > 0.0);
+    let coord = |tag: &str| ml.child_val(tag).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && (-1.0..=1.0).contains(v));
+    let extent = |tag: &str| ml.child_val(tag).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0);
+    let x = coord("x");
+    let y = coord("y");
+    let w = extent("w");
+    let h = extent("h");
     if x.is_none() && y.is_none() && w.is_none() && h.is_none() {
         return None;
     }
@@ -190,10 +191,10 @@ pub(crate) fn parse_plot_layout(root: Option<&El>) -> Option<PlotAreaLayout> {
 
 fn plot_layout_xml(layout: Option<&PlotAreaLayout>) -> String {
     let Some(ml) = layout else { return "<c:layout/>".into() };
-    let x = ml.x.filter(|v| v.is_finite() && (*v as f32).is_finite());
-    let y = ml.y.filter(|v| v.is_finite() && (*v as f32).is_finite());
-    let w = ml.w.filter(|v| v.is_finite() && (*v as f32).is_finite() && *v > 0.0);
-    let h = ml.h.filter(|v| v.is_finite() && (*v as f32).is_finite() && *v > 0.0);
+    let x = ml.x.filter(|v| v.is_finite() && (-1.0..=1.0).contains(v));
+    let y = ml.y.filter(|v| v.is_finite() && (-1.0..=1.0).contains(v));
+    let w = ml.w.filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0);
+    let h = ml.h.filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0);
     if x.is_none() && y.is_none() && w.is_none() && h.is_none() {
         return "<c:layout/>".into();
     }

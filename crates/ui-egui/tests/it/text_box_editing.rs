@@ -327,3 +327,37 @@ fn protected_sheet_refuses_to_open_the_text_box_editor() {
     assert_eq!(shape(&h, id).text, ORIGINAL);
     assert_cell_unchanged(&h);
 }
+
+#[test]
+fn linked_text_box_seeds_from_live_cell_and_unlinks_on_unchanged_commit() {
+    let (mut h, id) = fixture();
+    h.state_mut().session.execute("cell.set", json!({"cell": "A1", "input": "Live linked title"})).unwrap();
+    {
+        let d = h.state_mut().session.doc_mut().unwrap();
+        let wb = std::sync::Arc::make_mut(&mut d.wb);
+        let sp = wb.sheet_mut(0).unwrap().shapes.iter_mut().find(|s| s.id == id).unwrap();
+        sp.text = "Stale cached text".into();
+        sp.text_link = Some("Sheet1!A1".into());
+    }
+    h.run_steps(2);
+
+    // Opening the editor seeds from live `display::shape_text`, not stale cached `shape.text`.
+    assert!(h.state_mut().begin_text_box_edit(id));
+    assert_eq!(h.state().text_box_editor.as_ref().map(|e| e.text.as_str()), Some("Live linked title"));
+
+    // Cancelling leaves the live link intact.
+    h.state_mut().cancel_text_box_edit();
+    assert_eq!(shape(&h, id).text_link.as_deref(), Some("Sheet1!A1"));
+    assert_eq!(shape(&h, id).text, "Stale cached text");
+
+    // Confirming unchanged unlinks via `shape.setText` and persists the displayed text.
+    assert!(h.state_mut().begin_text_box_edit(id));
+    assert_eq!(h.state().text_box_editor.as_ref().map(|e| e.text.as_str()), Some("Live linked title"));
+    h.state_mut().commit_text_box_edit().unwrap();
+    assert_eq!(shape(&h, id).text, "Live linked title");
+    assert_eq!(shape(&h, id).text_link, None);
+
+    // Undoing restores the link.
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(shape(&h, id).text_link.as_deref(), Some("Sheet1!A1"));
+}

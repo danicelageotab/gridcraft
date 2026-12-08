@@ -3173,3 +3173,90 @@ fn doughnut_plot_layout_sizes_and_positions_ring_inside_manual_box() {
     let (_, _, fallback_r) = wedge_bounds(&overflow_chart);
     assert!((fallback_r - auto_r).abs() < 0.01, "overflowing f64 manualLayout must fall back to auto: {fallback_r} vs {auto_r}");
 }
+
+#[test]
+fn cartesian_plot_layout_honors_inner_vs_outer_target_and_bounds() {
+    let data = ChartData {
+        categories: vec!["Q1".into(), "Q2".into(), "Q3".into(), "Q4".into()],
+        series: vec![series("Rev", &[10.0, 25.0, 18.0, 30.0], [0x25, 0x63, 0xEB, 0xFF], ChartKind::ColumnClustered)],
+        ..ChartData::default()
+    };
+    let mut base = chart(ChartKind::ColumnClustered);
+    base.title = Some(String::new());
+    base.legend = LegendPos::None;
+    base.x_title = None;
+    base.y_title = None;
+    base.gridlines = true;
+
+    let layout = gridcraft_model::PlotAreaLayout {
+        x: Some(0.15),
+        y: Some(0.10),
+        w: Some(0.80),
+        h: Some(0.75),
+        inner: true,
+        x_edge: true,
+        y_edge: true,
+        w_edge: false,
+        h_edge: false,
+    };
+
+    let plot_x_span = |c: &Chart| -> (f32, f32, f32, f32) {
+        let prims = render(c, &data, 400.0, 250.0, &ApproxMeasure);
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for p in &prims {
+            if let Prim::Line { pts, .. } = p
+                && pts.len() == 2
+                && (pts[0][1] - pts[1][1]).abs() < 0.01
+            {
+                min_x = min_x.min(pts[0][0].min(pts[1][0]));
+                max_x = max_x.max(pts[0][0].max(pts[1][0]));
+                min_y = min_y.min(pts[0][1]);
+                max_y = max_y.max(pts[0][1]);
+            }
+        }
+        (min_x, max_x, min_y, max_y)
+    };
+
+    let mut inner_chart = base.clone();
+    inner_chart.plot_layout = Some(layout);
+    let (ix0, ix1, iy0, iy1) = plot_x_span(&inner_chart);
+    assert!((ix0 - 60.0).abs() < 0.5, "inner layout must not double-subtract Y-axis margin: x0={ix0}");
+    assert!((ix1 - 380.0).abs() < 0.5, "inner layout right edge must match manual w: x1={ix1}");
+    assert!((iy0 - 25.0).abs() < 0.5, "inner layout top must match manual y: y0={iy0}");
+    assert!((iy1 - 212.5).abs() < 0.5, "inner layout bottom must not double-subtract X-axis margin: y1={iy1}");
+
+    // With `inner: false` (layoutTarget="outer"), axis margins ARE subtracted inside the manual box.
+    let mut outer_chart = base.clone();
+    outer_chart.plot_layout = Some(gridcraft_model::PlotAreaLayout { inner: false, ..layout });
+    let (ox0, _, _, oy1) = plot_x_span(&outer_chart);
+    assert!(ox0 > ix0 + 8.0, "outer layout must inset Y-axis labels inside manual box: ox0={ox0} vs ix0={ix0}");
+    assert!(oy1 < iy1 - 8.0, "outer layout must inset X-axis labels inside manual box: oy1={oy1} vs iy1={iy1}");
+
+    // Horizontal bar chart also honors `layoutTarget="inner"`.
+    let mut bar = base.clone();
+    bar.kind = ChartKind::BarClustered;
+    bar.plot_layout = Some(layout);
+    let bar_prims = render(&bar, &data, 400.0, 250.0, &ApproxMeasure);
+    let (mut bx0, mut bx1, mut by0, mut by1) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+    for p in &bar_prims {
+        if let Prim::Line { pts, .. } = p
+            && pts.len() == 2
+            && (pts[0][0] - pts[1][0]).abs() < 0.01
+        {
+            bx0 = bx0.min(pts[0][0]);
+            bx1 = bx1.max(pts[0][0]);
+            by0 = by0.min(pts[0][1].min(pts[1][1]));
+            by1 = by1.max(pts[0][1].max(pts[1][1]));
+        }
+    }
+    assert!((bx0 - 60.0).abs() < 0.5 && (bx1 - 380.0).abs() < 0.5, "bar inner x: {bx0}..{bx1}");
+    assert!((by0 - 25.0).abs() < 0.5 && (by1 - 212.5).abs() < 0.5, "bar inner y: {by0}..{by1}");
+
+    // Out-of-bounds ECMA-376 manualLayout coordinates fall back to auto layout without applying `inner`.
+    let mut oob = base.clone();
+    oob.plot_layout = Some(gridcraft_model::PlotAreaLayout { x: Some(-1.5), y: Some(1.5), w: Some(1.5), h: Some(0.0), ..layout });
+    assert_eq!(plot_x_span(&oob), plot_x_span(&base));
+}

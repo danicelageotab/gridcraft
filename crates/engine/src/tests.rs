@@ -1039,6 +1039,66 @@ fn shape_text_edit_survives_xlsx_roundtrip() {
 }
 
 #[test]
+fn shape_text_link_rewrites_on_structural_edits_and_undoes() {
+    let mut s = s();
+    s.execute("home.insertSheet", json!({"name": "Data"})).unwrap();
+    s.execute("cell.set", json!({"cell": "B3", "input": "Header"})).unwrap();
+    s.execute("formulas.defineName", json!({"name": "TitleRef", "refersTo": "=Data!$B$3"})).unwrap();
+    s.execute("sheet.activate", json!({"sheet": 0})).unwrap();
+    let cell_box = s.execute("insert.textBox", json!({"at": "A1", "text": ""})).unwrap()["shape"].as_u64().unwrap() as u32;
+    let name_box = s.execute("insert.textBox", json!({"at": "D1", "text": ""})).unwrap()["shape"].as_u64().unwrap() as u32;
+    {
+        let d = s.doc_mut().unwrap();
+        let wb = std::sync::Arc::make_mut(&mut d.wb);
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.shapes.iter_mut().find(|x| x.id == cell_box).unwrap().text_link = Some("Data!$B$3".into());
+        sh.shapes.iter_mut().find(|x| x.id == name_box).unwrap().text_link = Some("=TitleRef".into());
+    }
+    let link_of = |s: &Session, id: u32| -> Option<String> {
+        s.doc().unwrap().wb.sheet(0).unwrap().shapes.iter().find(|x| x.id == id).and_then(|x| x.text_link.clone())
+    };
+
+    // 1. Sheet rename + undo.
+    s.execute("sheet.rename", json!({"sheet": 1, "name": "Perf Data"})).unwrap();
+    assert_eq!(link_of(&s, cell_box).as_deref(), Some("'Perf Data'!$B$3"));
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(link_of(&s, cell_box).as_deref(), Some("Data!$B$3"));
+    s.execute("sheet.rename", json!({"sheet": 1, "name": "Perf Data"})).unwrap();
+
+    // 2. Defined-name rename + undo.
+    s.execute("formulas.defineName", json!({"oldName": "TitleRef", "name": "ReportTitle", "refersTo": "='Perf Data'!$B$3"})).unwrap();
+    assert_eq!(link_of(&s, name_box).as_deref(), Some("=ReportTitle"));
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(link_of(&s, name_box).as_deref(), Some("=TitleRef"));
+
+    // 3. Row & column insert/delete shift + undo.
+    s.execute("sheet.activate", json!({"sheet": 1})).unwrap();
+    s.execute("home.insertRows", json!({"rows": "1:2"})).unwrap();
+    assert_eq!(link_of(&s, cell_box).as_deref(), Some("'Perf Data'!$B$5"));
+    s.execute("home.insertColumns", json!({"cols": "A:A"})).unwrap();
+    assert_eq!(link_of(&s, cell_box).as_deref(), Some("'Perf Data'!$C$5"));
+    s.execute("home.deleteRows", json!({"rows": "1:1"})).unwrap();
+    assert_eq!(link_of(&s, cell_box).as_deref(), Some("'Perf Data'!$C$4"));
+    s.execute("home.deleteColumns", json!({"cols": "A:A"})).unwrap();
+    assert_eq!(link_of(&s, cell_box).as_deref(), Some("'Perf Data'!$B$4"));
+    s.execute("edit.undo", json!({"steps": 4})).unwrap();
+    assert_eq!(link_of(&s, cell_box).as_deref(), Some("'Perf Data'!$B$3"));
+
+    // 4. Cut-move + undo.
+    s.execute("edit.cut", json!({"range": "B3"})).unwrap();
+    s.execute("edit.paste", json!({"at": "D6"})).unwrap();
+    assert_eq!(link_of(&s, cell_box).as_deref(), Some("'Perf Data'!$D$6"));
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(link_of(&s, cell_box).as_deref(), Some("'Perf Data'!$B$3"));
+
+    // 5. Sheet delete -> #REF! + undo.
+    s.execute("home.deleteSheet", json!({"sheet": 1})).unwrap();
+    assert_eq!(link_of(&s, cell_box).as_deref(), Some("#REF!"));
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(link_of(&s, cell_box).as_deref(), Some("'Perf Data'!$B$3"));
+}
+
+#[test]
 fn word_art_insert_respects_sheet_protection() {
     let mut s = s();
     s.execute("review.protectSheet", json!({})).unwrap();

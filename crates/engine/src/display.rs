@@ -167,13 +167,14 @@ pub fn stack_vertical_text(text: &str) -> String {
 const SHAPE_LINK_WORK: u64 = 256;
 
 /// Live displayed text of a worksheet shape: evaluates `<xdr:sp textlink="...">` against the
-/// workbook with a bounded work budget, falling back to the cached `sp.text` if empty or invalid.
+/// workbook with a bounded work budget, falling back to cached `sp.text` only when the link fails
+/// to parse/resolve or exhausts the work budget.
 pub fn shape_text<'a>(wb: &Workbook, sheet: usize, sp: &'a gridcraft_model::Shape) -> std::borrow::Cow<'a, str> {
     let Some(link) = sp.text_link.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return std::borrow::Cow::Borrowed(&sp.text);
     };
     let expr = link.strip_prefix('=').unwrap_or(link).trim();
-    if expr.is_empty() {
+    if expr.is_empty() || gridcraft_formula::parse(expr).is_err() {
         return std::borrow::Cow::Borrowed(&sp.text);
     }
     let (val, code) = match gridcraft_calc::evaluate_bounded(wb, sheet, CellRef::default(), expr, SHAPE_LINK_WORK) {
@@ -185,17 +186,17 @@ pub fn shape_text<'a>(wb: &Workbook, sheet: usize, sp: &'a gridcraft_model::Shap
             let code = (!code.eq_ignore_ascii_case("general")).then(|| code.to_string());
             (sh.value(cell), code)
         }
+        gridcraft_calc::Bounded::Value(Value::Error(gridcraft_core::CellError::Ref | gridcraft_core::CellError::Name)) => {
+            return std::borrow::Cow::Borrowed(&sp.text);
+        }
         gridcraft_calc::Bounded::Value(v) => (v, None),
         gridcraft_calc::Bounded::Exhausted => return std::borrow::Cow::Borrowed(&sp.text),
     };
-    if matches!(val, Value::Empty | Value::Error(_)) {
-        return std::borrow::Cow::Borrowed(&sp.text);
+    match val {
+        Value::Empty => std::borrow::Cow::Borrowed(""),
+        Value::Text(t) => std::borrow::Cow::Owned(t.to_string()),
+        _ => std::borrow::Cow::Owned(format(&val, code.as_deref().unwrap_or("General"), wb).text),
     }
-    if let Value::Text(t) = val {
-        return if t.is_empty() { std::borrow::Cow::Borrowed(&sp.text) } else { std::borrow::Cow::Owned(t.to_string()) };
-    }
-    let formatted = format(&val, code.as_deref().unwrap_or("General"), wb).text;
-    if formatted.is_empty() { std::borrow::Cow::Borrowed(&sp.text) } else { std::borrow::Cow::Owned(formatted) }
 }
 
 /// Initial grid text, before clipping and expansion of repeat fills. The grid selects the
@@ -891,8 +892,27 @@ mod tests {
         sp.text_link = Some("'Top & Bottom Performers'!A1".into());
         assert_eq!(shape_text(&wb, 0, &sp), "85.0%");
 
-        // Empty or invalid target falls back to cached text.
+        // Live cleared cell (Empty) or empty string returns blank, not stale cached text.
         sp.text_link = Some("'Top & Bottom Performers'!Z99".into());
+        assert_eq!(shape_text(&wb, 0, &sp), "");
+        wb.sheet_mut(1).unwrap().set_value(CellRef::new(0, 1), Value::text(""));
+        sp.text_link = Some("'Top & Bottom Performers'!B1".into());
+        assert_eq!(shape_text(&wb, 0, &sp), "");
+
+        // Live cell error displays its error string (e.g. #DIV/0!, #REF!), not stale cached text.
+        wb.sheet_mut(1).unwrap().set_value(CellRef::new(0, 2), Value::Error(gridcraft_core::CellError::Div0));
+        sp.text_link = Some("'Top & Bottom Performers'!C1".into());
+        assert_eq!(shape_text(&wb, 0, &sp), "#DIV/0!");
+        wb.sheet_mut(1).unwrap().set_value(CellRef::new(0, 3), Value::Error(gridcraft_core::CellError::Ref));
+        sp.text_link = Some("'Top & Bottom Performers'!D1".into());
+        assert_eq!(shape_text(&wb, 0, &sp), "#REF!");
+
+        // Unparseable or unresolvable links fall back to cached text.
+        sp.text_link = Some("???not_a_formula!!!".into());
+        assert_eq!(shape_text(&wb, 0, &sp), "**Stale cached");
+        sp.text_link = Some("'Missing Sheet'!A1".into());
+        assert_eq!(shape_text(&wb, 0, &sp), "**Stale cached");
+        sp.text_link = Some("NoSuchDefinedName".into());
         assert_eq!(shape_text(&wb, 0, &sp), "**Stale cached");
     }
 

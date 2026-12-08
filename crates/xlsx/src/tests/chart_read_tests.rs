@@ -591,10 +591,20 @@ fn chart_manual_layout_reads_and_roundtrips() {
     assert!((ml2.w.unwrap() - ml.w.unwrap()).abs() < 1e-9);
     assert!((ml2.h.unwrap() - ml.h.unwrap()).abs() < 1e-9);
 
-    // Degenerate / non-finite manualLayout values are not serialized into an empty manualLayout.
+    // Out-of-bounds / non-finite ECMA-376 manualLayout values are dropped on both read and write.
+    let oob_xml = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+      <c:chart><c:plotArea>
+        <c:layout><c:manualLayout>
+          <c:x val="-1.5"/><c:y val="1.5"/><c:w val="1.2"/><c:h val="0"/>
+        </c:manualLayout></c:layout>
+        <c:doughnutChart><c:ser><c:idx val="0"/><c:order val="0"/></c:ser></c:doughnutChart>
+      </c:plotArea></c:chart>
+    </c:chartSpace>"#;
+    assert!(read(oob_xml).plot_layout.is_none(), "out-of-bounds ECMA-376 manualLayout coords must be rejected");
+
     let mut bad = back.sheets[0].charts[0].clone();
     bad.plot_layout =
-        Some(gridcraft_model::PlotAreaLayout { x: Some(f64::NAN), y: None, w: Some(0.0), h: Some(-1.0), inner: true, ..Default::default() });
+        Some(gridcraft_model::PlotAreaLayout { x: Some(-1.01), y: Some(1.01), w: Some(1.5), h: Some(0.0), inner: true, ..Default::default() });
     let mut wb_bad = Workbook::new();
     wb_bad.sheet_mut(0).unwrap().charts.push(bad);
     let saved_bad = crate::write_xlsx(&wb_bad).unwrap();
