@@ -530,98 +530,104 @@ fn format_chart_element_style(
         m.insert(key.into(), value);
         app.run_or_alert("chart.formatSelection", Json::Object(m));
     };
-    egui::CollapsingHeader::new("Text & Alignment").default_open(true).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label("Font:");
-            egui::ComboBox::from_id_salt(("pane.chart_font", chart_id, el)).selected_text(cur_font).width(140.0).show_ui(ui, |ui| {
-                if ui.selectable_label(eff.font.is_none(), "Default (Calibri)").clicked() {
-                    apply(app, "font", Json::Null);
-                }
-                for f in crate::ribbon::FONTS {
-                    if ui.selectable_label(eff.font.as_deref() == Some(*f), *f).clicked() {
-                        apply(app, "font", json!(f));
-                    }
-                }
-            });
-        });
-        ui.horizontal(|ui| {
-            ui.label("Size:");
-            let size_label = if cur_size.fract() == 0.0 { format!("{} pt", cur_size as i32) } else { format!("{cur_size:.1} pt") };
-            egui::ComboBox::from_id_salt(("pane.chart_size", chart_id, el)).selected_text(size_label).width(72.0).show_ui(ui, |ui| {
-                for sz in [6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 28, 36, 48, 72] {
-                    if ui.selectable_label((cur_size - sz as f32).abs() < 0.05, format!("{sz} pt")).clicked() {
-                        apply(app, "fontSize", json!(sz));
-                    }
-                }
-            });
-            if ui.selectable_label(cur_bold, egui::RichText::new("B").strong()).on_hover_text("Bold").clicked() {
-                apply(app, "bold", json!(!cur_bold));
-            }
-            if ui.selectable_label(cur_italic, egui::RichText::new("I").italics()).on_hover_text("Italic").clicked() {
-                apply(app, "italic", json!(!cur_italic));
-            }
-            if ui.selectable_label(cur_underline, egui::RichText::new("U").underline()).on_hover_text("Underline").clicked() {
-                apply(app, "underline", json!(!cur_underline));
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Font color:");
-            let swatch = eff.color.and_then(|c| c.resolve(theme)).map(theme::color32).unwrap_or(Color32::from_gray(50));
-            let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::hover());
-            ui.painter().rect_filled(r, 2.0, swatch);
-            ui.menu_button("Color…", |ui| {
-                if let Some(c) = crate::widgets::color_palette_fixed(ui, &theme.colors, "Automatic") {
-                    apply(app, "textColor", if c == "none" { Json::Null } else { json!(c) });
-                    ui.close();
-                }
-            });
-        });
-        if h_align {
+    egui::CollapsingHeader::new("Text & Alignment")
+        .id_salt(("pane.chart_text_align", chart_id, el))
+        .default_open(el != ChartElement::ChartArea)
+        .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Align:");
-                for (lbl, val, match_v) in
-                    [("Left", "left", ShapeTextAlign::Left), ("Center", "center", ShapeTextAlign::Center), ("Right", "right", ShapeTextAlign::Right)]
-                {
-                    if ui.selectable_label(cur_align == Some(match_v), lbl).clicked() {
-                        apply(app, "align", json!(val));
+                ui.label("Font:");
+                egui::ComboBox::from_id_salt(("pane.chart_font", chart_id, el)).selected_text(cur_font).width(140.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(eff.font.is_none(), "Default (Calibri)").clicked() {
+                        apply(app, "font", Json::Null);
                     }
+                    for f in crate::ribbon::FONTS {
+                        if ui.selectable_label(eff.font.as_deref() == Some(*f), *f).clicked() {
+                            apply(app, "font", json!(f));
+                        }
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Size:");
+                let size_label = if cur_size.fract() == 0.0 { format!("{} pt", cur_size as i32) } else { format!("{cur_size:.1} pt") };
+                egui::ComboBox::from_id_salt(("pane.chart_size", chart_id, el)).selected_text(size_label).width(72.0).show_ui(ui, |ui| {
+                    for sz in [6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 28, 36, 48, 72] {
+                        if ui.selectable_label((cur_size - sz as f32).abs() < 0.05, format!("{sz} pt")).clicked() {
+                            apply(app, "fontSize", json!(sz));
+                        }
+                    }
+                });
+                if ui.selectable_label(cur_bold, egui::RichText::new("B").strong()).on_hover_text("Bold").clicked() {
+                    apply(app, "bold", json!(!cur_bold));
+                }
+                if ui.selectable_label(cur_italic, egui::RichText::new("I").italics()).on_hover_text("Italic").clicked() {
+                    apply(app, "italic", json!(!cur_italic));
+                }
+                if ui.selectable_label(cur_underline, egui::RichText::new("U").underline()).on_hover_text("Underline").clicked() {
+                    apply(app, "underline", json!(!cur_underline));
                 }
             });
-        }
-        if v_align {
             ui.horizontal(|ui| {
-                ui.label("Vertical:");
-                for (lbl, val, match_v) in [
-                    ("Top", "top", ShapeTextAnchor::Top),
-                    ("Middle", "middle", ShapeTextAnchor::Middle),
-                    ("Bottom", "bottom", ShapeTextAnchor::Bottom),
-                ] {
-                    if ui.selectable_label(cur_valign == Some(match_v), lbl).clicked() {
-                        apply(app, "valign", json!(val));
-                    }
-                }
-            });
-        }
-        if let ChartElement::Series(i) = el {
-            ui.horizontal(|ui| {
-                ui.label("Series fill:");
-                let fill_col = chart.series.get(i).and_then(|s| s.color).and_then(|c| c.resolve(theme)).map(theme::color32).unwrap_or(Color32::GRAY);
+                ui.label("Font color:");
+                let swatch = eff.color.and_then(|c| c.resolve(theme)).map(theme::color32).unwrap_or(Color32::from_gray(50));
                 let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::hover());
-                ui.painter().rect_filled(r, 2.0, fill_col);
-                ui.menu_button("Fill…", |ui| {
+                ui.painter().rect_filled(r, 2.0, swatch);
+                ui.menu_button("Color…", |ui| {
                     if let Some(c) = crate::widgets::color_palette_fixed(ui, &theme.colors, "Automatic") {
-                        apply(app, "color", if c == "none" { Json::Null } else { json!(c) });
+                        apply(app, "textColor", if c == "none" { Json::Null } else { json!(c) });
                         ui.close();
                     }
                 });
             });
-        }
-        if ui.button("Reset Element Style").clicked() {
-            let mut m = SheetApp::chart_element_params(chart_id, el);
-            m.insert("reset".into(), json!(true));
-            app.run_or_alert("chart.formatSelection", Json::Object(m));
-        }
-    });
+            if h_align {
+                ui.horizontal(|ui| {
+                    ui.label("Align:");
+                    for (lbl, val, match_v) in [
+                        ("Left", "left", ShapeTextAlign::Left),
+                        ("Center", "center", ShapeTextAlign::Center),
+                        ("Right", "right", ShapeTextAlign::Right),
+                    ] {
+                        if ui.selectable_label(cur_align == Some(match_v), lbl).clicked() {
+                            apply(app, "align", json!(val));
+                        }
+                    }
+                });
+            }
+            if v_align {
+                ui.horizontal(|ui| {
+                    ui.label("Vertical:");
+                    for (lbl, val, match_v) in [
+                        ("Top", "top", ShapeTextAnchor::Top),
+                        ("Middle", "middle", ShapeTextAnchor::Middle),
+                        ("Bottom", "bottom", ShapeTextAnchor::Bottom),
+                    ] {
+                        if ui.selectable_label(cur_valign == Some(match_v), lbl).clicked() {
+                            apply(app, "valign", json!(val));
+                        }
+                    }
+                });
+            }
+            if let ChartElement::Series(i) = el {
+                ui.horizontal(|ui| {
+                    ui.label("Series fill:");
+                    let fill_col =
+                        chart.series.get(i).and_then(|s| s.color).and_then(|c| c.resolve(theme)).map(theme::color32).unwrap_or(Color32::GRAY);
+                    let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::hover());
+                    ui.painter().rect_filled(r, 2.0, fill_col);
+                    ui.menu_button("Fill…", |ui| {
+                        if let Some(c) = crate::widgets::color_palette_fixed(ui, &theme.colors, "Automatic") {
+                            apply(app, "color", if c == "none" { Json::Null } else { json!(c) });
+                            ui.close();
+                        }
+                    });
+                });
+            }
+            if ui.button("Reset Element Style").clicked() {
+                let mut m = SheetApp::chart_element_params(chart_id, el);
+                m.insert("reset".into(), json!(true));
+                app.run_or_alert("chart.formatSelection", Json::Object(m));
+            }
+        });
 }
 
 /// Which text alignments the chart renderer honours for `el`: `(horizontal, vertical)`. Axis
