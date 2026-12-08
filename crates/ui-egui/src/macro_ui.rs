@@ -4,19 +4,62 @@
 //! Options, the Record Macro dialog and macro shortcuts (Ctrl+Shift+letter, ⌘⇧letter on a Mac).
 //! Everything goes through the `macro.*` and `automate.*` commands.
 
+use std::sync::Arc;
+
 use egui::{Sense, Ui, vec2};
 use serde_json::{Value as Json, json};
 
 use crate::SheetApp;
 use crate::code_editor::{self, Lang};
 use crate::dialogs::Dialog;
-use crate::theme::{self, Tokens};
+use crate::theme::{self, Syntax, Tokens};
 
 /// Shortcut rules live in the engine, so the dialogs and `macro.record` agree.
 pub use gridcraft_engine::macros::{RESERVED_SHORTCUTS, parse_shortcut, shortcut_conflict, shortcut_text};
 
 /// How many macros the Run Macro menu keeps as recent.
 const RECENT: usize = 8;
+/// Byte size above which the VBA Code viewer skips syntax colouring and renders as plain text.
+const VBA_HIGHLIGHT_CAP: usize = 256 << 10;
+/// Byte size above which the VBA Code viewer truncates displayed text with a read-only banner.
+const VBA_DISPLAY_CAP: usize = 1 << 20;
+
+/// Cached `macro.vba` result for one workbook's VBA project so opening Macros and then
+/// Edit / View Code decompresses the project only once.
+#[derive(Clone, Debug)]
+struct VbaCache {
+    doc: u64,
+    project: Arc<Vec<u8>>,
+    result: Json,
+}
+
+#[derive(Clone, PartialEq)]
+struct VbaGalleyKey {
+    doc: u64,
+    module: String,
+    code_len: usize,
+    lang: Lang,
+    plain: egui::Color32,
+    syntax: Syntax,
+    pixels_per_point: u32,
+}
+
+#[derive(Clone)]
+struct VbaGalleyCache {
+    key: VbaGalleyKey,
+    galley: Arc<egui::Galley>,
+}
+
+impl std::fmt::Debug for VbaGalleyCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VbaGalleyCache")
+            .field("doc", &self.key.doc)
+            .field("module", &self.key.module)
+            .field("code_len", &self.key.code_len)
+            .field("lang", &self.key.lang)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Macro state that belongs to the window, not the workbook.
 #[derive(Clone, Debug)]
@@ -31,11 +74,15 @@ pub struct MacroUi {
     pub editor: Option<crate::macro_editor::Editor>,
     /// A debugger result from a question's button, for the editor to take in.
     pub debug_result: Option<Json>,
+    /// Full `macro.vba` result kept between opening Macros and opening VBA Code.
+    vba_cache: Option<VbaCache>,
+    /// Shaped galley for the currently shown module in the VBA Code viewer.
+    vba_galley: Option<VbaGalleyCache>,
 }
 
 impl Default for MacroUi {
     fn default() -> Self {
-        MacroUi { relative: true, recent: vec![], question: None, editor: None, debug_result: None }
+        MacroUi { relative: true, recent: vec![], question: None, editor: None, debug_result: None, vba_cache: None, vba_galley: None }
     }
 }
 
@@ -201,6 +248,10 @@ pub fn forget_closed_editor(app: &mut SheetApp) {
     {
         app.macros.editor = None;
         app.grid.macro_overlay = None;
+    }
+    if app.window_with_dialog("macros").is_none() && app.window_with_dialog("vbaCode").is_none() {
+        app.macros.vba_cache = None;
+        app.macros.vba_galley = None;
     }
 }
 
@@ -402,25 +453,63 @@ fn vba_entries(vba: Option<&Json>) -> Vec<Entry> {
     out
 }
 
+/// The `macro.vba` modules without their source text, for the Macros dialog's list (`d.values["vba"]`).
+fn vba_summary(vba: &Json) -> Json {
+    let modules = vba["modules"]
+        .as_array()
+        .map(|ms| ms.iter().map(|m| json!({"name": m["name"], "kind": m["kind"], "macros": m["macros"]})).collect::<Vec<_>>())
+        .unwrap_or_default();
+    json!({"modules": modules})
+}
+
+/// Reads the active workbook's VBA project once and caches the result on `app.macros.vba_cache`
+/// keyed by `(doc, Arc::ptr_eq(vba_project))` so opening VBA Code right after Macros reuses it.
+fn ensure_vba_loaded(app: &mut SheetApp) -> Option<&Json> {
+    let (doc, project) = app.session.active().and_then(|d| d.wb.vba_project.as_ref().map(|p| (d.uid, Arc::clone(p))))?;
+    let hit = app.macros.vba_cache.as_ref().is_some_and(|c| c.doc == doc && Arc::ptr_eq(&c.project, &project));
+    if !hit {
+        let result = app.session.run("macro.vba", json!({})).unwrap_or_else(|e| json!({"modules": [], "error": e}));
+        app.macros.vba_cache = Some(VbaCache { doc, project, result });
+    }
+    app.macros.vba_cache.as_ref().map(|c| &c.result)
+}
+
+/// Takes the cached `macro.vba` result if it matches the active workbook's VBA project, otherwise
+/// runs `macro.vba` once.
+fn take_vba_result(app: &mut SheetApp) -> Json {
+    let Some((doc, project)) = app.session.active().and_then(|d| d.wb.vba_project.as_ref().map(|p| (d.uid, Arc::clone(p)))) else {
+        app.macros.vba_cache = None;
+        return json!({"modules": []});
+    };
+    if app.macros.vba_cache.as_ref().is_some_and(|c| c.doc == doc && Arc::ptr_eq(&c.project, &project))
+        && let Some(cache) = app.macros.vba_cache.take()
+    {
+        return cache.result;
+    }
+    app.macros.vba_cache = None;
+    app.session.run("macro.vba", json!({})).unwrap_or_else(|e| json!({"modules": [], "error": e}))
+}
+
 /// The Macros dialog (View › Macros, Automate › Macros, Alt+F8). Its result holds `view.macros`
 /// (the Automate scripts and a file's VBA project), as before macros existed; with a VBA project,
-/// its `vba` value holds `macro.vba` (read once: the project doesn't change while it is open).
+/// its `vba` value holds only the module/macro metadata (no `code`), while the full `macro.vba`
+/// result stays cached in `app.macros.vba_cache` for Edit / View Code.
 pub fn open_dialog(app: &mut SheetApp, params: &Json) -> Dialog {
     let names = macro_list(app);
     let first = app.macros.recent.iter().find(|r| names.iter().any(|(n, ..)| n.eq_ignore_ascii_case(r))).cloned();
     let doc = app.session.active().map_or(0, |d| d.uid);
     let scripts = app.session.run("view.macros", json!({})).ok();
     let has_vba = scripts.as_ref().and_then(Json::as_array).is_some_and(|items| items.iter().any(|it| it["kind"].as_str() == Some("vba")));
-    let vba = if has_vba { app.session.run("macro.vba", json!({})).ok() } else { None };
+    let vba_meta = if has_vba { ensure_vba_loaded(app).map(vba_summary) } else { None };
     // A workbook whose only macros are VBA ones opens on the first of them.
-    let first_vba = vba_entries(vba.as_ref()).into_iter().next().map(|e| e.name);
+    let first_vba = vba_entries(vba_meta.as_ref()).into_iter().next().map(|e| e.name);
     let (name, kind) = match params["name"].as_str().map(str::to_string).or(first).or_else(|| names.first().map(|m| m.0.clone())) {
         Some(name) => (name, Kind::Macro),
         None => first_vba.map_or((String::new(), Kind::Macro), |n| (n, Kind::Vba)),
     };
     let mut d = Dialog::custom("macros", "Macros", json!({"name": name, "kind": kind.key(), "doc": doc}));
     d.result = scripts;
-    if let Some(vba) = vba {
+    if let Some(vba) = vba_meta {
         d.values.insert("vba".into(), vba);
     }
     d
@@ -618,7 +707,8 @@ fn run_entry(app: &mut SheetApp, e: &Entry) {
 /// with a macro) and `line` the line of its code scrolled to. Its result holds `macro.vba`.
 pub fn open_vba_code(app: &mut SheetApp, params: &Json) -> Dialog {
     let doc = app.session.active().map_or(0, |d| d.uid);
-    let result = app.session.run("macro.vba", json!({})).unwrap_or_else(|e| json!({"modules": [], "error": e}));
+    app.macros.vba_galley = None;
+    let result = take_vba_result(app);
     let modules = result["modules"].as_array().map(Vec::as_slice).unwrap_or_default();
     let module = params["module"]
         .as_str()
@@ -644,6 +734,94 @@ fn module_kind_label(kind: Option<&str>) -> &'static str {
     }
 }
 
+/// Prefix of `code` shown in the VBA Code viewer (at most `max_bytes`, on a UTF-8 char boundary,
+/// preferring a nearby line break) and whether the rest was omitted.
+fn vba_display_slice(code: &str, max_bytes: usize) -> (&str, bool) {
+    if code.len() <= max_bytes {
+        return (code, false);
+    }
+    let end = code.floor_char_boundary(max_bytes);
+    let cut = code[..end].rfind('\n').filter(|&nl| nl > end / 2).map_or(end, |nl| nl + 1);
+    (&code[..cut], true)
+}
+
+/// Highlighting language for a displayed VBA slice: plain text above [`VBA_HIGHLIGHT_CAP`].
+fn vba_lang(code: &str) -> Lang {
+    if code.len() > VBA_HIGHLIGHT_CAP { Lang::Plain } else { Lang::Vba }
+}
+
+/// Right-hand code pane of the VBA Code viewer: caches the shaped `Arc<egui::Galley>` across
+/// frames, falls back to `Lang::Plain` for large modules, and truncates above [`VBA_DISPLAY_CAP`].
+fn vba_code_pane(galley_cache: &mut Option<VbaGalleyCache>, ui: &mut Ui, t: &Tokens, doc: u64, current: &str, m: &Json, scroll: Option<u64>) {
+    ui.label(egui::RichText::new(format!("{current} ({})", module_kind_label(m["kind"].as_str()))).strong());
+    if let Some(e) = m["error"].as_str() {
+        ui.colored_label(t.danger, format!("This module's code can't be read: {e}"));
+        return;
+    }
+    let full_code = m["code"].as_str().unwrap_or("");
+    let (mut code, truncated) = vba_display_slice(full_code, VBA_DISPLAY_CAP);
+    if truncated {
+        ui.label(
+            egui::RichText::new(format!(
+                "Showing the first {} KB of {} KB (read-only). Open the workbook in Excel to see the rest.",
+                code.len().div_ceil(1024),
+                full_code.len().div_ceil(1024),
+            ))
+            .color(t.text_dim),
+        );
+    }
+    let font = code_editor::font();
+    let row_h = ui.ctx().fonts_mut(|f| f.row_height(&font));
+    let lang = vba_lang(code);
+    let (plain, syntax) = (t.text, t.syntax);
+    let key = VbaGalleyKey {
+        doc,
+        module: current.to_string(),
+        code_len: code.len(),
+        lang,
+        plain,
+        syntax,
+        pixels_per_point: ui.ctx().pixels_per_point().to_bits(),
+    };
+    let cached = galley_cache.as_ref().filter(|c| c.key == key).map(|c| Arc::clone(&c.galley));
+    let mut built: Option<Arc<egui::Galley>> = None;
+    // Code lines don't wrap: the area scrolls sideways instead, as in the VBA editor.
+    let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+        if let Some(g) = &cached {
+            return Arc::clone(g);
+        }
+        if let Some(g) = &built {
+            return Arc::clone(g);
+        }
+        let job = code_editor::layout_job(buf.as_str(), lang, &code_editor::font(), plain, &syntax, f32::INFINITY);
+        let g = ui.fonts_mut(|f| f.layout_job(job));
+        built = Some(Arc::clone(&g));
+        g
+    };
+    egui::Frame::NONE.fill(t.input_bg).stroke(egui::Stroke::new(1.0, t.input_border)).inner_margin(4.0).show(ui, |ui| {
+        let mut area = egui::ScrollArea::both().id_salt(("vba_code", current)).max_height(372.0).auto_shrink([false, false]);
+        if let Some(line) = scroll {
+            area = area.vertical_scroll_offset(line as f32 * row_h);
+        }
+        area.show(ui, |ui| {
+            // A `&str` buffer: the text can be selected and copied, never changed.
+            ui.add(
+                egui::TextEdit::multiline(&mut code)
+                    .id_salt("vba_code_text")
+                    .font(font.clone())
+                    .code_editor()
+                    .frame(egui::Frame::NONE)
+                    .desired_width(f32::INFINITY)
+                    .layouter(&mut layouter),
+            )
+            .accessible_name("VBA code");
+        });
+    });
+    if let Some(galley) = built {
+        *galley_cache = Some(VbaGalleyCache { key, galley });
+    }
+}
+
 /// The VBA Code viewer's body: the modules on the left, the chosen one's code on the right
 /// (selectable and copyable, not editable), and Close.
 pub fn vba_code_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut bool) {
@@ -651,6 +829,7 @@ pub fn vba_code_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &m
     // becomes active.
     let active = app.session.active().map(|doc| doc.uid);
     if d.values.get("doc").and_then(Json::as_u64).is_some_and(|doc| Some(doc) != active) {
+        app.macros.vba_galley = None;
         *open = false;
         return;
     }
@@ -692,45 +871,14 @@ pub fn vba_code_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &m
                 ui.label(egui::RichText::new("This VBA project has no modules to show.").italics().color(t.text_dim));
                 return;
             };
-            ui.label(egui::RichText::new(format!("{current} ({})", module_kind_label(m["kind"].as_str()))).strong());
-            if let Some(e) = m["error"].as_str() {
-                ui.colored_label(t.danger, format!("This module's code can't be read: {e}"));
-                return;
-            }
-            let font = code_editor::font();
-            let row_h = ui.ctx().fonts_mut(|f| f.row_height(&font));
-            let (plain, syntax) = (t.text, t.syntax);
-            // Code lines don't wrap: the area scrolls sideways instead, as in the VBA editor.
-            let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
-                let job = code_editor::layout_job(buf.as_str(), Lang::Vba, &code_editor::font(), plain, &syntax, f32::INFINITY);
-                ui.fonts_mut(|f| f.layout_job(job))
-            };
-            let mut code = m["code"].as_str().unwrap_or("");
-            egui::Frame::NONE.fill(t.input_bg).stroke(egui::Stroke::new(1.0, t.input_border)).inner_margin(4.0).show(ui, |ui| {
-                let mut area = egui::ScrollArea::both().id_salt(("vba_code", current.as_str())).max_height(372.0).auto_shrink([false, false]);
-                if scroll {
-                    area = area.vertical_scroll_offset(line as f32 * row_h);
-                }
-                area.show(ui, |ui| {
-                    // A `&str` buffer: the text can be selected and copied, never changed.
-                    ui.add(
-                        egui::TextEdit::multiline(&mut code)
-                            .id_salt("vba_code_text")
-                            .font(font.clone())
-                            .code_editor()
-                            .frame(egui::Frame::NONE)
-                            .desired_width(f32::INFINITY)
-                            .layouter(&mut layouter),
-                    )
-                    .accessible_name("VBA code");
-                });
-            });
+            vba_code_pane(&mut app.macros.vba_galley, ui, &t, active.unwrap_or(0), &current, m, scroll.then_some(line));
             scroll = false;
         });
     });
     ui.add_space(6.0);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if ui.button("Close").clicked() {
+            app.macros.vba_galley = None;
             *open = false;
         }
     });
@@ -942,5 +1090,84 @@ mod tests {
         assert_eq!(question_text(e, "approve: ").as_deref(), Some("Run macro 'M'? It came with a workbook you opened."));
         assert_eq!(question_text("confirm: Replace it? (run again with `overwrite: true`)", "approve: "), None);
         assert_eq!(question_text("confirm: Replace it?", "confirm: ").as_deref(), Some("Replace it?"));
+    }
+
+    #[test]
+    fn vba_summary_drops_code_and_display_slice_caps_large_modules() {
+        let full = json!({
+            "modules": [{
+                "name": "Module1",
+                "kind": "standard",
+                "code": "Sub A()\nEnd Sub\n",
+                "macros": [{"name": "A", "line": 0}],
+            }]
+        });
+        let meta = vba_summary(&full);
+        assert!(meta["modules"][0].get("code").is_none(), "Macros dialog metadata must not retain VBA source");
+        assert_eq!(meta["modules"][0]["macros"][0]["name"], json!("A"));
+
+        assert_eq!(vba_lang(&"x".repeat(VBA_HIGHLIGHT_CAP)), Lang::Vba);
+        assert_eq!(vba_lang(&"x".repeat(VBA_HIGHLIGHT_CAP + 1)), Lang::Plain);
+
+        let small = "Sub A()\nEnd Sub\n";
+        assert_eq!(vba_display_slice(small, 64), (small, false));
+
+        // Multi-line truncation prefers a newline near the cap.
+        let multi = format!("{}Sub Tail()\n", "a = 1\n".repeat(20));
+        let (shown, truncated) = vba_display_slice(&multi, 50);
+        assert!(truncated);
+        assert!(shown.len() <= 50 && shown.ends_with('\n'), "shown={shown:?}");
+
+        // Multi-byte UTF-8 without newlines still cuts cleanly on a char boundary.
+        let utf8 = "é".repeat(40);
+        let (shown, truncated) = vba_display_slice(&utf8, 25);
+        assert!(truncated);
+        assert_eq!(shown.len(), 24);
+    }
+
+    #[test]
+    fn vba_code_caches_galley_and_reuses_loaded_project() {
+        use gridcraft_engine::Session;
+        let mut s = Session::new();
+        s.new_workbook();
+        let mut wb = gridcraft_engine::model::Workbook::new();
+        let bin = Arc::new(gridcraft_xlsx::testing::vba_project(1252, &[("Module1", "Module", b"Sub A()\r\nEnd Sub\r\n")]));
+        wb.vba_project = Some(bin);
+        s.active_mut().unwrap().wb = Arc::new(wb);
+        let app = SheetApp::new(s, Default::default());
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(egui::vec2(1280.0, 800.0))
+            .build_ui_state(
+                |ui, app: &mut SheetApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+        h.run_steps(2);
+        // Opening Macros caches the parsed project and strips `code` from d.values["vba"].
+        h.state_mut().open_dialog("macros", json!({}));
+        assert!(h.state().macros.vba_cache.is_some());
+        let vba_val = &h.state().dialog.as_ref().unwrap().values["vba"];
+        assert!(vba_val["modules"][0].get("code").is_none());
+
+        // Opening VBA Code consumes the cached result without decompressing again.
+        h.state_mut().open_dialog("vbaCode", json!({"module": "Module1", "line": 0}));
+        assert!(h.state().macros.vba_cache.is_none());
+        h.run_steps(2);
+        let first_galley = Arc::clone(&h.state().macros.vba_galley.as_ref().expect("galley cached").galley);
+        // Another frame reuses the exact same Arc<Galley> without re-shaping.
+        h.run_steps(2);
+        let second_galley = Arc::clone(&h.state().macros.vba_galley.as_ref().expect("galley still cached").galley);
+        assert!(Arc::ptr_eq(&first_galley, &second_galley), "galley should be reused across frames");
+
+        // Changing theme invalidates and rebuilds the galley cache.
+        h.state_mut().ui.system_theme = false;
+        h.state_mut().ui.dark = true;
+        h.run_steps(2);
+        let dark_galley = Arc::clone(&h.state().macros.vba_galley.as_ref().expect("dark galley cached").galley);
+        assert!(!Arc::ptr_eq(&first_galley, &dark_galley), "theme change must rebuild cached galley");
     }
 }

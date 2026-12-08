@@ -11,6 +11,8 @@
 //! and Mac code pages and UTF-8 decode exactly. The East Asian multibyte ones (932, 936, 949,
 //! 950) have no decoder here: their ASCII reads as is and each other character as U+FFFD.
 
+use std::collections::HashSet;
+
 use craft_cfb::CompoundFile;
 
 /// Most decompressed source one module holds.
@@ -78,14 +80,15 @@ pub fn read_vba_project(bin: &[u8]) -> Result<Vec<VbaModule>, String> {
     let vba = cf.child(0, "VBA").ok_or("the VBA project has no VBA storage")?;
     let dir_id = cf.child(vba, "dir").ok_or("the VBA project has no dir stream")?;
     let dir = cf.read_capped(dir_id, MAX_STREAM).map_err(|e| format!("the VBA project's dir stream can't be read: {e}"))?;
-    let dir = decompress(&dir, MAX_MODULE_SOURCE).map_err(|e| format!("the VBA project's dir stream is damaged: {e}"))?;
+    let mut dir_budget = MAX_MODULE_SOURCE;
+    let dir = decompress(&dir, MAX_MODULE_SOURCE, &mut dir_budget).map_err(|e| format!("the VBA project's dir stream is damaged: {e}"))?;
     let dir = parse_dir(&dir);
     let listed = cf
         .child(0, "PROJECT")
         .and_then(|id| cf.read_capped(id, MAX_STREAM).ok())
         .map(|b| ProjectKinds::parse(&decode(&b, dir.code_page)))
         .unwrap_or_default();
-    let mut budget = MAX_PROJECT_SOURCE;
+    let mut budget = ProjectBudget { source: MAX_PROJECT_SOURCE, streams: MAX_STREAM, seen_streams: HashSet::from([dir_id]) };
     Ok(dir
         .modules
         .iter()
@@ -98,13 +101,24 @@ pub fn read_vba_project(bin: &[u8]) -> Result<Vec<VbaModule>, String> {
             match module_source(&cf, vba, m, &name, dir.code_page, &mut budget) {
                 Ok(source) => {
                     let code = shown_code(&source);
-                    let macros = if matches!(kind, VbaModuleKind::Standard | VbaModuleKind::Document) { macros(&code) } else { Vec::new() };
+                    let macros =
+                        if !m.private && matches!(kind, VbaModuleKind::Standard | VbaModuleKind::Document) { macros(&code) } else { Vec::new() };
                     VbaModule { name, kind, code, macros, error: None }
                 }
                 Err(e) => VbaModule { name, kind, code: String::new(), macros: Vec::new(), error: Some(e) },
             }
         })
         .collect())
+}
+
+/// Project-wide caps shared across every module read.
+struct ProjectBudget {
+    /// Remaining decompressed source bytes across all modules.
+    source: usize,
+    /// Remaining compressed stream bytes read across all modules.
+    streams: u64,
+    /// CFB directory ids already read, so duplicate `dir` entries can't re-read one stream.
+    seen_streams: HashSet<usize>,
 }
 
 /// A module as the `dir` stream describes it ([MS-OVBA] 2.3.4.2.3.2).
@@ -118,6 +132,8 @@ struct DirModule {
     offset: u32,
     /// `MODULETYPE`: procedural (a standard module) or not (document, class or form).
     procedural: Option<bool>,
+    /// `MODULEPRIVATE` (`0x0028`): module macros stay hidden from the Macros dialog.
+    private: bool,
 }
 
 struct Dir {
@@ -170,6 +186,7 @@ fn parse_dir(dir: &[u8]) -> Dir {
                     }
                     0x0021 => m.procedural = Some(true),
                     0x0022 => m.procedural = Some(false),
+                    0x0028 => m.private = true,
                     _ => {}
                 }
             }
@@ -219,14 +236,24 @@ impl ProjectKinds {
 
 /// A module's source, decompressed from its stream at its offset and decoded, within what is left
 /// of the project's `budget`.
-fn module_source(cf: &CompoundFile<'_>, vba: usize, m: &DirModule, name: &str, code_page: u16, budget: &mut usize) -> Result<String, String> {
+fn module_source(cf: &CompoundFile<'_>, vba: usize, m: &DirModule, name: &str, code_page: u16, budget: &mut ProjectBudget) -> Result<String, String> {
     let stream = text(&m.stream_unicode, &m.stream, code_page);
     let stream = if stream.is_empty() { name } else { stream.as_str() };
     let id = cf.child(vba, stream).ok_or_else(|| format!("its stream “{stream}” is missing"))?;
-    let data = cf.read_capped(id, MAX_STREAM).map_err(|e| format!("its stream can't be read: {e}"))?;
+    if !budget.seen_streams.insert(id) {
+        return Err(format!("its stream “{stream}” is already used by another module"));
+    }
+    let cap = budget.streams;
+    let declared = cf.entry(id).map_or(0, |e| e.size);
+    let data = cf.read_capped(id, cap).map_err(|e| {
+        if declared <= cap {
+            budget.streams = budget.streams.saturating_sub(declared);
+        }
+        format!("its stream can't be read: {e}")
+    })?;
+    budget.streams = budget.streams.saturating_sub(data.len() as u64);
     let compressed = data.get(m.offset as usize..).ok_or("its source offset is past the end of its stream")?;
-    let raw = decompress(compressed, MAX_MODULE_SOURCE.min(*budget)).map_err(|e| format!("its source is damaged: {e}"))?;
-    *budget -= raw.len();
+    let raw = decompress(compressed, MAX_MODULE_SOURCE, &mut budget.source).map_err(|e| format!("its source is damaged: {e}"))?;
     Ok(decode(&raw, code_page))
 }
 
@@ -289,7 +316,8 @@ fn macros(code: &str) -> Vec<VbaMacro> {
             i += 1;
         }
         i += 1;
-        let words: Vec<&str> = logical.split_whitespace().take(4).collect();
+        let before_comment = logical.split('\'').next().unwrap_or(&logical);
+        let words: Vec<&str> = before_comment.split_whitespace().take(4).collect();
         if words.len() == 3 && words.iter().zip(["option", "private", "module"]).all(|(w, k)| w.eq_ignore_ascii_case(k)) {
             return Vec::new();
         }
@@ -330,13 +358,15 @@ fn listed_sub(line: &str) -> Option<String> {
 }
 
 /// Decompresses a compressed container ([MS-OVBA] 2.4.1), refusing to produce more than `cap`
-/// bytes.
-fn decompress(data: &[u8], cap: usize) -> Result<Vec<u8>, String> {
+/// bytes or exceed `budget`. Every produced byte (and any chunk or token that would exceed the
+/// limit) is charged to `budget` before pushing or returning `Err`.
+fn decompress(data: &[u8], cap: usize, budget: &mut usize) -> Result<Vec<u8>, String> {
     let Some((&sig, mut rest)) = data.split_first() else { return Err("it is empty".into()) };
     if sig != 1 {
         return Err(format!("it starts with {sig:#04x}, not 0x01"));
     }
-    let too_large = || format!("it decompresses to more than {cap} bytes");
+    let limit = cap.min(*budget);
+    let too_large = || format!("it decompresses to more than {limit} bytes");
     let mut out: Vec<u8> = Vec::new();
     while let Some(&[l, h]) = rest.get(..2) {
         let header = u16::from_le_bytes([l, h]);
@@ -350,58 +380,75 @@ fn decompress(data: &[u8], cap: usize) -> Result<Vec<u8>, String> {
         let start = out.len();
         if header & 0x8000 == 0 {
             // An uncompressed chunk: its 4096 bytes as they are.
-            if out.len() + chunk.len() > cap {
+            let n = chunk.len();
+            if out.len().saturating_add(n) > cap || n > *budget {
+                *budget = budget.saturating_sub(n);
                 return Err(too_large());
             }
+            *budget -= n;
             out.extend_from_slice(chunk);
             continue;
         }
-        let mut i = 0;
-        while let Some(&flags) = chunk.get(i) {
-            i += 1;
-            for bit in 0..8 {
-                if i >= chunk.len() {
-                    break;
-                }
-                let done = out.len() - start;
-                if flags & (1 << bit) == 0 {
-                    if done >= CHUNK {
-                        return Err(format!("a chunk decompresses to more than {CHUNK} bytes"));
-                    }
-                    if out.len() >= cap {
-                        return Err(too_large());
-                    }
-                    out.extend(chunk.get(i));
-                    i += 1;
-                    continue;
-                }
-                let Some(&[t0, t1]) = chunk.get(i..i + 2) else { return Err("a copy token is cut off".into()) };
-                i += 2;
-                let token = u16::from_le_bytes([t0, t1]);
-                // The more of the chunk is done, the more bits the offset takes (2.4.1.3.19.1).
-                let mut bits = 4;
-                while (1usize << bits) < done {
-                    bits += 1;
-                }
-                let length = usize::from(token & (0xFFFF >> bits)) + 3;
-                let offset = usize::from(token >> (16 - bits)) + 1;
-                if offset > done {
-                    return Err("a copy token reaches back before its chunk".into());
-                }
-                if done + length > CHUNK {
+        decompress_chunk(chunk, start, cap, budget, &mut out, &too_large)?;
+    }
+    Ok(out)
+}
+
+fn decompress_chunk(
+    chunk: &[u8],
+    start: usize,
+    cap: usize,
+    budget: &mut usize,
+    out: &mut Vec<u8>,
+    too_large: &dyn Fn() -> String,
+) -> Result<(), String> {
+    let mut i = 0;
+    while let Some(&flags) = chunk.get(i) {
+        i += 1;
+        for bit in 0..8 {
+            let Some(&first) = chunk.get(i) else { break };
+            let done = out.len() - start;
+            if flags & (1 << bit) == 0 {
+                if done >= CHUNK {
                     return Err(format!("a chunk decompresses to more than {CHUNK} bytes"));
                 }
-                if out.len() + length > cap {
+                if out.len() >= cap || *budget == 0 {
+                    *budget = budget.saturating_sub(1);
                     return Err(too_large());
                 }
-                // Byte by byte: the copy may overlap what it writes.
-                for _ in 0..length {
-                    out.push(out[out.len() - offset]);
-                }
+                *budget -= 1;
+                out.push(first);
+                i += 1;
+                continue;
+            }
+            let Some(&[t0, t1]) = chunk.get(i..i + 2) else { return Err("a copy token is cut off".into()) };
+            i += 2;
+            let token = u16::from_le_bytes([t0, t1]);
+            // The more of the chunk is done, the more bits the offset takes (2.4.1.3.19.1).
+            let mut bits = 4;
+            while (1usize << bits) < done {
+                bits += 1;
+            }
+            let length = usize::from(token & (0xFFFF >> bits)) + 3;
+            let offset = usize::from(token >> (16 - bits)) + 1;
+            if offset > done {
+                return Err("a copy token reaches back before its chunk".into());
+            }
+            if done + length > CHUNK {
+                return Err(format!("a chunk decompresses to more than {CHUNK} bytes"));
+            }
+            if out.len().saturating_add(length) > cap || length > *budget {
+                *budget = budget.saturating_sub(length);
+                return Err(too_large());
+            }
+            *budget -= length;
+            // Byte by byte: the copy may overlap what it writes.
+            for _ in 0..length {
+                out.push(out[out.len() - offset]);
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -237,6 +237,43 @@ fn a_files_vba_macros_are_listed_and_edit_shows_their_code_read_only() {
 }
 
 #[test]
+fn oversized_vba_module_truncates_display_with_read_only_banner() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let mut wb = gridcraft_engine::model::Workbook::new();
+    let mut huge = b"Sub Huge()\r\n".to_vec();
+    let line = b"    x = x + 1 ' padding line for truncation test\r\n";
+    while huge.len() < (1 << 20) + (64 << 10) {
+        huge.extend_from_slice(line);
+    }
+    huge.extend_from_slice(b"End Sub\r\n");
+    wb.vba_project = Some(std::sync::Arc::new(gridcraft_xlsx::testing::vba_project(1252, &[("BigMod", "Module", &huge)])));
+    s.active_mut().unwrap().wb = std::sync::Arc::new(wb);
+    let app = SheetApp::new(s, Default::default());
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(gridcraft_ui_egui::framework::install_headless)
+        .with_size(egui::vec2(1280.0, 800.0))
+        .build_ui_state(
+            |ui, app: &mut SheetApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(2);
+    h.state_mut().open_dialog("macros", json!({}));
+    h.run_steps(2);
+    // Macros dialog metadata must not carry the 1 MiB+ code string.
+    assert!(h.state().dialog.as_ref().unwrap().values["vba"]["modules"][0].get("code").is_none());
+    h.get_by_label("Edit").click();
+    h.run_steps(3);
+    assert_eq!(dialog_name(&h).as_deref(), Some("vbaCode"));
+    assert!(h.query_by_label_contains("Showing the first").is_some(), "truncation banner should be shown");
+    assert!(h.query_by_label_contains("Open the workbook in Excel to see the rest.").is_some());
+}
+
+#[test]
 fn options_set_a_shortcut_that_runs_the_macro() {
     let mut h = harness("Home");
     save(
