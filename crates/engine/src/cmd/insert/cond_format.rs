@@ -418,6 +418,7 @@ pub(super) fn insert_icon(s: &mut Session, p: &Json) -> Result<Json> {
         fill: color,
         line: Color::Auto,
         text: name,
+        text_link: None,
         format: Default::default(),
         rotation: 0.0,
         math: Default::default(),

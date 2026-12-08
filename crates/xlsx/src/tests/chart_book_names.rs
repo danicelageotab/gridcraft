@@ -90,9 +90,13 @@ fn chart_names_are_written_qualified() {
         by_rows: false,
         pivot: None,
         axis_number_formats: Default::default(),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        plot_layout: None,
     });
     wb.sheets = vec![Arc::new(s), Arc::new(Sheet::new("My Data"))];
     wb.names = vec![
@@ -175,9 +179,13 @@ fn chart_names_keep_spaces_around_a_quoted_sheet_name() {
         by_rows: false,
         pivot: None,
         axis_number_formats: Default::default(),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        plot_layout: None,
     });
     wb.sheets = vec![Arc::new(s), Arc::new(Sheet::new(" Sales "))];
     wb.names = vec![

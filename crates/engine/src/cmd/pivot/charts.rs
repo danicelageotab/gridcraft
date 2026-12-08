@@ -94,9 +94,13 @@ pub(crate) fn build_pivot_chart(s: &Session, si: usize, pi: usize, kind: ChartKi
         by_rows: false,
         pivot: Some(link),
         axis_number_formats: Default::default(),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        plot_layout: None,
     })
 }
 

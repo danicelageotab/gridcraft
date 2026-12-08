@@ -1989,9 +1989,13 @@ fn chartex_parts_as_excel_expects_them() {
         by_rows: false,
         pivot: None,
         axis_number_formats: Default::default(),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        plot_layout: None,
     });
     wb.sheets = vec![std::sync::Arc::new(sheet)];
     let bytes = crate::write_xlsx(&wb).unwrap();
@@ -2052,9 +2056,13 @@ fn doughnut_writes_every_series_as_a_ring_with_hole_and_angle() {
         by_rows: false,
         pivot: None,
         axis_number_formats: Default::default(),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        plot_layout: None,
     });
     wb.sheets = vec![std::sync::Arc::new(sheet)];
     let bytes = crate::write_xlsx(&wb).unwrap();
@@ -2309,9 +2317,13 @@ fn pareto_chartex_parts() {
         by_rows: false,
         pivot: None,
         axis_number_formats: Default::default(),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
         pivot_label_formats: vec![],
+        pivot_series_styles: vec![],
         area_style: Default::default(),
         user_shapes: vec![],
+        plot_layout: None,
     });
     wb.sheets = vec![std::sync::Arc::new(sheet)];
     let bytes = crate::write_xlsx(&wb).unwrap();
@@ -2475,9 +2487,13 @@ fn pareto_multi_series_keeps_one_hidden_column_per_extra_series() {
         by_rows: false,
         pivot: None,
         axis_number_formats: Default::default(),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
         pivot_label_formats: vec![],
+        pivot_series_styles: vec![],
         area_style: Default::default(),
         user_shapes: vec![],
+        plot_layout: None,
     });
     wb.sheets = vec![std::sync::Arc::new(sheet)];
     let bytes = crate::write_xlsx(&wb).unwrap();

@@ -20,6 +20,7 @@ gridcraft-math = { workspace = true }
 gridcraft-numfmt = { workspace = true }
 gridcraft-model = { workspace = true }
 craft-cfb = { workspace = true }
+craft-codepage = { workspace = true }
 craft-csv = { workspace = true }
 craft-drawingml = { workspace = true }
 craft-math = { workspace = true }

@@ -4,7 +4,7 @@
 use egui::epaint::{PathShape, PathStroke};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use gridcraft_chart::{ChartLabels, HAlign, Prim, VAlign};
-use gridcraft_engine::model::{Anchor, DrawingRef, ObjKind, ObjRef, ShapeKind, Sheet, Slicer, Workbook};
+use gridcraft_engine::model::{Anchor, DrawingRef, ObjKind, ObjRef, Shape, ShapeKind, Sheet, Slicer, Workbook};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
@@ -226,7 +226,7 @@ fn shape_default_text_color(sp: &gridcraft_engine::model::Shape, wb: &Workbook) 
 
 /// A shape's text with its formatting: size, bold/italic, typeface, colour, outline, horizontal
 /// alignment and vertical anchor.
-fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Shape, r: Rect, z: f32) {
+fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Shape, text: &str, r: Rect, z: f32) {
     use gridcraft_engine::model::{ShapeTextAlign, ShapeTextAnchor};
     let f = &sp.format;
     let text_box = sp.kind == ShapeKind::TextBox;
@@ -250,7 +250,7 @@ fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Sh
         italics: f.italic && theme::slants_italic(p.ctx(), name, f.bold),
         ..egui::TextFormat::simple(FontId::new(size, family), color)
     };
-    let mut job = egui::text::LayoutJob::simple_format(sp.text.clone(), format);
+    let mut job = egui::text::LayoutJob::simple_format(text.to_owned(), format);
     job.wrap.max_width = width;
     job.halign = match align {
         ShapeTextAlign::Left => egui::Align::LEFT,
@@ -289,29 +289,81 @@ fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Sh
 }
 
 /// Resolves and renders `ch` (chart `ci` of sheet `si`), at zoom `z`.
-fn render_chart(p: &Painter, z: f32, wb: &Workbook, si: usize, ch: &gridcraft_engine::model::Chart) -> Vec<Prim> {
+fn render_chart(p: &Painter, z: f32, wb: &Workbook, si: usize, ch: &gridcraft_engine::model::Chart) -> (Vec<Prim>, gridcraft_chart::ChartRegions) {
     #[cfg(test)]
     tests::RENDERS.with(|c| c.set(c.get() + 1));
     let data = gridcraft_chart::resolve(wb, si, ch);
     let m = EguiMeasure { painter: p, z };
     let labels = ChartLabels { cumulative: crate::i18n::current(p.ctx()).tr("Cumulative %") };
-    gridcraft_chart::render_with_labels(ch, &data, ch.anchor.width, ch.anchor.height, &m, &labels)
+    gridcraft_chart::render_with_regions(ch, &data, ch.anchor.width.max(1.0), ch.anchor.height.max(1.0), &m, &labels)
 }
 
-/// The primitives of chart `ci` of sheet `si`: from the frame cache when the workbook, zoom and
-/// screen scale are those it was rendered for, else rendered now (see [`crate::chartcache`]).
-fn chart_prims(app: &SheetApp, p: &Painter, z: f32, wb: &Arc<Workbook>, si: usize, ci: usize, ch: &gridcraft_engine::model::Chart) -> Arc<[Prim]> {
+/// The primitives and interactive regions of chart `ci` of sheet `si`: from the frame cache when
+/// the workbook, zoom and screen scale are those it was rendered for, else rendered now.
+fn chart_prims(
+    app: &SheetApp,
+    p: &Painter,
+    z: f32,
+    wb: &Arc<Workbook>,
+    si: usize,
+    ci: usize,
+    ch: &gridcraft_engine::model::Chart,
+) -> (Arc<[Prim]>, gridcraft_chart::ChartRegions) {
     // Only the active document's own workbook is cached: anything else cannot be tied to a uid.
     let Some(d) = app.session.active().filter(|d| Arc::ptr_eq(&d.wb, wb)) else {
-        return render_chart(p, z, wb, si, ch).into();
+        let (prims, regions) = render_chart(p, z, wb, si, ch);
+        return (prims.into(), regions);
     };
     // A series that calls NOW or RAND, directly or through a defined name, must be evaluated
     // again on every paint.
     if gridcraft_chart::has_volatile_series(wb, si, ch) {
-        return render_chart(p, z, wb, si, ch).into();
+        let (prims, regions) = render_chart(p, z, wb, si, ch);
+        return (prims.into(), regions);
     }
     let mut cache = app.chart_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.get(d.uid, wb, si, ci, (z, p.ctx().pixels_per_point()), || render_chart(p, z, wb, si, ch))
+    cache.get_with_regions(d.uid, wb, si, ci, (z, p.ctx().pixels_per_point()), || render_chart(p, z, wb, si, ch))
+}
+
+/// Which axis label strip (if any) sheet-space point `p` landed on inside chart `chart_id`.
+pub fn chart_axis_at(app: &SheetApp, geo: &Geo, sh: &Sheet, chart_id: u32, p: Pos2) -> Option<crate::grid::ChartAxisTarget> {
+    if !geo.cells.contains(p) || geo.z <= 0.0 {
+        return None;
+    }
+    let (ci, ch) = sh.charts.iter().enumerate().find(|(_, c)| c.id == chart_id)?;
+    let r = anchor_rect(geo, sh, &ch.anchor);
+    if !r.contains(p) {
+        return None;
+    }
+    let regions = app
+        .session
+        .active()
+        .and_then(|d| {
+            let si = d.wb.active_sheet();
+            let cache = app.chart_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.regions(d.uid, &d.wb, si, ci).or_else(|| {
+                let data = gridcraft_chart::resolve(&d.wb, si, ch);
+                let (_, regs) = gridcraft_chart::render_with_regions(
+                    ch,
+                    &data,
+                    ch.anchor.width.max(1.0),
+                    ch.anchor.height.max(1.0),
+                    &gridcraft_chart::ApproxMeasure,
+                    &ChartLabels::default(),
+                );
+                Some(regs)
+            })
+        })
+        .unwrap_or_default();
+    let lx = (p.x - r.left()) / geo.z;
+    let ly = (p.y - r.top()) / geo.z;
+    let hit_box = |b: [f32; 4]| lx >= b[0] && lx <= b[0] + b[2] && ly >= b[1] && ly <= b[1] + b[3];
+    if regions.x_axis.is_some_and(hit_box) {
+        return Some(crate::grid::ChartAxisTarget::X);
+    }
+    if regions.y_axis.is_some_and(hit_box) {
+        return Some(crate::grid::ChartAxisTarget::Y);
+    }
+    None
 }
 
 pub(crate) fn anchor_rect(geo: &Geo, sh: &Sheet, a: &Anchor) -> Rect {
@@ -435,84 +487,9 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
     // The grid paints the active workbook: its pictures are cached under it.
     let doc = app.session.active().map_or(0, |d| d.uid);
     for sp in &sh.shapes {
-        let r = anchor_rect(geo, sh, &sp.anchor);
-        let (draw_r, rot) = shape_frame(geo, sh, sp);
-        if !rotated_bounds(draw_r, rot).intersects(p.clip_rect()) {
-            continue;
+        if let Some((start, r)) = paint_shape(app, p, geo, wb, si, sp) {
+            done(start, r);
         }
-        let start = p.add(egui::Shape::Noop);
-        let mut label = true;
-        let fill = sp.fill.resolve(&wb.theme).map(theme::color32).unwrap_or(Color32::TRANSPARENT);
-        let line =
-            if sp.format.no_line { Color32::TRANSPARENT } else { sp.line.resolve(&wb.theme).map(theme::color32).unwrap_or(Color32::DARK_GRAY) };
-        match sp.kind {
-            // WordArt is only its text (no fill or outline of its own).
-            ShapeKind::WordArt => {}
-            ShapeKind::Rectangle | ShapeKind::TextBox => {
-                p.rect_filled(draw_r, 0.0, fill);
-                p.rect_stroke(draw_r, 0.0, Stroke::new(1.0, line), StrokeKind::Inside);
-            }
-            ShapeKind::RoundedRectangle => {
-                p.rect_filled(draw_r, 10.0 * geo.z, fill);
-                p.rect_stroke(draw_r, 10.0 * geo.z, Stroke::new(1.0, line), StrokeKind::Inside);
-            }
-            ShapeKind::Ellipse => {
-                let pts: Vec<Pos2> = (0..64)
-                    .map(|i| {
-                        let a = i as f32 / 64.0 * std::f32::consts::TAU;
-                        pos2(draw_r.center().x + draw_r.width() / 2.0 * a.cos(), draw_r.center().y + draw_r.height() / 2.0 * a.sin())
-                    })
-                    .collect();
-                p.add(PathShape::convex_polygon(pts, fill, Stroke::new(1.0, line)));
-            }
-            ShapeKind::Triangle => {
-                p.add(PathShape::convex_polygon(
-                    vec![pos2(draw_r.center().x, draw_r.top()), draw_r.right_bottom(), draw_r.left_bottom()],
-                    fill,
-                    Stroke::new(1.0, line),
-                ));
-            }
-            ShapeKind::Ink => {
-                let pt = gridcraft_engine::cmd::draw::ink_width(sp);
-                let w = pt * geo.z;
-                let pts: Vec<Pos2> = gridcraft_engine::cmd::draw::ink_points(sp)
-                    .iter()
-                    .map(|q| pos2(draw_r.left() + q[0] * geo.z, draw_r.top() + q[1] * geo.z))
-                    .collect();
-                if pts.len() >= 2 {
-                    let col = ink_color(line, pt);
-                    p.add(PathShape::line(pts, PathStroke::new(w, col)));
-                }
-                label = false;
-            }
-            ShapeKind::Icon => {
-                if let Some(icon) = crate::icons::from_name(&sp.text) {
-                    let t = Tokens::get(p.ctx());
-                    crate::icons::paint_on_sheet(p, draw_r, icon, if fill == Color32::TRANSPARENT { t.cell_text } else { fill });
-                }
-                label = false;
-            }
-            ShapeKind::Equation => {
-                crate::equation::paint_shape(p, draw_r, sp, wb, geo.z);
-                label = false;
-            }
-            ShapeKind::Line | ShapeKind::Arrow => {
-                p.line_segment([draw_r.left_top(), draw_r.right_bottom()], Stroke::new(2.0, line));
-                if sp.kind == ShapeKind::Arrow {
-                    let d = (draw_r.right_bottom() - draw_r.left_top()).normalized();
-                    let n = vec2(-d.y, d.x);
-                    let tip = draw_r.right_bottom();
-                    p.add(PathShape::convex_polygon(vec![tip, tip - d * 10.0 + n * 5.0, tip - d * 10.0 - n * 5.0], line, Stroke::NONE));
-                }
-            }
-        }
-        if label && !sp.text.is_empty() && !app.editing_text_box(sp.id) {
-            paint_shape_text(p, wb, sp, draw_r, geo.z);
-        }
-        if rot != 0.0 {
-            turn_painted(p, start, draw_r.center(), rot);
-        }
-        done(start, r);
     }
     paint_floating_images(p, geo, sh, doc, &mut done);
     for (ci, ch) in sh.charts.iter().enumerate() {
@@ -521,13 +498,22 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
             continue;
         }
         let start = p.add(egui::Shape::Noop);
-        // Soft shadow + white card, unless the chart area explicitly has noFill (transparent).
-        if !ch.area_style.no_fill {
-            p.rect_filled(r.translate(vec2(0.0, 1.5)), 2.0, Color32::from_black_alpha(18));
-            p.rect_filled(r, 0.0, Tokens::get(p.ctx()).grid_bg);
+        paint_chart_card_bg(p, r, &ch.area_style);
+        let (prims, regions) = chart_prims(app, p, geo.z, wb, si, ci, ch);
+        let clip = p.with_clip_rect(r.intersect(p.clip_rect()));
+        paint_prims(&clip, r.min, &prims, geo.z);
+        if app.selected_chart() == Some(ch.id)
+            && let Some((_, axis)) = app.grid.chart_axis_focus.filter(|(cid, _)| *cid == ch.id)
+        {
+            let b = match axis {
+                crate::grid::ChartAxisTarget::X => regions.x_axis,
+                crate::grid::ChartAxisTarget::Y => regions.y_axis,
+            };
+            if let Some([rx, ry, rw, rh]) = b {
+                let ar = Rect::from_min_size(pos2(r.left() + rx * geo.z, r.top() + ry * geo.z), vec2(rw * geo.z, rh * geo.z));
+                clip.rect_stroke(ar, 2.0, Stroke::new(1.5, Tokens::get(p.ctx()).accent), StrokeKind::Inside);
+            }
         }
-        let prims = chart_prims(app, p, geo.z, wb, si, ci, ch);
-        paint_prims(&p.with_clip_rect(r.intersect(p.clip_rect())), r.min, &prims, geo.z);
         done(start, r);
     }
     paint_slicers(app, p, geo, wb, si, sh);
@@ -560,6 +546,98 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
     }
 
     painted
+}
+
+fn paint_shape(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Workbook, si: usize, sp: &Shape) -> Option<(egui::layers::ShapeIdx, Rect)> {
+    let sh = wb.sheet(si)?;
+    let r = anchor_rect(geo, sh, &sp.anchor);
+    let (draw_r, rot) = shape_frame(geo, sh, sp);
+    if !rotated_bounds(draw_r, rot).intersects(p.clip_rect()) {
+        return None;
+    }
+    let start = p.add(egui::Shape::Noop);
+    let mut label = true;
+    let fill = sp.fill.resolve(&wb.theme).map(theme::color32).unwrap_or(Color32::TRANSPARENT);
+    let line = if sp.format.no_line { Color32::TRANSPARENT } else { sp.line.resolve(&wb.theme).map(theme::color32).unwrap_or(Color32::DARK_GRAY) };
+    match sp.kind {
+        // WordArt is only its text (no fill or outline of its own).
+        ShapeKind::WordArt => {}
+        ShapeKind::Rectangle | ShapeKind::TextBox => {
+            p.rect_filled(draw_r, 0.0, fill);
+            p.rect_stroke(draw_r, 0.0, Stroke::new(1.0, line), StrokeKind::Inside);
+        }
+        ShapeKind::RoundedRectangle => {
+            p.rect_filled(draw_r, 10.0 * geo.z, fill);
+            p.rect_stroke(draw_r, 10.0 * geo.z, Stroke::new(1.0, line), StrokeKind::Inside);
+        }
+        ShapeKind::Ellipse => {
+            let pts: Vec<Pos2> = (0..64)
+                .map(|i| {
+                    let a = i as f32 / 64.0 * std::f32::consts::TAU;
+                    pos2(draw_r.center().x + draw_r.width() / 2.0 * a.cos(), draw_r.center().y + draw_r.height() / 2.0 * a.sin())
+                })
+                .collect();
+            p.add(PathShape::convex_polygon(pts, fill, Stroke::new(1.0, line)));
+        }
+        ShapeKind::Triangle => {
+            p.add(PathShape::convex_polygon(
+                vec![pos2(draw_r.center().x, draw_r.top()), draw_r.right_bottom(), draw_r.left_bottom()],
+                fill,
+                Stroke::new(1.0, line),
+            ));
+        }
+        ShapeKind::Ink => {
+            let pt = gridcraft_engine::cmd::draw::ink_width(sp);
+            let w = pt * geo.z;
+            let pts: Vec<Pos2> =
+                gridcraft_engine::cmd::draw::ink_points(sp).iter().map(|q| pos2(draw_r.left() + q[0] * geo.z, draw_r.top() + q[1] * geo.z)).collect();
+            if pts.len() >= 2 {
+                let col = ink_color(line, pt);
+                p.add(PathShape::line(pts, PathStroke::new(w, col)));
+            }
+            label = false;
+        }
+        ShapeKind::Icon => {
+            if let Some(icon) = crate::icons::from_name(&sp.text) {
+                let t = Tokens::get(p.ctx());
+                crate::icons::paint_on_sheet(p, draw_r, icon, if fill == Color32::TRANSPARENT { t.cell_text } else { fill });
+            }
+            label = false;
+        }
+        ShapeKind::Equation => {
+            crate::equation::paint_shape(p, draw_r, sp, wb, geo.z);
+            label = false;
+        }
+        ShapeKind::Line | ShapeKind::Arrow => {
+            p.line_segment([draw_r.left_top(), draw_r.right_bottom()], Stroke::new(2.0, line));
+            if sp.kind == ShapeKind::Arrow {
+                let d = (draw_r.right_bottom() - draw_r.left_top()).normalized();
+                let n = vec2(-d.y, d.x);
+                let tip = draw_r.right_bottom();
+                p.add(PathShape::convex_polygon(vec![tip, tip - d * 10.0 + n * 5.0, tip - d * 10.0 - n * 5.0], line, Stroke::NONE));
+            }
+        }
+    }
+    if label && !app.editing_text_box(sp.id) {
+        let text = gridcraft_engine::display::shape_text(wb, si, sp);
+        if !text.is_empty() {
+            paint_shape_text(p, wb, sp, &text, draw_r, geo.z);
+        }
+    }
+    if rot != 0.0 {
+        turn_painted(p, start, draw_r.center(), rot);
+    }
+    Some((start, r))
+}
+
+/// Paints the chart card's soft shadow and grid background unless suppressed by `no_fill` / `no_line`.
+fn paint_chart_card_bg(p: &Painter, r: Rect, st: &gridcraft_engine::model::ChartAreaStyle) {
+    if !st.no_fill {
+        if !st.no_line {
+            p.rect_filled(r.translate(vec2(0.0, 1.5)), 2.0, Color32::from_black_alpha(18));
+        }
+        p.rect_filled(r, 0.0, Tokens::get(p.ctx()).grid_bg);
+    }
 }
 
 /// Geometry of a slicer's parts within its screen rect.
@@ -1054,6 +1132,7 @@ pub(crate) mod tests {
             fill: Color::Rgb(0xCCF0FC),
             line: Color::Auto,
             text: "Light callout".into(),
+            text_link: None,
             format: Default::default(),
             rotation: 0.0,
             math: Default::default(),
@@ -1091,6 +1170,7 @@ pub(crate) mod tests {
                 fill: Color::Rgb(0xDDEEFF),
                 line: Color::Rgb(0x112233),
                 text: "Vertical label".into(),
+                text_link: None,
                 format: Default::default(),
                 rotation: 270.0,
                 math: Default::default(),

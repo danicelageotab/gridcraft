@@ -239,7 +239,7 @@ pub(super) fn draw_objects(pg: &mut Page, wb: &Workbook, si: usize, sh: &Sheet, 
         if !visible(turned_bounds(r, turn.deg)) {
             continue;
         }
-        draw_shape(pg, wb, shp, b, place(r), turn.deg);
+        draw_shape(pg, wb, si, shp, b, place(r), turn.deg);
     }
     for (imi, im) in sh.images.iter().enumerate() {
         let turn = sh.drawn_turn(gridcraft_model::DrawingRef::Image(im.id), im.rotation);
@@ -307,7 +307,7 @@ fn draw_sparklines(pg: &mut Page, wb: &Workbook, si: usize, sh: &Sheet, b: &Bloc
 
 /// Draws shape `shp` in the printed box `(x, y, w, h)`, turned `deg` degrees clockwise about
 /// its centre.
-fn draw_shape(pg: &mut Page, wb: &Workbook, shp: &gridcraft_model::Shape, b: &Block, (x, y, w, h): (f32, f32, f32, f32), deg: f32) {
+fn draw_shape(pg: &mut Page, wb: &Workbook, si: usize, shp: &gridcraft_model::Shape, b: &Block, (x, y, w, h): (f32, f32, f32, f32), deg: f32) {
     let fill = rgb_of(shp.fill, wb);
     let line = rgb_of(shp.line, wb).filter(|_| !shp.format.no_line).map(|c| (c, (0.75 * b.k).max(0.25)));
     let angle = deg.to_radians();
@@ -348,7 +348,8 @@ fn draw_shape(pg: &mut Page, wb: &Workbook, shp: &gridcraft_model::Shape, b: &Bl
             pg.polygon(&pts, fill, line);
         }
     }
-    if shp.text.is_empty() {
+    let shp_text = crate::display::shape_text(wb, si, shp);
+    if shp_text.is_empty() {
         return;
     }
     use gridcraft_model::{ShapeTextAlign, ShapeTextAnchor};
@@ -371,7 +372,7 @@ fn draw_shape(pg: &mut Page, wb: &Workbook, shp: &gridcraft_model::Shape, b: &Bl
         if fm.left_indent.is_finite() && fm.left_indent > 0.0 { (fm.left_indent * b.scale).min((w - 2.0 * r_inset).max(0.0) * 0.6) } else { 0.0 };
     let l_inset = r_inset + l_indent;
     let wrap_w = (w - l_inset - r_inset).max(size);
-    let lines = wrap_lines(&shp.text, font, size, wrap_w, TextDirection::Auto);
+    let lines = wrap_lines(&shp_text, font, size, wrap_w, TextDirection::Auto);
     let block_h = lines.len().min(500) as f32 * size * 1.2;
     let mut yy = match anchor {
         ShapeTextAnchor::Top => y + r_inset,

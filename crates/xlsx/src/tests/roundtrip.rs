@@ -361,6 +361,7 @@ fn sample() -> Workbook {
     });
     s.shapes.push(Shape {
         math: Default::default(),
+        text_link: None,
         id: 11,
         kind: ShapeKind::Ellipse,
         anchor: Anchor { cell: at("E10"), dx: 0.0, dy: 0.0, width: 64.0, height: 40.0, mode: AnchorMode::Absolute },
@@ -372,6 +373,7 @@ fn sample() -> Workbook {
     });
     s.shapes.push(Shape {
         math: Default::default(),
+        text_link: None,
         id: 12,
         kind: ShapeKind::Arrow,
         anchor: Anchor { cell: at("E14"), dx: 0.0, dy: 0.0, width: 64.0, height: 0.0, ..Default::default() },
@@ -383,6 +385,7 @@ fn sample() -> Workbook {
     });
     s.shapes.push(Shape {
         math: Default::default(),
+        text_link: None,
         id: 13,
         kind: ShapeKind::TextBox,
         anchor: Anchor { cell: at("E16"), dx: 0.0, dy: 0.0, width: 64.0, height: 40.0, ..Default::default() },
@@ -439,9 +442,13 @@ fn sample() -> Workbook {
         by_rows: false,
         pivot: None,
         axis_number_formats: Default::default(),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        plot_layout: None,
     };
     for kind in [
         ChartKind::ColumnClustered,
@@ -3125,6 +3132,7 @@ fn issue_778_xlsx_xml_import_save_reopen_roundtrip() {
         format: Default::default(),
         rotation: 0.0,
         math: Default::default(),
+        text_link: None,
     });
     s.charts.push(Chart {
         id: 2,
@@ -3150,9 +3158,13 @@ fn issue_778_xlsx_xml_import_save_reopen_roundtrip() {
         by_rows: false,
         pivot: None,
         axis_number_formats: Default::default(),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        plot_layout: None,
     });
     wb.sheets[0] = Arc::new(s);
 

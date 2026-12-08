@@ -264,7 +264,7 @@ fn selection(app: &mut SheetApp, ui: &mut Ui) {
     }
 }
 
-/// Draws the chart format pane: title, type, legend, elements/axis titles, series colors, palettes/layouts and size.
+/// Draws the chart format pane: fill, border, title, type, legend, elements/axis titles, series colors, palettes/layouts and size.
 fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
     let Some(id) = app.selected_chart() else {
         ui.label(egui::RichText::new("Select a chart to format it.").italics());
@@ -276,6 +276,8 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
     };
     let theme = app.session.active().map(|d| d.wb.theme.clone()).unwrap_or_default();
     let lang = crate::i18n::current(ui.ctx());
+    format_chart_fill(app, ui, &chart, &theme, lang);
+    format_chart_border(app, ui, &chart, &theme, lang);
     ui.collapsing("Chart Title", |ui| {
         let field = egui::Id::unique(("gridcraft.chart_title", id));
         if let Some(title) = crate::widgets::committed_text(ui, field, chart.title.as_deref().unwrap_or(""), None) {
@@ -359,6 +361,24 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
             }
         });
     });
+    let has_axes = !matches!(
+        chart.kind,
+        gridcraft_chart::ChartKind::Pie
+            | gridcraft_chart::ChartKind::Doughnut
+            | gridcraft_chart::ChartKind::Sunburst
+            | gridcraft_chart::ChartKind::Treemap
+            | gridcraft_chart::ChartKind::Funnel
+            | gridcraft_chart::ChartKind::Radar
+    );
+    let expand_axis = if app.grid.chart_axis_expand {
+        app.grid.chart_axis_expand = false;
+        app.grid.chart_axis_focus.filter(|(cid, _)| *cid == id).map(|(_, ax)| ax)
+    } else {
+        None
+    };
+    if has_axes {
+        format_chart_axes(app, ui, &chart, id, expand_axis);
+    }
     ui.collapsing("Data Table", |ui| {
         let supported = chart.supports_data_table();
         let mut on = chart.data_table.is_some();
@@ -462,6 +482,299 @@ fn chart_slider(ui: &mut Ui, draft: egui::Id, value: u32, range: std::ops::Range
     let mut current = ui.data_mut(|d| d.get_temp::<u32>(draft)).unwrap_or(value);
     let r = ui.add(egui::Slider::new(&mut current, range).text(label));
     if r.drag_stopped() || r.clicked() || r.lost_focus() {
+        ui.data_mut(|d| d.remove::<u32>(draft));
+        if crate::framework::escape_pressed(ui.ctx()) || current == value { None } else { Some(current) }
+    } else if r.dragged() || r.has_focus() {
+        ui.data_mut(|d| d.insert_temp(draft, current));
+        None
+    } else {
+        ui.data_mut(|d| d.remove::<u32>(draft));
+        None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AreaStyleMode {
+    Auto,
+    None,
+    Solid,
+}
+
+/// Draws a small color preview swatch with a theme-token border.
+fn paint_color_swatch(ui: &mut Ui, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::hover());
+    ui.painter().rect(r, 2.0, color, egui::Stroke::new(1.0, Tokens::get(ui.ctx()).separator), egui::StrokeKind::Inside);
+}
+
+/// Draws the Fill section of Format Chart Area (Automatic, No fill, Solid fill + Color).
+fn format_chart_fill(
+    app: &mut SheetApp,
+    ui: &mut Ui,
+    chart: &gridcraft_engine::model::Chart,
+    theme: &gridcraft_engine::model::Theme,
+    lang: crate::i18n::Language,
+) {
+    let id = chart.id;
+    let st = &chart.area_style;
+    ui.collapsing(lang.tr("Fill"), |ui| {
+        let mut mode = if st.no_fill {
+            AreaStyleMode::None
+        } else if st.fill.is_some() {
+            AreaStyleMode::Solid
+        } else {
+            AreaStyleMode::Auto
+        };
+        let before = mode;
+        ui.radio_value(&mut mode, AreaStyleMode::Auto, lang.tr("Automatic"));
+        ui.radio_value(&mut mode, AreaStyleMode::None, lang.tr("No fill"));
+        ui.radio_value(&mut mode, AreaStyleMode::Solid, lang.tr("Solid fill"));
+        if mode != before {
+            let fill = match mode {
+                AreaStyleMode::Auto => "auto",
+                AreaStyleMode::None => "none",
+                AreaStyleMode::Solid => "#FFFFFF",
+            };
+            app.run_or_alert("chart.set", json!({"chart": id, "fill": fill}));
+        }
+        if mode == AreaStyleMode::Solid {
+            let current = st.fill.as_ref().and_then(|c| c.resolve(theme)).map(theme::color32).unwrap_or(Color32::WHITE);
+            ui.horizontal(|ui| {
+                ui.label(lang.tr("Color"));
+                paint_color_swatch(ui, current);
+                ui.menu_button(lang.tr("Color…"), |ui| {
+                    if let Some(c) = crate::widgets::color_palette_fixed(ui, &theme.colors, lang.tr("Automatic")) {
+                        app.run_or_alert("chart.set", json!({"chart": id, "fill": if c == "none" { "auto" } else { c.as_str() }}));
+                        ui.close();
+                    }
+                });
+            });
+        }
+    });
+}
+
+/// Draws the Border section of Format Chart Area (Automatic, No line, Solid line + Color & Width).
+fn format_chart_border(
+    app: &mut SheetApp,
+    ui: &mut Ui,
+    chart: &gridcraft_engine::model::Chart,
+    theme: &gridcraft_engine::model::Theme,
+    lang: crate::i18n::Language,
+) {
+    let id = chart.id;
+    let st = &chart.area_style;
+    ui.collapsing(lang.tr("Border"), |ui| {
+        let mut mode = if st.no_line {
+            AreaStyleMode::None
+        } else if st.line_color.is_some() || st.line_width.is_some() {
+            AreaStyleMode::Solid
+        } else {
+            AreaStyleMode::Auto
+        };
+        let before = mode;
+        ui.radio_value(&mut mode, AreaStyleMode::Auto, lang.tr("Automatic"));
+        ui.radio_value(&mut mode, AreaStyleMode::None, lang.tr("No line"));
+        ui.radio_value(&mut mode, AreaStyleMode::Solid, lang.tr("Solid line"));
+        if mode != before {
+            let border = match mode {
+                AreaStyleMode::Auto => "auto",
+                AreaStyleMode::None => "none",
+                AreaStyleMode::Solid => "#D9D9D9",
+            };
+            app.run_or_alert("chart.set", json!({"chart": id, "border": border}));
+        }
+        if mode == AreaStyleMode::Solid {
+            let current = st.line_color.as_ref().and_then(|c| c.resolve(theme)).map(theme::color32).unwrap_or(Color32::from_rgb(0xD9, 0xD9, 0xD9));
+            ui.horizontal(|ui| {
+                ui.label(lang.tr("Color"));
+                paint_color_swatch(ui, current);
+                ui.menu_button(lang.tr("Color…"), |ui| {
+                    if let Some(c) = crate::widgets::color_palette_fixed(ui, &theme.colors, lang.tr("Automatic")) {
+                        app.run_or_alert("chart.set", json!({"chart": id, "border": if c == "none" { "auto" } else { c.as_str() }}));
+                        ui.close();
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                let label = ui.label(lang.tr("Width"));
+                let draft = egui::Id::unique(("gridcraft.chart_border_width_draft", id));
+                let current_w = st.line_width.unwrap_or(0.75);
+                let mut w = ui.data_mut(|d| d.get_temp::<f32>(draft)).unwrap_or(current_w);
+                let r = ui.add(egui::DragValue::new(&mut w).speed(0.25).range(0.25..=20.0).suffix(" pt")).labelled_by(label.id);
+                if r.drag_stopped() || r.lost_focus() {
+                    ui.data_mut(|d| d.remove::<f32>(draft));
+                    if !crate::framework::escape_pressed(ui.ctx()) && (w - current_w).abs() > 1e-4 {
+                        app.run_or_alert("chart.set", json!({"chart": id, "borderWidth": w}));
+                    }
+                } else if r.dragged() || r.has_focus() {
+                    ui.data_mut(|d| d.insert_temp(draft, w));
+                } else {
+                    ui.data_mut(|d| d.remove::<f32>(draft));
+                }
+            });
+        }
+    });
+}
+
+/// Renders the X/Y axis formatting sections for cartesian/statistical charts, labelling axes by
+/// visual orientation and hiding rotation/alignment controls where the chart renderer ignores them.
+fn format_chart_axes(app: &mut SheetApp, ui: &mut Ui, chart: &gridcraft_chart::Chart, id: u32, expand_axis: Option<crate::grid::ChartAxisTarget>) {
+    let lang = crate::i18n::current(ui.ctx());
+    let horizontal_bars = matches!(
+        chart.kind,
+        gridcraft_chart::ChartKind::BarClustered | gridcraft_chart::ChartKind::BarStacked | gridcraft_chart::ChartKind::BarStacked100
+    );
+    let numeric_x =
+        matches!(chart.kind, gridcraft_chart::ChartKind::Scatter | gridcraft_chart::ChartKind::ScatterLines | gridcraft_chart::ChartKind::Bubble);
+    let supports_x_rot_align = !horizontal_bars && !numeric_x;
+    let (x_title, y_title) = if horizontal_bars { ("Vertical Axis", "Horizontal Axis") } else { ("Horizontal Axis", "Vertical Axis") };
+
+    let x_header = egui::CollapsingHeader::new(lang.tr(x_title))
+        .id_salt(("gridcraft.chart_x_axis", id))
+        .open(if expand_axis == Some(crate::grid::ChartAxisTarget::X) { Some(true) } else { None });
+    x_header.show(ui, |ui| {
+        let mut show = !chart.x_axis.hide_labels;
+        if ui.checkbox(&mut show, lang.tr("Show labels")).changed() {
+            app.run_or_alert("chart.set", json!({"chart": id, "xAxisHideLabels": !show}));
+        }
+        ui.horizontal(|ui| {
+            let lbl = ui.label(lang.tr("Font size:"));
+            let draft = egui::Id::unique(("gridcraft.chart_x_font_size_draft", id));
+            let cur_sz = chart.x_axis.font_size.unwrap_or(9.0);
+            if let Some(sz) = chart_drag_f32(ui, draft, cur_sz, 4.0..=72.0, 0.5, " pt", lbl.id) {
+                app.run_or_alert("chart.set", json!({"chart": id, "xAxisFontSize": sz}));
+            }
+            if ui.selectable_label(chart.x_axis.font_size.is_none(), lang.tr("Auto")).clicked() && chart.x_axis.font_size.is_some() {
+                ui.data_mut(|d| d.remove::<f32>(draft));
+                app.run_or_alert("chart.set", json!({"chart": id, "xAxisFontSize": Json::Null}));
+            }
+        });
+        if supports_x_rot_align {
+            let deg_draft = egui::Id::unique(("gridcraft.chart_x_rot_draft", id));
+            ui.label(lang.tr("Text direction:"));
+            ui.horizontal_wrapped(|ui| {
+                let rot = chart.x_axis.rotation;
+                if ui.selectable_label(rot.is_none(), lang.tr("Auto")).clicked() && rot.is_some() {
+                    ui.data_mut(|d| d.remove::<(i32, bool)>(deg_draft));
+                    app.run_or_alert("chart.set", json!({"chart": id, "xAxisRotation": Json::Null}));
+                }
+                for (label, deg) in [("Horizontal (0°)", 0.0f32), ("Angled (-45°)", -45.0), ("Vertical (-90°)", -90.0), ("Rotated (90°)", 90.0)] {
+                    let active = rot.is_some_and(|r| (r - deg).abs() < 0.5);
+                    if ui.selectable_label(active, lang.tr(label)).clicked() && !active {
+                        ui.data_mut(|d| d.remove::<(i32, bool)>(deg_draft));
+                        app.run_or_alert("chart.set", json!({"chart": id, "xAxisRotation": deg}));
+                    }
+                }
+            });
+            let base_deg = chart.x_axis.rotation.unwrap_or(0.0).round() as i32;
+            let (mut deg, mut dirty) = ui.data_mut(|d| d.get_temp::<(i32, bool)>(deg_draft)).unwrap_or((base_deg, false));
+            let prev_deg = deg;
+            let sl = ui.add(egui::Slider::new(&mut deg, -90..=90).suffix("°").text(lang.tr("Angle")));
+            if sl.changed() || deg != prev_deg {
+                dirty = true;
+            }
+            if sl.drag_stopped() || sl.clicked() || sl.lost_focus() {
+                ui.data_mut(|d| d.remove::<(i32, bool)>(deg_draft));
+                if dirty && !crate::framework::escape_pressed(ui.ctx()) && chart.x_axis.rotation.is_none_or(|r| (r - deg as f32).abs() >= 0.5) {
+                    app.run_or_alert("chart.set", json!({"chart": id, "xAxisRotation": deg}));
+                }
+            } else if sl.dragged() || sl.has_focus() {
+                ui.data_mut(|d| d.insert_temp(deg_draft, (deg, dirty)));
+            } else {
+                ui.data_mut(|d| d.remove::<(i32, bool)>(deg_draft));
+            }
+            ui.horizontal(|ui| {
+                ui.label(lang.tr("Alignment:"));
+                let cur = chart.x_axis.align.unwrap_or(gridcraft_chart::AxisLabelAlign::Center);
+                for (label, val, variant) in [
+                    ("Left", "left", gridcraft_chart::AxisLabelAlign::Left),
+                    ("Center", "center", gridcraft_chart::AxisLabelAlign::Center),
+                    ("Right", "right", gridcraft_chart::AxisLabelAlign::Right),
+                ] {
+                    if ui.selectable_label(cur == variant, lang.tr(label)).clicked() && cur != variant {
+                        app.run_or_alert("chart.set", json!({"chart": id, "xAxisAlign": val}));
+                    }
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            let lbl = ui.label(lang.tr("Interval:"));
+            let draft = egui::Id::unique(("gridcraft.chart_x_skip_draft", id));
+            if ui.selectable_label(chart.x_axis.tick_label_skip.is_none(), lang.tr("Auto")).clicked() && chart.x_axis.tick_label_skip.is_some() {
+                ui.data_mut(|d| d.remove::<u32>(draft));
+                app.run_or_alert("chart.set", json!({"chart": id, "xAxisLabelSkip": Json::Null}));
+            }
+            if ui.selectable_label(chart.x_axis.tick_label_skip == Some(1), lang.tr("All")).clicked() && chart.x_axis.tick_label_skip != Some(1) {
+                ui.data_mut(|d| d.remove::<u32>(draft));
+                app.run_or_alert("chart.set", json!({"chart": id, "xAxisLabelSkip": 1}));
+            }
+            let cur_skip = chart.x_axis.tick_label_skip.unwrap_or(1);
+            if let Some(skip) = chart_drag_u32(ui, draft, cur_skip, 1..=100, "Every ", lbl.id) {
+                app.run_or_alert("chart.set", json!({"chart": id, "xAxisLabelSkip": skip}));
+            }
+        });
+    });
+
+    let y_header = egui::CollapsingHeader::new(lang.tr(y_title))
+        .id_salt(("gridcraft.chart_y_axis", id))
+        .open(if expand_axis == Some(crate::grid::ChartAxisTarget::Y) { Some(true) } else { None });
+    y_header.show(ui, |ui| {
+        let mut show = !chart.y_axis.hide_labels;
+        if ui.checkbox(&mut show, lang.tr("Show labels")).changed() {
+            app.run_or_alert("chart.set", json!({"chart": id, "yAxisHideLabels": !show}));
+        }
+        ui.horizontal(|ui| {
+            let lbl = ui.label(lang.tr("Font size:"));
+            let draft = egui::Id::unique(("gridcraft.chart_y_font_size_draft", id));
+            let cur_sz = chart.y_axis.font_size.unwrap_or(9.0);
+            if let Some(sz) = chart_drag_f32(ui, draft, cur_sz, 4.0..=72.0, 0.5, " pt", lbl.id) {
+                app.run_or_alert("chart.set", json!({"chart": id, "yAxisFontSize": sz}));
+            }
+            if ui.selectable_label(chart.y_axis.font_size.is_none(), lang.tr("Auto")).clicked() && chart.y_axis.font_size.is_some() {
+                ui.data_mut(|d| d.remove::<f32>(draft));
+                app.run_or_alert("chart.set", json!({"chart": id, "yAxisFontSize": Json::Null}));
+            }
+        });
+    });
+}
+
+/// A chart floating-point `DragValue` buffered in per-chart draft state and committed once when the
+/// drag ends or focus leaves, matching the Size controls so dragging never floods undo history.
+fn chart_drag_f32(
+    ui: &mut Ui,
+    draft: egui::Id,
+    value: f32,
+    range: std::ops::RangeInclusive<f32>,
+    speed: f64,
+    suffix: &str,
+    labelled_by: egui::Id,
+) -> Option<f32> {
+    let mut current = ui.data_mut(|d| d.get_temp::<f32>(draft)).unwrap_or(value);
+    let r = ui.add(egui::DragValue::new(&mut current).speed(speed).range(range).suffix(suffix)).labelled_by(labelled_by);
+    if r.drag_stopped() || r.lost_focus() {
+        ui.data_mut(|d| d.remove::<f32>(draft));
+        if crate::framework::escape_pressed(ui.ctx()) || (current - value).abs() <= 0.01 { None } else { Some(current) }
+    } else if r.dragged() || r.has_focus() {
+        ui.data_mut(|d| d.insert_temp(draft, current));
+        None
+    } else {
+        ui.data_mut(|d| d.remove::<f32>(draft));
+        None
+    }
+}
+
+/// A chart integer `DragValue` buffered in per-chart draft state and committed once when the drag
+/// ends or focus leaves.
+fn chart_drag_u32(
+    ui: &mut Ui,
+    draft: egui::Id,
+    value: u32,
+    range: std::ops::RangeInclusive<u32>,
+    prefix: &str,
+    labelled_by: egui::Id,
+) -> Option<u32> {
+    let mut current = ui.data_mut(|d| d.get_temp::<u32>(draft)).unwrap_or(value);
+    let r = ui.add(egui::DragValue::new(&mut current).range(range).prefix(prefix)).labelled_by(labelled_by);
+    if r.drag_stopped() || r.lost_focus() {
         ui.data_mut(|d| d.remove::<u32>(draft));
         if crate::framework::escape_pressed(ui.ctx()) || current == value { None } else { Some(current) }
     } else if r.dragged() || r.has_focus() {

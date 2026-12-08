@@ -199,9 +199,13 @@ pub(crate) fn from_dml_chartex(dc: craft_drawingml::chart::Chart, root: Option<&
         by_rows: false,
         pivot: None,
         axis_number_formats: Default::default(),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: crate::chart::parse_area_style(root),
         user_shapes: Vec::new(),
+        plot_layout: None,
     })
 }
 
@@ -498,11 +502,16 @@ pub fn write_chartex(wb: &Workbook, si: usize, ch: &Chart, names: &mut Vec<Strin
     if let Some(p) = pos {
         let _ = write!(s, "<cx:legend pos=\"{p}\" align=\"ctr\" overlay=\"0\"/>");
     }
-    // A white chart area with a light border, like other charts.
-    let _ = write!(
-        s,
-        "</cx:chart><cx:spPr><a:solidFill><a:schemeClr val=\"bg1\"/></a:solidFill><a:ln w=\"9525\"><a:solidFill>{GREY}</a:solidFill></a:ln></cx:spPr></cx:chartSpace>"
-    );
+    if ch.area_style.is_default() {
+        // A white chart area with a light border, like other charts.
+        let _ = write!(
+            s,
+            "</cx:chart><cx:spPr><a:solidFill><a:schemeClr val=\"bg1\"/></a:solidFill><a:ln w=\"9525\"><a:solidFill>{GREY}</a:solidFill></a:ln></cx:spPr></cx:chartSpace>"
+        );
+    } else {
+        let sp = crate::chart::area_style_sp_pr(&ch.area_style, wb, "cx:spPr");
+        let _ = write!(s, "</cx:chart>{sp}</cx:chartSpace>");
+    }
     s
 }
 

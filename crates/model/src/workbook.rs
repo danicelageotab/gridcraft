@@ -1023,6 +1023,14 @@ impl Workbook {
                 });
                 v
             });
+            // A shape's linked cell (`<xdr:sp textlink="...">`).
+            let shapes = sh.shapes.iter().any(|sp| sp.text_link.as_deref().is_some_and(changes)).then(|| {
+                let mut v = sh.shapes.clone();
+                v.iter_mut().flat_map(|sp| sp.text_link.as_mut()).for_each(|t| {
+                    rewrite_text(t, &f);
+                });
+                v
+            });
             if cells.is_empty()
                 && cond_formats.is_none()
                 && validations.is_none()
@@ -1030,6 +1038,7 @@ impl Workbook {
                 && sparklines.is_none()
                 && pivots.is_none()
                 && controls.is_none()
+                && shapes.is_none()
             {
                 continue;
             }
@@ -1056,6 +1065,9 @@ impl Workbook {
             }
             if let Some(v) = controls {
                 sh.controls = v;
+            }
+            if let Some(v) = shapes {
+                sh.shapes = v;
             }
         }
     }
@@ -1681,6 +1693,46 @@ mod tests {
         assert_eq!(wb.sheets.get(3).and_then(|s| s.validations.first()).map(|v| v.f1.as_str()), Some("=Data!A1>0"));
         let f = wb.sheets.get(1).and_then(|s| s.cell(gridcraft_core::CellRef::new(0, 0))).and_then(|c| c.formula.clone()).ok_or("formula")?;
         assert_eq!(f.text(), "Data!A1+1");
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_references_rewrites_shape_text_link_and_keeps_untouched_sheets_shared() -> Result<(), Box<dyn std::error::Error>> {
+        let mut wb = Workbook::new();
+        let mut other = Sheet::new("Other");
+        other.shapes.push(crate::Shape {
+            id: 1,
+            kind: crate::ShapeKind::TextBox,
+            anchor: crate::Anchor::default(),
+            fill: crate::Color::Auto,
+            line: crate::Color::Auto,
+            text: String::new(),
+            text_link: Some("Sheet1!A1".into()),
+            format: Default::default(),
+            rotation: 0.0,
+            math: Default::default(),
+        });
+        wb.sheets.push(Arc::new(other));
+        let mut untouched = Sheet::new("Untouched");
+        untouched.shapes.push(crate::Shape {
+            id: 2,
+            kind: crate::ShapeKind::TextBox,
+            anchor: crate::Anchor::default(),
+            fill: crate::Color::Auto,
+            line: crate::Color::Auto,
+            text: "Plain".into(),
+            text_link: None,
+            format: Default::default(),
+            rotation: 0.0,
+            math: Default::default(),
+        });
+        wb.sheets.push(Arc::new(untouched));
+        let snapshot = wb.clone();
+        wb.rewrite_references(&|_, e| gridcraft_formula::adjust::rename_sheet(e, "Sheet1", "Source Data"));
+        assert!(Arc::ptr_eq(&wb.sheets[0], &snapshot.sheets[0]));
+        assert!(!Arc::ptr_eq(&wb.sheets[1], &snapshot.sheets[1]));
+        assert!(Arc::ptr_eq(&wb.sheets[2], &snapshot.sheets[2]));
+        assert_eq!(wb.sheets[1].shapes[0].text_link.as_deref(), Some("'Source Data'!A1"));
         Ok(())
     }
 

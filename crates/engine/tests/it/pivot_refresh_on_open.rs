@@ -250,3 +250,73 @@ fn saving_keeps_label_filters_and_the_refresh_on_open() {
         assert_eq!(report(&again), report(&opened), "{source}");
     }
 }
+
+#[test]
+fn refresh_on_open_keeps_single_value_pivot_chart_series_styles() {
+    use gridcraft_model::{Color, DataLabelPos, DataLabels};
+    let mut s = Session::new();
+    s.new_workbook();
+    let mut values = vec![json!(["Name", "Score", "Amount"])];
+    values.extend(RECORDS.iter().map(|(n, sc, a)| json!([n, sc.to_string(), a.to_string()])));
+    s.execute("range.setValues", json!({"range": "A1", "values": values})).unwrap();
+    s.execute(
+        "insert.pivotTable",
+        json!({"source": "Sheet1!$A$1:$C$7", "destination": "Sheet1!F1", "rows": ["Name"], "values": [{"field": "Amount", "func": "sum"}]}),
+    )
+    .unwrap();
+    s.execute("insert.pivotChart", json!({"pivot": "F1"})).unwrap();
+    {
+        let d = s.doc_mut().unwrap();
+        let ch = std::sync::Arc::make_mut(&mut d.wb).sheet_mut(0).unwrap().charts.last_mut().unwrap();
+        let ser = &mut ch.series[0];
+        ser.color = Some(Color::Rgb(0xD4E9B1));
+        ser.line_color = Some(Color::Rgb(0x93C83D));
+        ser.data_labels = Some(DataLabels { show_val: true, pos: DataLabelPos::InsideEnd, ..Default::default() });
+    }
+    let saved = io::save_bytes(&s.doc().unwrap().wb, "r.xlsx").unwrap();
+    // Excel caches "Total" as the single-value PivotChart series name even when the report
+    // header holds the value field caption ("Sum of Amount"); plot_cached turns that into a
+    // literal "Total" before refresh_on_open rebuilds the chart.
+    let bytes = edit_parts(&saved, "xl/charts/chart", |x| x.replace("<c:v>Sum of Amount</c:v>", "<c:v>Total</c:v>"));
+    let (wb, dirty, warnings) = open(&bytes);
+    assert!(!dirty && warnings.is_empty(), "{warnings:?}");
+    let ch = &wb.sheet(0).unwrap().charts[0];
+    assert_eq!(ch.series.len(), 1);
+    assert_eq!(ch.series[0].color, Some(Color::Rgb(0xD4E9B1)));
+    assert_eq!(ch.series[0].line_color, Some(Color::Rgb(0x93C83D)));
+    assert_eq!(ch.series[0].data_labels.as_ref().map(|d| d.pos), Some(DataLabelPos::InsideEnd));
+    // A subsequent interactive refresh keeps the styling too.
+    let mut wb2 = wb.clone();
+    gridcraft_engine::pivot::refresh(&mut wb2, 0, 0, true).unwrap();
+    let ser2 = &wb2.sheet(0).unwrap().charts[0].series[0];
+    assert_eq!(ser2.color, Some(Color::Rgb(0xD4E9B1)));
+    assert_eq!(ser2.line_color, Some(Color::Rgb(0x93C83D)));
+    assert_eq!(ser2.data_labels.as_ref().map(|d| d.pos), Some(DataLabelPos::InsideEnd));
+}
+
+#[test]
+fn refresh_on_open_keeps_single_value_pivot_chart_styles_when_row_item_is_named_total() {
+    use gridcraft_model::Color;
+    let mut s = Session::new();
+    s.new_workbook();
+    let values = vec![json!(["Name", "Amount"]), json!(["Total", "10"]), json!(["Alpha", "20"]), json!(["Beta", "30"])];
+    s.execute("range.setValues", json!({"range": "A1", "values": values})).unwrap();
+    s.execute(
+        "insert.pivotTable",
+        json!({"source": "Sheet1!$A$1:$B$4", "destination": "Sheet1!E1", "rows": ["Name"], "values": [{"field": "Amount", "func": "sum"}]}),
+    )
+    .unwrap();
+    s.execute("insert.pivotChart", json!({"pivot": "E1"})).unwrap();
+    {
+        let d = s.doc_mut().unwrap();
+        let ch = std::sync::Arc::make_mut(&mut d.wb).sheet_mut(0).unwrap().charts.last_mut().unwrap();
+        ch.series[0].color = Some(Color::Rgb(0xD4E9B1));
+    }
+    let saved = io::save_bytes(&s.doc().unwrap().wb, "r.xlsx").unwrap();
+    let bytes = edit_parts(&saved, "xl/charts/chart", |x| x.replace("<c:v>Sum of Amount</c:v>", "<c:v>Total</c:v>"));
+    let (wb, dirty, warnings) = open(&bytes);
+    assert!(!dirty && warnings.is_empty(), "{warnings:?}");
+    let ch = &wb.sheet(0).unwrap().charts[0];
+    assert_eq!(ch.series.len(), 1);
+    assert_eq!(ch.series[0].color, Some(Color::Rgb(0xD4E9B1)));
+}

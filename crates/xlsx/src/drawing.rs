@@ -899,6 +899,7 @@ fn read_shape(obj: &El, anchor: Anchor, grouped: bool) -> Option<Shape> {
             fill: Color::Auto,
             line: ink,
             text,
+            text_link: None,
             format: Default::default(),
             rotation: 0.0,
             math: Default::default(),
@@ -915,10 +916,11 @@ fn read_shape(obj: &El, anchor: Anchor, grouped: bool) -> Option<Shape> {
         .unwrap_or_default();
     let line = ln.and_then(|l| l.child("solidFill")).and_then(dml_color).unwrap_or_default();
     let text = tb.map(|tb| if has_math { math_body_text(tb) } else { body_text(tb) }).unwrap_or_default();
+    let text_link = obj.attr("textlink").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let mut format = read_text_format(obj.child("txBody"));
     format.no_line = ln.is_some_and(|l| l.child("noFill").is_some());
     let rotation = xfrm_rotation_deg(obj);
-    Some(Shape { id: 0, kind, anchor, fill, line, text, format, rotation, math: Default::default() })
+    Some(Shape { id: 0, kind, anchor, fill, line, text, text_link, format, rotation, math: Default::default() })
 }
 
 /// A shape's text formatting: vertical anchor (`a:bodyPr anchor`), the first paragraph's
@@ -1812,9 +1814,10 @@ fn write_obj(s: &mut String, theme: &Theme, o: &Obj<'_>, id: usize, name: Option
                 ShapeKind::TextBox | ShapeKind::WordArt | ShapeKind::Equation => ("rect", true),
                 ShapeKind::Icon | ShapeKind::Ink => ("rect", false),
             };
+            let textlink = sh.text_link.as_deref().map(esc_attr).unwrap_or_default();
             let _ = write!(
                 s,
-                "<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr><xdr:cNvPr id=\"{id}\" name=\"{}\"/><xdr:cNvSpPr{}/></xdr:nvSpPr><xdr:spPr>{}<a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>",
+                "<xdr:sp macro=\"\" textlink=\"{textlink}\"><xdr:nvSpPr><xdr:cNvPr id=\"{id}\" name=\"{}\"/><xdr:cNvSpPr{}/></xdr:nvSpPr><xdr:spPr>{}<a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>",
                 object_name("Shape"),
                 if tx { " txBox=\"1\"" } else { "" },
                 xfrm("a:xfrm", transform)

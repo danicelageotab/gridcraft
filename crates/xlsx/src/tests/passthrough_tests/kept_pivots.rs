@@ -243,9 +243,13 @@ fn a_renamed_pivot_table_a_pivot_chart_names_is_not_kept() {
         by_rows: false,
         pivot: Some("Data!P1".into()),
         axis_number_formats: Default::default(),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        plot_layout: None,
     });
     sheet.pivots[0].name = "Renamed".into();
     let (saved, report) = crate::write_xlsx_named_with(&wb, crate::XlsxKind::Workbook, "Book.xlsx", Default::default()).unwrap();
