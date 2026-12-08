@@ -590,6 +590,16 @@ fn chart_manual_layout_reads_and_roundtrips() {
     assert!(ml2.inner && ml2.x_edge && ml2.y_edge);
     assert!((ml2.w.unwrap() - ml.w.unwrap()).abs() < 1e-9);
     assert!((ml2.h.unwrap() - ml.h.unwrap()).abs() < 1e-9);
+
+    // Degenerate / non-finite manualLayout values are not serialized into an empty manualLayout.
+    let mut bad = back.sheets[0].charts[0].clone();
+    bad.plot_layout =
+        Some(gridcraft_model::PlotAreaLayout { x: Some(f64::NAN), y: None, w: Some(0.0), h: Some(-1.0), inner: true, ..Default::default() });
+    let mut wb_bad = Workbook::new();
+    wb_bad.sheet_mut(0).unwrap().charts.push(bad);
+    let saved_bad = crate::write_xlsx(&wb_bad).unwrap();
+    let (back_bad, _) = crate::read_xlsx(&saved_bad).unwrap();
+    assert!(back_bad.sheets[0].charts[0].plot_layout.is_none());
 }
 
 #[test]

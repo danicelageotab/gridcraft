@@ -3197,6 +3197,7 @@ name = "gridcraft-xlsx"
 version = "0.20.0"
 dependencies = [
  "craft-cfb",
+ "craft-codepage",
  "craft-csv",
  "craft-drawingml",
  "craft-math",

@@ -408,21 +408,6 @@ pub(super) fn wraps_across_column(align: gridcraft_engine::model::Alignment) -> 
     align.rotation == 0 && (align.wrap || align.h == HAlign::Justify)
 }
 
-/// Stacks characters vertically, one per line, for Excel's vertical text (`textRotation="255"`).
-fn stack_vertical_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len().saturating_mul(2));
-    for ch in text.chars() {
-        if matches!(ch, '\r' | '\n') {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push(ch);
-    }
-    out
-}
-
 /// Room along the writing direction: the row height for upright (±90°) text, measured in Excel;
 /// the horizontal span for every other angle, which is unmeasured, and for stacked text.
 pub(super) fn text_extent(width: f32, height: f32, rotation: i16) -> f32 {
@@ -798,7 +783,7 @@ struct StackedCellText<'a> {
 
 /// Paints vertical stacked text (`textRotation == 255`, one grapheme cluster per line).
 fn paint_stacked_vertical_text(p: &Painter, s: StackedCellText<'_>, bold_dx: impl Fn(f32) -> f32) {
-    let stacked = stack_vertical_text(s.text);
+    let stacked = gridcraft_engine::display::stack_vertical_text(s.text);
     if stacked.is_empty() {
         return;
     }
@@ -919,7 +904,7 @@ fn paint_borders(q: &mut QuadrantPaint<'_>, looks: &[(CellRef, Rect, Look, Optio
             }
         }
         // Background error checking: a number stored as text gets Excel's green corner (#1994).
-        if !sh.show_formulas && sh.cell(*c).and_then(gridcraft_engine::cmd::formulas::number_stored_as_text).is_some() {
+        if !sh.show_formulas && gridcraft_engine::cmd::formulas::number_stored_as_text(sh, *c).is_some() {
             let s = 6.0 * z.max(0.7);
             p.add(egui::Shape::convex_polygon(
                 vec![rect.left_top(), pos2(rect.left() + s, rect.top()), pos2(rect.left(), rect.top() + s)],

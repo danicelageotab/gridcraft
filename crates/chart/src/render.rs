@@ -18,6 +18,7 @@ mod table;
 mod trend;
 
 use cartesian::{cartesian, scatter};
+pub use frame::ChartRegions;
 use frame::{Bx, axis_titles, chart_title};
 use kinds::{box_whisker, doughnut, funnel, histogram, pareto, pie, radar, stock, treemap, waterfall};
 use legend::draw_legend;
@@ -55,6 +56,7 @@ pub(crate) const MAX_WEDGES: usize = 2_048;
 struct Ctx<'a> {
     out: Vec<Prim>,
     m: &'a dyn Measure,
+    regions: ChartRegions,
 }
 
 #[cfg(test)]
@@ -370,11 +372,16 @@ pub fn render(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure) 
 
 /// [`render`] with interface strings supplied by the UI.
 pub fn render_with_labels(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure, labels: &ChartLabels<'_>) -> Vec<Prim> {
+    render_with_regions(chart, data, w, h, m, labels).0
+}
+
+/// [`render_with_labels`] plus interactive sub-element hit-test regions in chart coordinates.
+pub fn render_with_regions(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure, labels: &ChartLabels<'_>) -> (Vec<Prim>, ChartRegions) {
     if !(w.is_finite() && h.is_finite()) || w < 1.0 || h < 1.0 || w > 1e7 || h > 1e7 {
-        return vec![];
+        return (vec![], ChartRegions::default());
     }
     let data = sanitized(data);
-    let mut ctx = Ctx { out: Vec::new(), m };
+    let mut ctx = Ctx { out: Vec::new(), m, regions: ChartRegions::default() };
     draw_area_frame(&mut ctx, chart, &data, w, h);
     let pad = (w.min(h) * 0.04).clamp(2.0, 10.0);
     let mut area = Bx { x: pad, y: pad, w: w - 2.0 * pad, h: h - 2.0 * pad };
@@ -397,51 +404,56 @@ pub fn render_with_labels(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &d
         draw_kind(&mut ctx, chart, &data, area);
     }
     draw_user_shapes(&mut ctx, chart, &data, w, h);
-    finalize(ctx.out, w, h)
+    let regions = ctx.regions;
+    (finalize(ctx.out, w, h), regions)
 }
 
 /// Applies `<c:plotArea><c:layout><c:manualLayout>` fractions to the chart canvas `(w, h)`.
 fn apply_plot_layout(ml: &gridcraft_model::PlotAreaLayout, w: f32, h: f32, auto: Bx) -> Bx {
-    let x = match ml.x {
-        Some(v) if v.is_finite() => {
+    let fin32 = |opt: Option<f64>| opt.filter(|v| v.is_finite()).map(|v| v as f32).filter(|v| v.is_finite());
+    let x = match fin32(ml.x) {
+        Some(v) => {
             if ml.x_edge {
-                (v as f32) * w
+                v * w
             } else {
-                auto.x + (v as f32) * w
+                auto.x + v * w
             }
         }
-        _ => auto.x,
+        None => auto.x,
     };
-    let y = match ml.y {
-        Some(v) if v.is_finite() => {
+    let y = match fin32(ml.y) {
+        Some(v) => {
             if ml.y_edge {
-                (v as f32) * h
+                v * h
             } else {
-                auto.y + (v as f32) * h
+                auto.y + v * h
             }
         }
-        _ => auto.y,
+        None => auto.y,
     };
-    let pw = match ml.w {
-        Some(v) if v.is_finite() && v > 0.0 => {
+    let pw = match fin32(ml.w).filter(|v| *v > 0.0) {
+        Some(v) => {
             if ml.w_edge {
-                (v as f32) * w - x
+                v * w - x
             } else {
-                (v as f32) * w
+                v * w
             }
         }
-        _ => auto.w,
+        None => auto.w,
     };
-    let ph = match ml.h {
-        Some(v) if v.is_finite() && v > 0.0 => {
+    let ph = match fin32(ml.h).filter(|v| *v > 0.0) {
+        Some(v) => {
             if ml.h_edge {
-                (v as f32) * h - y
+                v * h - y
             } else {
-                (v as f32) * h
+                v * h
             }
         }
-        _ => auto.h,
+        None => auto.h,
     };
+    if !(x.is_finite() && y.is_finite() && pw.is_finite() && ph.is_finite()) {
+        return auto;
+    }
     let x0 = x.clamp(0.0, w);
     let y0 = y.clamp(0.0, h);
     let x1 = (x + pw).clamp(x0, w);

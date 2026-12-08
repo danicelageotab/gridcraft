@@ -144,8 +144,30 @@ pub fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crat
     CellLook { style, fill, text_color, conditional }
 }
 
+/// Maximum grapheme clusters stacked vertically for `textRotation == 255`.
+pub const MAX_VERTICAL_GRAPHEMES: usize = 500;
+
+/// Stacks grapheme clusters vertically, one per line, for Excel's vertical text
+/// (`textRotation="255"`), stripping embedded line breaks and capping at [`MAX_VERTICAL_GRAPHEMES`].
+pub fn stack_vertical_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(MAX_VERTICAL_GRAPHEMES * 4).saturating_mul(2));
+    for g in unicode_segmentation::UnicodeSegmentation::graphemes(text, true)
+        .filter(|g| !g.bytes().all(|b| matches!(b, b'\r' | b'\n')))
+        .take(MAX_VERTICAL_GRAPHEMES)
+    {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(g);
+    }
+    out
+}
+
+/// Maximum formula evaluation work allowed when resolving a shape's `<xdr:sp textlink="...">`.
+const SHAPE_LINK_WORK: u64 = 256;
+
 /// Live displayed text of a worksheet shape: evaluates `<xdr:sp textlink="...">` against the
-/// workbook when present, falling back to the cached `sp.text` if empty or invalid.
+/// workbook with a bounded work budget, falling back to the cached `sp.text` if empty or invalid.
 pub fn shape_text<'a>(wb: &Workbook, sheet: usize, sp: &'a gridcraft_model::Shape) -> std::borrow::Cow<'a, str> {
     let Some(link) = sp.text_link.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return std::borrow::Cow::Borrowed(&sp.text);
@@ -154,27 +176,26 @@ pub fn shape_text<'a>(wb: &Workbook, sheet: usize, sp: &'a gridcraft_model::Shap
     if expr.is_empty() {
         return std::borrow::Cow::Borrowed(&sp.text);
     }
-    let val = gridcraft_calc::evaluate(wb, sheet, CellRef::default(), expr);
+    let (val, code) = match gridcraft_calc::evaluate_bounded(wb, sheet, CellRef::default(), expr, SHAPE_LINK_WORK) {
+        gridcraft_calc::Bounded::Areas(areas) => {
+            let Some(area) = areas.first() else { return std::borrow::Cow::Borrowed(&sp.text) };
+            let Some(sh) = wb.sheet(area.sheet) else { return std::borrow::Cow::Borrowed(&sp.text) };
+            let cell = area.range.start;
+            let code = wb.styles.get(sh.style_id(cell)).num_fmt.display_code(wb.region);
+            let code = (!code.eq_ignore_ascii_case("general")).then(|| code.to_string());
+            (sh.value(cell), code)
+        }
+        gridcraft_calc::Bounded::Value(v) => (v, None),
+        gridcraft_calc::Bounded::Exhausted => return std::borrow::Cow::Borrowed(&sp.text),
+    };
     if matches!(val, Value::Empty | Value::Error(_)) {
         return std::borrow::Cow::Borrowed(&sp.text);
     }
     if let Value::Text(t) = val {
         return if t.is_empty() { std::borrow::Cow::Borrowed(&sp.text) } else { std::borrow::Cow::Owned(t.to_string()) };
     }
-    let code = linked_cell_num_fmt(wb, sheet, expr);
     let formatted = format(&val, code.as_deref().unwrap_or("General"), wb).text;
     if formatted.is_empty() { std::borrow::Cow::Borrowed(&sp.text) } else { std::borrow::Cow::Owned(formatted) }
-}
-
-fn linked_cell_num_fmt(wb: &Workbook, sheet: usize, expr: &str) -> Option<String> {
-    let gridcraft_formula::Expr::Ref(r) = gridcraft_formula::parse(expr).ok()? else { return None };
-    let si = match r.sheet_name() {
-        Some(name) => wb.sheet_index(name)?,
-        None => sheet,
-    };
-    let sh = wb.sheet(si)?;
-    let code = wb.styles.get(sh.style_id(r.range().start)).num_fmt.display_code(wb.region);
-    (!code.eq_ignore_ascii_case("general")).then(|| code.to_string())
 }
 
 /// Initial grid text, before clipping and expansion of repeat fills. The grid selects the
@@ -275,6 +296,7 @@ pub fn edit_text(wb: &Workbook, sheet: &Sheet, c: CellRef) -> String {
     let Some(cell) = sheet.cell(c) else { return raw };
     if let Value::Text(t) = &cell.value
         && cell.formula.is_none()
+        && !sheet.in_pivot(c)
         && wb.styles.get(cell.style).num_fmt.as_str() != "@"
         && text_needs_quote_prefix(t, wb, wb.sheet_index(&sheet.name).unwrap_or_else(|| wb.active_sheet()))
     {
@@ -872,5 +894,12 @@ mod tests {
         // Empty or invalid target falls back to cached text.
         sp.text_link = Some("'Top & Bottom Performers'!Z99".into());
         assert_eq!(shape_text(&wb, 0, &sp), "**Stale cached");
+    }
+
+    #[test]
+    fn stack_vertical_text_keeps_graphemes_and_caps_length() {
+        assert_eq!(stack_vertical_text("e\u{0301}a\r\nb"), "e\u{0301}\na\nb");
+        let huge = "x".repeat(MAX_VERTICAL_GRAPHEMES + 200);
+        assert_eq!(stack_vertical_text(&huge).lines().count(), MAX_VERTICAL_GRAPHEMES);
     }
 }
