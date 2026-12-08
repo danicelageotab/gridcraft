@@ -205,6 +205,7 @@ pub(crate) fn from_dml_chartex(dc: craft_drawingml::chart::Chart, root: Option<&
         pivot_series_styles: Vec::new(),
         area_style: crate::chart::parse_area_style(root),
         user_shapes: Vec::new(),
+        plot_layout: None,
     })
 }
 

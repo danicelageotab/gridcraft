@@ -62,6 +62,7 @@ fn workbook(categories: &str, values: &str) -> Workbook {
         pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        plot_layout: None,
     });
     Workbook { sheets: vec![Arc::new(s)], ..Workbook::default() }
 }

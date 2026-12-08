@@ -1169,6 +1169,7 @@ mod tests {
                 pivot_series_styles: Default::default(),
                 area_style: Default::default(),
                 user_shapes: Default::default(),
+                plot_layout: None,
             }),
             ObjKind::Image => s.images.push(Image { id, anchor, data: Arc::new(vec![]), mime: String::new(), alt: String::new() }),
             ObjKind::Shape | ObjKind::Equation => s.shapes.push(Shape {
@@ -1178,6 +1179,7 @@ mod tests {
                 fill: Color::default(),
                 line: Color::default(),
                 text: String::new(),
+                text_link: None,
                 rotation: 0.0,
                 format: ShapeFormat::default(),
                 math: EquationCache::default(),

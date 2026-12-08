@@ -50,6 +50,7 @@ fn smooth_line_setting_round_trips() {
         pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        plot_layout: None,
     });
     let mut smooth_series = base_series.clone();
     smooth_series.smooth = true;
@@ -78,6 +79,7 @@ fn smooth_line_setting_round_trips() {
         pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
+        plot_layout: None,
     });
     wb.sheets = vec![Arc::new(s)];
     let bytes = write_xlsx(&wb).unwrap();

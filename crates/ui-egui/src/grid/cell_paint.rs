@@ -101,11 +101,15 @@ pub(super) struct MergedArea {
     pub(super) cols: (u32, u32),
 }
 
-/// The outline segments of merged area `m` drawn at `rect`: the top and left edges come from the
-/// first row's and first column's cells, the bottom and right edges from the last row's and last
-/// column's cells, one segment per visible cell (limited to the visible `rows` × `cols`).
+/// The outline segments of merged area `m` drawn at `rect`: an explicit conditional-format border
+/// on the merge anchor applies across that outer edge, otherwise each segment takes the edge cell's
+/// base style border (covered cells do not independently evaluate conditional formatting).
 pub(super) fn merged_edges(wb: &Workbook, si: usize, sh: &Sheet, geo: &Geo, area: MergedArea, cf: &mut CfCache) -> Vec<(BorderLine, [Pos2; 2])> {
     let MergedArea { m, rect, rows, cols } = area;
+    let anchor_cf = cf.look(wb, si, m.start).and_then(|l| l.style.map(|s| s.borders));
+    let edge = |c: CellRef, cf: &mut CfCache, side: fn(&gridcraft_engine::model::Borders) -> BorderLine, cf_side: Option<BorderLine>| {
+        if let Some(b) = cf_side.filter(|b| !b.is_none()) { b } else { side(&gridcraft_engine::display::base_style(wb, si, sh, c, cf).borders) }
+    };
     let mut out = Vec::new();
     let (cs, ce) = (m.start.col.max(cols.0), m.end.col.min(cols.1));
     for col in cs..=ce {
@@ -113,8 +117,8 @@ pub(super) fn merged_edges(wb: &Workbook, si: usize, sh: &Sheet, geo: &Geo, area
             continue;
         }
         let (x0, x1) = (geo.x(sh, col), geo.x_end(sh, col));
-        let top = look(wb, si, sh, CellRef::new(m.start.row, col), cf).0.style.borders.top;
-        let bottom = look(wb, si, sh, CellRef::new(m.end.row, col), cf).0.style.borders.bottom;
+        let top = edge(CellRef::new(m.start.row, col), cf, |b| b.top, anchor_cf.map(|b| b.top));
+        let bottom = edge(CellRef::new(m.end.row, col), cf, |b| b.bottom, anchor_cf.map(|b| b.bottom));
         out.push((top, [pos2(x0, rect.top()), pos2(x1, rect.top())]));
         out.push((bottom, [pos2(x0, rect.bottom()), pos2(x1, rect.bottom())]));
     }
@@ -124,8 +128,8 @@ pub(super) fn merged_edges(wb: &Workbook, si: usize, sh: &Sheet, geo: &Geo, area
             continue;
         }
         let (y0, y1) = (geo.y(sh, row), geo.y_end(sh, row));
-        let left = look(wb, si, sh, CellRef::new(row, m.start.col), cf).0.style.borders.left;
-        let right = look(wb, si, sh, CellRef::new(row, m.end.col), cf).0.style.borders.right;
+        let left = edge(CellRef::new(row, m.start.col), cf, |b| b.left, anchor_cf.map(|b| b.left));
+        let right = edge(CellRef::new(row, m.end.col), cf, |b| b.right, anchor_cf.map(|b| b.right));
         out.push((left, [pos2(rect.left(), y0), pos2(rect.left(), y1)]));
         out.push((right, [pos2(rect.right(), y0), pos2(rect.right(), y1)]));
     }

@@ -816,6 +816,40 @@ impl ChartAreaStyle {
     }
 }
 
+/// Explicit plot-area placement inside a chart (`<c:plotArea><c:layout><c:manualLayout>`),
+/// in fractions of the chart's width and height (`0.0..=1.0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlotAreaLayout {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub w: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub h: Option<f64>,
+    /// `true` when `<c:layoutTarget val="inner"/>` (size excludes axis labels).
+    #[serde(skip_serializing_if = "is_false_flag")]
+    pub inner: bool,
+    /// `true` when `<c:xMode val="edge"/>` (otherwise `factor`, the schema default).
+    #[serde(skip_serializing_if = "is_false_flag")]
+    pub x_edge: bool,
+    /// `true` when `<c:yMode val="edge"/>` (otherwise `factor`, the schema default).
+    #[serde(skip_serializing_if = "is_false_flag")]
+    pub y_edge: bool,
+    /// `true` when `<c:wMode val="edge"/>` (otherwise `factor`, the schema default).
+    #[serde(skip_serializing_if = "is_false_flag")]
+    pub w_edge: bool,
+    /// `true` when `<c:hMode val="edge"/>` (otherwise `factor`, the schema default).
+    #[serde(skip_serializing_if = "is_false_flag")]
+    pub h_edge: bool,
+}
+
+fn is_false_flag(v: &bool) -> bool {
+    !*v
+}
+
 /// Embedded chart-relative shape / text callout (`<c:userShapes>`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1166,6 +1200,9 @@ pub struct Chart {
     /// Chart-relative shapes / text callouts (`<c:userShapes>`).
     #[serde(default)]
     pub user_shapes: Vec<ChartUserShape>,
+    /// Manual plot-area layout (`<c:plotArea><c:layout><c:manualLayout>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plot_layout: Option<PlotAreaLayout>,
 }
 
 /// Whether a series of kind `b` can be drawn in a chart of kind `a` without making it a combo:
@@ -1406,6 +1443,9 @@ pub struct Shape {
     pub fill: Color,
     pub line: Color,
     pub text: String,
+    /// Optional worksheet cell reference (`<xdr:sp textlink="...">`) evaluated live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_link: Option<String>,
     /// Outline visibility and text formatting (DrawingML `a:ln`, `a:bodyPr`, `a:pPr`, `a:rPr`).
     #[serde(default)]
     pub format: ShapeFormat,
@@ -2204,6 +2244,7 @@ mod series_kind_tests {
             pivot_series_styles: Vec::new(),
             area_style: Default::default(),
             user_shapes: Vec::new(),
+            plot_layout: None,
         }
     }
 
@@ -2374,6 +2415,7 @@ mod tests {
             pivot_series_styles: Default::default(),
             area_style: Default::default(),
             user_shapes: Default::default(),
+            plot_layout: None,
         };
         let mut json = serde_json::to_value(&chart).expect("serialize chart");
         json.as_object_mut().expect("chart object").remove("hole_size");

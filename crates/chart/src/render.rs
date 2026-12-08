@@ -57,6 +57,8 @@ struct Ctx<'a> {
     out: Vec<Prim>,
     m: &'a dyn Measure,
     regions: ChartRegions,
+    /// Inner plot rectangle from `<c:plotArea><c:layout><c:manualLayout>` with `layoutTarget="inner"`.
+    inner_plot: Option<Bx>,
 }
 
 #[cfg(test)]
@@ -381,7 +383,7 @@ pub fn render_with_regions(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &
         return (vec![], ChartRegions::default());
     }
     let data = sanitized(data);
-    let mut ctx = Ctx { out: Vec::new(), m, regions: ChartRegions::default() };
+    let mut ctx = Ctx { out: Vec::new(), m, regions: ChartRegions::default(), inner_plot: None };
     draw_area_frame(&mut ctx, chart, &data, w, h);
     let pad = (w.min(h) * 0.04).clamp(2.0, 10.0);
     let mut area = Bx { x: pad, y: pad, w: w - 2.0 * pad, h: h - 2.0 * pad };
@@ -404,6 +406,20 @@ pub fn render_with_regions(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &
     if !entries.is_empty() && area.ok() {
         area = draw_legend(&mut ctx, &entries, chart.legend, area);
     }
+    if let Some(ml) = &chart.plot_layout
+        && let Some(bx) = apply_plot_layout(ml, w, h, area)
+    {
+        if ml.inner {
+            ctx.inner_plot = Some(bx);
+            let x0 = area.x.min(bx.x);
+            let y0 = area.y.min(bx.y);
+            let x1 = area.right().max(bx.right());
+            let y1 = area.bottom().max(bx.bottom());
+            area = Bx { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+        } else {
+            area = bx;
+        }
+    }
     if area.ok() && !data.series.is_empty() {
         draw_kind(&mut ctx, chart, &data, area);
     }
@@ -412,15 +428,76 @@ pub fn render_with_regions(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &
     (finalize(ctx.out, w, h), regions)
 }
 
+/// Applies `<c:plotArea><c:layout><c:manualLayout>` fractions (ECMA-376: `x,y ∈ [-1, 1]`,
+/// `w,h ∈ (0, 1]`) to the chart canvas `(w, h)`.
+fn apply_plot_layout(ml: &gridcraft_model::PlotAreaLayout, w: f32, h: f32, auto: Bx) -> Option<Bx> {
+    let coord = |opt: Option<f64>| opt.filter(|v| v.is_finite() && (-1.0..=1.0).contains(v)).map(|v| v as f32);
+    let extent = |opt: Option<f64>| opt.filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0).map(|v| v as f32);
+    let (mx, my, mw, mh) = (coord(ml.x), coord(ml.y), extent(ml.w), extent(ml.h));
+    if mx.is_none() && my.is_none() && mw.is_none() && mh.is_none() {
+        return None;
+    }
+    let x = match mx {
+        Some(v) => {
+            if ml.x_edge {
+                v * w
+            } else {
+                auto.x + v * w
+            }
+        }
+        None => auto.x,
+    };
+    let y = match my {
+        Some(v) => {
+            if ml.y_edge {
+                v * h
+            } else {
+                auto.y + v * h
+            }
+        }
+        None => auto.y,
+    };
+    let pw = match mw {
+        Some(v) => {
+            if ml.w_edge {
+                v * w - x
+            } else {
+                v * w
+            }
+        }
+        None => auto.w,
+    };
+    let ph = match mh {
+        Some(v) => {
+            if ml.h_edge {
+                v * h - y
+            } else {
+                v * h
+            }
+        }
+        None => auto.h,
+    };
+    if !(x.is_finite() && y.is_finite() && pw.is_finite() && ph.is_finite()) {
+        return None;
+    }
+    let x0 = x.clamp(0.0, w);
+    let y0 = y.clamp(0.0, h);
+    let x1 = (x + pw).clamp(x0, w);
+    let y1 = (y + ph).clamp(y0, h);
+    let bx = Bx { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    bx.ok().then_some(bx)
+}
+
 fn draw_kind(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
     use ChartKind::*;
+    let non_cart = ctx.inner_plot.unwrap_or(area);
     match chart.kind {
-        Pie => pie(ctx, chart, data, area, 0.0, false),
-        Doughnut => doughnut(ctx, chart, data, area),
-        Sunburst => pie(ctx, chart, data, area, 0.2, true),
-        Treemap => treemap(ctx, chart, data, area),
-        Funnel => funnel(ctx, chart, data, area),
-        Radar => radar(ctx, chart, data, area),
+        Pie => pie(ctx, chart, data, non_cart, 0.0, false),
+        Doughnut => doughnut(ctx, chart, data, non_cart),
+        Sunburst => pie(ctx, chart, data, non_cart, 0.2, true),
+        Treemap => treemap(ctx, chart, data, non_cart),
+        Funnel => funnel(ctx, chart, data, non_cart),
+        Radar => radar(ctx, chart, data, non_cart),
         _ => {
             let area = axis_titles(ctx, chart, area);
             if !area.ok() {

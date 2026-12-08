@@ -405,7 +405,7 @@ impl CellTextInput<'_> {
 }
 
 pub(super) fn wraps_across_column(align: gridcraft_engine::model::Alignment) -> bool {
-    matches!(align.rotation, 0 | 255) && (align.wrap || align.h == HAlign::Justify)
+    align.rotation == 0 && (align.wrap || align.h == HAlign::Justify)
 }
 
 /// Room along the writing direction: the row height for upright (±90°) text, measured in Excel;
@@ -585,6 +585,29 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
     let rotated = st.align.rotation != 0 && st.align.rotation != 255;
     let rich = sh.cell(c).and_then(|cell| wb.cell_runs(cell)).filter(|r| r.text_matches(&text));
     let bold_dx = |size: f32| if rich.is_none() { bold_dx(size) } else { 0.0 };
+    if st.align.rotation == 255 {
+        paint_stacked_vertical_text(
+            p,
+            StackedCellText {
+                text: &text,
+                font,
+                color,
+                direction,
+                halign,
+                valign: st.align.v,
+                shrink: st.align.shrink,
+                rect: *rect,
+                text_left,
+                avail_w,
+                pad,
+                indent,
+                z,
+                slant,
+            },
+            bold_dx,
+        );
+        return;
+    }
     // Rotated text wraps along its own direction (below), not across the column width.
     if wraps_across_column(st.align) {
         let wrap_w = (rect.width() - 2.0 * pad - indent).max(4.0);
@@ -739,6 +762,60 @@ fn paint_rotated_galley(cp: &Painter, pos: Pos2, galley: std::sync::Arc<egui::Ga
     let mut shape = egui::epaint::TextShape::new(pos, galley, color);
     shape.angle = angle;
     cp.add(shape);
+}
+
+struct StackedCellText<'a> {
+    text: &'a str,
+    font: FontId,
+    color: Color32,
+    direction: egui::epaint::text::TextDirection,
+    halign: HAlign,
+    valign: VAlign,
+    shrink: bool,
+    rect: Rect,
+    text_left: f32,
+    avail_w: f32,
+    pad: f32,
+    indent: f32,
+    z: f32,
+    slant: bool,
+}
+
+/// Paints vertical stacked text (`textRotation == 255`, one grapheme cluster per line).
+fn paint_stacked_vertical_text(p: &Painter, s: StackedCellText<'_>, bold_dx: impl Fn(f32) -> f32) {
+    let stacked = gridcraft_engine::display::stack_vertical_text(s.text);
+    if stacked.is_empty() {
+        return;
+    }
+    let layout_stacked = |font: &FontId| {
+        let mut job = cell_job(stacked.clone(), font.clone(), s.color, f32::INFINITY, s.slant);
+        job.direction = s.direction;
+        job.halign_min_is_start = false;
+        job.halign = egui::Align::Center;
+        p.layout_job(job)
+    };
+    let mut used_font = s.font;
+    let mut galley = layout_stacked(&used_font);
+    if s.shrink {
+        let avail_h = (s.rect.height() - 2.0 * s.pad).max(1.0);
+        let avail_w = (s.avail_w - 2.0 * s.pad - s.indent).max(1.0);
+        let h_scale = if galley.size().y > avail_h { avail_h / galley.size().y } else { 1.0 };
+        let w_scale = if galley.size().x > avail_w { avail_w / galley.size().x } else { 1.0 };
+        let scale = h_scale.min(w_scale);
+        if scale < 1.0 {
+            used_font = FontId::new((used_font.size * scale * 0.97).max(1.0), used_font.family.clone());
+            galley = layout_stacked(&used_font);
+        }
+    }
+    let x = match s.halign {
+        HAlign::Center | HAlign::CenterAcross | HAlign::Distributed => s.rect.center().x - galley.rect.center().x,
+        HAlign::Right => s.rect.right() - s.pad - s.indent - galley.rect.right(),
+        _ => s.text_left + s.pad + s.indent - galley.rect.left(),
+    };
+    let (text_top, text_bottom) = galley_baseline_bounds(&galley);
+    let y = wrapped_cell_text_y(s.valign, s.rect, text_bottom - text_top, s.z) - text_top;
+    let cp = p.with_clip_rect(s.rect.intersect(p.clip_rect()));
+    paint_cell_galley(&cp, pos2(x, y), galley, s.color, bold_dx(used_font.size));
 }
 
 struct TextDecoration {
@@ -969,5 +1046,97 @@ mod tests {
         assert!(b.format.font_id.size > a.format.font_id.size);
         assert_eq!(b.format.color, theme::color32(ink.resolve(&wb.theme, wb.run_palette()).unwrap()));
         assert_ne!(a.format.color, b.format.color);
+    }
+
+    #[test]
+    fn vertical_text_rotation_255_stacks_characters_and_aligns() {
+        let mut wb = Workbook::new();
+        let style = wb.styles.derive(StyleId::DEFAULT, |s| {
+            s.align.rotation = 255;
+            s.align.h = HAlign::Right;
+            s.align.v = VAlign::Top;
+            s.align.shrink = true;
+        });
+        let at = CellRef::new(0, 0);
+        wb.sheet_mut(0).unwrap().set_cell(at, Cell::styled(Value::text("Rules"), style));
+        let sh = wb.sheet(0).unwrap();
+        assert!(!wraps_across_column(wb.styles.get(style).align));
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(theme::pinned_font_definitions());
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(120.0, 140.0));
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let geo = Geo::new(sh, rect, egui::Vec2::ZERO);
+            let (cell, cf) = look(&wb, 0, sh, at, &mut CfCache::new());
+            let q = QuadrantPaint {
+                painter: ui.painter(),
+                geo: &geo,
+                workbook: &wb,
+                sheet_index: 0,
+                sheet: sh,
+                rows: (0, 0),
+                cols: (0, 0),
+                cf: &mut CfCache::new(),
+                tokens: &Tokens::get(ui.ctx()),
+                pivot_buttons: &Buttons::default(),
+                active_row: None,
+            };
+            paint_cell(&q, &(at, rect, cell, cf), &[], false);
+        });
+        output.textures_delta.clear();
+        let text_shape = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t),
+                _ => None,
+            })
+            .expect("vertical stacked text");
+        assert_eq!(text_shape.galley.job.text, "R\nu\nl\ne\ns");
+        assert!(text_shape.galley.rows.len() == 5, "one row per character");
+        assert!(text_shape.pos.x > rect.center().x, "HAlign::Right must place vertical text near right edge: pos={:?}", text_shape.pos);
+    }
+
+    #[test]
+    fn merged_edges_apply_anchor_cf_borders_and_ignore_covered_cell_cf() {
+        use gridcraft_engine::model::{BorderLine, BorderStyle, Borders, CfOperator, CfRule, Color, CondFormat, Style};
+
+        let mut wb = Workbook::new();
+        let mut red_style = Style::default();
+        let red_line = BorderLine { style: BorderStyle::Thin, color: Color::Rgb(0xFF0000) };
+        red_style.borders = Borders { left: red_line, right: red_line, top: red_line, bottom: red_line, ..Default::default() };
+
+        let mut green_style = Style::default();
+        let green_line = BorderLine { style: BorderStyle::Thin, color: Color::Rgb(0x00AA00) };
+        green_style.borders = Borders { left: green_line, right: green_line, top: green_line, bottom: green_line, ..Default::default() };
+
+        let m = RangeRef::new(CellRef::new(9, 7), CellRef::new(9, 10)); // H10:K10
+        {
+            let sh = wb.sheet_mut(0).unwrap();
+            sh.merges.push(m);
+            sh.set_value(m.start, Value::Number(1.0));
+            sh.cond_formats.push(CondFormat {
+                ranges: vec![m],
+                priority: 5,
+                stop_if_true: true,
+                rule: CfRule::CellIs { op: CfOperator::NotEqual, a: "1".into(), b: None, style: Box::new(red_style) },
+            });
+            sh.cond_formats.push(CondFormat {
+                ranges: vec![m],
+                priority: 6,
+                stop_if_true: true,
+                rule: CfRule::CellIs { op: CfOperator::Equal, a: "1".into(), b: None, style: Box::new(green_style) },
+            });
+        }
+        let sh = wb.sheet(0).unwrap();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0));
+        let geo = Geo::new(sh, rect, egui::Vec2::ZERO);
+        let mrect = geo.range_rect(sh, m);
+        let mut cf = CfCache::new();
+        let edges = merged_edges(&wb, 0, sh, &geo, MergedArea { m, rect: mrect, rows: (0, 20), cols: (0, 20) }, &mut cf);
+        assert!(!edges.is_empty());
+        for (line, _) in &edges {
+            assert_eq!(*line, green_line, "all outer edges of H10:K10 must use anchor CF green border, never covered-cell red border");
+        }
     }
 }
