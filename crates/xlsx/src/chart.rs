@@ -11,8 +11,8 @@ use gridcraft_core::{CellRef, RangeRef, Value, category_levels};
 use gridcraft_formula::{BinOp, Expr, Reference, SheetSel};
 use gridcraft_model::{
     AxisLabelAlign, AxisNumberFormats, AxisStyle, Chart, ChartAreaStyle, ChartDataTable, ChartElementStyles, ChartKind, ChartTextStyle, Color,
-    DataLabelOverride, DataLabelPos, DataLabels, DataPointStyle, DefinedName, LegendPos, LineDash, Series, ShapeTextAlign, ShapeTextAnchor,
-    Trendline, TrendlineKind, Workbook, style::apply_tint,
+    DataLabelOverride, DataLabelPos, DataLabels, DataPointStyle, DefinedName, LegendPos, LineDash, PlotAreaLayout, Series, ShapeTextAlign,
+    ShapeTextAnchor, Trendline, TrendlineKind, Workbook, style::apply_tint,
 };
 
 use crate::drawing::{dml_color, srgb};
@@ -281,6 +281,71 @@ fn tx_pr_xml(st: &ChartTextStyle, wb: &Workbook) -> String {
     let algn = ppr_align_attr(st);
     let def_rpr = rpr_xml("defRPr", st, wb);
     format!("<c:txPr>{body}<a:lstStyle/><a:p><a:pPr{algn}>{def_rpr}</a:pPr><a:endParaRPr lang=\"en-US\"/></a:p></c:txPr>")
+}
+
+pub(crate) fn parse_plot_layout(root: Option<&El>) -> Option<PlotAreaLayout> {
+    let ml = root?.path(&["chart", "plotArea", "layout", "manualLayout"])?;
+    let coord = |tag: &str| ml.child_val(tag).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && (-1.0..=1.0).contains(v));
+    let extent = |tag: &str| ml.child_val(tag).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0);
+    let x = coord("x");
+    let y = coord("y");
+    let w = extent("w");
+    let h = extent("h");
+    if x.is_none() && y.is_none() && w.is_none() && h.is_none() {
+        return None;
+    }
+    Some(PlotAreaLayout {
+        x,
+        y,
+        w,
+        h,
+        inner: ml.child_val("layoutTarget") == Some("inner"),
+        x_edge: ml.child_val("xMode") == Some("edge"),
+        y_edge: ml.child_val("yMode") == Some("edge"),
+        w_edge: ml.child_val("wMode") == Some("edge"),
+        h_edge: ml.child_val("hMode") == Some("edge"),
+    })
+}
+
+fn plot_layout_xml(layout: Option<&PlotAreaLayout>) -> String {
+    let Some(ml) = layout else { return "<c:layout/>".into() };
+    let x = ml.x.filter(|v| v.is_finite() && (-1.0..=1.0).contains(v));
+    let y = ml.y.filter(|v| v.is_finite() && (-1.0..=1.0).contains(v));
+    let w = ml.w.filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0);
+    let h = ml.h.filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0);
+    if x.is_none() && y.is_none() && w.is_none() && h.is_none() {
+        return "<c:layout/>".into();
+    }
+    let mut s = String::from("<c:layout><c:manualLayout>");
+    if ml.inner {
+        s.push_str("<c:layoutTarget val=\"inner\"/>");
+    }
+    if ml.x_edge {
+        s.push_str("<c:xMode val=\"edge\"/>");
+    }
+    if ml.y_edge {
+        s.push_str("<c:yMode val=\"edge\"/>");
+    }
+    if ml.w_edge {
+        s.push_str("<c:wMode val=\"edge\"/>");
+    }
+    if ml.h_edge {
+        s.push_str("<c:hMode val=\"edge\"/>");
+    }
+    if let Some(v) = x {
+        let _ = write!(s, "<c:x val=\"{}\"/>", num(v));
+    }
+    if let Some(v) = y {
+        let _ = write!(s, "<c:y val=\"{}\"/>", num(v));
+    }
+    if let Some(v) = w {
+        let _ = write!(s, "<c:w val=\"{}\"/>", num(v));
+    }
+    if let Some(v) = h {
+        let _ = write!(s, "<c:h val=\"{}\"/>", num(v));
+    }
+    s.push_str("</c:manualLayout></c:layout>");
+    s
 }
 
 const MAX_DATA_POINTS: usize = 4_096;
@@ -1357,6 +1422,7 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
         data_labels: group_dlbls_style,
         data_table: parse_tx_pr(plot.and_then(|p| p.child("dTable"))),
     };
+    let plot_layout = parse_plot_layout(root);
     let mut ch = Chart {
         id: 0,
         kind: first_kind,
@@ -1395,9 +1461,11 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
         x_axis,
         y_axis,
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style,
         user_shapes: Vec::new(),
         element_styles,
+        plot_layout,
     };
     // Series of one family are one chart; series of other families make a combination chart.
     ch.set_drawn_kinds(&drawn, first_kind);
@@ -2006,7 +2074,7 @@ fn dlbls_full(dl: &DataLabels, fallback_fmt: Option<&str>, tx_pr: &str) -> Strin
     out
 }
 
-fn area_style_xml(st: &ChartAreaStyle, wb: &Workbook) -> String {
+pub(crate) fn area_style_sp_pr(st: &ChartAreaStyle, wb: &Workbook, tag: &str) -> String {
     if st.is_default() {
         return String::new();
     }
@@ -2016,17 +2084,23 @@ fn area_style_xml(st: &ChartAreaStyle, wb: &Workbook) -> String {
     } else if let Some(c) = st.fill.as_ref().and_then(|c| srgb(c, &wb.theme)) {
         let _ = write!(inner, "<a:solidFill>{c}</a:solidFill>");
     }
+    let w_attr = st
+        .line_width
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .map(|w| format!(" w=\"{}\"", (f64::from(w) * EMU_PER_PT).round().clamp(0.0, 20_116_800.0) as i64))
+        .unwrap_or_default();
     if st.no_line {
         inner.push_str("<a:ln><a:noFill/></a:ln>");
     } else if let Some(c) = st.line_color.as_ref().and_then(|c| srgb(c, &wb.theme)) {
-        let w_attr = st
-            .line_width
-            .filter(|w| w.is_finite())
-            .map(|w| format!(" w=\"{}\"", (f64::from(w) * EMU_PER_PT).round().clamp(0.0, 20_116_800.0) as i64))
-            .unwrap_or_default();
         let _ = write!(inner, "<a:ln{w_attr}><a:solidFill>{c}</a:solidFill></a:ln>");
+    } else if !w_attr.is_empty() {
+        let _ = write!(inner, "<a:ln{w_attr}/>");
     }
-    if inner.is_empty() { String::new() } else { format!("<c:spPr>{inner}</c:spPr>") }
+    if inner.is_empty() { String::new() } else { format!("<{tag}>{inner}</{tag}>") }
+}
+
+fn area_style_xml(st: &ChartAreaStyle, wb: &Workbook) -> String {
+    area_style_sp_pr(st, wb, "c:spPr")
 }
 
 /// Group `g` of `series`, each drawn as its kind in `kinds` (by series index).
@@ -2272,7 +2346,7 @@ pub(crate) fn write_chart_with_user_shapes(wb: &Workbook, si: usize, ch: &Chart,
             s.push_str("<c:autoTitleDeleted val=\"0\"/>");
         }
     }
-    s.push_str("<c:plotArea><c:layout/>");
+    let _ = write!(s, "<c:plotArea>{}", plot_layout_xml(ch.plot_layout.as_ref()));
     let all: Vec<(usize, &Series)> = ch.series.iter().enumerate().collect();
     // A stock chart is one group of its 3 or 4 series (high-low-close, open-high-low-close);
     // other charts get one group per kind their series are drawn as, on each axis, in the order

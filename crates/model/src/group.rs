@@ -467,6 +467,7 @@ mod tests {
             fill: Color::Auto,
             line: Color::Auto,
             text: String::new(),
+            text_link: None,
             format: ShapeFormat::default(),
             rotation: 0.0,
             math: crate::EquationCache::default(),

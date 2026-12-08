@@ -268,7 +268,7 @@ fn selection(app: &mut SheetApp, ui: &mut Ui) {
     }
 }
 
-/// Draws the chart format pane: title, type, legend, elements/axis titles, series colors, palettes/layouts and size.
+/// Draws the chart format pane: fill, border, title, type, legend, elements/axis titles, series colors, palettes/layouts and size.
 fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
     let Some(id) = app.selected_chart() else {
         ui.label(egui::RichText::new("Select a chart to format it.").italics());
@@ -310,6 +310,8 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
     ui.add_space(4.0);
     format_chart_element_style(app, ui, id, &chart, selected_el, &theme);
     ui.add_space(4.0);
+    format_chart_fill(app, ui, &chart, &theme, lang);
+    format_chart_border(app, ui, &chart, &theme, lang);
     ui.collapsing("Chart Title", |ui| {
         let field = egui::Id::unique(("gridcraft.chart_title", id));
         if let Some(title) = crate::widgets::committed_text(ui, field, chart.title.as_deref().unwrap_or(""), None) {
@@ -659,6 +661,128 @@ fn chart_slider(ui: &mut Ui, draft: egui::Id, value: u32, range: std::ops::Range
         ui.data_mut(|d| d.remove::<u32>(draft));
         None
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AreaStyleMode {
+    Auto,
+    None,
+    Solid,
+}
+
+/// Draws a small color preview swatch with a theme-token border.
+fn paint_color_swatch(ui: &mut Ui, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::hover());
+    ui.painter().rect(r, 2.0, color, egui::Stroke::new(1.0, Tokens::get(ui.ctx()).separator), egui::StrokeKind::Inside);
+}
+
+/// Draws the Fill section of Format Chart Area (Automatic, No fill, Solid fill + Color).
+fn format_chart_fill(
+    app: &mut SheetApp,
+    ui: &mut Ui,
+    chart: &gridcraft_engine::model::Chart,
+    theme: &gridcraft_engine::model::Theme,
+    lang: crate::i18n::Language,
+) {
+    let id = chart.id;
+    let st = &chart.area_style;
+    ui.collapsing(lang.tr("Fill"), |ui| {
+        let mut mode = if st.no_fill {
+            AreaStyleMode::None
+        } else if st.fill.is_some() {
+            AreaStyleMode::Solid
+        } else {
+            AreaStyleMode::Auto
+        };
+        let before = mode;
+        ui.radio_value(&mut mode, AreaStyleMode::Auto, lang.tr("Automatic"));
+        ui.radio_value(&mut mode, AreaStyleMode::None, lang.tr("No fill"));
+        ui.radio_value(&mut mode, AreaStyleMode::Solid, lang.tr("Solid fill"));
+        if mode != before {
+            let fill = match mode {
+                AreaStyleMode::Auto => "auto",
+                AreaStyleMode::None => "none",
+                AreaStyleMode::Solid => "#FFFFFF",
+            };
+            app.run_or_alert("chart.set", json!({"chart": id, "fill": fill}));
+        }
+        if mode == AreaStyleMode::Solid {
+            let current = st.fill.as_ref().and_then(|c| c.resolve(theme)).map(theme::color32).unwrap_or(Color32::WHITE);
+            ui.horizontal(|ui| {
+                ui.label(lang.tr("Color"));
+                paint_color_swatch(ui, current);
+                ui.menu_button(lang.tr("Color…"), |ui| {
+                    if let Some(c) = crate::widgets::color_palette_fixed(ui, &theme.colors, lang.tr("Automatic")) {
+                        app.run_or_alert("chart.set", json!({"chart": id, "fill": if c == "none" { "auto" } else { c.as_str() }}));
+                        ui.close();
+                    }
+                });
+            });
+        }
+    });
+}
+
+/// Draws the Border section of Format Chart Area (Automatic, No line, Solid line + Color & Width).
+fn format_chart_border(
+    app: &mut SheetApp,
+    ui: &mut Ui,
+    chart: &gridcraft_engine::model::Chart,
+    theme: &gridcraft_engine::model::Theme,
+    lang: crate::i18n::Language,
+) {
+    let id = chart.id;
+    let st = &chart.area_style;
+    ui.collapsing(lang.tr("Border"), |ui| {
+        let mut mode = if st.no_line {
+            AreaStyleMode::None
+        } else if st.line_color.is_some() || st.line_width.is_some() {
+            AreaStyleMode::Solid
+        } else {
+            AreaStyleMode::Auto
+        };
+        let before = mode;
+        ui.radio_value(&mut mode, AreaStyleMode::Auto, lang.tr("Automatic"));
+        ui.radio_value(&mut mode, AreaStyleMode::None, lang.tr("No line"));
+        ui.radio_value(&mut mode, AreaStyleMode::Solid, lang.tr("Solid line"));
+        if mode != before {
+            let border = match mode {
+                AreaStyleMode::Auto => "auto",
+                AreaStyleMode::None => "none",
+                AreaStyleMode::Solid => "#D9D9D9",
+            };
+            app.run_or_alert("chart.set", json!({"chart": id, "border": border}));
+        }
+        if mode == AreaStyleMode::Solid {
+            let current = st.line_color.as_ref().and_then(|c| c.resolve(theme)).map(theme::color32).unwrap_or(Color32::from_rgb(0xD9, 0xD9, 0xD9));
+            ui.horizontal(|ui| {
+                ui.label(lang.tr("Color"));
+                paint_color_swatch(ui, current);
+                ui.menu_button(lang.tr("Color…"), |ui| {
+                    if let Some(c) = crate::widgets::color_palette_fixed(ui, &theme.colors, lang.tr("Automatic")) {
+                        app.run_or_alert("chart.set", json!({"chart": id, "border": if c == "none" { "auto" } else { c.as_str() }}));
+                        ui.close();
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                let label = ui.label(lang.tr("Width"));
+                let draft = egui::Id::unique(("gridcraft.chart_border_width_draft", id));
+                let current_w = st.line_width.unwrap_or(0.75);
+                let mut w = ui.data_mut(|d| d.get_temp::<f32>(draft)).unwrap_or(current_w);
+                let r = ui.add(egui::DragValue::new(&mut w).speed(0.25).range(0.25..=20.0).suffix(" pt")).labelled_by(label.id);
+                if r.drag_stopped() || r.lost_focus() {
+                    ui.data_mut(|d| d.remove::<f32>(draft));
+                    if !crate::framework::escape_pressed(ui.ctx()) && (w - current_w).abs() > 1e-4 {
+                        app.run_or_alert("chart.set", json!({"chart": id, "borderWidth": w}));
+                    }
+                } else if r.dragged() || r.has_focus() {
+                    ui.data_mut(|d| d.insert_temp(draft, w));
+                } else {
+                    ui.data_mut(|d| d.remove::<f32>(draft));
+                }
+            });
+        }
+    });
 }
 
 /// Renders the X/Y axis formatting sections for cartesian/statistical charts, labelling axes by

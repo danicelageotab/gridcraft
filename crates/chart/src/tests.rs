@@ -64,9 +64,11 @@ fn chart(kind: ChartKind) -> Chart {
         x_axis: Default::default(),
         y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
         element_styles: Default::default(),
+        plot_layout: None,
     }
 }
 
@@ -2442,6 +2444,10 @@ fn chart_area_style_respects_no_fill_no_line_and_explicit_colors() {
     styled.area_style =
         ChartAreaStyle { fill: Some(Color::Rgb(0xEEF5FF)), line_color: Some(Color::Rgb(0x112233)), line_width: Some(2.0), ..Default::default() };
     assert_eq!(bg_rects(&styled), vec![(Some([0xEE, 0xF5, 0xFF, 0xFF]), Some(([0x11, 0x22, 0x33, 0xFF], 2.0)))]);
+
+    let mut custom_width = chart(ChartKind::Doughnut);
+    custom_width.area_style = ChartAreaStyle { line_width: Some(2.5), ..Default::default() };
+    assert_eq!(bg_rects(&custom_width), vec![(Some([0xFF, 0xFF, 0xFF, 0xFF]), Some(([0xD9, 0xD9, 0xD9, 0xFF], 2.5)))]);
 }
 
 #[test]
@@ -3213,4 +3219,190 @@ fn hidden_axis_hit_regions_stay_within_own_bounds_and_edge_labels_do_not_overflo
         "right-aligned j=0 strided label overflowed left of plot_x={plot_x} (left_edge={left_edge}, text={:?})",
         first_x.1
     );
+}
+
+#[test]
+fn doughnut_plot_layout_sizes_and_positions_ring_inside_manual_box() {
+    let data = ChartData {
+        categories: vec!["Low".into(), "Mild".into(), "Mod".into(), "High".into()],
+        series: vec![series("Risk", &[8.0, 7.0, 4.0, 1.0], [0x2E, 0x9E, 0x4F, 0xFF], ChartKind::Doughnut)],
+        ..ChartData::default()
+    };
+    let mut auto_chart = chart(ChartKind::Doughnut);
+    auto_chart.title = Some(String::new());
+    auto_chart.legend = LegendPos::None;
+    auto_chart.data_labels = false;
+    auto_chart.hole_size = 65;
+
+    let mut manual_chart = auto_chart.clone();
+    manual_chart.plot_layout = Some(gridcraft_model::PlotAreaLayout {
+        x: Some(0.198896589438458),
+        y: Some(0.0109205809578753),
+        w: Some(0.61421336017511),
+        h: Some(0.94146812393152),
+        inner: true,
+        x_edge: true,
+        y_edge: true,
+        w_edge: false,
+        h_edge: false,
+    });
+
+    let wedge_bounds = |c: &Chart| -> (f32, f32, f32) {
+        let prims = render(c, &data, 96.0, 97.3, &ApproxMeasure);
+        prims
+            .iter()
+            .find_map(|p| match p {
+                Prim::Wedge { cx, cy, r_outer, .. } => Some((*cx, *cy, *r_outer)),
+                _ => None,
+            })
+            .expect("doughnut wedge")
+    };
+    let (_, _, auto_r) = wedge_bounds(&auto_chart);
+    let (cx, cy, manual_r) = wedge_bounds(&manual_chart);
+    assert!(manual_r < auto_r * 0.72, "manualLayout w=0.614 must shrink donut radius: manual={manual_r}, auto={auto_r}");
+    assert!((cx - 48.57).abs() < 0.5, "manualLayout must centre horizontally: cx={cx}");
+    assert!((cy - 46.86).abs() < 0.5, "manualLayout must centre vertically: cy={cy}");
+    assert!(manual_r <= 28.0, "donut must fit inside 70px cell height with margin: r={manual_r}");
+
+    // Finite f64 values that overflow f32 must safely fall back to auto layout without NaN.
+    let mut overflow_chart = auto_chart.clone();
+    overflow_chart.plot_layout = Some(gridcraft_model::PlotAreaLayout {
+        x: Some(1e300),
+        y: Some(1e300),
+        w: Some(1e300),
+        h: Some(1e300),
+        x_edge: true,
+        y_edge: true,
+        w_edge: true,
+        h_edge: true,
+        inner: true,
+    });
+    let (_, _, fallback_r) = wedge_bounds(&overflow_chart);
+    assert!((fallback_r - auto_r).abs() < 0.01, "overflowing f64 manualLayout must fall back to auto: {fallback_r} vs {auto_r}");
+}
+
+#[test]
+fn cartesian_plot_layout_honors_inner_vs_outer_target_and_bounds() {
+    let data = ChartData {
+        categories: vec!["Q1".into(), "Q2".into(), "Q3".into(), "Q4".into()],
+        series: vec![series("Rev", &[10.0, 25.0, 18.0, 30.0], [0x25, 0x63, 0xEB, 0xFF], ChartKind::ColumnClustered)],
+        ..ChartData::default()
+    };
+    let mut base = chart(ChartKind::ColumnClustered);
+    base.title = Some(String::new());
+    base.legend = LegendPos::None;
+    base.x_title = None;
+    base.y_title = None;
+    base.gridlines = true;
+
+    let layout = gridcraft_model::PlotAreaLayout {
+        x: Some(0.15),
+        y: Some(0.10),
+        w: Some(0.80),
+        h: Some(0.75),
+        inner: true,
+        x_edge: true,
+        y_edge: true,
+        w_edge: false,
+        h_edge: false,
+    };
+
+    let plot_x_span = |c: &Chart| -> (f32, f32, f32, f32) {
+        let prims = render(c, &data, 400.0, 250.0, &ApproxMeasure);
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for p in &prims {
+            if let Prim::Line { pts, .. } = p
+                && pts.len() == 2
+                && (pts[0][1] - pts[1][1]).abs() < 0.01
+            {
+                min_x = min_x.min(pts[0][0].min(pts[1][0]));
+                max_x = max_x.max(pts[0][0].max(pts[1][0]));
+                min_y = min_y.min(pts[0][1]);
+                max_y = max_y.max(pts[0][1]);
+            }
+        }
+        (min_x, max_x, min_y, max_y)
+    };
+
+    let mut inner_chart = base.clone();
+    inner_chart.plot_layout = Some(layout);
+    let (ix0, ix1, iy0, iy1) = plot_x_span(&inner_chart);
+    assert!((ix0 - 60.0).abs() < 0.5, "inner layout must not double-subtract Y-axis margin: x0={ix0}");
+    assert!((ix1 - 380.0).abs() < 0.5, "inner layout right edge must match manual w: x1={ix1}");
+    assert!((iy0 - 25.0).abs() < 0.5, "inner layout top must match manual y: y0={iy0}");
+    assert!((iy1 - 212.5).abs() < 0.5, "inner layout bottom must not double-subtract X-axis margin: y1={iy1}");
+
+    // With `inner: false` (layoutTarget="outer"), axis margins ARE subtracted inside the manual box.
+    let mut outer_chart = base.clone();
+    outer_chart.plot_layout = Some(gridcraft_model::PlotAreaLayout { inner: false, ..layout });
+    let (ox0, _, _, oy1) = plot_x_span(&outer_chart);
+    assert!(ox0 > ix0 + 8.0, "outer layout must inset Y-axis labels inside manual box: ox0={ox0} vs ix0={ix0}");
+    assert!(oy1 < iy1 - 8.0, "outer layout must inset X-axis labels inside manual box: oy1={oy1} vs iy1={iy1}");
+
+    // Horizontal bar chart also honors `layoutTarget="inner"`.
+    let mut bar = base.clone();
+    bar.kind = ChartKind::BarClustered;
+    bar.plot_layout = Some(layout);
+    let bar_prims = render(&bar, &data, 400.0, 250.0, &ApproxMeasure);
+    let (mut bx0, mut bx1, mut by0, mut by1) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+    for p in &bar_prims {
+        if let Prim::Line { pts, .. } = p
+            && pts.len() == 2
+            && (pts[0][0] - pts[1][0]).abs() < 0.01
+        {
+            bx0 = bx0.min(pts[0][0]);
+            bx1 = bx1.max(pts[0][0]);
+            by0 = by0.min(pts[0][1].min(pts[1][1]));
+            by1 = by1.max(pts[0][1].max(pts[1][1]));
+        }
+    }
+    assert!((bx0 - 60.0).abs() < 0.5 && (bx1 - 380.0).abs() < 0.5, "bar inner x: {bx0}..{bx1}");
+    assert!((by0 - 25.0).abs() < 0.5 && (by1 - 212.5).abs() < 0.5, "bar inner y: {by0}..{by1}");
+
+    // Out-of-bounds ECMA-376 manualLayout coordinates fall back to auto layout without applying `inner`.
+    let mut oob = base.clone();
+    oob.plot_layout = Some(gridcraft_model::PlotAreaLayout { x: Some(-1.5), y: Some(1.5), w: Some(1.5), h: Some(0.0), ..layout });
+    assert_eq!(plot_x_span(&oob), plot_x_span(&base));
+}
+
+#[test]
+fn whitespace_only_titles_reserve_margin_without_drawing_text() {
+    let data = ChartData {
+        categories: vec!["A".into(), "B".into()],
+        palette: vec![],
+        series: vec![series("S1", &[10.0, 20.0], [0x93, 0xC8, 0x3D, 0xFF], ChartKind::ColumnClustered)],
+        ..ChartData::default()
+    };
+    let mut plain = chart(ChartKind::ColumnClustered);
+    plain.title = Some(String::new());
+    plain.x_title = None;
+    plain.y_title = None;
+    plain.legend = LegendPos::None;
+
+    let mut spaced = plain.clone();
+    spaced.title = Some(" ".into());
+    spaced.y_title = Some(" ".into());
+
+    let plot_origin = |c: &Chart| {
+        let bars: Vec<(f32, f32)> = render(c, &data, 400.0, 260.0, &ApproxMeasure)
+            .into_iter()
+            .filter_map(|p| match p {
+                Prim::Rect { x, y, fill: Some([0x93, 0xC8, 0x3D, 0xFF]), .. } => Some((x, y)),
+                _ => None,
+            })
+            .collect();
+        let min_x = bars.iter().map(|b| b.0).fold(f32::INFINITY, f32::min);
+        let min_y = bars.iter().map(|b| b.1).fold(f32::INFINITY, f32::min);
+        (min_x, min_y)
+    };
+    let (px, py) = plot_origin(&plain);
+    let (sx, sy) = plot_origin(&spaced);
+    assert!(sx > px + 10.0, "whitespace y_title should shift plot right: plain={px}, spaced={sx}");
+    assert!(sy > py + 10.0, "whitespace chart title should shift plot down: plain={py}, spaced={sy}");
+    let blank_text =
+        render(&spaced, &data, 400.0, 260.0, &ApproxMeasure).into_iter().any(|p| matches!(p, Prim::Text { text, .. } if text.trim().is_empty()));
+    assert!(!blank_text, "whitespace-only titles must not emit blank text primitives");
 }

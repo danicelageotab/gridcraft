@@ -335,9 +335,11 @@ fn direct_model_repairs_formula_objects_without_rewriting_literals() -> Result<(
         x_axis: Default::default(),
         y_axis: Default::default(),
         pivot_label_formats: vec![],
+        pivot_series_styles: vec![],
         area_style: Default::default(),
         user_shapes: Default::default(),
         element_styles: Default::default(),
+        plot_layout: None,
     });
     let mut extended = sh.charts[0].clone();
     extended.id = 10;
@@ -553,9 +555,11 @@ fn chart(id: u32, kind: ChartKind, series: Series) -> Chart {
         x_axis: Default::default(),
         y_axis: Default::default(),
         pivot_label_formats: vec![],
+        pivot_series_styles: vec![],
         area_style: Default::default(),
         user_shapes: Default::default(),
         element_styles: Default::default(),
+        plot_layout: None,
     }
 }
 

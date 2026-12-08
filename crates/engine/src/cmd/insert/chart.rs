@@ -1,6 +1,7 @@
 use super::{
-    Anchor, CellRef, Chart, ChartKind, EngineError, Json, LegendPos, MAX_COLS, MAX_ROWS, RangeRef, Result, Series, Session, Sheet, anchor_mode_param,
-    bad, block, bool_param, cell_param_on, edit, f64_param, json, size_cap, split_sheet, str_param, target_ranges, target_sheet, u32_param,
+    Anchor, CellRef, Chart, ChartKind, Color, EngineError, Json, LegendPos, MAX_COLS, MAX_ROWS, RangeRef, Result, Series, Session, Sheet,
+    anchor_mode_param, bad, block, bool_param, cell_param_on, edit, f64_param, json, size_cap, split_sheet, str_param, target_ranges, target_sheet,
+    u32_param,
 };
 
 #[cfg(test)]
@@ -370,9 +371,11 @@ pub fn build_chart(s: &Session, p: &Json) -> Result<(usize, Chart)> {
         x_axis: Default::default(),
         y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
         element_styles: Default::default(),
+        plot_layout: None,
     };
     Ok((sheet, chart))
 }
@@ -397,6 +400,191 @@ fn find_chart(s: &Session, p: &Json) -> Result<(usize, usize)> {
     idx.map(|i| (sheet, i)).ok_or_else(|| bad("chart", "no such chart"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AreaPaint {
+    Auto,
+    None,
+    Color(Color),
+}
+
+fn parse_area_paint(p: &Json, key: &str) -> Result<Option<AreaPaint>> {
+    let Some(v) = p.get(key) else { return Ok(None) };
+    if v.is_null() {
+        return Ok(Some(AreaPaint::Auto));
+    }
+    let Some(s) = v.as_str() else {
+        return Err(bad(key, "expected \"auto\", \"none\", or \"#RRGGBB\""));
+    };
+    if s.eq_ignore_ascii_case("auto") {
+        Ok(Some(AreaPaint::Auto))
+    } else if s.eq_ignore_ascii_case("none") {
+        Ok(Some(AreaPaint::None))
+    } else if let Some(color) = Color::from_hex(s) {
+        Ok(Some(AreaPaint::Color(color)))
+    } else {
+        Err(bad(key, "expected \"auto\", \"none\", or \"#RRGGBB\""))
+    }
+}
+
+fn parse_border_width(p: &Json) -> Result<Option<Option<f32>>> {
+    let Some(v) = p.get("borderWidth") else { return Ok(None) };
+    if v.is_null() {
+        return Ok(Some(None));
+    }
+    match v.as_f64() {
+        Some(w) if w.is_finite() && w > 0.0 => Ok(Some(Some((w as f32).clamp(0.25, 20.0)))),
+        _ => Err(bad("borderWidth", "expected a positive number or null")),
+    }
+}
+
+fn apply_area_style(c: &mut Chart, fill: Option<AreaPaint>, border: Option<AreaPaint>, border_width: Option<Option<f32>>) {
+    if let Some(fill) = fill {
+        match fill {
+            AreaPaint::Auto => {
+                c.area_style.no_fill = false;
+                c.area_style.fill = None;
+            }
+            AreaPaint::None => {
+                c.area_style.no_fill = true;
+                c.area_style.fill = None;
+            }
+            AreaPaint::Color(color) => {
+                c.area_style.no_fill = false;
+                c.area_style.fill = Some(color);
+            }
+        }
+    }
+    if let Some(border) = border {
+        match border {
+            AreaPaint::Auto => {
+                c.area_style.no_line = false;
+                c.area_style.line_color = None;
+                c.area_style.line_width = None;
+            }
+            AreaPaint::None => {
+                c.area_style.no_line = true;
+                c.area_style.line_color = None;
+                c.area_style.line_width = None;
+            }
+            AreaPaint::Color(color) => {
+                c.area_style.no_line = false;
+                c.area_style.line_color = Some(color);
+            }
+        }
+    }
+    if border != Some(AreaPaint::None)
+        && let Some(width) = border_width
+    {
+        c.area_style.line_width = width;
+        if width.is_some() {
+            c.area_style.no_line = false;
+        }
+    }
+}
+
+struct AxisPatch {
+    x_font: Option<Option<f32>>,
+    y_font: Option<Option<f32>>,
+    x_rot: Option<Option<f32>>,
+    x_align: Option<Option<gridcraft_model::AxisLabelAlign>>,
+    x_skip: Option<Option<u32>>,
+    x_hide: Option<bool>,
+    y_hide: Option<bool>,
+}
+
+impl AxisPatch {
+    fn parse(p: &Json) -> Result<Self> {
+        let opt_font = |key: &str| -> Result<Option<Option<f32>>> {
+            match p.get(key) {
+                None => Ok(None),
+                Some(Json::Null) => Ok(Some(None)),
+                Some(v) => v
+                    .as_f64()
+                    .filter(|n| n.is_finite() && (4.0..=72.0).contains(n))
+                    .map(|pt| Some(Some(pt as f32)))
+                    .ok_or_else(|| bad(key, "expected font size in 4..=72 points or null")),
+            }
+        };
+        let x_font = opt_font("xAxisFontSize")?;
+        let y_font = opt_font("yAxisFontSize")?;
+        let x_rot = match p.get("xAxisRotation") {
+            None => None,
+            Some(Json::Null) => Some(None),
+            Some(v) => Some(Some(
+                v.as_f64()
+                    .filter(|n| n.is_finite() && (-90.0..=90.0).contains(n))
+                    .map(|n| n as f32)
+                    .ok_or_else(|| bad("xAxisRotation", "expected angle in degrees (-90..=90) or null"))?,
+            )),
+        };
+        let x_align = match p.get("xAxisAlign") {
+            None => None,
+            Some(Json::Null) => Some(None),
+            Some(v) => match v.as_str() {
+                Some("auto") => Some(None),
+                Some("left") => Some(Some(gridcraft_model::AxisLabelAlign::Left)),
+                Some("center") => Some(Some(gridcraft_model::AxisLabelAlign::Center)),
+                Some("right") => Some(Some(gridcraft_model::AxisLabelAlign::Right)),
+                _ => return Err(bad("xAxisAlign", "expected left, center, right, auto or null")),
+            },
+        };
+        let x_skip = match p.get("xAxisLabelSkip") {
+            None => None,
+            Some(Json::Null) => Some(None),
+            Some(v) => match v.as_u64() {
+                Some(n) if n >= 1 => Some(Some((n.min(1000)) as u32)),
+                _ => return Err(bad("xAxisLabelSkip", "expected positive integer or null")),
+            },
+        };
+        let x_hide = match p.get("xAxisHideLabels") {
+            None => None,
+            Some(v) => Some(v.as_bool().ok_or_else(|| bad("xAxisHideLabels", "expected boolean"))?),
+        };
+        let y_hide = match p.get("yAxisHideLabels") {
+            None => None,
+            Some(v) => Some(v.as_bool().ok_or_else(|| bad("yAxisHideLabels", "expected boolean"))?),
+        };
+        Ok(Self { x_font, y_font, x_rot, x_align, x_skip, x_hide, y_hide })
+    }
+
+    fn apply(self, c: &mut Chart) {
+        if let Some(sz) = self.x_font {
+            c.x_axis.font_size = sz;
+            if c.is_horizontal_bar() {
+                c.element_styles.y_axis.size = None;
+            } else {
+                c.element_styles.x_axis.size = None;
+            }
+        }
+        if let Some(rot) = self.x_rot {
+            c.x_axis.rotation = rot;
+        }
+        if let Some(al) = self.x_align {
+            c.x_axis.align = al;
+            if !c.is_horizontal_bar() && !c.has_value_x_axis() {
+                c.element_styles.x_axis.align = None;
+            }
+        }
+        if let Some(skip) = self.x_skip {
+            c.x_axis.tick_label_skip = skip;
+        }
+        if let Some(hide) = self.x_hide {
+            c.x_axis.hide_labels = hide;
+        }
+        if let Some(sz) = self.y_font {
+            c.y_axis.font_size = sz;
+            if c.is_horizontal_bar() {
+                c.element_styles.x_axis.size = None;
+            } else {
+                c.element_styles.y_axis.size = None;
+            }
+        }
+        if let Some(hide) = self.y_hide {
+            c.y_axis.hide_labels = hide;
+        }
+    }
+}
+
 pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
     let (si, ci) = find_chart(s, p)?;
     let at = cell_param_on(s, p, "at", si)?;
@@ -408,56 +596,10 @@ pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
             _ => Err(bad("quartiles", "expected exclusive or inclusive")),
         })
         .transpose()?;
-    let opt_font = |key: &str| -> Result<Option<Option<f32>>> {
-        match p.get(key) {
-            None => Ok(None),
-            Some(Json::Null) => Ok(Some(None)),
-            Some(v) => v
-                .as_f64()
-                .filter(|n| n.is_finite() && (4.0..=72.0).contains(n))
-                .map(|pt| Some(Some(pt as f32)))
-                .ok_or_else(|| bad(key, "expected font size in 4..=72 points or null")),
-        }
-    };
-    let x_font = opt_font("xAxisFontSize")?;
-    let y_font = opt_font("yAxisFontSize")?;
-    let x_rot = match p.get("xAxisRotation") {
-        None => None,
-        Some(Json::Null) => Some(None),
-        Some(v) => Some(Some(
-            v.as_f64()
-                .filter(|n| n.is_finite() && (-90.0..=90.0).contains(n))
-                .map(|n| n as f32)
-                .ok_or_else(|| bad("xAxisRotation", "expected angle in degrees (-90..=90) or null"))?,
-        )),
-    };
-    let x_align = match p.get("xAxisAlign") {
-        None => None,
-        Some(Json::Null) => Some(None),
-        Some(v) => match v.as_str() {
-            Some("auto") => Some(None),
-            Some("left") => Some(Some(gridcraft_model::AxisLabelAlign::Left)),
-            Some("center") => Some(Some(gridcraft_model::AxisLabelAlign::Center)),
-            Some("right") => Some(Some(gridcraft_model::AxisLabelAlign::Right)),
-            _ => return Err(bad("xAxisAlign", "expected left, center, right, auto or null")),
-        },
-    };
-    let x_skip = match p.get("xAxisLabelSkip") {
-        None => None,
-        Some(Json::Null) => Some(None),
-        Some(v) => match v.as_u64() {
-            Some(n) if n >= 1 => Some(Some((n.min(1000)) as u32)),
-            _ => return Err(bad("xAxisLabelSkip", "expected positive integer or null")),
-        },
-    };
-    let x_hide = match p.get("xAxisHideLabels") {
-        None => None,
-        Some(v) => Some(v.as_bool().ok_or_else(|| bad("xAxisHideLabels", "expected boolean"))?),
-    };
-    let y_hide = match p.get("yAxisHideLabels") {
-        None => None,
-        Some(v) => Some(v.as_bool().ok_or_else(|| bad("yAxisHideLabels", "expected boolean"))?),
-    };
+    let fill = parse_area_paint(p, "fill")?;
+    let border = parse_area_paint(p, "border")?;
+    let border_width = parse_border_width(p)?;
+    let axis = AxisPatch::parse(p)?;
     edit(s, |cx| {
         let sh = cx.sheet_mut(si)?;
         let Some(c) = sh.charts.get_mut(ci) else { return Ok(Json::Null) };
@@ -514,40 +656,7 @@ pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
         if let Some(t) = p.get("yTitle") {
             c.y_title = t.as_str().map(str::to_string);
         }
-        if let Some(sz) = x_font {
-            c.x_axis.font_size = sz;
-            if c.is_horizontal_bar() {
-                c.element_styles.y_axis.size = None;
-            } else {
-                c.element_styles.x_axis.size = None;
-            }
-        }
-        if let Some(rot) = x_rot {
-            c.x_axis.rotation = rot;
-        }
-        if let Some(al) = x_align {
-            c.x_axis.align = al;
-            if !c.is_horizontal_bar() && !c.has_value_x_axis() {
-                c.element_styles.x_axis.align = None;
-            }
-        }
-        if let Some(skip) = x_skip {
-            c.x_axis.tick_label_skip = skip;
-        }
-        if let Some(hide) = x_hide {
-            c.x_axis.hide_labels = hide;
-        }
-        if let Some(sz) = y_font {
-            c.y_axis.font_size = sz;
-            if c.is_horizontal_bar() {
-                c.element_styles.x_axis.size = None;
-            } else {
-                c.element_styles.y_axis.size = None;
-            }
-        }
-        if let Some(hide) = y_hide {
-            c.y_axis.hide_labels = hide;
-        }
+        axis.apply(c);
         if let Some(at) = at {
             c.anchor.cell = at;
         }
@@ -563,6 +672,7 @@ pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
         if let Some(v) = f64_param(p, "dy") {
             c.anchor.dy = v as f32;
         }
+        apply_area_style(c, fill, border, border_width);
         Ok(Json::Null)
     })
 }

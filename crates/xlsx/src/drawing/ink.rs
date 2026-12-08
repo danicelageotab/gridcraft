@@ -223,6 +223,7 @@ pub(super) fn read(obj: &El, anchor: Anchor, grouped: bool) -> Option<Shape> {
         fill: Color::Rgb((width as u32) << 16),
         line,
         text,
+        text_link: None,
         format: Default::default(),
         rotation: 0.0,
         math: Default::default(),

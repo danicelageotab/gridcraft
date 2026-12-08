@@ -52,64 +52,72 @@ pub(super) fn chart_title(chart: &Chart, data: &ChartData) -> Option<String> {
 }
 
 pub(super) fn axis_titles(ctx: &mut Ctx, chart: &Chart, mut area: Bx) -> Bx {
-    if let Some(t) = chart.x_title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+    if let Some(raw) = chart.x_title.as_deref().filter(|t| !t.is_empty()) {
         let st = ctx.styles.x_axis_title.clone();
         let lh = st.size * 1.4 + 2.0;
-        let t = ctx.fit_styled(t, &st, area.w);
-        let halign = st.align.unwrap_or(HAlign::Center);
-        let valign = st.valign.unwrap_or(VAlign::Bottom);
-        let tx = match halign {
-            HAlign::Left => area.x,
-            HAlign::Center => area.cx(),
-            HAlign::Right => area.right(),
-        };
-        let ty = match valign {
-            VAlign::Top => area.bottom() - lh + 2.0,
-            VAlign::Middle => area.bottom() - lh / 2.0,
-            VAlign::Bottom => area.bottom(),
-        };
-        ctx.text_styled(tx, ty, &t, &st, st.color, (halign, valign));
-        ctx.push_text_region(ChartElement::XAxisTitle, tx, ty, &t, &st, (halign, valign));
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let focus = ctx.inner_plot.unwrap_or(area);
+            let t = ctx.fit_styled(trimmed, &st, focus.w);
+            let halign = st.align.unwrap_or(HAlign::Center);
+            let valign = st.valign.unwrap_or(VAlign::Bottom);
+            let tx = match halign {
+                HAlign::Left => focus.x,
+                HAlign::Center => focus.cx(),
+                HAlign::Right => focus.right(),
+            };
+            let ty = match valign {
+                VAlign::Top => area.bottom() - lh + 2.0,
+                VAlign::Middle => area.bottom() - lh / 2.0,
+                VAlign::Bottom => area.bottom(),
+            };
+            ctx.text_styled(tx, ty, &t, &st, st.color, (halign, valign));
+            ctx.push_text_region(ChartElement::XAxisTitle, tx, ty, &t, &st, (halign, valign));
+        }
         area.h -= lh;
     }
-    if let Some(t) = chart.y_title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+    if let Some(raw) = chart.y_title.as_deref().filter(|t| !t.is_empty()) {
         let st = ctx.styles.y_axis_title.clone();
         let lh = st.size * 1.4 + 2.0;
-        let t = ctx.fit_styled(t, &st, area.h);
-        if !t.is_empty() {
-            let halign = st.align.unwrap_or(HAlign::Center);
-            let valign = st.valign.unwrap_or(VAlign::Top);
-            let ty = match halign {
-                HAlign::Left => area.bottom(),
-                HAlign::Center => area.cy(),
-                HAlign::Right => area.y,
-            };
-            let tx = match valign {
-                VAlign::Top => area.x,
-                VAlign::Middle => area.x + lh / 2.0,
-                VAlign::Bottom => area.x + lh - 2.0,
-            };
-            let span = ctx.tw_styled(&t, &st).max(16.0);
-            ctx.out.push(Prim::Text {
-                x: tx,
-                y: ty,
-                text: t,
-                size: st.size,
-                color: st.color,
-                bold: st.bold,
-                italic: st.italic,
-                underline: st.underline,
-                font: st.font.clone(),
-                align: halign,
-                valign,
-                rotation: -PI / 2.0,
-            });
-            let ry = match halign {
-                HAlign::Left => ty - span,
-                HAlign::Center => ty - span / 2.0,
-                HAlign::Right => ty,
-            };
-            ctx.push_region(ChartElement::YAxisTitle, area.x - 2.0, ry - 3.0, lh + 4.0, span + 6.0);
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let focus = ctx.inner_plot.unwrap_or(area);
+            let t = ctx.fit_styled(trimmed, &st, focus.h);
+            if !t.is_empty() {
+                let halign = st.align.unwrap_or(HAlign::Center);
+                let valign = st.valign.unwrap_or(VAlign::Top);
+                let ty = match halign {
+                    HAlign::Left => focus.bottom(),
+                    HAlign::Center => focus.cy(),
+                    HAlign::Right => focus.y,
+                };
+                let tx = match valign {
+                    VAlign::Top => area.x,
+                    VAlign::Middle => area.x + lh / 2.0,
+                    VAlign::Bottom => area.x + lh - 2.0,
+                };
+                let span = ctx.tw_styled(&t, &st).max(16.0);
+                ctx.out.push(Prim::Text {
+                    x: tx,
+                    y: ty,
+                    text: t,
+                    size: st.size,
+                    color: st.color,
+                    bold: st.bold,
+                    italic: st.italic,
+                    underline: st.underline,
+                    font: st.font.clone(),
+                    align: halign,
+                    valign,
+                    rotation: -PI / 2.0,
+                });
+                let ry = match halign {
+                    HAlign::Left => ty - span,
+                    HAlign::Center => ty - span / 2.0,
+                    HAlign::Right => ty,
+                };
+                ctx.push_region(ChartElement::YAxisTitle, area.x - 2.0, ry - 3.0, lh + 4.0, span + 6.0);
+            }
         }
         area.x += lh;
         area.w -= lh;
@@ -412,23 +420,42 @@ fn draw_rotated_cat_labels(ctx: &mut Ctx, area: Bx, plot: Bx, l: &[String], cw: 
     }
 }
 
-fn draw_vertical_frame(ctx: &mut Ctx, area: Bx, cat: CatAxis, y: &ValAxis, y2: Option<&ValAxis>, ylabels: &[(f64, String)], st: &FrameStyle) -> Bx {
+fn vertical_plot_layout(
+    ctx: &Ctx,
+    area: Bx,
+    cat: &CatAxis,
+    ylabels: &[(f64, String)],
+    y2labels: Option<&[(f64, String)]>,
+    st: &FrameStyle,
+) -> (XLabelPlan, Bx) {
+    let levels = match cat {
+        CatAxis::Labels(_, o) if !st.x.hide_labels => o.len() as f32,
+        CatAxis::Labels(..) | CatAxis::Numeric(..) | CatAxis::Table(..) => 0.0,
+    };
+    if let Some(inner) = ctx.inner_plot {
+        let base_left = (inner.x - area.x).max(0.0);
+        let base_right = (area.right() - inner.right()).max(0.0);
+        let max_cat_h = (area.bottom() - inner.bottom() - st.x_lh * levels).max(st.x_lh + 4.0);
+        let plan = plan_x_layout(ctx, area, cat, st, base_left, base_right, max_cat_h);
+        return (plan, inner);
+    }
     let base_left = if st.y.hide_labels { 4.0f32.max(st.stub) } else { (max_label_w(ctx, ylabels, &st.y_text) + 6.0).min(area.w * 0.4).max(st.stub) };
-    let y2labels = y2.map(ValAxis::labels);
-    let base_right = match (&y2labels, &cat) {
+    let base_right = match (y2labels, cat) {
         (Some(l), _) => (max_label_w(ctx, l, &st.y2_text) + 6.0).min(area.w * 0.3),
         (None, CatAxis::Numeric(s, f)) if !st.x.hide_labels => (ctx.tw_styled(&f.format(s.max, Some(s.step)), &st.x_text) / 2.0).min(area.w * 0.2),
         _ => 4.0,
     };
-    let levels = match &cat {
-        CatAxis::Labels(_, o) if !st.x.hide_labels => o.len() as f32,
-        CatAxis::Labels(..) | CatAxis::Numeric(..) | CatAxis::Table(..) => 0.0,
-    };
     let top_pad = st.y_lh * 0.5;
     let max_cat_h = ((area.h - top_pad - st.x_lh * levels) * 0.45).max(st.x_lh + 4.0);
-    let plan = plan_x_layout(ctx, area, &cat, st, base_left, base_right, max_cat_h);
+    let plan = plan_x_layout(ctx, area, cat, st, base_left, base_right, max_cat_h);
     let plot =
         Bx { x: area.x + plan.left, y: area.y + top_pad, w: area.w - plan.left - plan.right, h: area.h - top_pad - plan.cat_h - st.x_lh * levels };
+    (plan, plot)
+}
+
+fn draw_vertical_frame(ctx: &mut Ctx, area: Bx, cat: CatAxis, y: &ValAxis, y2: Option<&ValAxis>, ylabels: &[(f64, String)], st: &FrameStyle) -> Bx {
+    let y2labels = y2.map(ValAxis::labels);
+    let (plan, plot) = vertical_plot_layout(ctx, area, &cat, ylabels, y2labels.as_deref(), st);
     if !plot.ok() {
         return plot;
     }
@@ -498,14 +525,23 @@ fn draw_numeric_x_axis(ctx: &mut Ctx, plot: Bx, s: Scale, f: &Fmt, st: &FrameSty
     }
 }
 
-fn draw_horizontal_frame(ctx: &mut Ctx, area: Bx, cat: CatAxis, y: &ValAxis, ylabels: &[(f64, String)], st: &FrameStyle) -> Bx {
-    let (labels, outer): (Vec<String>, &[Vec<String>]) = match cat {
-        CatAxis::Labels(l, o) => (l.to_vec(), o),
-        CatAxis::Table(l, _) => (l.to_vec(), &[]),
-        CatAxis::Numeric(..) => (vec![], &[]),
-    };
+fn horizontal_plot_layout(
+    ctx: &Ctx,
+    area: Bx,
+    labels: &[String],
+    outer: &[Vec<String>],
+    ylabels: &[(f64, String)],
+    st: &FrameStyle,
+) -> (f32, Vec<f32>, Bx) {
     let widest = |ctx: &Ctx, l: &[String]| l.iter().take(2000).map(|t| ctx.tw_styled(t, &st.x_text)).fold(0.0f32, f32::max);
-    let lw = if st.x.hide_labels { 4.0 } else { (widest(ctx, &labels) + 6.0).min(area.w * 0.35) };
+    if let Some(inner) = ctx.inner_plot {
+        let avail_left = (inner.x - area.x).max(0.0);
+        let level_w: Vec<f32> = if st.x.hide_labels { vec![] } else { outer.iter().map(|l| (widest(ctx, l) + 6.0).min(avail_left * 0.35)).collect() };
+        let levels_w: f32 = level_w.iter().sum();
+        let lw = if st.x.hide_labels { 4.0 } else { (widest(ctx, labels) + 6.0).min((avail_left - levels_w).max(4.0)) };
+        return (lw, level_w, inner);
+    }
+    let lw = if st.x.hide_labels { 4.0 } else { (widest(ctx, labels) + 6.0).min(area.w * 0.35) };
     let level_w: Vec<f32> = if st.x.hide_labels { vec![] } else { outer.iter().map(|l| (widest(ctx, l) + 6.0).min(area.w * 0.15)).collect() };
     let levels_w: f32 = level_w.iter().sum();
     let right =
@@ -513,6 +549,16 @@ fn draw_horizontal_frame(ctx: &mut Ctx, area: Bx, cat: CatAxis, y: &ValAxis, yla
     let left = (lw + levels_w).max(st.stub);
     let bot = if st.y.hide_labels { 6.0 } else { st.y_lh + 6.0 };
     let plot = Bx { x: area.x + left, y: area.y + 2.0, w: area.w - left - right, h: area.h - bot };
+    (lw, level_w, plot)
+}
+
+fn draw_horizontal_frame(ctx: &mut Ctx, area: Bx, cat: CatAxis, y: &ValAxis, ylabels: &[(f64, String)], st: &FrameStyle) -> Bx {
+    let (labels, outer): (Vec<String>, &[Vec<String>]) = match cat {
+        CatAxis::Labels(l, o) => (l.to_vec(), o),
+        CatAxis::Table(l, _) => (l.to_vec(), &[]),
+        CatAxis::Numeric(..) => (vec![], &[]),
+    };
+    let (lw, level_w, plot) = horizontal_plot_layout(ctx, area, &labels, outer, ylabels, st);
     if !plot.ok() {
         return plot;
     }

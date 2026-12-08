@@ -1865,6 +1865,7 @@ fn absolute_anchor_keeps_physical_position_and_size_under_column_scaling() {
         fill: Color::Rgb(0xFF0000),
         line: Color::Auto,
         text: String::new(),
+        text_link: None,
         format: gridcraft_model::ShapeFormat::default(),
         rotation: 0.0,
         math: gridcraft_model::EquationCache::default(),
@@ -1953,6 +1954,7 @@ fn absolute_anchor_on_page_two_below_autofit_delta_row_is_drawn_at_exact_coords(
         fill: Color::Rgb(0xFF0000),
         line: Color::Auto,
         text: String::new(),
+        text_link: None,
         format: gridcraft_model::ShapeFormat::default(),
         rotation: 0.0,
         math: gridcraft_model::EquationCache::default(),
@@ -2311,4 +2313,37 @@ fn full_row_and_full_column_merges_do_not_explode_print_pagination() {
     assert_eq!(lay_col.area.end.col, 4, "full-col merge area col extent: {:?}", lay_col.area);
     assert_eq!(lay_col.area.end.row, 4, "full-col merge must not expand area to 1048576: {:?}", lay_col.area);
     assert_eq!(lay_col.pages.len(), 1, "full-col merge sheet should paginate to 1 page, not explode to MAX_PAGES");
+}
+
+#[test]
+fn vertical_stacked_text_pdf_preserves_numbers_spaces_and_matches_stack_vertical_text() {
+    let mut wb = Workbook::new();
+    let v_plain =
+        wb.styles.intern(Style { align: gridcraft_model::Alignment { rotation: 255, wrap: false, ..Default::default() }, ..Default::default() });
+    let v_wrap =
+        wb.styles.intern(Style { align: gridcraft_model::Alignment { rotation: 255, wrap: true, ..Default::default() }, ..Default::default() });
+    {
+        let sh = wb.sheet_mut(0).unwrap();
+        // Narrow column width (16px) so horizontal General clamping and `###` would trigger if not skipped.
+        for col in 0..3 {
+            sh.cols.entry(col).or_default().size = Some(16.0);
+        }
+        sh.rows.entry(0).or_default().size = Some(300.0);
+        sh.set_cell(CellRef::new(0, 0), gridcraft_model::Cell::styled(Value::Number(12345.0), v_plain));
+        sh.set_cell(CellRef::new(0, 1), gridcraft_model::Cell::styled(Value::text("Fleet Rules"), v_wrap));
+        sh.set_cell(CellRef::new(0, 2), gridcraft_model::Cell::styled(Value::text("A\r\nB"), v_plain));
+    }
+    let lay = layout_sheet(&wb, 0, &PrintOptions::default(), None).unwrap();
+    let rendered = render_pdf(&wb, &[lay], "", "").unwrap();
+    let pdf = String::from_utf8_lossy(&rendered.bytes);
+    // 1. Narrow vertical numeric cell must render its digits, not `###`.
+    assert!(!pdf.contains("(#) Tj"), "narrow vertical numeric cell must not render ###: {pdf}");
+    for digit in ["1", "2", "3", "4", "5"] {
+        assert!(pdf.contains(&format!("({digit}) Tj")), "missing digit {digit} in vertical numeric PDF");
+    }
+    // 2. Wrapped vertical text "Fleet Rules" must preserve the space glyph instead of joining into "FleetRules".
+    assert!(pdf.contains("( ) Tj"), "wrapped vertical text must preserve space between Fleet and Rules");
+    // 3. Embedded \r\n in non-wrapped vertical text must be stripped like `display::stack_vertical_text`
+    //    (only the 1 space from "Fleet Rules" should exist, not an extra space from "A\r\nB").
+    assert_eq!(pdf.matches("( ) Tj").count(), 1, "vertical A\\r\\nB must strip line breaks instead of turning them into spaces");
 }

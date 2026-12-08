@@ -13,6 +13,7 @@ pub struct EditState {
     uid: u64,
     sheet: usize,
     original: String,
+    was_linked: bool,
     request_focus: bool,
     rect: Option<Rect>,
     selection: Option<gridcraft_engine::model::ObjRef>,
@@ -47,12 +48,16 @@ impl SheetApp {
             self.message = Some(("Text Box".into(), "The cell or chart you're trying to change is on a protected sheet.".into()));
             return false;
         }
+        let sheet = d.wb.active_sheet();
+        let initial = gridcraft_engine::display::shape_text(&d.wb, sheet, shape).into_owned();
+        let was_linked = shape.text_link.is_some();
         self.text_box_editor = Some(EditState {
             id,
-            text: shape.text.clone(),
+            text: initial.clone(),
             uid: d.uid,
-            sheet: d.wb.active_sheet(),
-            original: shape.text.clone(),
+            sheet,
+            original: initial,
+            was_linked,
             request_focus: true,
             rect: None,
             selection: selected,
@@ -68,7 +73,7 @@ impl SheetApp {
         let Some(ed) = self.text_box_editor.take() else { return Ok(()) };
         let result = if self.view_key() != Some((ed.uid, ed.sheet)) {
             Err("The text box's worksheet is no longer active.".into())
-        } else if ed.text == ed.original {
+        } else if ed.text == ed.original && !ed.was_linked {
             Ok(())
         } else {
             // Call the engine directly: app.run flushes this draft before saving/switching.

@@ -709,6 +709,12 @@ pub enum QuartileMethod {
     Inclusive,
 }
 
+impl QuartileMethod {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Per-point visual override (`<c:dPt><c:spPr>`), keyed by 0-based point index.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -984,6 +990,40 @@ impl ChartElementStyles {
     }
 }
 
+/// Explicit plot-area placement inside a chart (`<c:plotArea><c:layout><c:manualLayout>`),
+/// in fractions of the chart's width and height (`0.0..=1.0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlotAreaLayout {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub w: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub h: Option<f64>,
+    /// `true` when `<c:layoutTarget val="inner"/>` (size excludes axis labels).
+    #[serde(skip_serializing_if = "is_false_flag")]
+    pub inner: bool,
+    /// `true` when `<c:xMode val="edge"/>` (otherwise `factor`, the schema default).
+    #[serde(skip_serializing_if = "is_false_flag")]
+    pub x_edge: bool,
+    /// `true` when `<c:yMode val="edge"/>` (otherwise `factor`, the schema default).
+    #[serde(skip_serializing_if = "is_false_flag")]
+    pub y_edge: bool,
+    /// `true` when `<c:wMode val="edge"/>` (otherwise `factor`, the schema default).
+    #[serde(skip_serializing_if = "is_false_flag")]
+    pub w_edge: bool,
+    /// `true` when `<c:hMode val="edge"/>` (otherwise `factor`, the schema default).
+    #[serde(skip_serializing_if = "is_false_flag")]
+    pub h_edge: bool,
+}
+
+fn is_false_flag(v: &bool) -> bool {
+    !*v
+}
+
 /// Embedded chart-relative shape / text callout (`<c:userShapes>`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1069,6 +1109,72 @@ pub struct Series {
     /// Per-series data label text formatting (`<c:dLbls><c:txPr>`).
     #[serde(default)]
     pub label_text_style: ChartTextStyle,
+}
+
+/// Per-series formatting preserved on a PivotChart when its PivotTable refreshes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PivotSeriesStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<Color>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_color: Option<Color>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_width: Option<f32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_line: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secondary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ChartKind>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub smooth: bool,
+    #[serde(default, skip_serializing_if = "QuartileMethod::is_default")]
+    pub quartiles: QuartileMethod,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trendlines: Vec<Trendline>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<DataPointStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_labels: Option<DataLabels>,
+}
+
+impl PivotSeriesStyle {
+    /// Captures `s`'s formatting, or `None` when every formatting field is default.
+    pub fn from_series(s: &Series) -> Option<Self> {
+        let style = Self {
+            color: s.color,
+            line_color: s.line_color,
+            line_width: s.line_width,
+            no_line: s.no_line,
+            secondary: s.secondary,
+            kind: s.kind,
+            smooth: s.smooth,
+            quartiles: s.quartiles,
+            trendlines: s.trendlines.clone(),
+            points: s.points.clone(),
+            data_labels: s.data_labels.clone(),
+        };
+        (!style.is_empty()).then_some(style)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Applies this saved formatting onto a freshly rebuilt PivotChart series.
+    pub fn apply_to(&self, s: &mut Series) {
+        s.color = self.color;
+        s.line_color = self.line_color;
+        s.line_width = self.line_width;
+        s.no_line = self.no_line;
+        s.secondary = self.secondary;
+        s.kind = self.kind;
+        s.smooth = self.smooth;
+        s.quartiles = self.quartiles;
+        s.trendlines.clone_from(&self.trendlines);
+        s.points.clone_from(&self.points);
+        s.data_labels.clone_from(&self.data_labels);
+    }
 }
 
 /// Regression a trendline fits (`c:trendlineType`).
@@ -1280,6 +1386,11 @@ pub struct Chart {
     /// saved.
     #[serde(default)]
     pub pivot_label_formats: Vec<(Vec<String>, String)>,
+    /// A PivotChart's series styling (colours, outlines, data labels, trendlines, combo kinds)
+    /// by series items, as of its last refresh. Like `pivot_label_formats`, a refresh that hides
+    /// a series keeps its styling here so it returns when unfiltered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pivot_series_styles: Vec<(Vec<String>, PivotSeriesStyle)>,
     /// Chart area fill and outer border (`<c:chartSpace><c:spPr>`).
     #[serde(default)]
     pub area_style: ChartAreaStyle,
@@ -1289,6 +1400,9 @@ pub struct Chart {
     /// Per-element text formatting (font, size, bold, italic, underline, colour, alignment).
     #[serde(default)]
     pub element_styles: ChartElementStyles,
+    /// Manual plot-area layout (`<c:plotArea><c:layout><c:manualLayout>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plot_layout: Option<PlotAreaLayout>,
 }
 
 /// Whether a series of kind `b` can be drawn in a chart of kind `a` without making it a combo:
@@ -1631,6 +1745,9 @@ pub struct Shape {
     pub fill: Color,
     pub line: Color,
     pub text: String,
+    /// Optional worksheet cell reference (`<xdr:sp textlink="...">`) evaluated live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_link: Option<String>,
     /// Outline visibility and text formatting (DrawingML `a:ln`, `a:bodyPr`, `a:pPr`, `a:rPr`).
     #[serde(default)]
     pub format: ShapeFormat,
@@ -2426,9 +2543,11 @@ mod series_kind_tests {
             x_axis: Default::default(),
             y_axis: Default::default(),
             pivot_label_formats: Vec::new(),
+            pivot_series_styles: Vec::new(),
             area_style: Default::default(),
             user_shapes: Vec::new(),
             element_styles: Default::default(),
+            plot_layout: None,
         }
     }
 
@@ -2596,9 +2715,11 @@ mod tests {
             x_axis: Default::default(),
             y_axis: Default::default(),
             pivot_label_formats: Default::default(),
+            pivot_series_styles: Default::default(),
             area_style: Default::default(),
             user_shapes: Default::default(),
             element_styles: Default::default(),
+            plot_layout: None,
         };
         let mut json = serde_json::to_value(&chart).expect("serialize chart");
         json.as_object_mut().expect("chart object").remove("hole_size");

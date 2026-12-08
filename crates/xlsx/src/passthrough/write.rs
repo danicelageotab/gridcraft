@@ -1333,7 +1333,7 @@ pub(crate) fn fingerprint_image(img: &gridcraft_model::Image) -> u128 {
 pub(crate) fn fingerprint_shape(shape: &gridcraft_model::Shape) -> u128 {
     use gridcraft_model::{ShapeFormat, ShapeKind, ShapeTextAlign, ShapeTextAnchor};
     use sha2::Digest as _;
-    let gridcraft_model::Shape { id: _, kind, anchor, fill, line, text, format, rotation, math: _ } = shape;
+    let gridcraft_model::Shape { id: _, kind, anchor, fill, line, text, text_link, format, rotation, math: _ } = shape;
     let mut h = sha2::Sha256::new();
     h.update(b"chart-user-shape:v1");
     let kind_tag = match kind {
@@ -1354,6 +1354,13 @@ pub(crate) fn fingerprint_shape(shape: &gridcraft_model::Shape) -> u128 {
     hash_color(&mut h, *fill);
     hash_color(&mut h, *line);
     hash_bytes(&mut h, text.as_bytes());
+    match text_link {
+        Some(link) => {
+            h.update([1u8]);
+            hash_bytes(&mut h, link.as_bytes());
+        }
+        None => h.update([0u8]),
+    }
     hash_f32(&mut h, *rotation);
     let ShapeFormat { no_line, font_size, bold, italic, font, text_color, text_outline, text_shadow, align, anchor: v_anchor, rtl, left_indent } =
         format;

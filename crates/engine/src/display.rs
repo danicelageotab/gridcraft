@@ -89,18 +89,23 @@ pub(crate) fn conditional_font(font: &mut gridcraft_model::Font, st: &gridcraft_
     }
 }
 
-/// Resolves the base, table or PivotTable, and conditional styles in the order used by the grid.
-/// Use a separate conditional-format cache for each sheet.
-pub fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crate::cf::CfCache) -> CellLook {
-    use gridcraft_model::PatternType;
-
-    let mut style = if let Some(t) = sh.table_at(c) {
+/// Base style of cell `c` from static cell styles, tables, or PivotTables (before conditional formatting).
+pub fn base_style(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crate::cf::CfCache) -> gridcraft_model::Style {
+    if let Some(t) = sh.table_at(c) {
         crate::tables::table_cell_shown_style(wb, si, t, cf.table_edges(sh, t), c)
     } else if let Some(pt) = sh.pivot_at(c) {
         crate::pivot::pivot_cell_style(wb, sh, pt, c)
     } else {
         wb.styles.get(sh.style_id(c)).clone()
-    };
+    }
+}
+
+/// Resolves the base, table or PivotTable, and conditional styles in the order used by the grid.
+/// Use a separate conditional-format cache for each sheet.
+pub fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crate::cf::CfCache) -> CellLook {
+    use gridcraft_model::PatternType;
+
+    let mut style = base_style(wb, si, sh, c, cf);
     let conditional = cf.look(wb, si, c);
     if let Some(st) = conditional.as_ref().and_then(|l| l.style.as_ref()) {
         if st.fill.pattern != PatternType::None {
@@ -137,6 +142,61 @@ pub fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crat
     });
     let text_color = style.font.color.resolve(&wb.theme).unwrap_or([0, 0, 0]);
     CellLook { style, fill, text_color, conditional }
+}
+
+/// Maximum grapheme clusters stacked vertically for `textRotation == 255`.
+pub const MAX_VERTICAL_GRAPHEMES: usize = 500;
+
+/// Stacks grapheme clusters vertically, one per line, for Excel's vertical text
+/// (`textRotation="255"`), stripping embedded line breaks and capping at [`MAX_VERTICAL_GRAPHEMES`].
+pub fn stack_vertical_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(MAX_VERTICAL_GRAPHEMES * 4).saturating_mul(2));
+    for g in unicode_segmentation::UnicodeSegmentation::graphemes(text, true)
+        .filter(|g| !g.bytes().all(|b| matches!(b, b'\r' | b'\n')))
+        .take(MAX_VERTICAL_GRAPHEMES)
+    {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(g);
+    }
+    out
+}
+
+/// Maximum formula evaluation work allowed when resolving a shape's `<xdr:sp textlink="...">`.
+const SHAPE_LINK_WORK: u64 = 256;
+
+/// Live displayed text of a worksheet shape: evaluates `<xdr:sp textlink="...">` against the
+/// workbook with a bounded work budget, falling back to cached `sp.text` only when the link fails
+/// to parse/resolve or exhausts the work budget.
+pub fn shape_text<'a>(wb: &Workbook, sheet: usize, sp: &'a gridcraft_model::Shape) -> std::borrow::Cow<'a, str> {
+    let Some(link) = sp.text_link.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return std::borrow::Cow::Borrowed(&sp.text);
+    };
+    let expr = link.strip_prefix('=').unwrap_or(link).trim();
+    if expr.is_empty() || gridcraft_formula::parse(expr).is_err() {
+        return std::borrow::Cow::Borrowed(&sp.text);
+    }
+    let (val, code) = match gridcraft_calc::evaluate_bounded(wb, sheet, CellRef::default(), expr, SHAPE_LINK_WORK) {
+        gridcraft_calc::Bounded::Areas(areas) => {
+            let Some(area) = areas.first() else { return std::borrow::Cow::Borrowed(&sp.text) };
+            let Some(sh) = wb.sheet(area.sheet) else { return std::borrow::Cow::Borrowed(&sp.text) };
+            let cell = area.range.start;
+            let code = wb.styles.get(sh.style_id(cell)).num_fmt.display_code(wb.region);
+            let code = (!code.eq_ignore_ascii_case("general")).then(|| code.to_string());
+            (sh.value(cell), code)
+        }
+        gridcraft_calc::Bounded::Value(Value::Error(gridcraft_core::CellError::Ref | gridcraft_core::CellError::Name)) => {
+            return std::borrow::Cow::Borrowed(&sp.text);
+        }
+        gridcraft_calc::Bounded::Value(v) => (v, None),
+        gridcraft_calc::Bounded::Exhausted => return std::borrow::Cow::Borrowed(&sp.text),
+    };
+    match val {
+        Value::Empty => std::borrow::Cow::Borrowed(""),
+        Value::Text(t) => std::borrow::Cow::Owned(t.to_string()),
+        _ => std::borrow::Cow::Owned(format(&val, code.as_deref().unwrap_or("General"), wb).text),
+    }
 }
 
 /// Initial grid text, before clipping and expansion of repeat fills. The grid selects the
@@ -798,5 +858,68 @@ mod tests {
             expected[i] = false;
             assert_eq!(flags(&look.style.font), expected, "stated off: {i}");
         }
+    }
+
+    #[test]
+    fn shape_text_evaluates_cross_sheet_text_link_and_falls_back() {
+        use gridcraft_model::{Anchor, Color, Shape, ShapeKind};
+
+        let mut wb = Workbook::new();
+        wb.sheets.push(std::sync::Arc::new(Sheet::new("Top & Bottom Performers")));
+        wb.sheet_mut(1).unwrap().set_value(CellRef::new(9, 26), Value::text("Adjust the weight each rule has on the total score."));
+        let num_style = wb.styles.derive(gridcraft_model::StyleId::DEFAULT, |s| s.num_fmt = gridcraft_model::NumFmt::new("0.0%"));
+        wb.sheet_mut(1).unwrap().set_cell(CellRef::new(0, 0), gridcraft_model::Cell::styled(Value::Number(0.85), num_style));
+
+        let mut sp = Shape {
+            id: 1,
+            kind: ShapeKind::TextBox,
+            anchor: Anchor::default(),
+            fill: Color::Auto,
+            line: Color::Auto,
+            text: String::new(),
+            text_link: Some("'Top & Bottom Performers'!AA10".into()),
+            format: Default::default(),
+            rotation: 0.0,
+            math: Default::default(),
+        };
+        assert_eq!(shape_text(&wb, 0, &sp), "Adjust the weight each rule has on the total score.");
+
+        // Live link overrides stale cached text.
+        sp.text = "**Stale cached".into();
+        assert_eq!(shape_text(&wb, 0, &sp), "Adjust the weight each rule has on the total score.");
+
+        // Numeric linked cell uses its number format.
+        sp.text_link = Some("'Top & Bottom Performers'!A1".into());
+        assert_eq!(shape_text(&wb, 0, &sp), "85.0%");
+
+        // Live cleared cell (Empty) or empty string returns blank, not stale cached text.
+        sp.text_link = Some("'Top & Bottom Performers'!Z99".into());
+        assert_eq!(shape_text(&wb, 0, &sp), "");
+        wb.sheet_mut(1).unwrap().set_value(CellRef::new(0, 1), Value::text(""));
+        sp.text_link = Some("'Top & Bottom Performers'!B1".into());
+        assert_eq!(shape_text(&wb, 0, &sp), "");
+
+        // Live cell error displays its error string (e.g. #DIV/0!, #REF!), not stale cached text.
+        wb.sheet_mut(1).unwrap().set_value(CellRef::new(0, 2), Value::Error(gridcraft_core::CellError::Div0));
+        sp.text_link = Some("'Top & Bottom Performers'!C1".into());
+        assert_eq!(shape_text(&wb, 0, &sp), "#DIV/0!");
+        wb.sheet_mut(1).unwrap().set_value(CellRef::new(0, 3), Value::Error(gridcraft_core::CellError::Ref));
+        sp.text_link = Some("'Top & Bottom Performers'!D1".into());
+        assert_eq!(shape_text(&wb, 0, &sp), "#REF!");
+
+        // Unparseable or unresolvable links fall back to cached text.
+        sp.text_link = Some("???not_a_formula!!!".into());
+        assert_eq!(shape_text(&wb, 0, &sp), "**Stale cached");
+        sp.text_link = Some("'Missing Sheet'!A1".into());
+        assert_eq!(shape_text(&wb, 0, &sp), "**Stale cached");
+        sp.text_link = Some("NoSuchDefinedName".into());
+        assert_eq!(shape_text(&wb, 0, &sp), "**Stale cached");
+    }
+
+    #[test]
+    fn stack_vertical_text_keeps_graphemes_and_caps_length() {
+        assert_eq!(stack_vertical_text("e\u{0301}a\r\nb"), "e\u{0301}\na\nb");
+        let huge = "x".repeat(MAX_VERTICAL_GRAPHEMES + 200);
+        assert_eq!(stack_vertical_text(&huge).lines().count(), MAX_VERTICAL_GRAPHEMES);
     }
 }

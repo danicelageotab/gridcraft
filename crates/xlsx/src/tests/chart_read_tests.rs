@@ -427,6 +427,19 @@ fn chart_space_sp_pr_no_fill_and_border_round_trip() {
     assert_eq!(c_styled.area_style.line_width, Some(2.0));
     let back_styled = read(&crate::chart::write_chart(&wb, 0, &c_styled, ""));
     assert_eq!(back_styled.area_style, c_styled.area_style);
+
+    let mut c_width = c_borderless.clone();
+    c_width.area_style = gridcraft_model::ChartAreaStyle { line_width: Some(2.5), ..Default::default() };
+    let back_width = read(&crate::chart::write_chart(&wb, 0, &c_width, ""));
+    assert_eq!(back_width.area_style, c_width.area_style);
+
+    let mut cx = c_styled.clone();
+    cx.kind = ChartKind::Waterfall;
+    cx.area_style = gridcraft_model::ChartAreaStyle { fill: Some(Color::Rgb(0xF0F4F8)), no_line: true, ..Default::default() };
+    let mut names = Vec::new();
+    let cx_xml = crate::chartex::write_chartex(&wb, 0, &cx, &mut names);
+    let cx_back = crate::chartex::read_chartex(&crate::xml::parse(cx_xml.as_bytes()).unwrap()).unwrap();
+    assert_eq!(cx_back.area_style, cx.area_style);
 }
 
 #[test]
@@ -591,9 +604,11 @@ fn chart_element_text_styles_round_trip_through_xlsx() {
         x_axis: Default::default(),
         y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
         element_styles: Default::default(),
+        plot_layout: None,
     };
     ch.element_styles.chart_area = ChartTextStyle { font: Some("Verdana".into()), size: Some(10.0), ..Default::default() };
     ch.element_styles.title = ChartTextStyle {
@@ -645,4 +660,95 @@ fn chart_element_text_styles_round_trip_through_xlsx() {
     assert_eq!(got.data_labels.color, Some(Color::Rgb(0x000000)));
     assert_eq!(got.data_table.italic, Some(true));
     assert_eq!(got.data_table.size, Some(8.5));
+}
+
+#[test]
+fn chart_manual_layout_reads_and_roundtrips() {
+    let xml = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+      <c:chart>
+        <c:plotArea>
+          <c:layout>
+            <c:manualLayout>
+              <c:layoutTarget val="inner"/>
+              <c:xMode val="edge"/>
+              <c:yMode val="edge"/>
+              <c:x val="0.198896589438458"/>
+              <c:y val="0.0109205809578753"/>
+              <c:w val="0.61421336017511"/>
+              <c:h val="0.94146812393152"/>
+            </c:manualLayout>
+          </c:layout>
+          <c:doughnutChart>
+            <c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:f>Sheet1!$A$1:$A$3</c:f></c:numRef></c:val></c:ser>
+            <c:holeSize val="65"/>
+          </c:doughnutChart>
+        </c:plotArea>
+      </c:chart>
+    </c:chartSpace>"#;
+    let c = read(xml);
+    let ml = c.plot_layout.expect("manualLayout must be parsed");
+    assert!(ml.inner && ml.x_edge && ml.y_edge && !ml.w_edge && !ml.h_edge);
+    assert!((ml.x.unwrap() - 0.198896589438458).abs() < 1e-9);
+    assert!((ml.y.unwrap() - 0.0109205809578753).abs() < 1e-9);
+    assert!((ml.w.unwrap() - 0.61421336017511).abs() < 1e-9);
+    assert!((ml.h.unwrap() - 0.94146812393152).abs() < 1e-9);
+
+    let mut wb = Workbook::new();
+    wb.sheet_mut(0).unwrap().charts.push(c);
+    let saved = crate::write_xlsx(&wb).unwrap();
+    let (back, _) = crate::read_xlsx(&saved).unwrap();
+    let ml2 = back.sheets[0].charts[0].plot_layout.expect("manualLayout must round-trip");
+    assert!(ml2.inner && ml2.x_edge && ml2.y_edge);
+    assert!((ml2.w.unwrap() - ml.w.unwrap()).abs() < 1e-9);
+    assert!((ml2.h.unwrap() - ml.h.unwrap()).abs() < 1e-9);
+
+    // Out-of-bounds / non-finite ECMA-376 manualLayout values are dropped on both read and write.
+    let oob_xml = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+      <c:chart><c:plotArea>
+        <c:layout><c:manualLayout>
+          <c:x val="-1.5"/><c:y val="1.5"/><c:w val="1.2"/><c:h val="0"/>
+        </c:manualLayout></c:layout>
+        <c:doughnutChart><c:ser><c:idx val="0"/><c:order val="0"/></c:ser></c:doughnutChart>
+      </c:plotArea></c:chart>
+    </c:chartSpace>"#;
+    assert!(read(oob_xml).plot_layout.is_none(), "out-of-bounds ECMA-376 manualLayout coords must be rejected");
+
+    let mut bad = back.sheets[0].charts[0].clone();
+    bad.plot_layout =
+        Some(gridcraft_model::PlotAreaLayout { x: Some(-1.01), y: Some(1.01), w: Some(1.5), h: Some(0.0), inner: true, ..Default::default() });
+    let mut wb_bad = Workbook::new();
+    wb_bad.sheet_mut(0).unwrap().charts.push(bad);
+    let saved_bad = crate::write_xlsx(&wb_bad).unwrap();
+    let (back_bad, _) = crate::read_xlsx(&saved_bad).unwrap();
+    assert!(back_bad.sheets[0].charts[0].plot_layout.is_none());
+}
+
+#[test]
+fn drawing_shape_textlink_reads_and_roundtrips() {
+    let drawing = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <xdr:twoCellAnchor>
+        <xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+        <xdr:to><xdr:col>2</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>3</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+        <xdr:sp macro="" textlink="'Top &amp; Bottom Performers'!AA10">
+          <xdr:nvSpPr><xdr:cNvPr id="11" name="TextBox 1"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr>
+          <xdr:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>
+          <xdr:txBody><a:bodyPr wrap="square" anchor="t"/><a:p><a:fld id="{1111}" type="TxLink"><a:t></a:t></a:fld></a:p></xdr:txBody>
+        </xdr:sp>
+        <xdr:clientData/>
+      </xdr:twoCellAnchor>
+    </xdr:wsDr>"#;
+    let srels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#;
+    let bytes = super::minimal(
+        r#"<sheetData/><drawing r:id="rId1"/>"#,
+        &[("xl/worksheets/_rels/sheet1.xml.rels", srels), ("xl/drawings/drawing1.xml", drawing)],
+        "",
+        "",
+    );
+    let (wb, _) = crate::read_xlsx(&bytes).unwrap();
+    let sp = &wb.sheets[0].shapes[0];
+    assert_eq!(sp.text_link.as_deref(), Some("'Top & Bottom Performers'!AA10"));
+
+    let saved = crate::write_xlsx(&wb).unwrap();
+    let (back, _) = crate::read_xlsx(&saved).unwrap();
+    assert_eq!(back.sheets[0].shapes[0].text_link.as_deref(), Some("'Top & Bottom Performers'!AA10"));
 }

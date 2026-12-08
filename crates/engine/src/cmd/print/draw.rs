@@ -472,11 +472,19 @@ pub(super) fn draw_block(pg: &mut Page, b: &Block, gridlines: bool, cf: &mut cra
             continue;
         }
         let bd = &l.style.borders;
+        let cf_bd = l.cf.as_ref().and_then(|c| c.style.as_ref()).map(|s| &s.borders);
         let (right, bottom) = match by_start.get(c).filter(|_| merged) {
-            Some(m) => (
-                b.wb.styles.get(sh.style_id(CellRef::new(m.start.row, m.end.col))).borders.right,
-                b.wb.styles.get(sh.style_id(CellRef::new(m.end.row, m.start.col))).borders.bottom,
-            ),
+            Some(m) => {
+                let right = cf_bd
+                    .map(|b| b.right)
+                    .filter(|b| !b.is_none())
+                    .unwrap_or_else(|| crate::display::base_style(b.wb, b.si, sh, CellRef::new(m.start.row, m.end.col), cf).borders.right);
+                let bottom = cf_bd
+                    .map(|b| b.bottom)
+                    .filter(|b| !b.is_none())
+                    .unwrap_or_else(|| crate::display::base_style(b.wb, b.si, sh, CellRef::new(m.end.row, m.start.col), cf).borders.bottom);
+                (right, bottom)
+            }
             None => (bd.right, bd.bottom),
         };
         draw_border(pg, &bd.top, b.wb, Point::new(b.point_x(x), y), Point::new(b.point_x(x + w), y), b.k);
