@@ -1568,6 +1568,37 @@ fn macros_and_automate_scripts_live_side_by_side() {
 }
 
 #[test]
+fn a_files_vba_project_is_shown_as_its_modules_code_and_macros() {
+    let mut s = s();
+    assert_eq!(s.execute("macro.vba", json!({})).unwrap(), json!({"modules": []}), "no project, no modules");
+    let bin = gridcraft_xlsx::testing::vba_project(
+        1252,
+        &[
+            ("Module1", "Module", b"Attribute VB_Name = \"Module1\"\r\nSub Idle_Trend()\r\n    MsgBox \"Idle\"\r\nEnd Sub\r\n"),
+            ("Sheet1", "Document", b"Private Sub Worksheet_Activate()\r\nEnd Sub\r\n"),
+        ],
+    );
+    Arc::make_mut(&mut s.doc_mut().unwrap().wb).vba_project = Some(Arc::new(bin));
+    let before = s.doc().unwrap().revision;
+    let r = s.execute("macro.vba", json!({})).unwrap();
+    assert_eq!(
+        r,
+        json!({"modules": [
+            {"name": "Module1", "kind": "standard", "code": "Sub Idle_Trend()\n    MsgBox \"Idle\"\nEnd Sub\n", "macros": [{"name": "Idle_Trend", "line": 0}]},
+            {"name": "Sheet1", "kind": "document", "code": "Private Sub Worksheet_Activate()\nEnd Sub\n", "macros": []},
+        ]})
+    );
+    assert_eq!(s.doc().unwrap().revision, before, "reading the project changes nothing");
+    // The macros GridCraft runs are its own: VBA is only shown.
+    assert!(s.execute("macro.run", json!({"name": "Idle_Trend"})).is_err());
+    // A project that can't be read says why rather than failing the command.
+    Arc::make_mut(&mut s.doc_mut().unwrap().wb).vba_project = Some(Arc::new(b"not a compound file".to_vec()));
+    let r = s.execute("macro.vba", json!({})).unwrap();
+    assert_eq!(r["modules"], json!([]));
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("not a compound file")), "{r}");
+}
+
+#[test]
 fn a_relative_recording_plays_back_on_another_block() {
     let mut s = s();
     data(&mut s);

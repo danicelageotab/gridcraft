@@ -10,9 +10,9 @@ use craft_drawingml::style::{ColorBase, ColorRef as DmlColor, Fill as DmlFill};
 use gridcraft_core::{CellRef, RangeRef, Value, category_levels};
 use gridcraft_formula::{BinOp, Expr, Reference, SheetSel};
 use gridcraft_model::{
-    AxisNumberFormats, Chart, ChartAreaStyle, ChartDataTable, ChartElementStyles, ChartKind, ChartTextStyle, Color, DataLabelOverride, DataLabelPos,
-    DataLabels, DataPointStyle, DefinedName, LegendPos, LineDash, Series, ShapeTextAlign, ShapeTextAnchor, Trendline, TrendlineKind, Workbook,
-    style::apply_tint,
+    AxisLabelAlign, AxisNumberFormats, AxisStyle, Chart, ChartAreaStyle, ChartDataTable, ChartElementStyles, ChartKind, ChartTextStyle, Color,
+    DataLabelOverride, DataLabelPos, DataLabels, DataPointStyle, DefinedName, LegendPos, LineDash, Series, ShapeTextAlign, ShapeTextAnchor,
+    Trendline, TrendlineKind, Workbook, style::apply_tint,
 };
 
 use crate::drawing::{dml_color, srgb};
@@ -938,6 +938,52 @@ fn axis_num_fmt(a: Option<&El>) -> Option<String> {
     typed_num_fmt(a.filter(|a| !bool_val(a, "delete")).and_then(|a| a.child("numFmt")))
 }
 
+/// Parses axis label formatting (`c:txPr`, `c:lblAlgn`, `c:tickLblSkip`, `c:tickLblPos`) from an
+/// OOXML axis element (`c:catAx`, `c:dateAx`, or `c:valAx`).
+fn axis_style(a: Option<&El>) -> AxisStyle {
+    let Some(a) = a else {
+        return AxisStyle::default();
+    };
+    let hide_labels = a.child_val("tickLblPos") == Some("none");
+    let align = match a.child_val("lblAlgn") {
+        Some("l") => Some(AxisLabelAlign::Left),
+        Some("r") => Some(AxisLabelAlign::Right),
+        _ => None,
+    };
+    let tick_label_skip = a.child_val("tickLblSkip").and_then(|v| v.trim().parse::<u32>().ok()).filter(|&n| n >= 1);
+    let (font_size, rotation) = if let Some(tx) = a.child("txPr") {
+        let rot = tx.child("bodyPr").and_then(|b| match b.attr("vert") {
+            Some("vert" | "eaVert") => Some(90.0),
+            Some("vert270" | "wordArtVert") => Some(-90.0),
+            _ => b.attr("rot").and_then(|r| r.trim().parse::<i64>().ok()).and_then(|raw| {
+                // Excel writes rot="-60000000" (-1000°) as a sentinel for Automatic rotation.
+                if raw.unsigned_abs() > 21_600_000 {
+                    None
+                } else {
+                    let deg = raw as f64 / 60_000.0;
+                    let norm = (deg + 180.0).rem_euclid(360.0) - 180.0;
+                    AxisStyle::clamp_rotation(norm as f32)
+                }
+            }),
+        });
+        let sz = tx
+            .child("p")
+            .and_then(|p| {
+                p.path(&["pPr", "defRPr"])
+                    .and_then(|r| r.attr("sz"))
+                    .or_else(|| p.path(&["r", "rPr"]).and_then(|r| r.attr("sz")))
+                    .or_else(|| p.child("endParaRPr").and_then(|r| r.attr("sz")))
+            })
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|&v| v.is_finite() && v > 0.0)
+            .and_then(|v| AxisStyle::clamp_font_size(v / 100.0));
+        (sz, rot)
+    } else {
+        (None, None)
+    };
+    AxisStyle { font_size, rotation, align, tick_label_skip, hide_labels }
+}
+
 /// Parses a legacy OOXML `<c:style val="..."/>` index (`1..=48`), trimming surrounding spaces.
 fn parse_chart_style(val: &str) -> Option<u32> {
     val.trim().parse::<u32>().ok().filter(|s| (1..=48).contains(s))
@@ -1272,6 +1318,8 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
     } else {
         AxisNumberFormats::default()
     };
+    let x_axis = axis_style(x_ax);
+    let y_axis = axis_style(y_ax);
     // No `<c:title>`, or an empty `<c:title>` without `<c:tx>` (as Excel writes on blank
     // templates): automatic title (a lone named series' name, or none when there are 0 or 2+
     // series), unless `autoTitleDeleted` turned it off. Never fall back to craft-drawingml's
@@ -1343,6 +1391,8 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
         by_rows: false,
         pivot,
         axis_number_formats,
+        x_axis,
+        y_axis,
         pivot_label_formats: Vec::new(),
         area_style,
         user_shapes: Vec::new(),
@@ -2046,6 +2096,8 @@ struct Ax<'a> {
     crosses_max: bool,
     /// A typed number format (`None`: linked to source).
     fmt: Option<&'a str>,
+    /// Label style (font size, rotation, alignment, skip, visibility).
+    style: Option<&'a AxisStyle>,
 }
 
 fn axis_xml(a: &Ax<'_>, wb: &Workbook) -> String {
@@ -2063,15 +2115,48 @@ fn axis_xml(a: &Ax<'_>, wb: &Workbook) -> String {
         s.push_str(&title_xml(t, a.title_style, wb));
     }
     s.push_str(&num_fmt_xml(a.fmt));
-    let tx_pr = tx_pr_xml(a.text_style, wb);
-    let _ = write!(
-        s,
-        "<c:majorTickMark val=\"out\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>{tx_pr}<c:crossAx val=\"{}\"/><c:crosses val=\"{}\"/>",
-        a.cross,
-        if a.crosses_max { "max" } else { "autoZero" }
-    );
+    let tick_pos = if a.style.is_some_and(|st| st.hide_labels) { "none" } else { "nextTo" };
+    let _ = write!(s, "<c:majorTickMark val=\"out\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"{tick_pos}\"/>");
+    let has_axis_tx = a.style.is_some_and(|st| st.font_size.is_some() || st.rotation.is_some());
+    if !a.text_style.is_default() || has_axis_tx {
+        // The axis's own label size is the one the axis format controls edit; the text style
+        // only supplies it for a file that set it nowhere else.
+        let mut eff = a.text_style.clone();
+        if let Some(sz) = a.style.and_then(|st| st.font_size).and_then(AxisStyle::clamp_font_size) {
+            eff.size = Some(sz);
+        }
+        s.push_str("<c:txPr><a:bodyPr");
+        if let Some(deg) = a.style.and_then(|st| st.rotation).and_then(AxisStyle::clamp_rotation) {
+            if (deg - 90.0).abs() < 0.01 {
+                s.push_str(" vert=\"vert\"");
+            } else if (deg + 90.0).abs() < 0.01 {
+                s.push_str(" vert=\"vert270\"");
+            } else {
+                let _ = write!(s, " rot=\"{}\"", (f64::from(deg) * 60_000.0).round() as i64);
+            }
+        }
+        match eff.valign {
+            Some(ShapeTextAnchor::Top) => s.push_str(" anchor=\"t\""),
+            Some(ShapeTextAnchor::Middle) => s.push_str(" anchor=\"ctr\""),
+            Some(ShapeTextAnchor::Bottom) => s.push_str(" anchor=\"b\""),
+            None => {}
+        }
+        let algn = ppr_align_attr(&eff);
+        let def_rpr = rpr_xml("defRPr", &eff, wb);
+        let _ = write!(s, "/><a:lstStyle/><a:p><a:pPr{algn}>{def_rpr}</a:pPr><a:endParaRPr lang=\"en-US\"/></a:p></c:txPr>");
+    }
+    let _ = write!(s, "<c:crossAx val=\"{}\"/><c:crosses val=\"{}\"/>", a.cross, if a.crosses_max { "max" } else { "autoZero" });
     if a.cat {
-        s.push_str("<c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"0\"/></c:catAx>");
+        let algn = match a.style.and_then(|st| st.align) {
+            Some(AxisLabelAlign::Left) => "l",
+            Some(AxisLabelAlign::Right) => "r",
+            _ => "ctr",
+        };
+        let _ = write!(s, "<c:auto val=\"1\"/><c:lblAlgn val=\"{algn}\"/><c:lblOffset val=\"100\"/>");
+        if let Some(skip) = a.style.and_then(|st| st.tick_label_skip).filter(|&n| n >= 1) {
+            let _ = write!(s, "<c:tickLblSkip val=\"{skip}\"/>");
+        }
+        s.push_str("<c:noMultiLvlLbl val=\"0\"/></c:catAx>");
     } else {
         s.push_str("<c:crossBetween val=\"between\"/></c:valAx>");
     }
@@ -2289,6 +2374,7 @@ pub(crate) fn write_chart_with_user_shapes(wb: &Workbook, si: usize, ch: &Chart,
                 text_style: cat_text_style,
                 crosses_max: false,
                 fmt: if primary_axes == Axes::Values { ch.axis_number_formats.x.as_deref() } else { None },
+                style: (!ch.x_axis.is_default()).then_some(&ch.x_axis),
             },
             wb,
         ));
@@ -2305,6 +2391,7 @@ pub(crate) fn write_chart_with_user_shapes(wb: &Workbook, si: usize, ch: &Chart,
                 text_style: val_text_style,
                 crosses_max: false,
                 fmt: ch.axis_number_formats.y.as_deref(),
+                style: (!ch.y_axis.is_default()).then_some(&ch.y_axis),
             },
             wb,
         ));
@@ -2330,6 +2417,7 @@ pub(crate) fn write_chart_with_user_shapes(wb: &Workbook, si: usize, ch: &Chart,
                 text_style: &empty_style,
                 crosses_max: false,
                 fmt: None,
+                style: None,
             },
             wb,
         ));
@@ -2346,6 +2434,7 @@ pub(crate) fn write_chart_with_user_shapes(wb: &Workbook, si: usize, ch: &Chart,
                 text_style: &ch.element_styles.y2_axis,
                 crosses_max: true,
                 fmt: ch.axis_number_formats.y2.as_deref(),
+                style: None,
             },
             wb,
         ));

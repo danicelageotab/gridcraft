@@ -18,6 +18,7 @@ mod cell_editor_caret;
 mod cell_pictures;
 mod cf_rule_pick;
 mod cf_rules_manager;
+mod chart_axis_click;
 mod chart_data_drag;
 mod chart_data_table;
 mod chart_element_select;

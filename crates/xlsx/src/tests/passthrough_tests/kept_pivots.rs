@@ -243,6 +243,8 @@ fn a_renamed_pivot_table_a_pivot_chart_names_is_not_kept() {
         by_rows: false,
         pivot: Some("Data!P1".into()),
         axis_number_formats: Default::default(),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),

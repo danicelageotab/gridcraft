@@ -1077,9 +1077,14 @@ pub(super) fn object_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
                     close = true;
                     match action {
                         "ui:selectData" => app.open_dialog("selectData", json!({"chart": id})),
-                        "ui:formatChart" => app.grid.pane = Some("formatChart".into()),
+                        "ui:formatChart" => {
+                            // "Format Horizontal Axis…" opens that axis's section, as a click on the axis does.
+                            app.grid.chart_axis_expand = app.grid.chart_axis_focus.is_some_and(|(cid, _)| cid == id);
+                            app.grid.pane = Some("formatChart".into());
+                        }
                         "ui:formatChartArea" => {
                             app.selected_chart_element = Some(gridcraft_engine::model::ChartElement::ChartArea);
+                            app.grid.chart_axis_focus = None;
                             app.grid.pane = Some("formatChart".into());
                         }
                         "ui:deleteChartElement" => {
@@ -1118,7 +1123,7 @@ pub(super) fn error_check_tag(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, 
         return;
     }
     let Some(active) = app.session.active().map(|d| d.selection.active) else { return };
-    if sh.cell(active).and_then(gridcraft_engine::cmd::formulas::number_stored_as_text).is_none() {
+    if gridcraft_engine::cmd::formulas::number_stored_as_text(sh, active).is_none() {
         return;
     }
     let cell = geo.cell_rect(sh, active);

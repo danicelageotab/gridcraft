@@ -26,6 +26,31 @@ fn python_tokens() {
 }
 
 #[test]
+fn vba_tokens() {
+    let s = spans("Sub Idle()\n  Dim n As long: n = &HFF + 2.5 ' n's \"note\"\n  rem old\n  MsgBox \"Say \"\"hi\"\"\"\nEnd Sub", Lang::Vba);
+    assert_eq!(
+        s,
+        vec![
+            ("Sub", Token::Keyword),
+            ("Dim", Token::Keyword),
+            ("As", Token::Keyword),
+            ("long", Token::Keyword),
+            ("&HFF", Token::Number),
+            ("2.5", Token::Number),
+            ("' n's \"note\"", Token::Comment),
+            ("rem old", Token::Comment),
+            ("\"Say \"\"hi\"\"\"", Token::String),
+            ("End", Token::Keyword),
+            ("Sub", Token::Keyword),
+        ]
+    );
+    // `Rem` starts a comment only at the start of a statement; a word past ASCII is one word.
+    assert_eq!(spans("Remark = 1: x = Rem\nRésuméSub If", Lang::Vba), vec![("1", Token::Number), ("If", Token::Keyword)]);
+    // An unterminated string stops at the line end.
+    assert_eq!(spans("s = \"open\nDim", Lang::Vba), vec![("\"open", Token::String), ("Dim", Token::Keyword)]);
+}
+
+#[test]
 fn underline_splits_sections_at_the_mark() {
     let t = Tokens::light();
     let font = FontId::new(12.0, FontFamily::Monospace);

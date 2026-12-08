@@ -1,6 +1,6 @@
 # Macros
 
-> **Last updated:** 2026-11-02 · **Change:** minor (form buttons run macros, `macro.run` takes `output`, and a button action kept in a hidden name comes back on reopen only while the file still agrees with it; earlier: a close that waits on the step editor's question runs in the editor's window, and a further close asked meanwhile waits for the answer or is refused; earlier: closing a workbook or quitting asks about the step editor's unsaved draft first; recording macros and the management commands; Record Macro takes a name, shortcut and description; the macro interface: Automate › Macros, the Macros and Record Macro dialogs, the step editor, shortcuts)
+> **Last updated:** 2026-12-07 · **Change:** minor (a file's VBA macros are listed in the Macros dialog and their code opens read-only in the VBA Code viewer, `macro.vba`; earlier: form buttons run macros, `macro.run` takes `output`, and a button action kept in a hidden name comes back on reopen only while the file still agrees with it; earlier: a close that waits on the step editor's question runs in the editor's window, and a further close asked meanwhile waits for the answer or is refused; earlier: closing a workbook or quitting asks about the step editor's unsaved draft first; recording macros and the management commands; Record Macro takes a name, shortcut and description; the macro interface: Automate › Macros, the Macros and Record Macro dialogs, the step editor, shortcuts)
 
 GridCraft macros are typed, declarative lists of commands, not VBA. Every step runs a GridCraft
 command (the same ids the ribbon, CLI and MCP use) or one of three bounded control steps. A macro
@@ -310,12 +310,17 @@ other macros open; a macro that was left out is not in the saved file.
   macro run last (or the only one); its menu lists the recent macros, then every macro. New
   Macro opens the step editor on a new macro.
 - **Macros dialog** (Automate › Macros, View › Macros, Alt+F8). It lists the workbook's macros
-  (with their shortcuts), then its Automate scripts, and says when the file carries a VBA project.
+  (with their shortcuts), then its Automate scripts, then the macros of the file's VBA project
+  (marked VBA; a sheet's or the workbook's go by `Sheet1.Name`, as in Excel), and says when the
+  file carries a VBA project, with View Code.
   Scripts that came with an opened file stay disabled until Trust Scripts (`automate.trustScripts`)
   trusts them for the session. Run runs the selected macro on the selection or the selected
   script; Step Into, Edit and Create open the step editor; Delete asks first; Options sets a
-  macro's shortcut letter and description. The dialog keeps the result of `view.macros`, as before
-  macros existed.
+  macro's shortcut letter and description. On a VBA macro only Edit is on: it opens the VBA Code
+  viewer at the macro. The dialog keeps the result of `view.macros`, as before macros existed.
+- **VBA Code viewer** (Edit on a VBA macro, or View Code). The project's modules on the left, the
+  chosen one's code on the right with VBA colours, as the VBA editor shows it (without its hidden
+  `Attribute` lines). The code can be selected and copied but not changed, and never runs.
 - **Step editor.** A resizable window that works on a draft and saves it with `macro.save`; in a
   narrow app window it is no larger than the window and its toolbar wraps onto a second row. The
   step list shows each step's number, a breakpoint dot in the gutter (click to set or clear), a
@@ -370,4 +375,10 @@ neither read nor change their storage; a recording keeps the steps a script run 
 recorded. A workbook can hold a script and a macro with the same name.
 
 A VBA project in an `.xlsm` or `.xltm` file is preserved on save and never run. GridCraft macros
-are stored apart from it.
+are stored apart from it. `macro.vba` reads it to be shown: `{modules: [{name, kind:
+standard|document|class|form, code, macros: [{name, line}], error?}], error?}`, where `macros`
+are the Subs Excel's Macros dialog lists (not `Private`, no parameters, in a standard or document
+module without `Option Private Module`) and `line` is where each starts in `code`. A module whose
+stream is missing or damaged keeps its name and gets an `error`. Text in the project's code page
+decodes exactly for the single-byte Windows, DOS and Mac code pages and UTF-8; in the East Asian
+multibyte ones (932, 936, 949, 950) only ASCII does, and each other character reads as U+FFFD.

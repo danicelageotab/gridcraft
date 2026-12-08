@@ -430,8 +430,33 @@ pub(super) fn format_series(s: &mut Session, p: &Json) -> Result<Json> {
             apply_text_style_params(&mut c.element_styles.data_labels, p, true)?;
             return Ok(());
         }
-        if let Some(st) = c.element_text_style_mut(element) {
-            apply_text_style_params(st, p, true)?;
+        let label_align = c.element_has_label_align(element);
+        let Some(st) = c.element_text_style_mut(element) else { return Ok(()) };
+        apply_text_style_params(st, p, true)?;
+        // A primary axis keeps its label size, and the bottom category axis its alignment, on
+        // its `AxisStyle`, which the axis format controls and `c:txPr` / `c:lblAlgn` share.
+        let size = p.get("fontSize").map(|_| st.size);
+        let align = (label_align && p.get("align").is_some()).then_some(st.align);
+        let reset = bool_param(p, "reset").unwrap_or(false);
+        if let Some(ax) = c.element_axis_style_mut(element) {
+            if reset {
+                ax.font_size = None;
+                if label_align {
+                    ax.align = None;
+                }
+            }
+            if let Some(sz) = size {
+                ax.font_size = sz.and_then(gridcraft_model::AxisStyle::clamp_font_size);
+            }
+            if let Some(al) = align {
+                ax.align = al.map(gridcraft_model::AxisLabelAlign::from_text_align);
+            }
+            if let Some(st) = c.element_text_style_mut(element) {
+                st.size = None;
+                if label_align {
+                    st.align = None;
+                }
+            }
         }
         Ok(())
     })
@@ -497,5 +522,35 @@ mod format_selection_tests {
         let ch = &s.doc().unwrap().wb.active().unwrap().charts[0];
         assert_eq!(ch.x_title, None);
         assert_eq!(ch.y_title.as_deref(), Some("Revenue"));
+    }
+
+    /// An axis element's size and (bottom category axis) alignment edit the same `AxisStyle`
+    /// values the axis controls of `chart.set` edit, so the two never disagree.
+    #[test]
+    fn axis_element_size_and_alignment_share_the_axis_style() {
+        use gridcraft_model::{AxisLabelAlign, ChartElement};
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [["Q", "Sales"], ["Q1", 10], ["Q2", 20]]})).unwrap();
+        s.execute("selection.set", json!({"range": "A1:B3"})).unwrap();
+        let id = s.execute("insert.chart", json!({"type": "column"})).unwrap()["chart"].as_u64().unwrap() as u32;
+        s.execute("chart.formatSelection", json!({"chart": id, "element": "xAxis", "fontSize": 14, "align": "left", "bold": true})).unwrap();
+        let ch = &s.doc().unwrap().wb.active().unwrap().charts[0];
+        assert_eq!(ch.x_axis.font_size, Some(14.0));
+        assert_eq!(ch.x_axis.align, Some(AxisLabelAlign::Left));
+        assert_eq!((ch.element_styles.x_axis.size, ch.element_styles.x_axis.align, ch.element_styles.x_axis.bold), (None, None, Some(true)));
+        s.execute("chart.set", json!({"chart": id, "xAxisFontSize": 10})).unwrap();
+        let ch = &s.doc().unwrap().wb.active().unwrap().charts[0];
+        assert_eq!(ch.effective_text_style(ChartElement::XAxis).size, Some(10.0));
+
+        // On a horizontal bar chart the vertical axis element is the category axis.
+        s.execute("chart.set", json!({"chart": id, "type": "bar"})).unwrap();
+        s.execute("chart.formatSelection", json!({"chart": id, "element": "yAxis", "fontSize": 20})).unwrap();
+        s.execute("chart.formatSelection", json!({"chart": id, "element": "xAxis", "fontSize": 8})).unwrap();
+        let ch = &s.doc().unwrap().wb.active().unwrap().charts[0];
+        assert_eq!((ch.x_axis.font_size, ch.y_axis.font_size), (Some(20.0), Some(8.0)));
+
+        s.execute("chart.formatSelection", json!({"chart": id, "element": "yAxis", "reset": true})).unwrap();
+        assert_eq!(s.doc().unwrap().wb.active().unwrap().charts[0].x_axis.font_size, None);
     }
 }

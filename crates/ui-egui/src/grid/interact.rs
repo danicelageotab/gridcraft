@@ -164,9 +164,20 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
         {
             app.selected_object = Some(obj);
             if obj.kind == ObjKind::Chart && handle.is_none() {
-                app.selected_chart_element = crate::chartview::hit_chart_element(app, geo, sh, obj.id, p);
+                let el = crate::chartview::hit_chart_element(app, geo, sh, obj.id, p);
+                app.selected_chart_element = el;
+                if !primary_drag {
+                    // A click on an axis also opens Format Chart with that axis's section expanded.
+                    let axis = el.and_then(|el| crate::chartview::chart_element_axis(sh, obj.id, el));
+                    app.grid.chart_axis_focus = axis.map(|ax| (obj.id, ax));
+                    if axis.is_some() {
+                        app.grid.chart_axis_expand = true;
+                        app.grid.pane = Some("formatChart".into());
+                    }
+                }
             } else if obj.kind != ObjKind::Chart {
                 app.selected_chart_element = None;
+                app.grid.chart_axis_focus = None;
             }
             if resp.double_clicked() && handle.is_none() {
                 let open_target =
@@ -200,6 +211,7 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
         }
         app.selected_object = None;
         app.selected_chart_element = None;
+        app.grid.chart_axis_focus = None;
     }
     // A right-click on a chart, picture, shape, slicer or form control opens the object's menu, not
     // the cell's under it; a right press that wobbles into a drag counts too (#2067). On a form
@@ -211,9 +223,12 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
     {
         app.selected_object = Some(obj);
         if obj.kind == ObjKind::Chart {
-            app.selected_chart_element = crate::chartview::hit_chart_element(app, geo, sh, obj.id, p);
+            let el = crate::chartview::hit_chart_element(app, geo, sh, obj.id, p);
+            app.selected_chart_element = el;
+            app.grid.chart_axis_focus = el.and_then(|el| crate::chartview::chart_element_axis(sh, obj.id, el)).map(|ax| (obj.id, ax));
         } else {
             app.selected_chart_element = None;
+            app.grid.chart_axis_focus = None;
         }
         if obj.kind == ObjKind::Control {
             app.grid.focused_control = None;

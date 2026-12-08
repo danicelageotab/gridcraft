@@ -56,6 +56,8 @@ fn workbook(categories: &str, values: &str) -> Workbook {
         pivot: None,
         by_rows: false,
         axis_number_formats: Default::default(),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),

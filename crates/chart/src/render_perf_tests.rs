@@ -318,6 +318,8 @@ fn many_points_with_max_dpt_styles_uses_logarithmic_lookup() {
         by_rows: false,
         pivot: None,
         axis_number_formats: Default::default(),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
         pivot_label_formats: vec![],
         area_style: Default::default(),
         user_shapes: vec![],
@@ -340,4 +342,15 @@ fn many_points_with_max_dpt_styles_uses_logarithmic_lookup() {
     assert_eq!(clean.series[0].point_style(1), None);
     let prims = crate::render(&c, &data, 800.0, 400.0, &crate::ApproxMeasure);
     assert!(!prims.is_empty());
+}
+
+#[test]
+fn wrap_label_stops_at_first_overflowing_word_boundary() {
+    let m = Counting(&ApproxMeasure, Cell::new(0));
+    let ctx = Ctx::for_test(&m);
+    // First word exceeds maxw, followed by 200 space-separated tokens: must not scan all boundaries.
+    let long = format!("SuperLongFirstWordWithoutSpaces{}", " word".repeat(200));
+    let lines = super::frame::wrap_label(&ctx, &long, &ctx.styles.x_axis, 40.0, 3);
+    assert_eq!(lines.len(), 3);
+    assert!(m.1.get() < 60, "wrap_label scanned too many prefixes: {} text_width calls", m.1.get());
 }
