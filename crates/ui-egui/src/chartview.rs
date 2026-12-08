@@ -321,7 +321,7 @@ pub(crate) fn anchor_rect(geo: &Geo, sh: &Sheet, a: &Anchor) -> Rect {
 }
 
 /// Swap a rectangle's width and height while keeping its centre fixed.
-fn swap_rect_about_center(r: Rect) -> Rect {
+pub(crate) fn swap_rect_about_center(r: Rect) -> Rect {
     Rect::from_center_size(r.center(), vec2(r.height(), r.width()))
 }
 
@@ -339,20 +339,20 @@ fn rotated_bounds(r: Rect, deg: f32) -> Rect {
     ])
 }
 
-/// Unturned logical drawing box of `sp`: quarter-turned grouped shapes store their axis-swapped
-/// `leaf_box` in `sp.anchor`, so unswap width and height about the centre before rotating.
-fn shape_draw_rect(geo: &Geo, sh: &Sheet, sp: &gridcraft_engine::model::Shape) -> Rect {
-    let r = anchor_rect(geo, sh, &sp.anchor);
-    let rot = if sp.rotation.is_finite() { sp.rotation } else { 0.0 };
-    if rot != 0.0 && sh.grouped_member_swaps_axes(DrawingRef::Shape(sp.id)) { swap_rect_about_center(r) } else { r }
+/// The unturned box `anchor` is drawn in, and the turn it is drawn at (see `Sheet::drawn_turn`).
+fn drawn_frame(geo: &Geo, sh: &Sheet, anchor: &Anchor, turn: gridcraft_engine::model::DrawnTurn) -> (Rect, f32) {
+    let r = anchor_rect(geo, sh, anchor);
+    (if turn.swaps_axes { swap_rect_about_center(r) } else { r }, turn.deg)
 }
 
-/// Unturned logical drawing box of `im`: quarter-turned grouped pictures store their axis-swapped
-/// `leaf_box` in `im.anchor`, so unswap width and height about the centre before rotating.
-fn image_draw_rect(geo: &Geo, sh: &Sheet, im: &gridcraft_engine::model::Image) -> Rect {
-    let r = anchor_rect(geo, sh, &im.anchor);
-    let rot = if im.rotation.is_finite() { im.rotation } else { 0.0 };
-    if rot != 0.0 && sh.grouped_member_swaps_axes(DrawingRef::Image(im.id)) { swap_rect_about_center(r) } else { r }
+/// [`drawn_frame`] of shape `sp`.
+fn shape_frame(geo: &Geo, sh: &Sheet, sp: &gridcraft_engine::model::Shape) -> (Rect, f32) {
+    drawn_frame(geo, sh, &sp.anchor, sh.drawn_turn(DrawingRef::Shape(sp.id), sp.rotation))
+}
+
+/// [`drawn_frame`] of picture `im`.
+fn image_frame(geo: &Geo, sh: &Sheet, im: &gridcraft_engine::model::Image) -> (Rect, f32) {
+    drawn_frame(geo, sh, &im.anchor, sh.drawn_turn(DrawingRef::Image(im.id), im.rotation))
 }
 
 /// Draw a textured quad for `r` turned `deg` degrees clockwise about its centre.
@@ -372,8 +372,7 @@ fn paint_rotated_image(p: &Painter, tex: egui::TextureId, r: Rect, deg: f32) {
 fn paint_floating_images(p: &Painter, geo: &Geo, sh: &Sheet, doc: u64, mut done: impl FnMut(egui::layers::ShapeIdx, Rect)) {
     for im in &sh.images {
         let r = anchor_rect(geo, sh, &im.anchor);
-        let rot = if im.rotation.is_finite() { im.rotation } else { 0.0 };
-        let draw_r = image_draw_rect(geo, sh, im);
+        let (draw_r, rot) = image_frame(geo, sh, im);
         if !rotated_bounds(draw_r, rot).intersects(p.clip_rect()) {
             continue;
         }
@@ -437,8 +436,7 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
     let doc = app.session.active().map_or(0, |d| d.uid);
     for sp in &sh.shapes {
         let r = anchor_rect(geo, sh, &sp.anchor);
-        let rot = if sp.rotation.is_finite() { sp.rotation } else { 0.0 };
-        let draw_r = shape_draw_rect(geo, sh, sp);
+        let (draw_r, rot) = shape_frame(geo, sh, sp);
         if !rotated_bounds(draw_r, rot).intersects(p.clip_rect()) {
             continue;
         }
@@ -680,14 +678,26 @@ pub fn slicer_click(app: &mut SheetApp, geo: &Geo, sh: &Sheet, wb: &Workbook, si
 pub fn frame_of(sh: &Sheet, o: ObjRef) -> (f32, bool, bool) {
     match o.kind {
         ObjKind::Shape => match sh.shapes.iter().find(|s| s.id == o.id) {
-            Some(s) => (s.rotation, s.kind != ShapeKind::Ink, s.kind != ShapeKind::Ink),
+            Some(s) => (sh.drawn_turn(DrawingRef::Shape(s.id), s.rotation).deg, s.kind != ShapeKind::Ink, s.kind != ShapeKind::Ink),
             None => (0.0, false, true),
         },
         ObjKind::Image => match sh.images.iter().find(|im| im.id == o.id) {
-            Some(im) => (im.rotation, false, true),
+            Some(im) => (sh.drawn_turn(DrawingRef::Image(im.id), im.rotation).deg, false, true),
             None => (0.0, false, true),
         },
         _ => (0.0, false, true),
+    }
+}
+
+/// Whether object `o`'s stored anchor holds its drawn box with width and height swapped (a
+/// quarter-turned group member, see `Sheet::drawn_turn`).
+pub(crate) fn frame_swaps_axes(sh: &Sheet, o: ObjRef) -> bool {
+    match o.kind {
+        ObjKind::Shape | ObjKind::Equation => {
+            sh.shapes.iter().find(|s| s.id == o.id).is_some_and(|s| sh.drawn_turn(DrawingRef::Shape(s.id), s.rotation).swaps_axes)
+        }
+        ObjKind::Image => sh.images.iter().find(|im| im.id == o.id).is_some_and(|im| sh.drawn_turn(DrawingRef::Image(im.id), im.rotation).swaps_axes),
+        _ => false,
     }
 }
 
@@ -776,8 +786,8 @@ pub fn chart_data_handle(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Opti
 /// Where object `o` sits on the sheet (logical coordinates), when it exists on `sh`.
 pub fn object_rect(geo: &Geo, sh: &Sheet, o: ObjRef) -> Option<Rect> {
     match o.kind {
-        ObjKind::Shape | ObjKind::Equation => sh.shapes.iter().find(|s| s.id == o.id).map(|s| shape_draw_rect(geo, sh, s)),
-        ObjKind::Image => sh.images.iter().find(|im| im.id == o.id).map(|im| image_draw_rect(geo, sh, im)),
+        ObjKind::Shape | ObjKind::Equation => sh.shapes.iter().find(|s| s.id == o.id).map(|s| shape_frame(geo, sh, s).0),
+        ObjKind::Image => sh.images.iter().find(|im| im.id == o.id).map(|im| image_frame(geo, sh, im).0),
         _ => sh.object_anchor(o).map(|a| anchor_rect(geo, sh, &a)),
     }
 }
@@ -831,15 +841,13 @@ pub fn hit_object(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(Obj
         }
     }
     for im in sh.images.iter().rev() {
-        let rot = if im.rotation.is_finite() { im.rotation } else { 0.0 };
-        let draw_r = image_draw_rect(geo, sh, im);
+        let (draw_r, rot) = image_frame(geo, sh, im);
         if draw_r.contains(crate::frame::turn(p, draw_r.center(), -rot)) {
             return Some((ObjRef::new(ObjKind::Image, im.id), draw_r));
         }
     }
     for s in sh.shapes.iter().rev() {
-        let rot = if s.rotation.is_finite() { s.rotation } else { 0.0 };
-        let draw_r = shape_draw_rect(geo, sh, s);
+        let (draw_r, rot) = shape_frame(geo, sh, s);
         if draw_r.expand(3.0).contains(crate::frame::turn(p, draw_r.center(), -rot)) {
             let kind = if s.kind == ShapeKind::Equation { ObjKind::Equation } else { ObjKind::Shape };
             return Some((ObjRef::new(kind, s.id), draw_r));

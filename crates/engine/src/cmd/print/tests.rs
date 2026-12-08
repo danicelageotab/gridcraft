@@ -2372,3 +2372,20 @@ fn rotated_and_grouped_quarter_turned_images_and_shapes_print_rotated() {
     assert!(nums[0].abs() < 0.01 && nums[3].abs() < 0.01, "expected 90-deg rotated cm, got {cm_line}");
     assert!(nums[1] < -50.0 && nums[2] > 20.0, "expected unswapped w>h rotated 90 deg (b=-w, c=h), got {cm_line}");
 }
+
+#[test]
+fn a_turned_shape_prints_on_the_page_its_turned_box_reaches() {
+    // A 300 x 10 bar in row 8 turned 90 deg stands 300 tall about its centre, so it reaches
+    // well past the row break before row 11 although its unturned box stays above it.
+    let mut s = s();
+    let id = s.execute("insert.shape", json!({"kind": "rectangle", "at": "B8", "width": 300, "height": 10, "fill": "#FF0000"})).unwrap()["shape"]
+        .as_u64()
+        .unwrap();
+    s.execute("pageLayout.pageSetup", json!({"printArea": "A1:H30", "rowBreaks": [11]})).unwrap();
+    let upright = pdf_pages(&mut s);
+    assert!(upright[0].contains("1 0 0 rg") && !upright[1].contains("1 0 0 rg"), "the upright bar prints on page 1 only");
+    s.execute("object.move", json!({"kind": "shape", "id": id, "at": "B8", "rotation": 90})).unwrap();
+    let turned = pdf_pages(&mut s);
+    assert_eq!(turned.len(), 2);
+    assert!(turned.iter().all(|page| page.contains("1 0 0 rg")), "the turned bar prints on both pages");
+}

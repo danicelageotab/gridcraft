@@ -557,3 +557,52 @@ fn insert_ribbon_shows_selection_help_outside_a_table_or_pivot() {
     h.run_steps(4);
     assert_eq!(h.state().message.as_ref().map(|(_, text)| text.as_str()), Some("Select a cell inside a Table or PivotTable to insert a slicer."));
 }
+
+/// A rectangle turned 90 deg alone in a group stores its turned 30 x 120 box; it is drawn as a
+/// 120 x 30 box turned upright. Dragging that frame's right handle (now at the bottom) down
+/// lengthens the frame along its own long side: the group stretches downwards, not sideways.
+#[test]
+fn resizing_a_quarter_turned_grouped_shape_stretches_its_group_along_the_dragged_side() {
+    use gridcraft_engine::model::{AnchorMode, DrawingGroup, DrawingRef, ObjectRect};
+    let mut s = Session::new();
+    s.new_workbook();
+    let leaf = id(&s.execute("insert.shape", json!({"kind": "rectangle", "at": "C5", "width": 30, "height": 120})).unwrap(), "shape");
+    {
+        let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+        let gid = wb.next_object_id();
+        let sh = wb.sheet_mut(0).unwrap();
+        let anchor = sh.rect_anchor(ObjectRect { x: 300.0, y: 200.0, w: 30.0, h: 120.0 }, AnchorMode::MoveAndSize);
+        let shape = sh.shapes.iter_mut().find(|x| x.id == leaf).unwrap();
+        (shape.anchor, shape.rotation) = (anchor, 90.0);
+        sh.groups.push(DrawingGroup {
+            id: gid,
+            name: "G".into(),
+            anchor,
+            child_offset: (0, 0),
+            child_extent: (1, 1),
+            flip: (false, false),
+            rotation: 0,
+            member_rotations: vec![(DrawingRef::Shape(leaf), 5_400_000)],
+            members: vec![DrawingRef::Shape(leaf)],
+            file: None,
+        });
+    }
+    let mut h = crate::support::app_harness(crate::common::app(s), 4);
+    let leaf = ObjRef::new(ObjKind::Shape, leaf);
+    h.state_mut().selected_object = Some(leaf);
+    h.run_steps(2);
+    let z = {
+        let app = h.state();
+        Geo::new(app.session.doc().unwrap().wb.active().unwrap(), app.grid.rect.unwrap(), app.view().scroll).z
+    };
+    let drawn = rect(&h, leaf);
+    assert!((drawn.width() - 120.0 * z).abs() < 0.5 && (drawn.height() - 30.0 * z).abs() < 0.5, "drawn unturned box {drawn:?}");
+    // The frame's right handle, turned 90 deg clockwise about the centre, sits at the bottom.
+    let right = drawn.center() + vec2(0.0, drawn.width() / 2.0);
+    drag(&mut h, right, right + vec2(0.0, 20.0 * z));
+    let sh = h.state().session.doc().unwrap().wb.active().unwrap();
+    let a = sh.shapes.iter().find(|x| x.id == leaf.id).unwrap().anchor;
+    let r = sh.anchor_rect(&a);
+    assert!((r.w - 30.0).abs() < 0.5 && (r.h - 140.0).abs() < 0.5, "stored box keeps its width and grows 20 down: {r:?}");
+    assert!((r.x - 300.0).abs() < 0.5 && (r.y - 200.0).abs() < 0.5, "the opposite (top) side stays: {r:?}");
+}

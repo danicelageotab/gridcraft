@@ -1813,7 +1813,7 @@ fn a_member_turned_a_quarter_is_placed_at_its_turned_box_and_keeps_its_rotation(
     assert!(rep.warnings.iter().all(|w| !w.contains("rotated")), "unexpected rotation warning: {:?}", rep.warnings);
     let t_shape = s.shapes.iter().find(|sh| sh.text == "T").unwrap();
     assert_eq!(t_shape.rotation, 270.0);
-    assert!(s.grouped_member_swaps_axes(DrawingRef::Shape(t_shape.id)));
+    assert!(s.drawn_turn(DrawingRef::Shape(t_shape.id), t_shape.rotation).swaps_axes);
     let t = t_shape.id;
     assert_eq!(s.groups[0].member_rotations, vec![(DrawingRef::Shape(t), 16200000)]);
 
@@ -1881,9 +1881,9 @@ fn rotated_pictures_ungrouped_and_grouped_preserve_rotation_without_warning() {
     assert_eq!(p90.rotation, 90.0);
     assert_eq!(p30.rotation, 30.0);
     assert_eq!(solo.rotation, 45.0);
-    assert!(s.grouped_member_swaps_axes(DrawingRef::Image(p90.id)));
-    assert!(!s.grouped_member_swaps_axes(DrawingRef::Image(p30.id)));
-    assert!(!s.grouped_member_swaps_axes(DrawingRef::Image(solo.id)));
+    assert!(s.drawn_turn(DrawingRef::Image(p90.id), p90.rotation).swaps_axes);
+    assert!(!s.drawn_turn(DrawingRef::Image(p30.id), p30.rotation).swaps_axes);
+    assert!(!s.drawn_turn(DrawingRef::Image(solo.id), solo.rotation).swaps_axes);
 
     let saved = crate::write_xlsx(&wb).unwrap();
     let (back, back_rep) = read_xlsx(&saved).unwrap();
