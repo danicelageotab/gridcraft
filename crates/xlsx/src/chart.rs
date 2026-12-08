@@ -1256,6 +1256,7 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
         x_axis,
         y_axis,
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style,
         user_shapes: Vec::new(),
     };

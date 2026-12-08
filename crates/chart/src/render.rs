@@ -392,6 +392,13 @@ pub fn render_with_regions(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &
         let used = size * 1.3 + 4.0;
         area.y += used;
         area.h -= used;
+    } else if chart.title.as_deref().is_some_and(|t| !t.is_empty()) {
+        // An explicit whitespace-only chart title (`<c:title><a:t> </a:t></c:title>`) still
+        // reserves title height in Excel (commonly paired with an overlaid text box title).
+        let size = TITLE_SIZE.min(h * 0.12).max(4.0);
+        let used = size * 1.3 + 4.0;
+        area.y += used;
+        area.h -= used;
     }
     let entries = legend::legend_entries_styled(chart, &data, labels);
     if !entries.is_empty() && area.ok() {
