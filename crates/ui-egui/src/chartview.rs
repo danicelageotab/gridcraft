@@ -539,9 +539,8 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
         let chart_painter = p.with_clip_rect(r.intersect(p.clip_rect()));
         paint_prims(&chart_painter, r.min, &prims, geo.z);
         if app.selected_chart() == Some(ch.id) {
-            let selected = app
-                .selected_chart_element
-                .or_else(|| app.grid.chart_axis_focus.filter(|(cid, _)| *cid == ch.id).map(|(_, ax)| axis_element(ch, ax)));
+            let selected =
+                app.selected_chart_element.or_else(|| app.grid.chart_axis_focus.filter(|(cid, _)| *cid == ch.id).map(|(_, ax)| axis_element(ch, ax)));
             if let Some(el) = selected {
                 paint_chart_element_selection(&chart_painter, r.min, geo.z, &regions, el);
             }
@@ -893,15 +892,20 @@ pub fn hit_chart_element(app: &SheetApp, geo: &Geo, sh: &Sheet, chart_id: u32, p
     Some(regions.iter().rev().find(|reg| reg.contains(lx, ly)).map_or(ChartElement::ChartArea, |reg| reg.element))
 }
 
-/// The primary axis (`x_axis` / `y_axis` of chart `chart_id`) that the axis element `el` draws,
-/// if `el` is one: on horizontal bar charts the category axis is the vertical one.
-pub(crate) fn chart_element_axis(sh: &Sheet, chart_id: u32, el: ChartElement) -> Option<crate::grid::ChartAxisTarget> {
-    let hbar = sh.charts.iter().find(|c| c.id == chart_id)?.is_horizontal_bar();
-    match (el, hbar) {
+/// The primary axis (`x_axis` / `y_axis` of `ch`) that the axis element `el` draws, if `el` is
+/// one: on horizontal bar charts the category axis is the vertical one.
+pub(crate) fn axis_target_for_chart(ch: &gridcraft_engine::model::Chart, el: ChartElement) -> Option<crate::grid::ChartAxisTarget> {
+    match (el, ch.is_horizontal_bar()) {
         (ChartElement::XAxis, false) | (ChartElement::YAxis, true) => Some(crate::grid::ChartAxisTarget::X),
         (ChartElement::YAxis, false) | (ChartElement::XAxis, true) => Some(crate::grid::ChartAxisTarget::Y),
         _ => None,
     }
+}
+
+/// The primary axis (`x_axis` / `y_axis` of chart `chart_id`) that the axis element `el` draws,
+/// if `el` is one.
+pub(crate) fn chart_element_axis(sh: &Sheet, chart_id: u32, el: ChartElement) -> Option<crate::grid::ChartAxisTarget> {
+    axis_target_for_chart(sh.charts.iter().find(|c| c.id == chart_id)?, el)
 }
 
 /// The axis element that draws primary axis `ax` of `ch`; the inverse of [`chart_element_axis`].

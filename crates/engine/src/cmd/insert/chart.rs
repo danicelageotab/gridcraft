@@ -516,12 +516,20 @@ pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
         }
         if let Some(sz) = x_font {
             c.x_axis.font_size = sz;
+            if c.is_horizontal_bar() {
+                c.element_styles.y_axis.size = None;
+            } else {
+                c.element_styles.x_axis.size = None;
+            }
         }
         if let Some(rot) = x_rot {
             c.x_axis.rotation = rot;
         }
         if let Some(al) = x_align {
             c.x_axis.align = al;
+            if !c.is_horizontal_bar() && !c.has_value_x_axis() {
+                c.element_styles.x_axis.align = None;
+            }
         }
         if let Some(skip) = x_skip {
             c.x_axis.tick_label_skip = skip;
@@ -531,6 +539,11 @@ pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
         }
         if let Some(sz) = y_font {
             c.y_axis.font_size = sz;
+            if c.is_horizontal_bar() {
+                c.element_styles.x_axis.size = None;
+            } else {
+                c.element_styles.y_axis.size = None;
+            }
         }
         if let Some(hide) = y_hide {
             c.y_axis.hide_labels = hide;

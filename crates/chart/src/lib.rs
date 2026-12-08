@@ -20,7 +20,9 @@ mod trend;
 #[cfg(test)]
 mod tests;
 
-pub use gridcraft_model::{AxisLabelAlign, AxisStyle, Chart, ChartElement, ChartKind, ChartTextStyle, LegendPos, SparklineKind, Trendline, TrendlineKind};
+pub use gridcraft_model::{
+    AxisLabelAlign, AxisStyle, Chart, ChartElement, ChartKind, ChartTextStyle, LegendPos, SparklineKind, Trendline, TrendlineKind,
+};
 use serde::{Deserialize, Serialize};
 
 pub use axis::{Scale, format_number, nice_scale};

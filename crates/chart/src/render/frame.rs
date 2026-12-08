@@ -413,8 +413,7 @@ fn draw_rotated_cat_labels(ctx: &mut Ctx, area: Bx, plot: Bx, l: &[String], cw: 
 }
 
 fn draw_vertical_frame(ctx: &mut Ctx, area: Bx, cat: CatAxis, y: &ValAxis, y2: Option<&ValAxis>, ylabels: &[(f64, String)], st: &FrameStyle) -> Bx {
-    let base_left =
-        if st.y.hide_labels { 4.0f32.max(st.stub) } else { (max_label_w(ctx, ylabels, &st.y_text) + 6.0).min(area.w * 0.4).max(st.stub) };
+    let base_left = if st.y.hide_labels { 4.0f32.max(st.stub) } else { (max_label_w(ctx, ylabels, &st.y_text) + 6.0).min(area.w * 0.4).max(st.stub) };
     let y2labels = y2.map(ValAxis::labels);
     let base_right = match (&y2labels, &cat) {
         (Some(l), _) => (max_label_w(ctx, l, &st.y2_text) + 6.0).min(area.w * 0.3),
@@ -581,18 +580,7 @@ pub(super) fn frame(ctx: &mut Ctx, area: Bx, cat: CatAxis, y: &ValAxis, y2: Opti
         _ => 0.0,
     };
     let (x_ls, y_lh) = (x_text.size, y_text.size * 1.4);
-    let st = FrameStyle {
-        grid: chart.gridlines,
-        stub,
-        x: &chart.x_axis,
-        y: &chart.y_axis,
-        x_text,
-        y_text,
-        y2_text,
-        x_ls,
-        x_lh: x_ls * 1.4,
-        y_lh,
-    };
+    let st = FrameStyle { grid: chart.gridlines, stub, x: &chart.x_axis, y: &chart.y_axis, x_text, y_text, y2_text, x_ls, x_lh: x_ls * 1.4, y_lh };
     let ylabels = y.labels();
     if horizontal { draw_horizontal_frame(ctx, area, cat, y, &ylabels, &st) } else { draw_vertical_frame(ctx, area, cat, y, y2, &ylabels, &st) }
 }

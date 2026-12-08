@@ -1343,7 +1343,8 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
     });
     let horizontal_bar = matches!(primary_kind, ChartKind::BarClustered | ChartKind::BarStacked | ChartKind::BarStacked100);
     let (visual_x_ax, visual_y_ax) = if horizontal_bar { (y_ax, x_ax) } else { (x_ax, y_ax) };
-    let group_dlbls_style = groups.first().and_then(|g| g.child("dLbls")).map(|d| parse_tx_pr(Some(d))).unwrap_or_default();
+    let group_dlbls_style =
+        groups.iter().filter_map(|g| g.child("dLbls")).map(|d| parse_tx_pr(Some(d))).find(|st| !st.is_default()).unwrap_or_default();
     let element_styles = ChartElementStyles {
         chart_area: parse_tx_pr(root),
         title: parse_title_style(root.and_then(|r| r.path(&["chart", "title"]))),

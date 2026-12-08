@@ -789,7 +789,9 @@ pub(super) fn radar(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
         }
         if ti % every == 0 {
             let yst = ctx.styles.y_axis.clone();
-            ctx.text_styled(cx - 3.0, cy - rr, &f.format(t, Some(sc.step)), &yst, yst.color, (HAlign::Right, VAlign::Middle));
+            let label = f.format(t, Some(sc.step));
+            ctx.text_styled(cx - 3.0, cy - rr, &label, &yst, yst.color, (HAlign::Right, VAlign::Middle));
+            ctx.push_text_region(ChartElement::YAxis, cx - 3.0, cy - rr, &label, &yst, (HAlign::Right, VAlign::Middle));
         }
     }
     let step = ncat.div_ceil(72).max(1);

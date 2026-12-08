@@ -3034,6 +3034,19 @@ fn render_with_regions_exposes_hit_targets_and_element_styles() {
 }
 
 #[test]
+fn radar_chart_exposes_radial_y_axis_and_spoke_x_axis_regions() {
+    let c = chart(ChartKind::Radar);
+    let data = ChartData {
+        categories: vec!["Speed".into(), "Safety".into(), "Cost".into(), "Uptime".into()],
+        series: vec![series("Fleet", &[80.0, 90.0, 70.0, 85.0], [0x25, 0x63, 0xEB, 0xFF], ChartKind::Radar)],
+        ..ChartData::default()
+    };
+    let rendered = render_with_regions(&c, &data, 360.0, 260.0, &ApproxMeasure);
+    assert!(rendered.element_bounds(ChartElement::XAxis).is_some(), "radar chart should expose XAxis spoke label regions");
+    assert!(rendered.element_bounds(ChartElement::YAxis).is_some(), "radar chart should expose YAxis radial value label regions");
+}
+
+#[test]
 fn long_category_labels_auto_rotate_to_show_all_names() {
     // Reproduces GEOAPP-1964: 10 vehicle/asset names on a medium column chart used to drop most
     // X-axis labels because horizontal-only stride skipped 2 out of every 3 labels.
@@ -3164,7 +3177,11 @@ fn hidden_axis_hit_regions_stay_within_own_bounds_and_edge_labels_do_not_overflo
             // Horizontal bar: YAxis is the vertical category axis (left), XAxis is the horizontal value axis (bottom).
             assert!(yr.w <= 4.5, "hidden bar-chart vertical category axis width must stay clipped to its own strip, got {}", yr.w);
             assert!(xr.h <= 4.5, "hidden bar-chart horizontal value axis height must stay clipped to its own strip, got {}", xr.h);
-            assert!(xr.y + xr.h <= legend_top, "hidden bar horizontal axis strip must not extend into bottom legend: {} vs {legend_top}", xr.y + xr.h);
+            assert!(
+                xr.y + xr.h <= legend_top,
+                "hidden bar horizontal axis strip must not extend into bottom legend: {} vs {legend_top}",
+                xr.y + xr.h
+            );
         }
     }
 

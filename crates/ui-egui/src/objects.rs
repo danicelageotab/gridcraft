@@ -3,7 +3,8 @@
 
 use egui::{CursorIcon, Pos2, Rect, Vec2};
 use gridcraft_engine::model::{
-    Chart, ChartElement, Color, HAlign, LegendPos, ObjKind, ObjRef, ShapeKind, ShapeTextAlign, ShapeTextAnchor, Sheet, Style, Underline, VAlign,
+    Chart, ChartElement, ChartKind, Color, DataLabels, HAlign, LegendPos, ObjKind, ObjRef, ShapeKind, ShapeTextAlign, ShapeTextAnchor, Sheet, Style,
+    Underline, VAlign,
 };
 use serde_json::{Map, Value as Json, json};
 
@@ -205,31 +206,52 @@ impl SheetApp {
         }
     }
 
+    /// Whether `kind` renders coordinate axes (cartesian, statistical, or radar).
+    fn chart_has_axes(kind: ChartKind) -> bool {
+        !matches!(kind, ChartKind::Pie | ChartKind::Doughnut | ChartKind::Sunburst | ChartKind::Treemap | ChartKind::Funnel)
+    }
+
+    /// Whether `ch` renders a visible chart title (explicit non-empty title, or single-series auto-title).
+    fn chart_has_title(ch: &Chart) -> bool {
+        match &ch.title {
+            Some(t) => !t.trim().is_empty(),
+            None => ch.series.len() == 1 && ch.series[0].name.is_some(),
+        }
+    }
+
     /// All selectable elements currently present on `ch`, in logical order.
     pub fn chart_selectable_elements(ch: &Chart) -> Vec<ChartElement> {
-        let mut out = vec![ChartElement::ChartArea, ChartElement::ChartTitle];
+        let mut out = vec![ChartElement::ChartArea];
+        if Self::chart_has_title(ch) {
+            out.push(ChartElement::ChartTitle);
+        }
         if ch.legend != LegendPos::None {
             out.push(ChartElement::Legend);
         }
-        out.push(ChartElement::XAxis);
-        out.push(ChartElement::YAxis);
-        if ch.series.iter().any(|s| s.secondary) {
-            out.push(ChartElement::Y2Axis);
+        if Self::chart_has_axes(ch.kind) {
+            out.push(ChartElement::XAxis);
+            out.push(ChartElement::YAxis);
+            if ch.kind != ChartKind::Radar {
+                if ch.series.iter().any(|s| s.secondary) {
+                    out.push(ChartElement::Y2Axis);
+                }
+                if ch.x_title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                    out.push(ChartElement::XAxisTitle);
+                }
+                if ch.y_title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                    out.push(ChartElement::YAxisTitle);
+                }
+            }
         }
-        if ch.x_title.is_some() {
-            out.push(ChartElement::XAxisTitle);
-        }
-        if ch.y_title.is_some() {
-            out.push(ChartElement::YAxisTitle);
-        }
-        if ch.data_labels || ch.series.iter().any(|s| s.data_labels.is_some()) {
-            if ch.series.len() <= 1 {
+        let series_has_labels = |i: usize| ch.series.get(i).is_some_and(|s| s.data_labels.as_ref().map_or(ch.data_labels, DataLabels::shows_any));
+        if ch.series.len() <= 1 {
+            if ch.data_labels || series_has_labels(0) {
                 out.push(ChartElement::DataLabels(0));
-            } else {
-                for i in 0..ch.series.len() {
-                    if ch.data_labels || ch.series[i].data_labels.is_some() {
-                        out.push(ChartElement::DataLabels(i));
-                    }
+            }
+        } else {
+            for i in 0..ch.series.len() {
+                if series_has_labels(i) {
+                    out.push(ChartElement::DataLabels(i));
                 }
             }
         }
@@ -310,7 +332,8 @@ impl SheetApp {
         }
         let Some(chart_id) = self.selected_chart() else { return false };
         let Some(st) = self.chart_element_active_style() else { return false };
-        let el = self.selected_chart_element_or_area();
+        let raw_el = self.selected_chart_element_or_area();
+        let el = if raw_el == ChartElement::PlotArea { ChartElement::ChartArea } else { raw_el };
         let mut m = Self::chart_element_params(chart_id, el);
         const SIZES: &[f32] = &[6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 26.0, 28.0, 36.0, 48.0, 72.0];
         match id {
@@ -438,23 +461,32 @@ impl SheetApp {
                 if !sh.has_object(o) {
                     return None;
                 }
-                Some(if o.kind == ObjKind::Chart { sh.charts.iter().find(|c| c.id == o.id).map(|c| c.series.len()) } else { None })
+                Some(if o.kind == ObjKind::Chart { sh.charts.iter().find(|c| c.id == o.id).cloned() } else { None })
             });
-            let Some(series_len) = chart_opt else {
+            let Some(chart) = chart_opt else {
                 self.selected_object = None;
                 self.selected_chart_element = None;
+                self.grid.chart_axis_focus = None;
                 return;
             };
             if o.kind != ObjKind::Chart {
                 self.selected_chart_element = None;
-            } else if let Some(n) = series_len
-                && let Some(ChartElement::Series(i) | ChartElement::DataLabels(i)) = self.selected_chart_element
-                && i >= n
-            {
-                self.selected_chart_element = Some(ChartElement::ChartArea);
+                self.grid.chart_axis_focus = None;
+            } else if let Some(ch) = chart {
+                let valid = Self::chart_selectable_elements(&ch);
+                if let Some(el) = self.selected_chart_element
+                    && el != ChartElement::PlotArea
+                    && !valid.contains(&el)
+                {
+                    self.selected_chart_element = Some(ChartElement::ChartArea);
+                }
+                if self.grid.chart_axis_focus.is_some_and(|(cid, _)| cid != ch.id || !Self::chart_has_axes(ch.kind)) {
+                    self.grid.chart_axis_focus = None;
+                }
             }
         } else {
             self.selected_chart_element = None;
+            self.grid.chart_axis_focus = None;
         }
     }
 }
@@ -496,5 +528,30 @@ mod tests {
         assert_eq!(Handle::TopRight.cursor(false), CursorIcon::ResizeNeSw);
         assert_eq!(Handle::TopRight.cursor(true), CursorIcon::ResizeNwSe);
         assert_eq!(Handle::Left.cursor(true), CursorIcon::ResizeHorizontal);
+    }
+
+    #[test]
+    fn selectable_elements_filter_axisless_charts_and_prune_stale_selections() {
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        session.execute("range.setValues", json!({"range": "A1", "values": [["Q", "Sales"], ["Q1", 10], ["Q2", 20]]})).unwrap();
+        session.execute("selection.set", json!({"range": "A1:B3"})).unwrap();
+        let id = session.execute("insert.chart", json!({"type": "pie"})).unwrap()["chart"].as_u64().unwrap() as u32;
+        session.execute("chart.set", json!({"chart": id, "title": "", "legend": "bottom"})).unwrap();
+
+        let mut app = SheetApp::new(session, Default::default());
+        let ch = app.session.active().unwrap().wb.active().unwrap().charts.iter().find(|c| c.id == id).unwrap().clone();
+        let els = SheetApp::chart_selectable_elements(&ch);
+        assert!(!els.contains(&ChartElement::ChartTitle));
+        assert!(!els.contains(&ChartElement::XAxis));
+        assert!(!els.contains(&ChartElement::YAxis));
+        assert!(els.contains(&ChartElement::Legend));
+
+        // Removing the legend prunes a stale Legend selection back to ChartArea.
+        app.selected_object = Some(ObjRef::new(ObjKind::Chart, id));
+        app.selected_chart_element = Some(ChartElement::Legend);
+        app.session.execute("chart.set", json!({"chart": id, "legend": "none"})).unwrap();
+        app.prune_selected_object();
+        assert_eq!(app.selected_chart_element, Some(ChartElement::ChartArea));
     }
 }

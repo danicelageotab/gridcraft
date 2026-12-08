@@ -300,6 +300,9 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
                 let lbl = SheetApp::chart_element_label(&chart, el);
                 if ui.selectable_label(selected_el == el, lbl).clicked() {
                     app.selected_chart_element = Some(el);
+                    let axis = crate::chartview::axis_target_for_chart(&chart, el);
+                    app.grid.chart_axis_focus = axis.map(|ax| (id, ax));
+                    app.grid.chart_axis_expand = axis.is_some();
                 }
             }
         });
@@ -588,9 +591,11 @@ fn format_chart_element_style(
         if v_align {
             ui.horizontal(|ui| {
                 ui.label("Vertical:");
-                for (lbl, val, match_v) in
-                    [("Top", "top", ShapeTextAnchor::Top), ("Middle", "middle", ShapeTextAnchor::Middle), ("Bottom", "bottom", ShapeTextAnchor::Bottom)]
-                {
+                for (lbl, val, match_v) in [
+                    ("Top", "top", ShapeTextAnchor::Top),
+                    ("Middle", "middle", ShapeTextAnchor::Middle),
+                    ("Bottom", "bottom", ShapeTextAnchor::Bottom),
+                ] {
                     if ui.selectable_label(cur_valign == Some(match_v), lbl).clicked() {
                         apply(app, "valign", json!(val));
                     }
