@@ -9573,6 +9573,8 @@ fn a_multi_level_pivot_chart_draws_one_label_per_point_after_saves() {
         first_slice_angle: 0,
         hole_size: 50,
         axis_number_formats: Default::default(),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
@@ -13304,4 +13306,72 @@ fn xlsx_shared_aggregate_filtered_div_matches_non_shared_cells() {
     let val = |a1: &str| sh.value(CellRef::parse(a1).unwrap());
     assert_eq!([val("G30"), val("H30"), val("I30")], [Value::Number(170.0), Value::Number(1700.0), Value::Number(17000.0)]);
     assert_eq!([val("G30"), val("H30"), val("I30")], [val("G31"), val("H31"), val("I31")]);
+}
+
+#[test]
+fn chart_set_updates_and_resets_axis_style_properties() {
+    use gridcraft_model::AxisLabelAlign;
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("cell.set", json!({"cell": "A1", "value": "Asset"})).unwrap();
+    s.execute("cell.set", json!({"cell": "B1", "value": "Risk"})).unwrap();
+    s.execute("cell.set", json!({"cell": "A2", "value": "Truck 1"})).unwrap();
+    s.execute("cell.set", json!({"cell": "B2", "value": 42})).unwrap();
+    s.execute("cell.set", json!({"cell": "A3", "value": "Truck 2"})).unwrap();
+    s.execute("cell.set", json!({"cell": "B3", "value": 75})).unwrap();
+    let r = s.execute("insert.chart", json!({"range": "A1:B3", "type": "column"})).unwrap();
+    let id = r["chart"].as_u64().unwrap();
+
+    s.execute(
+        "chart.set",
+        json!({
+            "chart": id,
+            "xAxisFontSize": 8.0,
+            "xAxisRotation": -45,
+            "xAxisAlign": "left",
+            "xAxisLabelSkip": 1,
+            "xAxisHideLabels": false,
+            "yAxisFontSize": 10.5,
+            "yAxisHideLabels": true
+        }),
+    )
+    .unwrap();
+    let ch = &s.doc().unwrap().wb.active().unwrap().charts[0];
+    assert_eq!(ch.x_axis.font_size, Some(8.0));
+    assert_eq!(ch.x_axis.rotation, Some(-45.0));
+    assert_eq!(ch.x_axis.align, Some(AxisLabelAlign::Left));
+    assert_eq!(ch.x_axis.tick_label_skip, Some(1));
+    assert!(!ch.x_axis.hide_labels);
+    assert_eq!(ch.y_axis.font_size, Some(10.5));
+    assert!(ch.y_axis.hide_labels);
+
+    // Null resets optional axis properties back to Auto.
+    s.execute(
+        "chart.set",
+        json!({
+            "chart": id,
+            "xAxisFontSize": null,
+            "xAxisRotation": null,
+            "xAxisAlign": "center",
+            "xAxisLabelSkip": null,
+            "yAxisFontSize": null,
+            "yAxisHideLabels": false
+        }),
+    )
+    .unwrap();
+    let ch = &s.doc().unwrap().wb.active().unwrap().charts[0];
+    assert_eq!(ch.x_axis.font_size, None);
+    assert_eq!(ch.x_axis.rotation, None);
+    assert_eq!(ch.x_axis.align, Some(AxisLabelAlign::Center));
+    assert_eq!(ch.x_axis.tick_label_skip, None);
+    assert_eq!(ch.y_axis.font_size, None);
+    assert!(!ch.y_axis.hide_labels);
+    s.execute("chart.set", json!({"chart": id, "xAxisAlign": null})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.active().unwrap().charts[0].x_axis.align, None);
+
+    // Invalid values are rejected cleanly.
+    assert!(s.execute("chart.set", json!({"chart": id, "xAxisFontSize": 2.0})).is_err());
+    assert!(s.execute("chart.set", json!({"chart": id, "xAxisRotation": 180})).is_err());
+    assert!(s.execute("chart.set", json!({"chart": id, "xAxisAlign": "diagonal"})).is_err());
+    assert!(s.execute("chart.set", json!({"chart": id, "xAxisLabelSkip": 0})).is_err());
 }
