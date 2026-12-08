@@ -1,5 +1,6 @@
 use super::output::Output;
 use super::{CellRef, Chart, HashMap, HashSet, PivotLookup, PivotTable, RangeRef, Series, Workbook, quote_sheet, read_pivot_source, resolve_source};
+use gridcraft_model::PivotSeriesStyle;
 
 // ---------------------------------------------------------------- PivotCharts
 
@@ -287,17 +288,35 @@ pub(super) fn rebuilt_item_set<'a>(items: impl IntoIterator<Item = &'a [String]>
     items.into_iter().collect()
 }
 
-/// One PivotChart's data label formats, read before its report is rewritten.
+/// Per-series formatting remembered across a PivotTable refresh.
+#[derive(Clone, Default)]
+struct SeriesFormat {
+    label_number_format: Option<String>,
+    style: Option<PivotSeriesStyle>,
+}
+
+impl SeriesFormat {
+    fn from_series(s: &Series) -> Self {
+        Self { label_number_format: s.label_number_format.clone(), style: PivotSeriesStyle::from_series(s) }
+    }
+}
+
+/// One PivotChart's data label formats and series styles, read before its report is rewritten.
 #[derive(Default)]
 pub(super) struct ChartFormats {
-    /// Every current series' items with its typed format (`None` without one), then the formats
-    /// an earlier refresh remembered for series it dropped.
-    keyed: Vec<(Vec<String>, Option<String>)>,
+    /// Every current series' items with its formatting, then the formatting an earlier refresh
+    /// remembered for series it dropped.
+    keyed: Vec<(Vec<String>, SeriesFormat)>,
     /// How many of `keyed` are the current series'.
     current: usize,
-    /// The current series' formats in order when every series is named by header cells (a
-    /// PivotChart read from a file); see [`rebind_charts`] for when they are kept by position.
-    by_position: Option<Vec<Option<String>>>,
+    /// The current series' formatting in order when every series is named by header cells (a
+    /// PivotChart read from a file) or for a single-value PivotChart with no column fields; see
+    /// [`rebind_charts`] for when they are kept by position.
+    by_position: Option<Vec<SeriesFormat>>,
+    /// Whether the chart is a single-value PivotChart with no column fields (no column filter can
+    /// swap series, so a row item matching a caption like `"Total"` must not block positional
+    /// fallback).
+    single_value: bool,
 }
 
 /// The items of the pivot's row and column fields, counting the ones a filter hides.
@@ -338,7 +357,7 @@ pub(super) fn chart_label_formats(
                 })
                 .min()
                 .unwrap_or(0);
-            let current: Vec<(Vec<String>, Option<String>)> = names
+            let current: Vec<(Vec<String>, SeriesFormat)> = names
                 .iter()
                 .zip(&ch.series)
                 .filter_map(|(n, s)| {
@@ -346,21 +365,30 @@ pub(super) fn chart_label_formats(
                         SeriesName::Literal(items) => items.clone(),
                         SeriesName::Cells(csi, r) => header_items(wb, *csi, *r, pivot_sheet, report, first_col),
                     };
-                    (!items.is_empty()).then(|| (items, s.label_number_format.clone()))
+                    (!items.is_empty()).then(|| (items, SeriesFormat::from_series(s)))
                 })
                 .collect();
-            let by_position = names
-                .iter()
-                .all(|n| matches!(n, Some(SeriesName::Cells(..))))
-                .then(|| ch.series.iter().map(|s| s.label_number_format.clone()).collect());
-            let dropped: Vec<(Vec<String>, Option<String>)> = ch
+            let single_value = pt.columns.is_empty() && pt.values.len() == 1 && ch.series.len() == 1;
+            let by_position = (names.iter().all(|n| matches!(n, Some(SeriesName::Cells(..)))) || single_value)
+                .then(|| ch.series.iter().map(SeriesFormat::from_series).collect());
+            let mut dropped: Vec<(Vec<String>, SeriesFormat)> = ch
                 .pivot_label_formats
                 .iter()
                 .filter(|(k, _)| !current.iter().any(|(c, _)| same_items(c, k, value_item)))
-                .map(|(k, f)| (k.clone(), Some(f.clone())))
+                .map(|(k, f)| (k.clone(), SeriesFormat { label_number_format: Some(f.clone()), style: None }))
                 .collect();
+            for (k, st) in &ch.pivot_series_styles {
+                if current.iter().any(|(c, _)| same_items(c, k, value_item)) {
+                    continue;
+                }
+                if let Some((_, existing)) = dropped.iter_mut().find(|(dk, _)| dk == k) {
+                    existing.style = Some(st.clone());
+                } else {
+                    dropped.push((k.clone(), SeriesFormat { label_number_format: None, style: Some(st.clone()) }));
+                }
+            }
             let current_len = current.len();
-            ChartFormats { keyed: current.into_iter().chain(dropped).collect(), current: current_len, by_position }
+            ChartFormats { keyed: current.into_iter().chain(dropped).collect(), current: current_len, by_position, single_value }
         })
         .collect()
 }
@@ -401,10 +429,10 @@ pub(super) fn rebind_charts(
     }
     let mut pivot_labels: Option<HashSet<String>> = None;
     // Each chart's formats for the rebuilt series, and whether they go by position.
-    let plans: Vec<(ChartFormats, Vec<Option<String>>, bool)> = label_formats
+    let plans: Vec<(ChartFormats, Vec<SeriesFormat>, bool)> = label_formats
         .into_iter()
         .map(|fmts| {
-            let matched: Vec<Option<&Option<String>>> = items
+            let matched: Vec<Option<&SeriesFormat>> = items
                 .iter()
                 .map(|it| {
                     let exact = fmts.keyed.iter().find(|(k, _)| k.as_slice() == *it);
@@ -418,14 +446,15 @@ pub(super) fn rebind_charts(
                         .map(|(_, f)| f)
                 })
                 .collect();
-            let by_position = fmts.by_position.as_ref().is_some_and(|p| p.len() == items.len() && matched.iter().all(Option::is_none)) && {
-                let labels = pivot_labels.get_or_insert_with(|| pivot_items(wb, pt, pivot_sheet));
-                let value_name = |x: &String| pt.values.iter().any(|v| v.name == *x);
-                !fmts.keyed.iter().take(fmts.current).any(|(k, _)| k.iter().any(|x| labels.contains(x)) || k.iter().all(value_name))
-            };
+            let by_position = fmts.by_position.as_ref().is_some_and(|p| p.len() == items.len() && matched.iter().all(Option::is_none))
+                && (fmts.single_value || {
+                    let labels = pivot_labels.get_or_insert_with(|| pivot_items(wb, pt, pivot_sheet));
+                    let value_name = |x: &String| pt.values.iter().any(|v| v.name == *x);
+                    !fmts.keyed.iter().take(fmts.current).any(|(k, _)| k.iter().any(|x| labels.contains(x)) || k.iter().all(value_name))
+                });
             let f = match (by_position, &fmts.by_position) {
                 (true, Some(p)) => p.clone(),
-                _ => matched.into_iter().map(|f| f.cloned().flatten()).collect(),
+                _ => matched.into_iter().map(|f| f.cloned().unwrap_or_default()).collect(),
             };
             (fmts, f, by_position)
         })
@@ -436,23 +465,33 @@ pub(super) fn rebind_charts(
         for ch in sh.charts.iter_mut().filter(|c| linked(c)) {
             let (fmts, f, by_position) = plans.next().unwrap_or_default();
             ch.series = series.clone();
-            for (new, f) in ch.series.iter_mut().zip(f) {
-                new.label_number_format = f;
+            for (new, fmt) in ch.series.iter_mut().zip(f) {
+                new.label_number_format = fmt.label_number_format;
+                if let Some(st) = fmt.style {
+                    st.apply_to(new);
+                }
             }
             // Remembered under the rebuilt items, so the next refresh matches item by item, with
             // the formats of series that are gone; after a fallback by position, not under the
             // captions the formats were found by.
-            let mut kept: Vec<(Vec<String>, String)> =
+            let mut kept_labels: Vec<(Vec<String>, String)> =
                 items.iter().zip(&ch.series).filter_map(|(k, s)| Some((k.to_vec(), s.label_number_format.clone()?))).collect();
+            let mut kept_styles: Vec<(Vec<String>, PivotSeriesStyle)> =
+                items.iter().zip(&ch.series).filter_map(|(k, s)| Some((k.to_vec(), PivotSeriesStyle::from_series(s)?))).collect();
             let skip = if by_position { fmts.current } else { 0 };
-            kept.extend(
-                fmts.keyed
-                    .into_iter()
-                    .skip(skip)
-                    .filter_map(|(k, f)| Some((k, f?)))
-                    .filter(|(k, _)| !items.iter().any(|i| same_items(k, i, value_item))),
-            );
-            ch.pivot_label_formats = kept;
+            for (k, fmt) in fmts.keyed.into_iter().skip(skip) {
+                if items.iter().any(|i| same_items(&k, i, value_item)) {
+                    continue;
+                }
+                if let Some(f) = fmt.label_number_format {
+                    kept_labels.push((k.clone(), f));
+                }
+                if let Some(st) = fmt.style {
+                    kept_styles.push((k, st));
+                }
+            }
+            ch.pivot_label_formats = kept_labels;
+            ch.pivot_series_styles = kept_styles;
         }
     }
 }
@@ -549,6 +588,7 @@ pub fn detach_charts(wb: &mut Workbook, sheet: &str, pivot: Option<&str>, skip_s
             ch.source = None;
             ch.pivot = None;
             ch.pivot_label_formats.clear();
+            ch.pivot_series_styles.clear();
         }
     }
 }

@@ -59,6 +59,7 @@ fn literal_category_with_separators_survives_save() {
         x_axis: Default::default(),
         y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
         plot_layout: None,

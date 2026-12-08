@@ -246,6 +246,7 @@ fn a_renamed_pivot_table_a_pivot_chart_names_is_not_kept() {
         x_axis: Default::default(),
         y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
         plot_layout: None,

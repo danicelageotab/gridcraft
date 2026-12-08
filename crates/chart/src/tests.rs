@@ -64,6 +64,7 @@ fn chart(kind: ChartKind) -> Chart {
         x_axis: Default::default(),
         y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
         plot_layout: None,
@@ -2442,6 +2443,10 @@ fn chart_area_style_respects_no_fill_no_line_and_explicit_colors() {
     styled.area_style =
         ChartAreaStyle { fill: Some(Color::Rgb(0xEEF5FF)), line_color: Some(Color::Rgb(0x112233)), line_width: Some(2.0), ..Default::default() };
     assert_eq!(bg_rects(&styled), vec![(Some([0xEE, 0xF5, 0xFF, 0xFF]), Some(([0x11, 0x22, 0x33, 0xFF], 2.0)))]);
+
+    let mut custom_width = chart(ChartKind::Doughnut);
+    custom_width.area_style = ChartAreaStyle { line_width: Some(2.5), ..Default::default() };
+    assert_eq!(bg_rects(&custom_width), vec![(Some([0xFF, 0xFF, 0xFF, 0xFF]), Some(([0xD9, 0xD9, 0xD9, 0xFF], 2.5)))]);
 }
 
 #[test]
@@ -3259,4 +3264,43 @@ fn cartesian_plot_layout_honors_inner_vs_outer_target_and_bounds() {
     let mut oob = base.clone();
     oob.plot_layout = Some(gridcraft_model::PlotAreaLayout { x: Some(-1.5), y: Some(1.5), w: Some(1.5), h: Some(0.0), ..layout });
     assert_eq!(plot_x_span(&oob), plot_x_span(&base));
+}
+
+#[test]
+fn whitespace_only_titles_reserve_margin_without_drawing_text() {
+    let data = ChartData {
+        categories: vec!["A".into(), "B".into()],
+        palette: vec![],
+        series: vec![series("S1", &[10.0, 20.0], [0x93, 0xC8, 0x3D, 0xFF], ChartKind::ColumnClustered)],
+        ..ChartData::default()
+    };
+    let mut plain = chart(ChartKind::ColumnClustered);
+    plain.title = Some(String::new());
+    plain.x_title = None;
+    plain.y_title = None;
+    plain.legend = LegendPos::None;
+
+    let mut spaced = plain.clone();
+    spaced.title = Some(" ".into());
+    spaced.y_title = Some(" ".into());
+
+    let plot_origin = |c: &Chart| {
+        let bars: Vec<(f32, f32)> = render(c, &data, 400.0, 260.0, &ApproxMeasure)
+            .into_iter()
+            .filter_map(|p| match p {
+                Prim::Rect { x, y, fill: Some([0x93, 0xC8, 0x3D, 0xFF]), .. } => Some((x, y)),
+                _ => None,
+            })
+            .collect();
+        let min_x = bars.iter().map(|b| b.0).fold(f32::INFINITY, f32::min);
+        let min_y = bars.iter().map(|b| b.1).fold(f32::INFINITY, f32::min);
+        (min_x, min_y)
+    };
+    let (px, py) = plot_origin(&plain);
+    let (sx, sy) = plot_origin(&spaced);
+    assert!(sx > px + 10.0, "whitespace y_title should shift plot right: plain={px}, spaced={sx}");
+    assert!(sy > py + 10.0, "whitespace chart title should shift plot down: plain={py}, spaced={sy}");
+    let blank_text =
+        render(&spaced, &data, 400.0, 260.0, &ApproxMeasure).into_iter().any(|p| matches!(p, Prim::Text { text, .. } if text.trim().is_empty()));
+    assert!(!blank_text, "whitespace-only titles must not emit blank text primitives");
 }

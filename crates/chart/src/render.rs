@@ -297,7 +297,7 @@ fn draw_area_frame(ctx: &mut Ctx, chart: &Chart, data: &ChartData, w: f32, h: f3
                     .and_then(|c| c.resolve(&Theme::default()))
                     .map(|[r, g, b]| ([r, g, b, 0xFF], st.line_width.filter(|w| w.is_finite() && *w > 0.0).unwrap_or(0.75)))
             })
-            .or(Some((GRID, 1.0)))
+            .or_else(|| Some((GRID, st.line_width.filter(|w| w.is_finite() && *w > 0.0).unwrap_or(1.0))))
     };
     if bg.is_some() || border.is_some() {
         ctx.out.push(Prim::Rect { x: 0.0, y: 0.0, w, h, fill: bg, stroke: border, radius: 0.0 });
@@ -391,6 +391,13 @@ pub fn render_with_regions(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &
         let size = TITLE_SIZE.min(h * 0.12).max(4.0);
         let t = ctx.fit(&t, size, area.w);
         ctx.text(w / 2.0, area.y, &t, size, TEXT, (HAlign::Center, VAlign::Top));
+        let used = size * 1.3 + 4.0;
+        area.y += used;
+        area.h -= used;
+    } else if chart.title.as_deref().is_some_and(|t| !t.is_empty()) {
+        // An explicit whitespace-only chart title (`<c:title><a:t> </a:t></c:title>`) still
+        // reserves title height in Excel (commonly paired with an overlaid text box title).
+        let size = TITLE_SIZE.min(h * 0.12).max(4.0);
         let used = size * 1.3 + 4.0;
         area.y += used;
         area.h -= used;

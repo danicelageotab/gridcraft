@@ -9636,6 +9636,7 @@ fn a_multi_level_pivot_chart_draws_one_label_per_point_after_saves() {
         x_axis: Default::default(),
         y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
+        pivot_series_styles: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
         plot_layout: None,

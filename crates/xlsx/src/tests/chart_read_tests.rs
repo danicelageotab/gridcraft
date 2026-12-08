@@ -427,6 +427,19 @@ fn chart_space_sp_pr_no_fill_and_border_round_trip() {
     assert_eq!(c_styled.area_style.line_width, Some(2.0));
     let back_styled = read(&crate::chart::write_chart(&wb, 0, &c_styled, ""));
     assert_eq!(back_styled.area_style, c_styled.area_style);
+
+    let mut c_width = c_borderless.clone();
+    c_width.area_style = gridcraft_model::ChartAreaStyle { line_width: Some(2.5), ..Default::default() };
+    let back_width = read(&crate::chart::write_chart(&wb, 0, &c_width, ""));
+    assert_eq!(back_width.area_style, c_width.area_style);
+
+    let mut cx = c_styled.clone();
+    cx.kind = ChartKind::Waterfall;
+    cx.area_style = gridcraft_model::ChartAreaStyle { fill: Some(Color::Rgb(0xF0F4F8)), no_line: true, ..Default::default() };
+    let mut names = Vec::new();
+    let cx_xml = crate::chartex::write_chartex(&wb, 0, &cx, &mut names);
+    let cx_back = crate::chartex::read_chartex(&crate::xml::parse(cx_xml.as_bytes()).unwrap()).unwrap();
+    assert_eq!(cx_back.area_style, cx.area_style);
 }
 
 #[test]

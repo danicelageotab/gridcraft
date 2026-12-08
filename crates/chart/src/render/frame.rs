@@ -63,25 +63,31 @@ pub(super) fn chart_title(chart: &Chart, data: &ChartData) -> Option<String> {
 pub(super) fn axis_titles(ctx: &mut Ctx, chart: &Chart, mut area: Bx) -> Bx {
     let lh = AXIS_TITLE_SIZE * 1.4 + 2.0;
     let focus = ctx.inner_plot.unwrap_or(area);
-    if let Some(t) = chart.x_title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        let t = ctx.fit(t, AXIS_TITLE_SIZE, focus.w);
-        ctx.text(focus.cx(), area.bottom(), &t, AXIS_TITLE_SIZE, TEXT, (HAlign::Center, VAlign::Bottom));
+    if let Some(raw) = chart.x_title.as_deref().filter(|t| !t.is_empty()) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let t = ctx.fit(trimmed, AXIS_TITLE_SIZE, focus.w);
+            ctx.text(focus.cx(), area.bottom(), &t, AXIS_TITLE_SIZE, TEXT, (HAlign::Center, VAlign::Bottom));
+        }
         area.h -= lh;
     }
-    if let Some(t) = chart.y_title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        let t = ctx.fit(t, AXIS_TITLE_SIZE, focus.h);
-        if !t.is_empty() {
-            ctx.out.push(Prim::Text {
-                x: area.x,
-                y: focus.cy(),
-                text: t,
-                size: AXIS_TITLE_SIZE,
-                color: TEXT,
-                bold: false,
-                align: HAlign::Center,
-                valign: VAlign::Top,
-                rotation: -PI / 2.0,
-            });
+    if let Some(raw) = chart.y_title.as_deref().filter(|t| !t.is_empty()) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let t = ctx.fit(trimmed, AXIS_TITLE_SIZE, focus.h);
+            if !t.is_empty() {
+                ctx.out.push(Prim::Text {
+                    x: area.x,
+                    y: focus.cy(),
+                    text: t,
+                    size: AXIS_TITLE_SIZE,
+                    color: TEXT,
+                    bold: false,
+                    align: HAlign::Center,
+                    valign: VAlign::Top,
+                    rotation: -PI / 2.0,
+                });
+            }
         }
         area.x += lh;
         area.w -= lh;
