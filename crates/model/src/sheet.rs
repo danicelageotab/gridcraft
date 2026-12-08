@@ -692,6 +692,11 @@ impl Sheet {
     pub fn pivot_at(&self, c: CellRef) -> Option<&PivotTable> {
         self.pivots.iter().find(|p| p.last_range.is_some_and(|r| r.contains(c)))
     }
+    /// Whether `c` lies inside any PivotTable report area on this sheet (modelled or unimported).
+    pub fn in_pivot(&self, c: CellRef) -> bool {
+        self.pivots.iter().any(|p| p.last_range.unwrap_or_else(|| RangeRef::cell(p.anchor)).contains(c))
+            || self.unimported_pivots.iter().any(|r| r.contains(c))
+    }
 
     /// The shared work extent: stored cells (styled blanks included) and spills. Print, export,
     /// calculation, charts, pivots and the other work bounds use it; inspection and Last Cell
@@ -1158,6 +1163,8 @@ mod tests {
                 by_rows: false,
                 pivot: None,
                 axis_number_formats: Default::default(),
+                x_axis: Default::default(),
+                y_axis: Default::default(),
                 pivot_label_formats: Default::default(),
                 area_style: Default::default(),
                 user_shapes: Default::default(),

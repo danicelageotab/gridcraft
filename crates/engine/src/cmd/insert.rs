@@ -520,6 +520,12 @@ mod tests {
         assert!(!style(&s).no_line);
         assert_eq!(style(&s).line_width, Some(20.0));
 
+        // Explicit border: "none" paired with borderWidth clears line_width instead of leaving a stale width.
+        s.execute("chart.set", json!({"chart": id, "border": "none", "borderWidth": 3.0})).unwrap();
+        assert!(style(&s).no_line);
+        assert_eq!(style(&s).line_color, None);
+        assert_eq!(style(&s).line_width, None);
+
         // Invalid values fail atomically without modifying other chart fields or undo history.
         let before = s.active().unwrap().wb.clone();
         let history = s.execute("history.list", json!({})).unwrap();

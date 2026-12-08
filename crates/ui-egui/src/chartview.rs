@@ -289,29 +289,81 @@ fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Sh
 }
 
 /// Resolves and renders `ch` (chart `ci` of sheet `si`), at zoom `z`.
-fn render_chart(p: &Painter, z: f32, wb: &Workbook, si: usize, ch: &gridcraft_engine::model::Chart) -> Vec<Prim> {
+fn render_chart(p: &Painter, z: f32, wb: &Workbook, si: usize, ch: &gridcraft_engine::model::Chart) -> (Vec<Prim>, gridcraft_chart::ChartRegions) {
     #[cfg(test)]
     tests::RENDERS.with(|c| c.set(c.get() + 1));
     let data = gridcraft_chart::resolve(wb, si, ch);
     let m = EguiMeasure { painter: p, z };
     let labels = ChartLabels { cumulative: crate::i18n::current(p.ctx()).tr("Cumulative %") };
-    gridcraft_chart::render_with_labels(ch, &data, ch.anchor.width, ch.anchor.height, &m, &labels)
+    gridcraft_chart::render_with_regions(ch, &data, ch.anchor.width.max(1.0), ch.anchor.height.max(1.0), &m, &labels)
 }
 
-/// The primitives of chart `ci` of sheet `si`: from the frame cache when the workbook, zoom and
-/// screen scale are those it was rendered for, else rendered now (see [`crate::chartcache`]).
-fn chart_prims(app: &SheetApp, p: &Painter, z: f32, wb: &Arc<Workbook>, si: usize, ci: usize, ch: &gridcraft_engine::model::Chart) -> Arc<[Prim]> {
+/// The primitives and interactive regions of chart `ci` of sheet `si`: from the frame cache when
+/// the workbook, zoom and screen scale are those it was rendered for, else rendered now.
+fn chart_prims(
+    app: &SheetApp,
+    p: &Painter,
+    z: f32,
+    wb: &Arc<Workbook>,
+    si: usize,
+    ci: usize,
+    ch: &gridcraft_engine::model::Chart,
+) -> (Arc<[Prim]>, gridcraft_chart::ChartRegions) {
     // Only the active document's own workbook is cached: anything else cannot be tied to a uid.
     let Some(d) = app.session.active().filter(|d| Arc::ptr_eq(&d.wb, wb)) else {
-        return render_chart(p, z, wb, si, ch).into();
+        let (prims, regions) = render_chart(p, z, wb, si, ch);
+        return (prims.into(), regions);
     };
     // A series that calls NOW or RAND, directly or through a defined name, must be evaluated
     // again on every paint.
     if gridcraft_chart::has_volatile_series(wb, si, ch) {
-        return render_chart(p, z, wb, si, ch).into();
+        let (prims, regions) = render_chart(p, z, wb, si, ch);
+        return (prims.into(), regions);
     }
     let mut cache = app.chart_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.get(d.uid, wb, si, ci, (z, p.ctx().pixels_per_point()), || render_chart(p, z, wb, si, ch))
+    cache.get_with_regions(d.uid, wb, si, ci, (z, p.ctx().pixels_per_point()), || render_chart(p, z, wb, si, ch))
+}
+
+/// Which axis label strip (if any) sheet-space point `p` landed on inside chart `chart_id`.
+pub fn chart_axis_at(app: &SheetApp, geo: &Geo, sh: &Sheet, chart_id: u32, p: Pos2) -> Option<crate::grid::ChartAxisTarget> {
+    if !geo.cells.contains(p) || geo.z <= 0.0 {
+        return None;
+    }
+    let (ci, ch) = sh.charts.iter().enumerate().find(|(_, c)| c.id == chart_id)?;
+    let r = anchor_rect(geo, sh, &ch.anchor);
+    if !r.contains(p) {
+        return None;
+    }
+    let regions = app
+        .session
+        .active()
+        .and_then(|d| {
+            let si = d.wb.active_sheet();
+            let cache = app.chart_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.regions(d.uid, &d.wb, si, ci).or_else(|| {
+                let data = gridcraft_chart::resolve(&d.wb, si, ch);
+                let (_, regs) = gridcraft_chart::render_with_regions(
+                    ch,
+                    &data,
+                    ch.anchor.width.max(1.0),
+                    ch.anchor.height.max(1.0),
+                    &gridcraft_chart::ApproxMeasure,
+                    &ChartLabels::default(),
+                );
+                Some(regs)
+            })
+        })
+        .unwrap_or_default();
+    let lx = (p.x - r.left()) / geo.z;
+    let ly = (p.y - r.top()) / geo.z;
+    let hit_box = |b: [f32; 4]| lx >= b[0] && lx <= b[0] + b[2] && ly >= b[1] && ly <= b[1] + b[3];
+    if regions.x_axis.is_some_and(hit_box) {
+        return Some(crate::grid::ChartAxisTarget::X);
+    }
+    if regions.y_axis.is_some_and(hit_box) {
+        return Some(crate::grid::ChartAxisTarget::Y);
+    }
+    None
 }
 
 pub(crate) fn anchor_rect(geo: &Geo, sh: &Sheet, a: &Anchor) -> Rect {
@@ -453,15 +505,22 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
             continue;
         }
         let start = p.add(egui::Shape::Noop);
-        // Soft shadow + white card, unless the chart area explicitly has noFill (transparent) or noLine (borderless).
-        if !ch.area_style.no_fill {
-            if !ch.area_style.no_line {
-                p.rect_filled(r.translate(vec2(0.0, 1.5)), 2.0, Color32::from_black_alpha(18));
+        paint_chart_card_bg(p, r, &ch.area_style);
+        let (prims, regions) = chart_prims(app, p, geo.z, wb, si, ci, ch);
+        let clip = p.with_clip_rect(r.intersect(p.clip_rect()));
+        paint_prims(&clip, r.min, &prims, geo.z);
+        if app.selected_chart() == Some(ch.id)
+            && let Some((_, axis)) = app.grid.chart_axis_focus.filter(|(cid, _)| *cid == ch.id)
+        {
+            let b = match axis {
+                crate::grid::ChartAxisTarget::X => regions.x_axis,
+                crate::grid::ChartAxisTarget::Y => regions.y_axis,
+            };
+            if let Some([rx, ry, rw, rh]) = b {
+                let ar = Rect::from_min_size(pos2(r.left() + rx * geo.z, r.top() + ry * geo.z), vec2(rw * geo.z, rh * geo.z));
+                clip.rect_stroke(ar, 2.0, Stroke::new(1.5, Tokens::get(p.ctx()).accent), StrokeKind::Inside);
             }
-            p.rect_filled(r, 0.0, Tokens::get(p.ctx()).grid_bg);
         }
-        let prims = chart_prims(app, p, geo.z, wb, si, ci, ch);
-        paint_prims(&p.with_clip_rect(r.intersect(p.clip_rect())), r.min, &prims, geo.z);
         done(start, r);
     }
     paint_slicers(app, p, geo, wb, si, sh);
@@ -493,6 +552,16 @@ pub(crate) fn paint_objects(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Arc
     }
 
     painted
+}
+
+/// Paints the chart card's soft shadow and grid background unless suppressed by `no_fill` / `no_line`.
+fn paint_chart_card_bg(p: &Painter, r: Rect, st: &gridcraft_engine::model::ChartAreaStyle) {
+    if !st.no_fill {
+        if !st.no_line {
+            p.rect_filled(r.translate(vec2(0.0, 1.5)), 2.0, Color32::from_black_alpha(18));
+        }
+        p.rect_filled(r, 0.0, Tokens::get(p.ctx()).grid_bg);
+    }
 }
 
 /// Geometry of a slicer's parts within its screen rect.

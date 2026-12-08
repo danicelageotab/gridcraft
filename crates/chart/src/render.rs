@@ -18,6 +18,7 @@ mod table;
 mod trend;
 
 use cartesian::{cartesian, scatter};
+pub use frame::ChartRegions;
 use frame::{Bx, axis_titles, chart_title};
 use kinds::{box_whisker, doughnut, funnel, histogram, pareto, pie, radar, stock, treemap, waterfall};
 use legend::draw_legend;
@@ -55,6 +56,7 @@ pub(crate) const MAX_WEDGES: usize = 2_048;
 struct Ctx<'a> {
     out: Vec<Prim>,
     m: &'a dyn Measure,
+    regions: ChartRegions,
 }
 
 #[cfg(test)]
@@ -370,11 +372,16 @@ pub fn render(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure) 
 
 /// [`render`] with interface strings supplied by the UI.
 pub fn render_with_labels(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure, labels: &ChartLabels<'_>) -> Vec<Prim> {
+    render_with_regions(chart, data, w, h, m, labels).0
+}
+
+/// [`render_with_labels`] plus interactive sub-element hit-test regions in chart coordinates.
+pub fn render_with_regions(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure, labels: &ChartLabels<'_>) -> (Vec<Prim>, ChartRegions) {
     if !(w.is_finite() && h.is_finite()) || w < 1.0 || h < 1.0 || w > 1e7 || h > 1e7 {
-        return vec![];
+        return (vec![], ChartRegions::default());
     }
     let data = sanitized(data);
-    let mut ctx = Ctx { out: Vec::new(), m };
+    let mut ctx = Ctx { out: Vec::new(), m, regions: ChartRegions::default() };
     draw_area_frame(&mut ctx, chart, &data, w, h);
     let pad = (w.min(h) * 0.04).clamp(2.0, 10.0);
     let mut area = Bx { x: pad, y: pad, w: w - 2.0 * pad, h: h - 2.0 * pad };
@@ -394,7 +401,8 @@ pub fn render_with_labels(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &d
         draw_kind(&mut ctx, chart, &data, area);
     }
     draw_user_shapes(&mut ctx, chart, &data, w, h);
-    finalize(ctx.out, w, h)
+    let regions = ctx.regions;
+    (finalize(ctx.out, w, h), regions)
 }
 
 fn draw_kind(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {

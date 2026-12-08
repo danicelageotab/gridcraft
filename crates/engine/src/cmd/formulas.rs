@@ -963,10 +963,16 @@ fn show_formulas(s: &mut Session, p: &Json) -> Result<Json> {
 }
 
 /// The number a cell's text stands for when Excel's background check flags it as a number stored
-/// as text: a constant (not a formula's result) that would be a number if typed.
-pub fn number_stored_as_text(cell: &gridcraft_model::Cell) -> Option<f64> {
+/// as text: a constant (not a formula's result, and not inside a PivotTable report) that would be
+/// a number if typed.
+pub fn number_stored_as_text(sheet: &gridcraft_model::Sheet, c: CellRef) -> Option<f64> {
+    let cell = sheet.cell(c)?;
+    number_stored_as_text_cell(sheet, c, cell)
+}
+
+fn number_stored_as_text_cell(sheet: &gridcraft_model::Sheet, c: CellRef, cell: &gridcraft_model::Cell) -> Option<f64> {
     match &cell.value {
-        Value::Text(t) if cell.formula.is_none() => gridcraft_core::parse::number_stored_as_text(t),
+        Value::Text(t) if cell.formula.is_none() && !sheet.in_pivot(c) => gridcraft_core::parse::number_stored_as_text(t),
         _ => None,
     }
 }
@@ -983,7 +989,7 @@ fn convert_to_number(s: &mut Session, p: &Json) -> Result<Json> {
             let found: Vec<(CellRef, f64)> = cx
                 .wb
                 .sheet(sheet)
-                .map(|sh| sh.cells.iter_range(r).filter_map(|(c, x)| number_stored_as_text(x).map(|n| (c, n))).collect())
+                .map(|sh| sh.cells.iter_range(r).filter_map(|(c, x)| number_stored_as_text_cell(sh, c, x).map(|n| (c, n))).collect())
                 .unwrap_or_default();
             let sh = cx.sheet_mut(sheet)?;
             for (c, n) in &found {

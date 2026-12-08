@@ -237,6 +237,7 @@ pub fn edit_text(wb: &Workbook, sheet: &Sheet, c: CellRef) -> String {
     let Some(cell) = sheet.cell(c) else { return raw };
     if let Value::Text(t) = &cell.value
         && cell.formula.is_none()
+        && !sheet.in_pivot(c)
         && wb.styles.get(cell.style).num_fmt.as_str() != "@"
         && text_needs_quote_prefix(t, wb, wb.sheet_index(&sheet.name).unwrap_or_else(|| wb.active_sheet()))
     {

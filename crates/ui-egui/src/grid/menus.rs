@@ -1042,7 +1042,11 @@ pub(super) fn object_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
             }
             items.push(("Delete", "object.delete"));
             if kind == "chart" {
-                items.extend([("-", ""), ("Select Data…", "ui:selectData"), ("Format Chart Area…", "ui:formatChart")]);
+                items.push(("-", ""));
+                if app.grid.chart_axis_focus.is_some_and(|(cid, _)| cid == id) {
+                    items.push(("Format Axis…", "ui:formatAxis"));
+                }
+                items.extend([("Select Data…", "ui:selectData"), ("Format Chart Area…", "ui:formatChart")]);
             }
             let lang = crate::i18n::current(ui.ctx());
             for (label, action) in items {
@@ -1055,6 +1059,10 @@ pub(super) fn object_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
                     match action {
                         "ui:selectData" => app.open_dialog("selectData", json!({"chart": id})),
                         "ui:formatChart" => app.grid.pane = Some("formatChart".into()),
+                        "ui:formatAxis" => {
+                            app.grid.chart_axis_expand = true;
+                            app.grid.pane = Some("formatChart".into());
+                        }
                         "ui:editText" => app.open_dialog("formatControl", json!({"id": id, "textOnly": true})),
                         "ui:assignAction" => app.open_dialog("assignAction", json!({"id": id})),
                         "ui:formatControl" => app.open_dialog("formatControl", json!({"id": id})),
@@ -1085,7 +1093,7 @@ pub(super) fn error_check_tag(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, 
         return;
     }
     let Some(active) = app.session.active().map(|d| d.selection.active) else { return };
-    if sh.cell(active).and_then(gridcraft_engine::cmd::formulas::number_stored_as_text).is_none() {
+    if gridcraft_engine::cmd::formulas::number_stored_as_text(sh, active).is_none() {
         return;
     }
     let cell = geo.cell_rect(sh, active);

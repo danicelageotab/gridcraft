@@ -225,3 +225,87 @@ pub fn legacy_check_boxes(x14: bool) -> Vec<u8> {
     }
     damaged_zip(&entries)
 }
+
+/// A module of a [`vba_project`]: its name, what the `PROJECT` stream calls it (`Module`,
+/// `Document`, `Class` or `BaseClass`, a form) and its source, in the project's code page.
+pub type VbaSource<'a> = (&'a str, &'a str, &'a [u8]);
+
+/// A `vbaProject.bin` as Excel writes it ([MS-OVBA]): the `PROJECT` stream, the compressed `VBA/dir`
+/// stream and one stream per module, its source compressed after some stand-in p-code.
+pub fn vba_project(code_page: u16, modules: &[VbaSource<'_>]) -> Vec<u8> {
+    vba_project_without(code_page, modules, &[])
+}
+
+/// [`vba_project`] with the streams of the modules named in `missing` left out.
+pub fn vba_project_without(code_page: u16, modules: &[VbaSource<'_>], missing: &[&str]) -> Vec<u8> {
+    fn rec(out: &mut Vec<u8>, id: u16, data: &[u8]) {
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+    }
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let mut dir = Vec::new();
+    rec(&mut dir, 0x0001, &1u32.to_le_bytes());
+    rec(&mut dir, 0x0002, &0x0409u32.to_le_bytes());
+    rec(&mut dir, 0x0014, &0x0409u32.to_le_bytes());
+    rec(&mut dir, 0x0003, &code_page.to_le_bytes());
+    rec(&mut dir, 0x0004, b"VBAProject");
+    rec(&mut dir, 0x0005, b"");
+    rec(&mut dir, 0x0040, b"");
+    // PROJECTVERSION: a reserved 4 where a size would be, then 6 bytes.
+    dir.extend_from_slice(&0x0009u16.to_le_bytes());
+    dir.extend_from_slice(&4u32.to_le_bytes());
+    dir.extend_from_slice(&[0x5D, 0x1E, 0x9A, 0x3D, 0x0E, 0x00]);
+    rec(&mut dir, 0x000C, b"");
+    rec(&mut dir, 0x003C, b"");
+    rec(&mut dir, 0x000F, &(modules.len() as u16).to_le_bytes());
+    rec(&mut dir, 0x0013, &0xFFFFu16.to_le_bytes());
+    const PCODE: &[u8] = b"\x01\x16\x03\x00stand-in p-code";
+    let mut streams: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut project = String::from("ID=\"{00000000-0000-0000-0000-000000000000}\"\r\n");
+    for (name, key, source) in modules {
+        rec(&mut dir, 0x0019, name.as_bytes());
+        rec(&mut dir, 0x0047, &utf16(name));
+        rec(&mut dir, 0x001A, name.as_bytes());
+        rec(&mut dir, 0x0032, &utf16(name));
+        rec(&mut dir, 0x001C, b"");
+        rec(&mut dir, 0x0048, b"");
+        rec(&mut dir, 0x0031, &(PCODE.len() as u32).to_le_bytes());
+        rec(&mut dir, 0x001E, &0u32.to_le_bytes());
+        rec(&mut dir, 0x002C, &0xFFFFu16.to_le_bytes());
+        rec(&mut dir, if *key == "Module" { 0x0021 } else { 0x0022 }, b"");
+        rec(&mut dir, 0x002B, b"");
+        project.push_str(&if *key == "Document" { format!("Document={name}/&H00000000\r\n") } else { format!("{key}={name}\r\n") });
+        if !missing.contains(name) {
+            streams.push((format!("VBA/{name}"), [PCODE, &vba_compress(source)].concat()));
+        }
+    }
+    rec(&mut dir, 0x0010, b"");
+    project.push_str("Name=\"VBAProject\"\r\n\r\n[Host Extender Info]\r\n&H00000001={3832D640-CF90-11CF-8E43-00A0C911005A};VBE;&H00000000\r\n");
+    let dir = vba_compress(&dir);
+    let mut all: Vec<(&str, &[u8])> = vec![("PROJECT", project.as_bytes()), ("VBA/dir", &dir), ("VBA/_VBA_PROJECT", b"\xCC\x61\xFF\xFF\x00")];
+    all.extend(streams.iter().map(|(n, d)| (n.as_str(), d.as_slice())));
+    compound_file(&all)
+}
+
+/// `data` as an [MS-OVBA] compressed container that a reader decompresses back to it: whole
+/// 4096-byte blocks as uncompressed chunks, the rest as chunks of literal tokens (at most 3640
+/// bytes each, what fits a chunk's 4098 bytes with a flag byte per eight).
+pub fn vba_compress(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x01];
+    let whole = data.len() / 4096 * 4096;
+    for block in data[..whole].chunks(4096) {
+        out.extend_from_slice(&0x3FFFu16.to_le_bytes());
+        out.extend_from_slice(block);
+    }
+    for piece in data[whole..].chunks(3640) {
+        let mut body = Vec::new();
+        for group in piece.chunks(8) {
+            body.push(0);
+            body.extend_from_slice(group);
+        }
+        out.extend_from_slice(&(0xB000 | (body.len() as u16 + 2 - 3)).to_le_bytes());
+        out.extend_from_slice(&body);
+    }
+    out
+}

@@ -61,6 +61,8 @@ fn chart(kind: ChartKind) -> Chart {
         by_rows: false,
         pivot: None,
         axis_number_formats: Default::default(),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
         pivot_label_formats: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
@@ -2951,4 +2953,166 @@ fn narrow_style_9_bars_retain_visible_fill() {
         assert_eq!(narrow_bars.len(), count, "Direct unmerged path must emit all {count} bars individually for {kind:?}");
         assert!(narrow_bars.iter().all(Option::is_none), "Narrow style 9 bars must omit the 1 px white outline: {narrow_bars:?}");
     }
+}
+
+#[test]
+fn long_category_labels_auto_rotate_to_show_all_names() {
+    // Reproduces GEOAPP-1964: 10 vehicle/asset names on a medium column chart used to drop most
+    // X-axis labels because horizontal-only stride skipped 2 out of every 3 labels.
+    let names: Vec<String> = (1..=10).map(|i| format!("Asset {i:02} - Fleet")).collect();
+    let values: Vec<f64> = (1..=10).map(|i| 10.0 + i as f64 * 5.0).collect();
+    let data = ChartData {
+        categories: names.clone(),
+        series: vec![series("Risk", &values, [0x25, 0x63, 0xEB, 0xFF], ChartKind::ColumnClustered)],
+        ..ChartData::default()
+    };
+    let mut c = chart(ChartKind::ColumnClustered);
+    c.legend = LegendPos::None;
+    c.x_title = None;
+    c.y_title = None;
+    let (prims, regions) = render_with_regions(&c, &data, 340.0, 240.0, &ApproxMeasure, &ChartLabels::default());
+    let x_texts: Vec<(&str, f32)> = prims
+        .iter()
+        .filter_map(|p| match p {
+            Prim::Text { text, rotation, .. } if text.starts_with("Asset ") => Some((text.as_str(), *rotation)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(x_texts.len(), names.len(), "All 10 asset labels should be rendered, got {x_texts:?}");
+    assert!(x_texts.iter().all(|(_, rot)| *rot < -0.1), "Auto-rotated labels must tilt rather than stay horizontal: {x_texts:?}");
+    assert!(regions.x_axis.is_some(), "X-axis interactive hit region should be recorded");
+    assert!(regions.y_axis.is_some(), "Y-axis interactive hit region should be recorded");
+}
+
+#[test]
+fn explicit_axis_style_controls_font_size_rotation_alignment_skip_and_hide() {
+    let names: Vec<String> = (1..=6).map(|i| format!("Truck {i:02} Alpha")).collect();
+    let values = vec![12.0, 18.0, 9.0, 25.0, 14.0, 20.0];
+    let data = ChartData {
+        categories: names.clone(),
+        series: vec![series("Score", &values, [0x10, 0x80, 0x60, 0xFF], ChartKind::ColumnClustered)],
+        ..ChartData::default()
+    };
+    let mut c = chart(ChartKind::ColumnClustered);
+    c.legend = LegendPos::None;
+    c.x_title = None;
+    c.y_title = None;
+
+    // Explicit font size + vertical rotation (-90°) + show-all interval.
+    c.x_axis = AxisStyle { font_size: Some(7.5), rotation: Some(-90.0), hide_labels: false, align: None, tick_label_skip: Some(1) };
+    let prims = render(&c, &data, 300.0, 240.0, &ApproxMeasure);
+    let rotated: Vec<(f32, f32)> = prims
+        .iter()
+        .filter_map(|p| match p {
+            Prim::Text { text, size, rotation, .. } if text.starts_with("Truck ") => Some((*size, *rotation)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rotated.len(), 6, "tick_label_skip=1 must render all 6 labels");
+    assert!(rotated.iter().all(|(sz, _)| (*sz - 7.5).abs() < 1e-3), "Font size must honor 7.5pt: {rotated:?}");
+    assert!(rotated.iter().all(|(_, r)| (*r + std::f32::consts::FRAC_PI_2).abs() < 1e-3), "Rotation must be -90 deg: {rotated:?}");
+
+    // Explicit horizontal (0°) + Left alignment + skip every 2nd label.
+    c.x_axis =
+        AxisStyle { font_size: Some(8.0), rotation: Some(0.0), hide_labels: false, align: Some(AxisLabelAlign::Left), tick_label_skip: Some(2) };
+    let prims = render(&c, &data, 480.0, 220.0, &ApproxMeasure);
+    let horiz: Vec<(&str, HAlign, f32)> = prims
+        .iter()
+        .filter_map(|p| match p {
+            Prim::Text { text, align, rotation, .. } if text.starts_with("Truck ") => Some((text.as_str(), *align, *rotation)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(horiz.len(), 3, "tick_label_skip=2 over 6 items must render 3 labels: {horiz:?}");
+    assert!(horiz.iter().all(|(_, al, rot)| *al == HAlign::Left && *rot == 0.0), "{horiz:?}");
+
+    // Hiding X-axis labels suppresses all category texts.
+    c.x_axis.hide_labels = true;
+    let prims = render(&c, &data, 480.0, 220.0, &ApproxMeasure);
+    assert!(!prims.iter().any(|p| matches!(p, Prim::Text { text, .. } if text.starts_with("Truck "))));
+}
+
+#[test]
+fn explicit_skip_1_on_20k_categories_caps_axis_labels() {
+    let n = 20_000usize;
+    let names: Vec<String> = (0..n).map(|i| format!("Cat {i}")).collect();
+    let values = vec![10.0; n];
+    for (kind, rot) in [(ChartKind::ColumnClustered, Some(0.0)), (ChartKind::ColumnClustered, Some(-45.0)), (ChartKind::BarClustered, None)] {
+        let data =
+            ChartData { categories: names.clone(), series: vec![series("S1", &values, [0x25, 0x63, 0xEB, 0xFF], kind)], ..ChartData::default() };
+        let mut c = chart(kind);
+        c.legend = LegendPos::None;
+        c.x_title = None;
+        c.y_title = None;
+        c.x_axis = AxisStyle { rotation: rot, tick_label_skip: Some(1), ..AxisStyle::default() };
+        let (w, h) = if rot == Some(0.0) { (20_000.0, 260.0) } else { (480.0, 260.0) };
+        let prims = render(&c, &data, w, h, &ApproxMeasure);
+        let count = prims.iter().filter(|p| matches!(p, Prim::Text { text, .. } if text.starts_with("Cat "))).count();
+        assert!(count > 0 && count <= 512, "kind={kind:?} rot={rot:?} emitted {count} labels (expected 1..=512)");
+    }
+}
+
+#[test]
+fn hidden_axis_hit_regions_stay_within_own_bounds_and_edge_labels_do_not_overflow_y_axis() {
+    let names: Vec<String> = (1..=6).map(|i| format!("VeryLongAssetName_{i:02}_Fleet")).collect();
+    let values = vec![100.0, 200.0, 300.0, 400.0, 500.0, 600.0];
+
+    // Hidden labels must not expand hit strips past the frame area into legend/plot.
+    for kind in [ChartKind::ColumnClustered, ChartKind::BarClustered] {
+        let data =
+            ChartData { categories: names.clone(), series: vec![series("S1", &values, [0x25, 0x63, 0xEB, 0xFF], kind)], ..ChartData::default() };
+        let mut c = chart(kind);
+        c.legend = LegendPos::Bottom;
+        c.x_axis.hide_labels = true;
+        c.y_axis.hide_labels = true;
+        let (prims, regions) = render_with_regions(&c, &data, 360.0, 240.0, &ApproxMeasure, &ChartLabels::default());
+        let legend_top = prims
+            .iter()
+            .filter_map(|p| match p {
+                Prim::Text { y, text, .. } if text == "S1" => Some(*y),
+                _ => None,
+            })
+            .fold(f32::INFINITY, f32::min);
+        let [rx, ry, rw, rh] = regions.x_axis.expect("x_axis region");
+        let [yx, yy, yw, yh] = regions.y_axis.expect("y_axis region");
+        if kind == ChartKind::ColumnClustered {
+            assert!(rh <= 4.5, "hidden vertical-chart x_axis height must stay clipped to its own strip, got {rh}");
+            assert!(ry + rh <= legend_top, "hidden x_axis strip must not extend into bottom legend: {} vs {legend_top}", ry + rh);
+            assert!(yw <= 4.5, "hidden vertical-chart y_axis width must stay clipped to its own strip, got {yw}");
+            assert!(yx + yw <= rx + rw);
+        } else {
+            assert!(rw <= 4.5, "hidden bar-chart x_axis width must stay clipped to its own strip, got {rw}");
+            assert!(yh <= 4.5, "hidden bar-chart y_axis height must stay clipped to its own strip, got {yh}");
+            assert!(yy + yh <= legend_top, "hidden bar y_axis strip must not extend into bottom legend: {} vs {legend_top}", yy + yh);
+            let _ = (rx, ry, yx);
+        }
+    }
+
+    // Right-aligned strided horizontal X-axis label at j == 0 must not overflow left into Y-axis labels.
+    let data = ChartData {
+        categories: names,
+        series: vec![series("S1", &values, [0x25, 0x63, 0xEB, 0xFF], ChartKind::ColumnClustered)],
+        ..ChartData::default()
+    };
+    let mut c = chart(ChartKind::ColumnClustered);
+    c.legend = LegendPos::None;
+    c.x_title = None;
+    c.y_title = None;
+    c.x_axis = AxisStyle { rotation: Some(0.0), align: Some(AxisLabelAlign::Right), tick_label_skip: Some(3), ..AxisStyle::default() };
+    let (prims, regions) = render_with_regions(&c, &data, 320.0, 220.0, &ApproxMeasure, &ChartLabels::default());
+    let [yx, _, yw, _] = regions.y_axis.expect("y_axis region");
+    let plot_x = yx + yw;
+    let first_x = prims
+        .iter()
+        .find_map(|p| match p {
+            Prim::Text { x, text, size, align: HAlign::Right, .. } if text.starts_with("Very") => Some((*x, text.as_str(), *size)),
+            _ => None,
+        })
+        .expect("right-aligned j=0 X-axis label");
+    let left_edge = first_x.0 - ApproxMeasure.text_width(first_x.1, first_x.2, false);
+    assert!(
+        left_edge >= plot_x - 0.5,
+        "right-aligned j=0 strided label overflowed left of plot_x={plot_x} (left_edge={left_edge}, text={:?})",
+        first_x.1
+    );
 }
