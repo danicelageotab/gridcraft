@@ -338,7 +338,7 @@ fn read_range(wb: &Workbook, (si, r): (usize, RangeRef)) -> Result<Source, Strin
 /// Computes a PivotTable report from the workbook.
 pub fn compute(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Result<Output, String> {
     let src = read_pivot_source(wb, pt, pivot_sheet)?;
-    compute_from(wb, pt, &src, None)
+    compute_from(wb, pt, &src, pivot_sheet, None)
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -395,7 +395,7 @@ fn render_report_with(wb: &mut Workbook, sheet: usize, idx: usize, policy: Confl
             why.describe()
         ));
     }
-    let out = compute_from(wb, &pt, &src, None)?;
+    let out = compute_from(wb, &pt, &src, sheet, None)?;
     let h = out.height().max(1);
     let w = out.width.max(1);
     let k = out.body_offset;

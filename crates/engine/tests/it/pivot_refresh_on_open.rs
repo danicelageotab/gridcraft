@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 
 use gridcraft_core::{CellRef, Value};
 use gridcraft_engine::{Session, io};
-use gridcraft_model::{Cell, PivotLabelFilter, PivotLabelOp, Workbook};
+use gridcraft_model::{Cell, PivotLabelFilter, PivotLabelOp, PivotSort, Workbook};
 use serde_json::json;
 
 /// (Name, Score, Amount): each Amount a distinct power of two, so a total names its records.
@@ -185,6 +185,47 @@ fn refresh_on_open_rebuilds_a_stale_report_without_dirtying_the_workbook() {
         let (wb, _, _) = open(&edit_parts(&bytes, "xl/pivotCache/pivotCacheDefinition", |x| x.replace(" refreshOnLoad=\"1\"", "")));
         assert_eq!(report(&wb), saved, "{source}");
     }
+}
+
+/// GEOAPP-1961: a file's PivotTable sorted by value, whose tied items its report shows in an
+/// order that is neither label order (as Excel lays them out), opens with the ties in that order
+/// after the refresh on open, not re-sorted by label.
+#[test]
+fn refresh_on_open_keeps_the_saved_order_of_items_tied_in_a_sort_by_value() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let values = json!([["Name", "Amount"], ["delta", 5], ["alpha", 5], ["zulu", 9], ["charlie", 5], ["bravo", 1]]);
+    s.execute("range.setValues", json!({"range": "A1", "values": values})).unwrap();
+    s.execute(
+        "insert.pivotTable",
+        json!({"source": "Sheet1!$A$1:$B$6", "destination": "Sheet1!F1", "rows": ["Name"], "values": [{"field": "Amount", "func": "sum"}]}),
+    )
+    .unwrap();
+    let mut wb = Workbook::clone(&s.doc().unwrap().wb);
+    let pt = &mut wb.sheet_mut(0).unwrap().pivots[0];
+    pt.rows[0].sort = PivotSort::Desc;
+    pt.rows[0].sort_by = Some("Sum of Amount".into());
+    gridcraft_engine::pivot::refresh(&mut wb, 0, 0, true).unwrap();
+    let names = |wb: &Workbook| {
+        let sh = wb.sheet(0).unwrap();
+        let area = sh.pivots[0].last_range.expect("a report");
+        (area.start.row + 1..area.end.row).map(|row| label(&sh.value(CellRef::new(row, area.start.col)))).collect::<Vec<_>>()
+    };
+    // The ties keep the order the unsorted report showed them in (by label, ascending).
+    assert_eq!(names(&wb), ["zulu", "alpha", "charlie", "delta", "bravo"]);
+    // The report as Excel saved it shows the tied items in its own order; bravo's record changed
+    // since, so the report is stale and the open must rebuild it.
+    let top = wb.sheet(0).unwrap().pivots[0].last_range.unwrap().start;
+    let sh = wb.sheet_mut(0).unwrap();
+    for (i, name) in ["charlie", "alpha", "delta"].into_iter().enumerate() {
+        sh.set_value(CellRef::new(top.row + 2 + i as u32, top.col), Value::text(name));
+    }
+    sh.set_cell(CellRef::parse("B6").unwrap(), Cell::value(Value::Number(2.0)));
+    let (wb, _, warnings) = open(&io::save_bytes(&wb, "r.xlsx").unwrap());
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(names(&wb), ["zulu", "charlie", "alpha", "delta", "bravo"]);
+    let sh = wb.sheet(0).unwrap();
+    assert_eq!(sh.value(CellRef::new(top.row + 5, top.col + 1)), Value::Number(2.0), "the open refreshed the report");
 }
 
 /// [`stale_file`] on `source` with a date filter, which GridCraft doesn't apply, added to its
