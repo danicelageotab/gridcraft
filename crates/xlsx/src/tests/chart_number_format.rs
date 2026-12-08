@@ -290,13 +290,8 @@ fn axis_style_imports_ooxml_txpr_align_skip_and_round_trips() {
     // Round-trip through write_xlsx -> read_xlsx preserves AxisStyle on both axes.
     let mut s = Sheet::new("Data");
     let mut c = chart(1, ChartKind::ColumnClustered, vec![series("Data!$B$2:$B$5", None)], AxisNumberFormats::default());
-    c.x_axis = AxisStyle {
-        font_size: Some(7.5),
-        rotation: Some(-45.0),
-        hide_labels: false,
-        align: Some(AxisLabelAlign::Right),
-        tick_label_skip: Some(1),
-    };
+    c.x_axis =
+        AxisStyle { font_size: Some(7.5), rotation: Some(-45.0), hide_labels: false, align: Some(AxisLabelAlign::Right), tick_label_skip: Some(1) };
     c.y_axis = AxisStyle { font_size: Some(10.0), rotation: None, hide_labels: true, align: None, tick_label_skip: None };
     s.charts = vec![c];
     let wb = Workbook { sheets: vec![Arc::new(s)], ..Workbook::default() };
@@ -304,4 +299,42 @@ fn axis_style_imports_ooxml_txpr_align_skip_and_round_trips() {
     let after = &back.sheets[0].charts[0];
     assert_eq!(after.x_axis, wb.sheets[0].charts[0].x_axis);
     assert_eq!(after.y_axis, wb.sheets[0].charts[0].y_axis);
+}
+
+#[test]
+fn axis_style_handles_i64_min_rot_sz_fallback_and_nonpositive_sz() {
+    // i64::MIN rot must not panic and resolves to automatic (None); empty <a:defRPr/> falls back to <a:endParaRPr sz="..."/>.
+    let ch = read(
+        "<c:barChart><c:barDir val=\"col\"/><c:grouping val=\"clustered\"/>\
+         <c:ser><c:idx val=\"0\"/><c:order val=\"0\"/>\
+         <c:val><c:numRef><c:f>Data!$B$2:$B$5</c:f></c:numRef></c:val></c:ser>\
+         <c:axId val=\"1\"/><c:axId val=\"2\"/></c:barChart>\
+         <c:catAx><c:axId val=\"1\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/>\
+         <c:axPos val=\"b\"/><c:txPr><a:bodyPr rot=\"-9223372036854775808\"/><a:lstStyle/>\
+         <a:p><a:pPr><a:defRPr/></a:pPr><a:endParaRPr sz=\"1050\"/></a:p></c:txPr>\
+         <c:crossAx val=\"2\"/></c:catAx>\
+         <c:valAx><c:axId val=\"2\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/>\
+         <c:axPos val=\"l\"/><c:txPr><a:bodyPr/><a:lstStyle/>\
+         <a:p><a:pPr><a:defRPr/></a:pPr><a:r><a:rPr sz=\"950\"/><a:t>x</a:t></a:r></a:p></c:txPr>\
+         <c:crossAx val=\"1\"/></c:valAx>",
+    );
+    assert_eq!(ch.x_axis.rotation, None);
+    assert_eq!(ch.x_axis.font_size, Some(10.5));
+    assert_eq!(ch.y_axis.font_size, Some(9.5));
+
+    // Zero and negative sz values must be rejected rather than clamped to 4.0 pt.
+    for bad_sz in ["0", "-500"] {
+        let bad = read(&format!(
+            "<c:barChart><c:barDir val=\"col\"/><c:grouping val=\"clustered\"/>\
+             <c:ser><c:idx val=\"0\"/><c:order val=\"0\"/>\
+             <c:val><c:numRef><c:f>Data!$B$2:$B$5</c:f></c:numRef></c:val></c:ser>\
+             <c:axId val=\"1\"/><c:axId val=\"2\"/></c:barChart>\
+             <c:catAx><c:axId val=\"1\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/>\
+             <c:axPos val=\"b\"/><c:txPr><a:bodyPr/><a:lstStyle/>\
+             <a:p><a:pPr><a:defRPr sz=\"{bad_sz}\"/></a:pPr></a:p></c:txPr>\
+             <c:crossAx val=\"2\"/></c:catAx>\
+             <c:valAx><c:axId val=\"2\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"l\"/><c:crossAx val=\"1\"/></c:valAx>"
+        ));
+        assert_eq!(bad.x_axis.font_size, None, "sz={bad_sz} must not clamp to 4.0 pt");
+    }
 }

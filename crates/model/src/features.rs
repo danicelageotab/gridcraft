@@ -996,9 +996,9 @@ impl AxisStyle {
         self.font_size.is_none() && self.rotation.is_none() && self.align.is_none() && self.tick_label_skip.is_none() && !self.hide_labels
     }
 
-    /// Clamps a finite font size in points into a safe printable range (4–72 pt).
+    /// Clamps a positive finite font size in points into a safe printable range (4–72 pt).
     pub fn clamp_font_size(pt: f32) -> Option<f32> {
-        pt.is_finite().then(|| pt.clamp(4.0, 72.0))
+        (pt.is_finite() && pt > 0.0).then(|| pt.clamp(4.0, 72.0))
     }
 
     /// Clamps a finite rotation angle in degrees into Excel's -90°..=+90° range.

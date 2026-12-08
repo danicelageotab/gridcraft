@@ -18,10 +18,10 @@ mod table;
 mod trend;
 
 use cartesian::{cartesian, scatter};
+pub use frame::ChartRegions;
 use frame::{Bx, axis_titles, chart_title};
 use kinds::{box_whisker, doughnut, funnel, histogram, pareto, pie, radar, stock, treemap, waterfall};
 use legend::draw_legend;
-pub use frame::ChartRegions;
 pub use legend::{ChartLabels, Swatch, legend_entries, legend_entries_with};
 pub use trend::supports_trendline;
 
@@ -376,14 +376,7 @@ pub fn render_with_labels(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &d
 }
 
 /// [`render_with_labels`] plus interactive sub-element hit-test regions in chart coordinates.
-pub fn render_with_regions(
-    chart: &Chart,
-    data: &ChartData,
-    w: f32,
-    h: f32,
-    m: &dyn Measure,
-    labels: &ChartLabels<'_>,
-) -> (Vec<Prim>, ChartRegions) {
+pub fn render_with_regions(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure, labels: &ChartLabels<'_>) -> (Vec<Prim>, ChartRegions) {
     if !(w.is_finite() && h.is_finite()) || w < 1.0 || h < 1.0 || w > 1e7 || h > 1e7 {
         return (vec![], ChartRegions::default());
     }

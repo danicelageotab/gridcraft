@@ -216,11 +216,8 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
         && let Some((obj, _)) = crate::chartview::hit(app, geo, sh, p)
     {
         app.selected_object = Some(obj);
-        app.grid.chart_axis_focus = if obj.kind == ObjKind::Chart {
-            crate::chartview::chart_axis_at(app, geo, sh, obj.id, p).map(|ax| (obj.id, ax))
-        } else {
-            None
-        };
+        app.grid.chart_axis_focus =
+            if obj.kind == ObjKind::Chart { crate::chartview::chart_axis_at(app, geo, sh, obj.id, p).map(|ax| (obj.id, ax)) } else { None };
         if obj.kind == ObjKind::Control {
             app.grid.focused_control = None;
         }

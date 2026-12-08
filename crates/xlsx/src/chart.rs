@@ -839,7 +839,7 @@ fn axis_style(a: Option<&El>) -> AxisStyle {
             Some("vert270" | "wordArtVert") => Some(-90.0),
             _ => b.attr("rot").and_then(|r| r.trim().parse::<i64>().ok()).and_then(|raw| {
                 // Excel writes rot="-60000000" (-1000°) as a sentinel for Automatic rotation.
-                if raw.abs() > 21_600_000 {
+                if raw.unsigned_abs() > 21_600_000 {
                     None
                 } else {
                     let deg = raw as f64 / 60_000.0;
@@ -850,9 +850,14 @@ fn axis_style(a: Option<&El>) -> AxisStyle {
         });
         let sz = tx
             .child("p")
-            .and_then(|p| p.path(&["pPr", "defRPr"]).or_else(|| p.path(&["r", "rPr"])).or_else(|| p.child("endParaRPr")))
-            .and_then(|r| r.attr("sz"))
+            .and_then(|p| {
+                p.path(&["pPr", "defRPr"])
+                    .and_then(|r| r.attr("sz"))
+                    .or_else(|| p.path(&["r", "rPr"]).and_then(|r| r.attr("sz")))
+                    .or_else(|| p.child("endParaRPr").and_then(|r| r.attr("sz")))
+            })
             .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|&v| v.is_finite() && v > 0.0)
             .and_then(|v| AxisStyle::clamp_font_size(v / 100.0));
         (sz, rot)
     } else {

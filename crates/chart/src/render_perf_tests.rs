@@ -342,3 +342,14 @@ fn many_points_with_max_dpt_styles_uses_logarithmic_lookup() {
     let prims = crate::render(&c, &data, 800.0, 400.0, &crate::ApproxMeasure);
     assert!(!prims.is_empty());
 }
+
+#[test]
+fn wrap_label_stops_at_first_overflowing_word_boundary() {
+    let m = Counting(&ApproxMeasure, Cell::new(0));
+    let ctx = Ctx { out: vec![], m: &m, regions: Default::default() };
+    // First word exceeds maxw, followed by 200 space-separated tokens: must not scan all boundaries.
+    let long = format!("SuperLongFirstWordWithoutSpaces{}", " word".repeat(200));
+    let lines = super::frame::wrap_label(&ctx, &long, 9.0, 40.0, 3);
+    assert_eq!(lines.len(), 3);
+    assert!(m.1.get() < 60, "wrap_label scanned too many prefixes: {} text_width calls", m.1.get());
+}
