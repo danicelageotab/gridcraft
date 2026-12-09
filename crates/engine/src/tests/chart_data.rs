@@ -175,3 +175,124 @@ fn set_values_range_refuses_what_it_cannot_do() {
     let err = s.execute("chart.setValuesRange", json!({"range": "B2:C4"})).unwrap_err();
     assert!(err.to_string().contains("not one block"), "{err}");
 }
+
+#[test]
+fn new_charts_default_to_colorful_theme_palette() {
+    // Regular multi-series chart (Line with Markers).
+    let mut sess = s();
+    sess.execute(
+        "range.setValues",
+        json!({"range": "A1", "values": [
+            ["Date", "Harsh Accel", "Harsh Brake", "Cornering", "Seatbelt"],
+            ["Day 1", 132, 161, 133, 150],
+            ["Day 2", 172, 179, 157, 233],
+            ["Day 3", 159, 233, 181, 195],
+            ["Day 4", 219, 252, 167, 271],
+            ["Day 5", 210, 190, 163, 249],
+        ]}),
+    )
+    .unwrap();
+    sess.execute("selection.set", json!({"range": "A1:E6"})).unwrap();
+    sess.execute("insert.chart", json!({"type": "line", "subtype": "markers"})).unwrap();
+    let d = sess.doc().unwrap();
+    let ch = &d.wb.active().unwrap().charts[0];
+    assert_eq!(ch.style, 2);
+    let resolved = gridcraft_chart::resolve(&d.wb, 0, ch);
+    let expected: Vec<_> = (0..4).map(|i| gridcraft_chart::series_color(&d.wb.theme, i)).collect();
+    let actual: Vec<_> = resolved.series.iter().map(|se| se.color).collect();
+    assert_eq!(actual, expected, "new chart series should use distinct theme accent colours");
+    assert!(actual.iter().all(|&[r, g, b, _]| !(r == g && g == b)), "default colours must not be grayscale");
+
+    // PivotChart inserted from inside a PivotTable.
+    let mut ps = s();
+    ps.execute(
+        "range.setValues",
+        json!({"range": "A1", "values": [
+            ["Date", "Metric", "Count"],
+            ["Nov 22", "Accel", 132],
+            ["Nov 22", "Brake", 161],
+            ["Nov 22", "Corner", 133],
+            ["Nov 23", "Accel", 172],
+            ["Nov 23", "Brake", 179],
+            ["Nov 23", "Corner", 157],
+        ]}),
+    )
+    .unwrap();
+    ps.execute("insert.pivotTable", json!({"range": "A1:C7", "rows": ["Date"], "columns": ["Metric"], "values": ["Count"]})).unwrap();
+    let anchor = ps.doc().unwrap().wb.active().unwrap().pivots[0].anchor.a1();
+    ps.execute("selection.set", json!({"range": anchor})).unwrap();
+    ps.execute("insert.chart", json!({"type": "line", "subtype": "markers"})).unwrap();
+    let pd = ps.doc().unwrap();
+    let psi = pd.wb.active_sheet();
+    let pch = &pd.wb.sheet(psi).unwrap().charts[0];
+    assert_eq!(pch.style, 2);
+    let presolved = gridcraft_chart::resolve(&pd.wb, psi, pch);
+    let pexpected: Vec<_> = (0..presolved.series.len()).map(|i| gridcraft_chart::series_color(&pd.wb.theme, i)).collect();
+    let pactual: Vec<_> = presolved.series.iter().map(|se| se.color).collect();
+    assert_eq!(pactual, pexpected, "new PivotChart series should use distinct theme accent colours");
+
+    // Forecast Sheet chart.
+    let mut fs = s();
+    let mut rows = vec![json!(["Period", "Value"])];
+    for i in 1..=12 {
+        rows.push(json!([i, 100 + i * 5]));
+    }
+    fs.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    fs.execute("data.forecastSheet", json!({"range": "A1:B13", "periods": 3})).unwrap();
+    let fd = fs.doc().unwrap();
+    let fsi = fd.wb.active_sheet();
+    let fch = &fd.wb.sheet(fsi).unwrap().charts[0];
+    assert_eq!(fch.style, 2);
+    let fresolved = gridcraft_chart::resolve(&fd.wb, fsi, fch);
+    let fexpected: Vec<_> = (0..fresolved.series.len()).map(|i| gridcraft_chart::series_color(&fd.wb.theme, i)).collect();
+    let factual: Vec<_> = fresolved.series.iter().map(|se| se.color).collect();
+    assert_eq!(factual, fexpected, "forecast chart series should use distinct theme accent colours");
+}
+
+#[test]
+fn change_colors_colorful_switches_monochrome_styles_to_colorful_palette() {
+    let mut sess = table();
+    for monochrome_style in [1u32, 9u32] {
+        edit_chart(&mut sess, |c| {
+            c.style = monochrome_style;
+            for se in &mut c.series {
+                se.color = None;
+            }
+        });
+        let before = {
+            let d = sess.doc().unwrap();
+            gridcraft_chart::resolve(&d.wb, 0, &d.wb.active().unwrap().charts[0])
+        };
+        assert!(
+            before.series.iter().all(|se| se.color[0] == se.color[1] && se.color[1] == se.color[2]),
+            "precondition: style {monochrome_style} resolves grayscale"
+        );
+
+        sess.execute("chart.changeColors", json!({"palette": "colorful"})).unwrap();
+        let d = sess.doc().unwrap();
+        let ch = &d.wb.active().unwrap().charts[0];
+        assert_eq!(ch.style, 2, "colorful palette should leave monochrome style {monochrome_style}");
+        assert!(ch.series.iter().all(|se| se.color.is_none()));
+        let after = gridcraft_chart::resolve(&d.wb, 0, ch);
+        let expected: Vec<_> = (0..after.series.len()).map(|i| gridcraft_chart::series_color(&d.wb.theme, i)).collect();
+        let actual: Vec<_> = after.series.iter().map(|se| se.color).collect();
+        assert_eq!(actual, expected, "colorful palette should restore theme accent series colours");
+        assert_eq!(after.palette, gridcraft_chart::default_palette(&d.wb.theme, after.palette.len()), "point palette should also be colorful");
+
+        // Undo restores the previous monochrome style.
+        sess.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(chart(&sess).style, monochrome_style);
+    }
+
+    // Switching to monochrome / accent1 and back to colorful restores distinct theme accents.
+    sess.execute("chart.changeColors", json!({"palette": "monochrome"})).unwrap();
+    assert!(chart(&sess).series.iter().all(|se| se.color.is_some()));
+    sess.execute("chart.changeColors", json!({"palette": "colorful"})).unwrap();
+    let d = sess.doc().unwrap();
+    let ch = &d.wb.active().unwrap().charts[0];
+    assert_eq!(ch.style, 2);
+    let resolved = gridcraft_chart::resolve(&d.wb, 0, ch);
+    let expected: Vec<_> = (0..resolved.series.len()).map(|i| gridcraft_chart::series_color(&d.wb.theme, i)).collect();
+    let actual: Vec<_> = resolved.series.iter().map(|se| se.color).collect();
+    assert_eq!(actual, expected);
+}

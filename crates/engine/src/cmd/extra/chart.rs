@@ -151,7 +151,14 @@ pub(super) fn change_colors(s: &mut Session, p: &Json) -> Result<Json> {
     let explicit: Option<Vec<Color>> =
         p.get("colors").and_then(Json::as_array).map(|a| a.iter().filter_map(|c| c.as_str().and_then(Color::from_hex)).collect());
     let palette = str_param(p, "palette").unwrap_or("colorful").to_string();
+    let has_explicit = explicit.as_ref().is_some_and(|cols| !cols.is_empty());
+    let use_default_palette = !has_explicit && palette != "monochrome" && !palette.starts_with("accent");
     with_chart(s, p, |c| {
+        // Styles 1 and 9 resolve automatic series and point colours to Excel's grayscale palettes,
+        // so switching to the colorful palette must also leave those monochrome styles.
+        if use_default_palette && matches!(c.style, 1 | 9) {
+            c.style = 2;
+        }
         for (i, se) in c.series.iter_mut().enumerate() {
             se.color = match &explicit {
                 Some(cols) if !cols.is_empty() => cols.get(i % cols.len()).copied(),

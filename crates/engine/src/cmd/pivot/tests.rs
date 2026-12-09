@@ -651,6 +651,154 @@ fn edit_pt(s: &mut Session, f: impl FnOnce(&mut gridcraft_model::PivotTable)) {
 }
 
 #[test]
+fn items_tied_in_a_sort_by_value_keep_the_order_the_sheet_shows() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let rows = json!([["Item", "N"], ["A", 1], ["B", 1], ["C", 2], ["D", 1]]);
+    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Item"], "values": ["N"]})).unwrap();
+    s.execute("pivot.sort", json!({"field": "Item", "order": "desc", "by": "Sum of N"})).unwrap();
+    let labels = |s: &Session| [text(s, "A4"), text(s, "A5"), text(s, "A6"), text(s, "A7")];
+    assert_eq!(text(&s, "A4"), "C");
+    // The tied A, B and D as a file from Excel lays them out, in no label order.
+    lay_out(&mut s, 0, 4, &["A", "D", "B"]);
+    let shown = labels(&s);
+    assert_eq!(shown, ["C", "A", "D", "B"]);
+    // The report is current, so Show Details takes it, and a refresh keeps that order.
+    assert_eq!(s.execute("pivot.showDetails", json!({"cell": "B6"})).unwrap()["records"], 1);
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(labels(&s), shown);
+}
+
+/// Writes `labels` down column `col` from `row` as Excel could have laid out tied items.
+fn lay_out(s: &mut Session, col: u32, row: u32, labels: &[&str]) {
+    let d = s.doc_mut().unwrap();
+    let wb = std::sync::Arc::make_mut(&mut d.wb);
+    let si = wb.active_sheet();
+    let sh = wb.sheet_mut(si).unwrap();
+    for (i, l) in labels.iter().enumerate() {
+        sh.set_value(CellRef::new(row + i as u32, col), Value::text(*l));
+    }
+}
+
+/// The first sheet row (0-based) in column `col` showing `label`.
+fn row_of(s: &Session, col: &str, label: &str) -> u32 {
+    (1..40).find(|r| text(s, &format!("{col}{r}")) == label).map(|r| r - 1).unwrap()
+}
+
+#[test]
+fn tied_items_keep_their_order_under_each_parent_in_tabular_layout() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let rows = json!([["Group", "Item", "N"], ["P", "A", 1], ["P", "B", 1], ["Q", "A", 3], ["Q", "B", 3]]);
+    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Group", "Item"], "values": ["N"]})).unwrap();
+    s.execute("pivot.layout", json!({"layout": "tabular"})).unwrap();
+    // Only the items sort by value; each group's tied items in their own order, the first on the
+    // group's row.
+    s.execute("pivot.sort", json!({"field": "Item", "order": "desc", "by": "Sum of N"})).unwrap();
+    let (p, q) = (row_of(&s, "A", "P"), row_of(&s, "A", "Q"));
+    lay_out(&mut s, 1, p, &["B", "A"]);
+    lay_out(&mut s, 1, q, &["A", "B"]);
+    let labels = |s: &Session| [p, p + 1, q, q + 1].map(|r| text(s, &format!("B{}", r + 1)));
+    let shown = labels(&s);
+    assert!(s.execute("pivot.showDetails", json!({"cell": format!("C{}", q + 1)})).is_ok());
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(labels(&s), shown);
+}
+
+#[test]
+fn a_column_item_named_like_a_tied_row_item_does_not_reorder_it() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let rows = json!([["Item", "Type", "N"], ["B", "A", 1], ["A", "A", 1]]);
+    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Item"], "columns": ["Type"], "values": ["N"]})).unwrap();
+    s.execute("pivot.sort", json!({"field": "Item", "order": "desc", "by": "Sum of N"})).unwrap();
+    // The column item A sits above both rows; the rows show B before A.
+    let first = row_of(&s, "A", "A");
+    lay_out(&mut s, 0, first, &["B", "A"]);
+    let labels = |s: &Session| [first, first + 1].map(|r| text(s, &format!("A{}", r + 1)));
+    let shown = labels(&s);
+    assert!(s.execute("pivot.showDetails", json!({"cell": format!("B{}", first + 1)})).is_ok());
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(labels(&s), shown);
+}
+
+#[test]
+fn a_tied_group_is_not_taken_for_an_item_of_the_same_name_in_compact_layout() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let rows = json!([["Group", "Item", "N"], ["A", "C", 1], ["B", "X", 1], ["C", "Y", 1]]);
+    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Group", "Item"], "values": ["N"]})).unwrap();
+    s.execute("pivot.sort", json!({"field": "Group", "order": "asc", "by": "Sum of N"})).unwrap();
+    // Group C shows below item C of group A, in the same column.
+    let a = row_of(&s, "A", "A");
+    let labels = |s: &Session| (a..a + 6).map(|r| text(s, &format!("A{}", r + 1))).collect::<Vec<_>>();
+    let shown = labels(&s);
+    assert_eq!(shown, ["A", "C", "B", "X", "C", "Y"]);
+    assert!(s.execute("pivot.showDetails", json!({"cell": format!("B{}", a + 2)})).is_ok());
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(labels(&s), shown);
+}
+
+#[test]
+fn a_tied_number_item_keeps_its_place_among_text_items() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let rows = json!([["Item", "N"], [1, 1], ["A", 1], ["B", 1]]);
+    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"rows": ["Item"], "values": ["N"]})).unwrap();
+    s.execute("pivot.sort", json!({"field": "Item", "order": "desc", "by": "Sum of N"})).unwrap();
+    // The sheet shows the number between the two texts.
+    let first = 3;
+    {
+        let d = s.doc_mut().unwrap();
+        let wb = std::sync::Arc::make_mut(&mut d.wb);
+        let si = wb.active_sheet();
+        let sh = wb.sheet_mut(si).unwrap();
+        for (i, v) in [Value::text("B"), Value::Number(1.0), Value::text("A")].into_iter().enumerate() {
+            sh.set_value(CellRef::new(first + i as u32, 0), v);
+        }
+    }
+    let labels = |s: &Session| (first..first + 3).map(|r| val(s, &format!("A{}", r + 1))).collect::<Vec<_>>();
+    let shown = labels(&s);
+    assert!(s.execute("pivot.showDetails", json!({"cell": format!("B{}", first + 1)})).is_ok());
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(labels(&s), shown);
+}
+
+#[test]
+fn a_report_that_grew_does_not_read_its_header_as_a_tied_item() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let rows = json!([["Item", "N"], ["Z", 1], ["A", 1], ["Item", 1]]);
+    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "Sheet1!A1:B3", "rows": ["Item"], "values": ["N"]})).unwrap();
+    s.execute("pivot.layout", json!({"layout": "tabular"})).unwrap();
+    s.execute("pivot.sort", json!({"field": "Item", "order": "asc", "by": "Sum of N"})).unwrap();
+    // The header reads Item; the sheet shows Z above A.
+    let first = row_of(&s, "A", "A");
+    assert_eq!(text(&s, &format!("A{first}")), "Item");
+    lay_out(&mut s, 0, first, &["Z", "A"]);
+    // The source gains an item named like the header: the taller report keeps ties by label.
+    s.execute("pivot.changeSource", json!({"source": "Sheet1!A1:B4"})).unwrap();
+    assert_eq!([first, first + 1, first + 2].map(|r| text(&s, &format!("A{}", r + 1))), ["A", "Item", "Z"]);
+}
+
+#[test]
 fn sort_by_value_within_each_parent() {
     let mut s = sales();
     s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
@@ -3684,19 +3832,24 @@ fn show_headers_false_zero_value_and_zero_row_pivots_render_cleanly() {
     assert_eq!(text(&s, "B3"), "Apples", "first row is the column item row, no blank Column Labels bar");
     assert_eq!(text(&s, "A4"), "East");
 
-    // 2. Zero-value pivots must not render phantom Grand Totals.
+    // 2. Zero-value pivots keep Excel's Grand Total row and column labels when grand totals are on.
     let mut s = sales();
     s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Product"]})).unwrap();
+    assert_eq!(text(&s, "E4"), "Grand Total");
+    assert_eq!(text(&s, "A8"), "Grand Total");
+    s.execute("pivot.grandTotals", json!({"mode": "off"})).unwrap();
     let r = pt(&s).last_range.unwrap();
     for c in r.iter() {
         let t = text(&s, &c.a1());
-        assert!(!t.contains("Grand Total"), "phantom grand total at {}: {t}", c.a1());
+        assert!(!t.contains("Grand Total"), "unexpected grand total with grand totals off at {}: {t}", c.a1());
     }
     // With showHeaders=false and zero values + no columns, no empty header bar is emitted.
     s.execute("pivot.removeField", json!({"field": "Product", "area": "columns"})).unwrap();
     s.execute("pivot.layout", json!({"showHeaders": false})).unwrap();
     assert_eq!(text(&s, "A3"), "East");
-
+    s.execute("pivot.grandTotals", json!({"mode": "columns"})).unwrap();
+    assert_eq!(text(&s, "A3"), "East");
+    assert_eq!(text(&s, "A6"), "Grand Total");
     // 3. Zero-row pivot with column fields must not have a ghost column 0.
     let mut s = sales();
     s.execute("insert.pivotTable", json!({"columns": ["Region"], "values": ["Sales"]})).unwrap();
@@ -4871,4 +5024,56 @@ fn move_and_remove_field_by_name_uses_three_tier_caption_matching() {
         assert_eq!(p.rows.len(), 1);
         assert_eq!(p.rows[0].caption.as_deref(), Some("Quarters"));
     }
+}
+
+#[test]
+fn zero_value_tabular_pivot_preserves_grand_total_row_label() {
+    // Mirrors MyGeotab's Risk Management Summary PivotTable: Tabular layout, two row fields,
+    // no column fields, no value fields, subtotals off, grand totals on (default).
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({"range": "A1", "values": [
+            ["Vehicle", "Average Speed"],
+            ["Van A", 14.9],
+            ["Van B", 20.1],
+            ["Van C", 0.0]
+        ]}),
+    )
+    .unwrap();
+    s.execute(
+        "insert.pivotTable",
+        json!({
+            "source": "A1:B4",
+            "destination": "Sheet1!D2",
+            "rows": ["Vehicle", "Average Speed"]
+        }),
+    )
+    .unwrap();
+    s.execute("pivot.layout", json!({"layout": "tabular", "subtotals": "none"})).unwrap();
+    assert_eq!(text(&s, "D2"), "Vehicle");
+    assert_eq!(text(&s, "E2"), "Average Speed");
+    assert_eq!(text(&s, "D3"), "Van A");
+    assert_eq!(text(&s, "D6"), "Grand Total");
+    assert_eq!(val(&s, "E6"), Value::Empty);
+    let p = pt(&s);
+    assert_eq!(p.last_range, Some(gridcraft_core::RangeRef::parse("D2:E6").unwrap()));
+    let sl = p.style_grid.0.as_ref().expect("refresh populates style_grid");
+    assert_eq!(sl.row_roles.last(), Some(&gridcraft_model::PivotRowRole::GrandTotal));
+    assert_eq!(sl.first_data_col, 2);
+
+    // Custom grand total caption applies on zero-value pivots too.
+    {
+        let d = s.doc_mut().unwrap();
+        let si = d.wb.active_sheet();
+        std::sync::Arc::make_mut(&mut d.wb).sheet_mut(si).unwrap().pivots[0].grand_total_caption = Some("Fleet Total".into());
+    }
+    s.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(text(&s, "D6"), "Fleet Total");
+
+    // Turning off grand totals for columns removes the Grand Total row.
+    s.execute("pivot.grandTotals", json!({"mode": "off"})).unwrap();
+    assert_eq!(pt(&s).last_range, Some(gridcraft_core::RangeRef::parse("D2:E5").unwrap()));
+    assert_eq!(val(&s, "D6"), Value::Empty);
 }
