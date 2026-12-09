@@ -3684,19 +3684,24 @@ fn show_headers_false_zero_value_and_zero_row_pivots_render_cleanly() {
     assert_eq!(text(&s, "B3"), "Apples", "first row is the column item row, no blank Column Labels bar");
     assert_eq!(text(&s, "A4"), "East");
 
-    // 2. Zero-value pivots must not render phantom Grand Totals.
+    // 2. Zero-value pivots keep Excel's Grand Total row and column labels when grand totals are on.
     let mut s = sales();
     s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Product"]})).unwrap();
+    assert_eq!(text(&s, "E4"), "Grand Total");
+    assert_eq!(text(&s, "A8"), "Grand Total");
+    s.execute("pivot.grandTotals", json!({"mode": "off"})).unwrap();
     let r = pt(&s).last_range.unwrap();
     for c in r.iter() {
         let t = text(&s, &c.a1());
-        assert!(!t.contains("Grand Total"), "phantom grand total at {}: {t}", c.a1());
+        assert!(!t.contains("Grand Total"), "unexpected grand total with grand totals off at {}: {t}", c.a1());
     }
     // With showHeaders=false and zero values + no columns, no empty header bar is emitted.
     s.execute("pivot.removeField", json!({"field": "Product", "area": "columns"})).unwrap();
     s.execute("pivot.layout", json!({"showHeaders": false})).unwrap();
     assert_eq!(text(&s, "A3"), "East");
-
+    s.execute("pivot.grandTotals", json!({"mode": "columns"})).unwrap();
+    assert_eq!(text(&s, "A3"), "East");
+    assert_eq!(text(&s, "A6"), "Grand Total");
     // 3. Zero-row pivot with column fields must not have a ghost column 0.
     let mut s = sales();
     s.execute("insert.pivotTable", json!({"columns": ["Region"], "values": ["Sales"]})).unwrap();
@@ -4871,4 +4876,56 @@ fn move_and_remove_field_by_name_uses_three_tier_caption_matching() {
         assert_eq!(p.rows.len(), 1);
         assert_eq!(p.rows[0].caption.as_deref(), Some("Quarters"));
     }
+}
+
+#[test]
+fn zero_value_tabular_pivot_preserves_grand_total_row_label() {
+    // Mirrors MyGeotab's Risk Management Summary PivotTable: Tabular layout, two row fields,
+    // no column fields, no value fields, subtotals off, grand totals on (default).
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({"range": "A1", "values": [
+            ["Vehicle", "Average Speed"],
+            ["Van A", 14.9],
+            ["Van B", 20.1],
+            ["Van C", 0.0]
+        ]}),
+    )
+    .unwrap();
+    s.execute(
+        "insert.pivotTable",
+        json!({
+            "source": "A1:B4",
+            "destination": "Sheet1!D2",
+            "rows": ["Vehicle", "Average Speed"]
+        }),
+    )
+    .unwrap();
+    s.execute("pivot.layout", json!({"layout": "tabular", "subtotals": "none"})).unwrap();
+    assert_eq!(text(&s, "D2"), "Vehicle");
+    assert_eq!(text(&s, "E2"), "Average Speed");
+    assert_eq!(text(&s, "D3"), "Van A");
+    assert_eq!(text(&s, "D6"), "Grand Total");
+    assert_eq!(val(&s, "E6"), Value::Empty);
+    let p = pt(&s);
+    assert_eq!(p.last_range, Some(gridcraft_core::RangeRef::parse("D2:E6").unwrap()));
+    let sl = p.style_grid.0.as_ref().expect("refresh populates style_grid");
+    assert_eq!(sl.row_roles.last(), Some(&gridcraft_model::PivotRowRole::GrandTotal));
+    assert_eq!(sl.first_data_col, 2);
+
+    // Custom grand total caption applies on zero-value pivots too.
+    {
+        let d = s.doc_mut().unwrap();
+        let si = d.wb.active_sheet();
+        std::sync::Arc::make_mut(&mut d.wb).sheet_mut(si).unwrap().pivots[0].grand_total_caption = Some("Fleet Total".into());
+    }
+    s.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(text(&s, "D6"), "Fleet Total");
+
+    // Turning off grand totals for columns removes the Grand Total row.
+    s.execute("pivot.grandTotals", json!({"mode": "off"})).unwrap();
+    assert_eq!(pt(&s).last_range, Some(gridcraft_core::RangeRef::parse("D2:E5").unwrap()));
+    assert_eq!(val(&s, "D6"), Value::Empty);
 }
