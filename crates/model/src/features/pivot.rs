@@ -567,6 +567,11 @@ pub struct PivotFilter {
     /// (e.g. `keepDetail` manual parent `"Region2"` vs ungrouped detail `"Region"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_caption: Option<String>,
+    /// Whether OOXML `multipleItemSelectionAllowed="1"` ("Select Multiple Items") is active on an
+    /// unfiltered page field (`selected` is `None`). In this mode Excel displays the field's sole
+    /// distinct item instead of `"(All)"` when the source has only one item.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multiple_item_selection: bool,
 }
 
 /// How a label filter compares an item's label with its value(s) (Label Filters).

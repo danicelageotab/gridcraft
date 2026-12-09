@@ -1,6 +1,6 @@
 use super::items::{
     Acc, ByValue, CompiledGrouping, FieldItems, FilterSelection, Node, build_tree, collect_siblings, date_flags, distinct_labels, is_collapsed,
-    item_label_grouped, label_passes, selects,
+    item_label_grouped, label_passes, selects, single_distinct_item_label,
 };
 use super::output::{
     AggMap, CellKind, ChartValueSeries, ColKind, ColSpec, Ctx, Grid, LabelScope, Line, LineKind, Output, RowKind, ValSrc, caption,
@@ -901,6 +901,11 @@ fn report_filter_caption(
     sel: Option<&FilterSelection>,
 ) -> String {
     let Some(s) = sel else {
+        if filter.multiple_item_selection
+            && let Some(label) = single_distinct_item_label(wb, src, *col, group, fmt.display_code(wb.region))
+        {
+            return label;
+        }
         return "(All)".to_string();
     };
     if s.is_empty() {
@@ -921,7 +926,7 @@ fn report_filter_caption(
     if !src.rows.is_empty() {
         let code = fmt.display_code(wb.region);
         if src.rows.iter().all(|rec| selects(s, wb, rec.get(*col).unwrap_or(&Value::Empty), group, code)) {
-            return "(All)".to_string();
+            return single_distinct_item_label(wb, src, *col, group, code).unwrap_or_else(|| "(All)".to_string());
         }
     }
     "(Multiple Items)".to_string()

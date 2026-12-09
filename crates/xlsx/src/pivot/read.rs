@@ -1611,6 +1611,7 @@ fn read_unplaced_filters(cx: &mut Ctx<'_>, pfs: &[&El], cache: &CacheIn, placed_
             numeric_group: rf.numeric_group,
             manual_groups: rf.manual_groups,
             field_caption: None,
+            multiple_item_selection: false,
         });
     }
 }
@@ -1767,6 +1768,7 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
                         numeric_group: f.numeric_group,
                         manual_groups: f.manual_groups.clone(),
                         field_caption: cap,
+                        multiple_item_selection: false,
                     });
                 }
             }
@@ -1783,9 +1785,12 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
         let labels: &[String] = cache.fields.get(i).map(|f| f.labels()).unwrap_or(&[]);
         let item_keys: Vec<String> = cache.fields.get(i).map(FieldIn::item_keys).unwrap_or_default();
         let has_collision = cache.fields.get(i).is_some_and(FieldIn::needs_typed_keys);
-        let selected = page_field_selected(p, pf(i), labels);
+        let pfe = pf(i);
+        let selected = page_field_selected(p, pfe, labels);
         let selected_keys =
-            (has_collision && rf.numeric_group.is_none() && rf.manual_groups.is_empty()).then(|| page_field_selected(p, pf(i), &item_keys)).flatten();
+            (has_collision && rf.numeric_group.is_none() && rf.manual_groups.is_empty()).then(|| page_field_selected(p, pfe, &item_keys)).flatten();
+        let multiple_item_selection =
+            selected.is_none() && selected_keys.is_none() && pfe.is_some_and(|e| e.flag("multipleItemSelectionAllowed", false));
         page_filters.push(PivotFilter {
             source_col: rf.source_col,
             selected,
@@ -1795,6 +1800,7 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
             numeric_group: rf.numeric_group,
             manual_groups: rf.manual_groups,
             field_caption: None,
+            multiple_item_selection,
         });
     }
     let mut axis_filters = Vec::new();
