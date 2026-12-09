@@ -87,7 +87,7 @@ pub(crate) fn build_pivot_chart(s: &Session, si: usize, pi: usize, kind: ChartKi
         gridlines: !matches!(kind, ChartKind::Pie | ChartKind::Doughnut | ChartKind::Treemap | ChartKind::Sunburst | ChartKind::Funnel),
         hole_size: 75,
         first_slice_angle: 0,
-        style: 1,
+        style: 2,
         x_title: None,
         y_title: None,
         source: None,
