@@ -182,6 +182,7 @@ mod tests {
             fill: Color::Auto,
             line: Color::Auto,
             text: String::new(),
+            text_link: None,
             format: Default::default(),
             rotation,
             math: Default::default(),
