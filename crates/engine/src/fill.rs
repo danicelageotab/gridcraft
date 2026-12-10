@@ -10,7 +10,7 @@ use gridcraft_numfmt::{FormatKind, NumberFormat};
 
 use crate::Result;
 use crate::cmd::Ctx;
-use crate::cmd::edit::{check_pivot_fill, check_pivot_writes};
+use crate::cmd::edit::{check_pivot_fill, check_pivot_writes, fill_cond_formats};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FillMode {
@@ -230,9 +230,10 @@ fn fill_impl(
     if u64::from(lane_count).saturating_mul(u64::from(steps)) > MAX_FILL_CELLS {
         return Err(crate::EngineError::Other("The fill is too large.".into()));
     }
+    let filled = fill_targets(src, target, vertical, forward);
     if mode != FillMode::Formats
         && !sh.pivots.is_empty()
-        && let Some(targets) = fill_targets(src, target, vertical, forward)
+        && let Some(targets) = filled
     {
         check_pivot_fill(sh, targets, skip_rows)?;
     }
@@ -351,10 +352,27 @@ fn fill_impl(
         }
     }
     sh.cell_pictures.extend(pictures);
+    carry_cond_formats(sh, src, filled, vertical, mode, skip_rows)?;
     for (c, _) in writes {
         cx.touch(sheet, c);
     }
     Ok(())
+}
+
+/// The filled cells take the conditional formats of the cells they repeat; Fill Without Formatting
+/// leaves them as they were. `filled` is the part of the fill outside `src`.
+fn carry_cond_formats(
+    sh: &mut gridcraft_model::Sheet,
+    src: RangeRef,
+    filled: Option<RangeRef>,
+    vertical: bool,
+    mode: FillMode,
+    skip_rows: &std::collections::BTreeSet<u32>,
+) -> Result<()> {
+    match filled {
+        Some(filled) if mode != FillMode::ValuesOnly => fill_cond_formats(&mut sh.cond_formats, src, filled, vertical, skip_rows),
+        _ => Ok(()),
+    }
 }
 
 fn filled_formula(formula: Arc<Formula>, from: CellRef, to: CellRef, cached: &mut Value) -> Option<Arc<Formula>> {

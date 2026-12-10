@@ -12841,6 +12841,103 @@ fn a_cut_is_not_transposed_or_tiled() {
     assert_eq!(s.doc().unwrap().wb.sheets[0].cond_formats[0].ranges.iter().map(|r| r.a1()).collect::<Vec<_>>(), vec!["E1:G1".to_string()]);
 }
 
+/// The ranges of every conditional format on the active sheet, top rule first, each as `A1,B2:C3`.
+fn rule_ranges(s: &Session) -> Vec<String> {
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    sh.cond_formats.iter().map(|cf| cf.ranges.iter().map(|r| r.a1()).collect::<Vec<_>>().join(",")).collect()
+}
+
+/// A rule "greater than 5" on `range` over the values 1…10 in A1:A10.
+fn session_with_rule(range: &str) -> Session {
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1", "values": (1..=10).map(|n| [n]).collect::<Vec<_>>()})).unwrap();
+    s.execute(
+        "home.conditionalFormat",
+        json!({"range": range, "rule": {"type": "cellIs", "operator": "greater", "value": "5"}, "style": {"fill": "#C6EFCE"}}),
+    )
+    .unwrap();
+    s
+}
+
+/// Fill Down and AutoFill widen the source cells' rule over the filled cells, as Excel does (ranges
+/// measured in Excel for #1164); a fill inside the rule leaves it whole.
+#[test]
+fn a_fill_widens_the_rule_of_the_cells_it_repeats() {
+    let cases: [(&str, Json, &str); 4] = [
+        ("edit.fillDown", json!({"range": "A10:A14"}), "A1:A14"),
+        ("edit.fillDown", json!({"range": "A4:A6"}), "A1:A10"),
+        ("edit.autoFill", json!({"source": "A1:A10", "target": "A1:A15"}), "A1:A15"),
+        ("edit.autoFill", json!({"source": "A1:A10", "target": "A1:C10"}), "A1:C10"),
+    ];
+    for (cmd, params, want) in cases {
+        let mut s = session_with_rule("A1:A10");
+        s.execute(cmd, params.clone()).unwrap();
+        assert_eq!(rule_ranges(&s), vec![want.to_string()], "{cmd} {params}");
+    }
+}
+
+/// GEOAPP-2219: a duration with a "greater than 0" rule, dragged down the column by the fill
+/// handle, formats every filled cell as it does the first, and Undo takes the widened rule back.
+#[test]
+fn a_dragged_fill_formats_the_filled_cells() {
+    let mut s = s();
+    s.execute("cell.set", json!({"cell": "A1", "input": "0:12"})).unwrap();
+    s.execute(
+        "home.conditionalFormat",
+        json!({"range": "A1", "rule": {"type": "cellIs", "operator": "greater", "value": "0"}, "style": {"fill": "#C6EFCE"}}),
+    )
+    .unwrap();
+    s.execute("edit.autoFill", json!({"source": "A1", "target": "A1:A10"})).unwrap();
+    let fill = |s: &Session, a: &str| {
+        let d = s.doc().unwrap();
+        crate::cf::CfCache::new().look(&d.wb, 0, CellRef::parse(a).unwrap()).and_then(|l| l.style).map(|st| st.fill)
+    };
+    assert!(fill(&s, "A1").is_some());
+    assert_eq!(fill(&s, "A10"), fill(&s, "A1"));
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(rule_ranges(&s), vec!["A1".to_string()]);
+    assert!(fill(&s, "A10").is_none());
+}
+
+/// Fill Without Formatting leaves the rules as they were; the other modes, Fill Formatting Only
+/// included, carry them.
+#[test]
+fn fill_without_formatting_leaves_the_rules() {
+    for (mode, want) in [("values", "A1:A10"), ("formats", "A1:A12"), ("copy", "A1:A12")] {
+        let mut s = session_with_rule("A1:A10");
+        s.execute("edit.autoFill", json!({"source": "A10", "target": "A10:A12", "mode": mode})).unwrap();
+        assert_eq!(rule_ranges(&s), vec![want.to_string()], "{mode}");
+    }
+}
+
+/// A fill up moves a formula rule's first cell: its formula is rewritten for the new one, so every
+/// cell still tests itself.
+#[test]
+fn a_fill_up_rewrites_the_rule_for_its_new_first_cell() {
+    let mut s = s();
+    s.execute("home.conditionalFormat", json!({"range": "A5", "rule": {"type": "expression", "formula": "=A5>0"}, "style": {"fill": "#FFC7CE"}}))
+        .unwrap();
+    s.execute("edit.autoFill", json!({"source": "A5", "target": "A2:A5"})).unwrap();
+    let sh = s.doc().unwrap().wb.sheets[0].clone();
+    let gridcraft_model::CfRule::Expression { formula, .. } = &sh.cond_formats[0].rule else { panic!("{:?}", sh.cond_formats[0].rule) };
+    assert_eq!((rule_ranges(&s), formula.trim_start_matches('=')), (vec!["A2:A5".to_string()], "A2>0"));
+}
+
+/// Each filled cell takes the rule of the source cell it repeats: a rule on the first of two source
+/// rows lands on every other filled row, and filled cells whose source has no rule leave the rule
+/// they had.
+#[test]
+fn a_fill_repeats_a_rule_on_part_of_the_source() {
+    let mut s = session_with_rule("A1");
+    s.execute(
+        "home.conditionalFormat",
+        json!({"range": "A3:A6", "rule": {"type": "cellIs", "operator": "less", "value": "0"}, "style": {"fill": "#FFC7CE"}}),
+    )
+    .unwrap();
+    s.execute("edit.autoFill", json!({"source": "A1:A2", "target": "A1:A7", "mode": "copy"})).unwrap();
+    assert_eq!(rule_ranges(&s), vec!["A1,A3,A5,A7".to_string()]);
+}
+
 /// Deleting cells in only the first column of a rule's range shifts its top-left cell and keeps the
 /// range's size: the rule's formula follows the cell now there, not the deleted one.
 #[test]
