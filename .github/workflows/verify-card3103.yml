@@ -2,7 +2,8 @@
 # wip/card3103-verify:      integrated 0c445dbc + fix/cli-tests-model-fields 03ed5240 + gridcraft#38 head 4d7fa5a1
 # wip/card3103-verify-base: integrated 0c445dbc + fix/cli-tests-model-fields 03ed5240
 # Runs every step of `cargo xtask ci` (same commands, same gate inputs as ci.yml) without stopping at the first
-# failure, so the two trees' step results can be compared: #38 must not change any step's result.
+# failure, tests with --no-fail-fast, and prints what `cargo xtask parity` would regenerate, so the two trees'
+# results can be compared: #38 must not change any step's result.
 name: verify-card3103
 on:
   push:
@@ -26,10 +27,19 @@ jobs:
           if "$@"; then echo "STEP ok   $name"; else echo "STEP FAIL $name"; failed+=("$name"); fi
           echo "::endgroup::"
         }
-        parity() { if [ -f docs/parity-checklist.md ]; then cargo xtask parity --check; else echo "parity: no checklist, skipped"; fi; }
+        parity() {
+          if [ ! -f docs/parity-checklist.md ]; then echo "parity: no checklist, skipped"; return 0; fi
+          if cargo xtask parity --check; then return 0; fi
+          cargo xtask parity
+          sha256sum docs/parity-checklist.md
+          git --no-pager diff --stat -- docs/parity-checklist.md
+          git --no-pager diff -- docs/parity-checklist.md | head -400
+          return 1
+        }
         step fmt cargo fmt --all -- --check
         step clippy cargo clippy --workspace --all-targets --keep-going -- -D warnings
-        step test cargo xtask test
+        step test cargo nextest run --workspace --lib --bins --tests --no-fail-fast
+        step doctest cargo test --workspace --doc --no-fail-fast
         step assets cargo xtask assets
         step layers cargo xtask layers
         step wasm cargo xtask wasm
