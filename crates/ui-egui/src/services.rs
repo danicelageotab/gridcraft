@@ -33,8 +33,9 @@ pub struct Services {
     /// write (including any asynchronous fallback); an immediate error uses egui's text path.
     pub copy_html: Option<CopyHtml>,
     /// Read the HTML flavour of the system clipboard when the user pastes text, so cells the
-    /// source spreadsheet recorded as numbers stay numbers ("Rp10,000.00" → 10000). `None` from
-    /// the host pastes the plain text alone.
+    /// source spreadsheet recorded as numbers stay numbers ("Rp10,000.00" → 10000), and a web
+    /// page's table that reached the text one cell per line keeps its columns. `None` from the
+    /// host pastes the plain text alone.
     pub paste_html: Option<Box<dyn FnMut() -> Option<String>>>,
     /// Read the system clipboard's plain text for the ribbon and menu Paste commands (Cmd/Ctrl+V
     /// gets it from egui's `Event::Paste`). `None` from the host, or no service (web), pastes

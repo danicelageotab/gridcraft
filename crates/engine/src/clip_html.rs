@@ -32,19 +32,45 @@ pub(crate) struct HtmlCell {
 /// from above holds an empty cell, so positions line up with the tab-separated text. Empty when
 /// there is no table.
 pub(crate) fn table_cells(html: &str, max_rows: usize, max_cols: usize) -> Vec<Vec<HtmlCell>> {
-    let mut grid = Grid::new(max_rows, max_cols);
+    let mut first = Vec::new();
+    read_tables(html, Grid::new(max_rows, max_cols), |rows| {
+        first = rows;
+        false
+    });
+    first
+}
+
+/// Every table in `html` in document order, each read as [`table_cells`] reads the first, with
+/// [`MAX_HTML_CELLS`] for all of them together. `None` when the markup was cut short.
+fn tables(html: &str) -> Option<Vec<Vec<Vec<HtmlCell>>>> {
+    let mut all = Vec::new();
+    read_tables(html, Grid::new(MAX_ROW_SPAN, MAX_SPAN), |rows| {
+        all.push(rows);
+        true
+    })
+    .then_some(all)
+}
+
+/// Reads the tables of `html` into `grid` one after another and hands each one's rows to `table`
+/// (a table without rows is skipped) until it returns false. False when the markup was cut short
+/// before its end: HTML past [`MAX_HTML`], a nested table, a tag that never closes, or a grid out
+/// of rows or cells. What was read by then is still handed over.
+fn read_tables(html: &str, mut grid: Grid, mut table: impl FnMut(Vec<Vec<HtmlCell>>) -> bool) -> bool {
     if html.len() > MAX_HTML {
-        return grid.rows;
+        return false;
     }
     let mut cell: Option<OpenCell> = None;
     let mut in_table = false;
     let mut rest = html;
-    while !rest.is_empty() && !grid.full {
+    let read_to_end = loop {
+        if grid.full {
+            break false;
+        }
         let Some(lt) = rest.find('<') else {
             if let Some(c) = cell.as_mut() {
                 c.cell.text.push_str(rest);
             }
-            break;
+            break true;
         };
         if let Some(c) = cell.as_mut() {
             c.cell.text.push_str(rest.get(..lt).unwrap_or_default());
@@ -54,7 +80,7 @@ pub(crate) fn table_cells(html: &str, max_rows: usize, max_cols: usize) -> Vec<V
             rest = after.find("-->").and_then(|e| after.get(e + 3..)).unwrap_or_default();
             continue;
         }
-        let Some(gt) = tag_end(rest) else { break };
+        let Some(gt) = tag_end(rest) else { break false };
         let tag = rest.get(1..gt).unwrap_or_default();
         rest = rest.get(gt + 1..).unwrap_or_default();
         let closing = tag.starts_with('/');
@@ -70,16 +96,17 @@ pub(crate) fn table_cells(html: &str, max_rows: usize, max_cols: usize) -> Vec<V
             }
             ("table", false) => {
                 if in_table {
-                    break; // a nested table: the outer one is the clipboard grid, stop here
+                    break false; // a nested table: the outer one is the clipboard grid, stop here
                 }
                 in_table = true;
             }
             ("table", true) => {
                 grid.finish(&mut cell);
-                if !grid.rows.is_empty() {
-                    break;
-                }
                 in_table = false;
+                let rows = grid.take_rows();
+                if !rows.is_empty() && !table(rows) {
+                    return true;
+                }
             }
             ("tr", false) if in_table => {
                 grid.finish(&mut cell);
@@ -100,9 +127,92 @@ pub(crate) fn table_cells(html: &str, max_rows: usize, max_cols: usize) -> Vec<V
             }
             _ => {}
         }
-    }
+    };
     grid.finish(&mut cell);
-    grid.rows
+    let rows = grid.take_rows();
+    if !rows.is_empty() {
+        table(rows);
+    }
+    read_to_end && !grid.full
+}
+
+/// Rows of text to paste, and the HTML cell behind each pasted cell.
+pub(crate) type LaidOut = (Vec<Vec<String>>, Vec<Vec<HtmlCell>>);
+
+/// Clipboard text that lost its table's columns, laid out as the tables of the clipboard's HTML:
+/// the rows to paste, and the HTML cell behind each pasted cell.
+///
+/// A web page whose table cells aren't laid out as table cells (their content in blocks, rows
+/// drawn as flex boxes, as many data grids do) puts its table on the clipboard as text with one
+/// cell per line and no tabs; only the HTML keeps the columns. Each non-empty table cell takes
+/// the text's next lines that read the same as the cell, whitespace aside, one line per line of
+/// the cell. Lines before, between and after the tables are rows of one cell. The text stays the
+/// source of every value; the HTML only places it. `None` when the text has tabs, no table has
+/// two columns, or the text doesn't read as the tables do.
+pub(crate) fn table_layout(text: &str, html: &str) -> Option<LaidOut> {
+    if text.contains('\t') {
+        return None;
+    }
+    let tables = tables(html)?;
+    if tables.iter().flatten().all(|row| row.len() < 2) {
+        return None;
+    }
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty()).peekable();
+    let (mut rows, mut cells) = (Vec::new(), Vec::new());
+    for table in tables {
+        let mut started = false;
+        for row in table.into_iter().filter(|row| !row.is_empty()) {
+            let mut values = Vec::with_capacity(row.len());
+            for cell in &row {
+                let wanted = squashed(&cell.text);
+                if wanted.is_empty() {
+                    values.push(String::new());
+                    continue;
+                }
+                if !started {
+                    started = true;
+                    while let Some(line) = lines.next_if(|line| !wanted.starts_with(&squashed(line))) {
+                        rows.push(vec![line.to_owned()]);
+                        cells.push(vec![HtmlCell::default()]);
+                    }
+                }
+                values.push(cell_lines(&mut lines, &wanted)?);
+            }
+            rows.push(values);
+            cells.push(row);
+        }
+    }
+    for line in lines {
+        rows.push(vec![line.to_owned()]);
+        cells.push(vec![HtmlCell::default()]);
+    }
+    Some((rows, cells))
+}
+
+/// The text's next lines that together read as `wanted` (a cell's text without whitespace),
+/// joined one per line; `None` when they read differently.
+fn cell_lines<'a>(lines: &mut impl Iterator<Item = &'a str>, wanted: &str) -> Option<String> {
+    let mut read = 0;
+    let mut value = String::new();
+    while read < wanted.len() {
+        let line = lines.next()?;
+        let part = squashed(line);
+        if !wanted.get(read..)?.starts_with(&part) {
+            return None;
+        }
+        read += part.len();
+        if !value.is_empty() {
+            value.push('\n');
+        }
+        value.push_str(line);
+    }
+    Some(value)
+}
+
+/// `s` without its whitespace (non-breaking spaces included), to compare text that a table and
+/// its plain-text rendering break into lines and words differently.
+fn squashed(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 /// A `colspan`/`rowspan` attribute: at least 1, at most `max` (the sheet's extent), so a hostile
@@ -146,6 +256,12 @@ impl Grid {
         } else {
             self.rows.push(Vec::new());
         }
+    }
+
+    /// The rows read so far, leaving the grid to read the next table; the cell budget carries on.
+    fn take_rows(&mut self) -> Vec<Vec<HtmlCell>> {
+        self.covered_until.clear();
+        std::mem::take(&mut self.rows)
     }
 
     /// Appends one cell to the current row; false when the row or the cell budget is used up.
@@ -420,6 +536,7 @@ mod tests {
             "<table><table><td>",
         ] {
             let _ = table_cells(html, MAX_ROW_SPAN, MAX_SPAN);
+            let _ = table_layout("a\nb\n1", html);
         }
         assert_eq!(table_cells("<table><td x:num='1e999'>1</td></table>", 1, 1)[0][0].num, None);
         assert!(table_cells("<table><tr><td colspan=999999999>a</td></tr></table>", 1, usize::MAX)[0].len() <= MAX_SPAN);
@@ -444,6 +561,9 @@ mod tests {
         assert_eq!(rows[0][0].num, Some(1.0));
         assert!(table_cells(&html, 0, 5).is_empty());
         assert!(table_cells(&html, 4, 0).iter().all(Vec::is_empty));
+
+        // Laying text out as the tables reads the whole markup: past the cell budget it gives up.
+        assert_eq!(table_layout("1\n2", &html), None);
     }
 
     #[test]
@@ -457,6 +577,22 @@ mod tests {
         assert_eq!((rows[1][0].clone(), rows[1][1].clone()), (HtmlCell::default(), HtmlCell::default()));
         assert_eq!(rows[1][2].num, Some(2.0));
         assert_eq!(rows[2][0].num, Some(3.0), "the span ends after its second row");
+    }
+
+    #[test]
+    fn table_layout_stacks_tables_and_leaves_text_that_has_its_own_layout() {
+        // A data grid that draws its header and its rows as two tables: one grid, header first.
+        let html = "<table><tr><th>Name</th><th>Count</th></tr></table><table><tr><td>a</td><td>1</td></tr><tr><td>b</td><td></td></tr></table>";
+        let (rows, cells) = table_layout("Name\nCount\n\na\n1\nb\n", html).unwrap();
+        assert_eq!(rows, [vec!["Name", "Count"], vec!["a", "1"], vec!["b", ""]]);
+        assert!(cells[0][0].header && !cells[1][0].header, "each pasted cell keeps the HTML cell behind it");
+
+        // Tabs mean the text has its columns; one-column tables add none; HTML that doesn't read
+        // as the text (another value, or two cells on one line) doesn't place it.
+        assert_eq!(table_layout("Name\tCount\na\t1\nb", html), None);
+        assert_eq!(table_layout("Name\na", "<table><tr><td>Name</td></tr><tr><td>a</td></tr></table>"), None);
+        assert_eq!(table_layout("Name\nCount\na\n2\nb", html), None);
+        assert_eq!(table_layout("Name Count\na\n1\nb", html), None);
     }
 
     #[test]

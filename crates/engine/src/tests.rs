@@ -152,6 +152,31 @@ fn pasting_html_with_huge_spans_reads_only_the_text_shape() {
 }
 
 #[test]
+fn pasted_web_table_with_one_cell_per_line_takes_the_columns_of_its_html() {
+    // GEOAPP-2221: a web page's data grid whose cells aren't laid out as table cells (their
+    // content in blocks, flex rows) copies its table as text with one cell per line; the HTML still
+    // holds the table. Text around the table pastes as rows of its own; a cell drawn on two lines
+    // keeps both.
+    let mut s = s();
+    let text = "Devices\nSerial\nERP\nStatus\nG9A1\nACME\n42\nG9B2\nACME Fleet\nOn\nhold\n1-2 of 2\n";
+    let html = r#"<h2>Devices</h2><table><thead><tr style="display: flex;"><th><div>Serial</div></th><th><div>ERP</div></th><th><div>Status</div></th></tr></thead>
+        <tbody><tr><td><div>G9A1</div></td><td><div>ACME</div></td><td><div>42</div></td></tr>
+        <tr><td><div>G9B2</div></td><td><span>ACME</span>&nbsp;Fleet</td><td><div>On</div><div>hold</div></td></tr></tbody></table><div>1-2 of 2</div>"#;
+    let r = s.execute("edit.paste", json!({"at": "B2", "text": text, "html": html})).unwrap();
+    assert_eq!(r, json!({"rows": 5, "cols": 3}));
+    assert_eq!(v(&s, "B2"), Value::text("Devices"));
+    assert_eq!([v(&s, "B3"), v(&s, "C3"), v(&s, "D3")], [Value::text("Serial"), Value::text("ERP"), Value::text("Status")]);
+    assert_eq!([v(&s, "B4"), v(&s, "C4"), v(&s, "D4")], [Value::text("G9A1"), Value::text("ACME"), Value::number(42.0)]);
+    assert_eq!([v(&s, "B5"), v(&s, "C5"), v(&s, "D5")], [Value::text("G9B2"), Value::text("ACME Fleet"), Value::text("On\nhold")]);
+    assert_eq!(v(&s, "B6"), Value::text("1-2 of 2"));
+
+    // Text that doesn't read as the table (another line where a cell is) pastes as before.
+    let r = s.execute("edit.paste", json!({"at": "F1", "text": "Serial\nERP\nModel\nG9A1", "html": html})).unwrap();
+    assert_eq!(r, json!({"rows": 4, "cols": 1}));
+    assert_eq!([v(&s, "F3"), v(&s, "G1")], [Value::text("Model"), Value::Empty]);
+}
+
+#[test]
 fn editing_a_name_renames_it_in_formulas() {
     // Name Manager › Edit…: `oldName` edits the name in place; formulas that use it follow.
     let mut s = s();
