@@ -755,6 +755,7 @@ mod tests {
         sh.opaque_drawings.push(OpaqueDrawing {
             id,
             anchor,
+            kind: Default::default(),
             xml: Arc::from(fragment),
             package: Arc::new(OpaqueDrawingParts { roots: vec![], parts: vec![] }),
         });
