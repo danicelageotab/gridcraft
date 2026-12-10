@@ -899,7 +899,7 @@ pub(super) fn change_source(s: &mut Session, p: &Json) -> Result<Json> {
         // Bind and read only the replacement: the old source may be missing or invalid.
         let binding = cx.wb.bind_pivot_source(&source, si);
         let probe = gridcraft_model::PivotTable { source: source.clone(), binding: binding.clone(), ..Default::default() };
-        let src = pv::read_pivot_source(&cx.wb, &probe, si).map_err(other)?;
+        let src = pv::reread_pivot_source(&cx.wb, &probe, si).map_err(other)?;
         let pt = cx.sheet_mut(si)?.pivots.get_mut(pi).ok_or_else(|| other("There's no such PivotTable."))?;
         pt.binding = binding;
         pt.source = source.clone();

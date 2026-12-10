@@ -2179,6 +2179,36 @@ fn empty_header_is_refused() {
     assert!(s.execute("insert.pivotTable", json!({"source": "NoSuchTable"})).is_err());
 }
 
+/// Excel arranges a PivotTable from its cache and reads the source only to refresh it, so a blank
+/// header that reaches the source afterwards (here a column inserted inside the list) stops
+/// Refresh but not the field list or removing a field (GEOAPP-2218).
+#[test]
+fn a_blank_header_added_to_the_source_stops_refresh_but_not_layout_edits() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region", "Product"], "values": ["Sales"]})).unwrap();
+    let field_names = |s: &mut Session| -> Vec<String> {
+        let info = s.execute("pivot.fields", json!({})).unwrap();
+        assert!(info.get("error").is_none(), "{info}");
+        info["fields"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str().map(str::to_string)).collect()
+    };
+    let before = field_names(&mut s);
+    s.execute("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
+    s.execute("home.insertColumns", json!({"cols": "B:B"})).unwrap();
+    s.execute("sheet.activate", json!({"sheet": "Sheet2"})).unwrap();
+
+    let e = s.execute("pivot.refresh", json!({})).unwrap_err().to_string();
+    assert!(e.contains("field name is not valid"), "{e}");
+
+    let after = field_names(&mut s);
+    assert_eq!(after.len(), before.len() + 1, "the inserted column is a field: {after:?}");
+    assert!(before.iter().all(|f| after.contains(f)), "{before:?} -> {after:?}");
+
+    s.execute("pivot.removeField", json!({"field": "Product"})).unwrap();
+    assert!(pt(&s).rows.iter().all(|f| f.source_col != "Product"));
+    assert!(find_row(&s, "Apples").is_none(), "the removed field's items leave the report");
+    assert_eq!(shown(&s, "Grand Total"), Value::Number(TOTAL));
+}
+
 #[test]
 fn too_many_value_columns_are_refused() {
     let mut s = Session::new();
