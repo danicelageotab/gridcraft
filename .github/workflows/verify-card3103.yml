@@ -1,0 +1,34 @@
+# Throwaway verification of GEOAPP-2221 as it will merge (Asks #3103); lives only on this WIP branch, not for merge.
+# Tree: integrated 0c445dbc (#36, #37) + gridcraft#38 head 4d7fa5a1 (merge tree 05d66363).
+# `checks` runs the checks AGENTS.md lists for the crates #38 changes; `gate` is upstream's own CI gate
+# (cargo xtask ci, same inputs as ci.yml).
+name: verify-card3103
+on:
+  push:
+    branches: ['wip/card3103-verify']
+permissions:
+  contents: read
+jobs:
+  checks:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: >-
+        pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+        libgtk-3-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+      command: |
+        set -euxo pipefail
+        cargo fmt --all --check
+        cargo clippy --locked -p gridcraft-engine -p gridcraft-ui-egui -p gridcraft-web --all-targets -- -D warnings
+        cargo test --locked -p gridcraft-engine
+        rustup target add wasm32-unknown-unknown
+        cargo clippy --locked -p gridcraft-web --target wasm32-unknown-unknown --all-targets -- -D warnings
+        cargo xtask wasm
+        cargo xtask layers || echo "LAYERS-FAILED (compare with integrated)"
+  gate:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: >-
+        pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+        libgtk-3-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
