@@ -1068,6 +1068,135 @@ fn paste_validations(
     Ok(())
 }
 
+/// Most ranges one fill adds to a sheet's conditional formats: a rule on part of the source is
+/// repeated once for every source length along the fill.
+const MAX_FILL_RULE_RANGES: usize = 10_000;
+/// A rule with more ranges than this keeps them apart instead of having the touching ones joined
+/// (cell-by-cell rules read from files).
+const MAX_JOINED_RULE_RANGES: usize = 256;
+
+/// A fill takes its cells' conditional formats with it, as Excel's Fill Down, Right, Up and Left
+/// and AutoFill do: the filled cells (`filled`, the part of the fill outside `src`) leave the rules
+/// they had, and each rule on part of `src` widens over the copies of that part the fill lays
+/// down, one for every source length along the fill (down or up the sheet when `vertical`).
+/// Rows in `skip_rows` (hidden by a filter) keep what they have. A widened rule's touching ranges
+/// join, and a rule whose first cell moved has its formulas rewritten for the new one. On an
+/// error `rules` are left as they were.
+pub(crate) fn fill_cond_formats(
+    rules: &mut Vec<gridcraft_model::CondFormat>,
+    src: RangeRef,
+    filled: RangeRef,
+    vertical: bool,
+    skip_rows: &std::collections::BTreeSet<u32>,
+) -> Result<()> {
+    let on_fill = |r: &RangeRef| r.intersection(&src).is_some() || r.intersection(&filled).is_some();
+    if !rules.iter().any(|cf| cf.ranges.iter().any(on_fill)) {
+        return Ok(());
+    }
+    let too_many = || EngineError::Other("Too many separate conditional format areas to fill at once.".into());
+    let cleared = without_rows(filled, skip_rows);
+    let mut total = 0usize;
+    let mut out = rules.to_vec();
+    for cf in &mut out {
+        let mut added = Vec::new();
+        for part in cf.ranges.iter().filter_map(|r| r.intersection(&src)) {
+            let copies = fill_copies(part, src, filled, vertical, MAX_FILL_RULE_RANGES - total).ok_or_else(too_many)?;
+            let before = added.len();
+            added.extend(copies.into_iter().flat_map(|c| without_rows(c, skip_rows)));
+            total += added.len() - before;
+            if total > MAX_FILL_RULE_RANGES {
+                return Err(too_many());
+            }
+        }
+        let on_filled = cf.ranges.iter().any(|r| r.intersection(&filled).is_some());
+        if added.is_empty() && !on_filled {
+            continue;
+        }
+        let first = RangeRef::top_left(&cf.ranges);
+        if on_filled {
+            cf.ranges = cf.ranges.iter().flat_map(|r| super::super::data::subtract_ranges(*r, &cleared)).collect();
+        }
+        if !added.is_empty() {
+            cf.ranges.extend(added);
+            join_touching(&mut cf.ranges);
+        }
+        if let (Some(from), Some(to)) = (first, RangeRef::top_left(&cf.ranges)) {
+            for f in cf.rule.relative_formulas_mut() {
+                *f = super::super::data::move_rule_formula(f, from, to);
+            }
+        }
+    }
+    out.retain(|cf| !cf.ranges.is_empty());
+    *rules = out;
+    Ok(())
+}
+
+/// The copies of `part` (a block inside `src`) a fill lays over `filled`, one for every source
+/// length along the fill (down or up the sheet when `vertical`) and cut off where the fill ends,
+/// or `None` when there are more than `room`. A part on the source's whole length repeats into
+/// one range over the whole fill.
+fn fill_copies(part: RangeRef, src: RangeRef, filled: RangeRef, vertical: bool, room: usize) -> Option<Vec<RangeRef>> {
+    let along = |r: RangeRef| if vertical { (r.start.row, r.end.row) } else { (r.start.col, r.end.col) };
+    let place = |a: u32, b: u32| {
+        if vertical {
+            RangeRef::new(CellRef::new(a, part.start.col), CellRef::new(b, part.end.col))
+        } else {
+            RangeRef::new(CellRef::new(part.start.row, a), CellRef::new(part.end.row, b))
+        }
+    };
+    let ((s0, s1), (f0, f1), (p0, p1)) = (along(src), along(filled), along(part));
+    if (p0, p1) == (s0, s1) {
+        return (room > 0).then(|| vec![place(f0, f1)]);
+    }
+    let len = i64::from(s1 - s0) + 1;
+    let step = if f0 > s1 { len } else { -len };
+    let (f0, f1) = (i64::from(f0), i64::from(f1));
+    let mut copies = Vec::new();
+    for k in 1.. {
+        let (a, b) = (i64::from(p0) + k * step, i64::from(p1) + k * step);
+        if b < f0 || a > f1 {
+            break;
+        }
+        if copies.len() == room {
+            return None;
+        }
+        // Clamped to `filled`, both ends fit a `u32`.
+        copies.push(place(a.max(f0) as u32, b.min(f1) as u32));
+    }
+    Some(copies)
+}
+
+/// Joins the ranges of one rule that share a whole side and touch or overlap (`A1:A4` and `A5:A10`,
+/// `A1:A10` and `B1:C10`), or lie one inside the other, until no two do. A list longer than
+/// [`MAX_JOINED_RULE_RANGES`] is left as it is.
+fn join_touching(ranges: &mut Vec<RangeRef>) {
+    if ranges.len() > MAX_JOINED_RULE_RANGES {
+        return;
+    }
+    let touch = |a0: u32, a1: u32, b0: u32, b1: u32| a0 <= b1.saturating_add(1) && b0 <= a1.saturating_add(1);
+    let joined = |a: &RangeRef, b: &RangeRef| {
+        let same_cols = (a.start.col, a.end.col) == (b.start.col, b.end.col);
+        let same_rows = (a.start.row, a.end.row) == (b.start.row, b.end.row);
+        ((same_cols && touch(a.start.row, a.end.row, b.start.row, b.end.row))
+            || (same_rows && touch(a.start.col, a.end.col, b.start.col, b.end.col))
+            || a.contains_range(b)
+            || b.contains_range(a))
+        .then(|| a.union(b))
+    };
+    'again: loop {
+        for i in 0..ranges.len() {
+            for j in i + 1..ranges.len() {
+                if let Some(u) = joined(&ranges[i], &ranges[j]) {
+                    ranges[i] = u;
+                    ranges.remove(j);
+                    continue 'again;
+                }
+            }
+        }
+        return;
+    }
+}
+
 /// A cut, or Move Columns, takes its cells' conditional formats and validation with it, from
 /// sheet `from` to the block at `at` on sheet `to`, replacing the rules there. The moved parts'
 /// formulas are handled as the moved cells' are: kept written for where their cells were (on

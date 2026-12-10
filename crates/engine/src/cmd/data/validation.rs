@@ -20,7 +20,7 @@ fn op_param(s: Option<&str>) -> CfOperator {
 
 /// Removes a set of cuts from one validation range in a row sweep, updating the result once
 /// instead of fragmenting it again for every cut.
-fn subtract_ranges(r: RangeRef, cuts: &[RangeRef]) -> Vec<RangeRef> {
+pub(in super::super) fn subtract_ranges(r: RangeRef, cuts: &[RangeRef]) -> Vec<RangeRef> {
     let mut events = std::collections::BTreeMap::<u64, Vec<((u32, u32), bool)>>::new();
     for cut in cuts {
         let Some(i) = r.intersection(cut) else { continue };

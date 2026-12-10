@@ -39,7 +39,9 @@ use go_to::go_to_special;
 #[cfg(test)]
 use go_to::{GO_TO_MAX_AREAS, GO_TO_RECENT, reference_parts};
 use paste_special::paste_special;
-pub(crate) use paste_special::{forget_value, place_moved_rules, rewrite_all_formulas_many, rewrite_cell_links, rewrite_python_refs};
+pub(crate) use paste_special::{
+    fill_cond_formats, forget_value, place_moved_rules, rewrite_all_formulas_many, rewrite_cell_links, rewrite_python_refs,
+};
 use selection::{select_all, select_col, select_region, select_row, selection_move, selection_next, selection_next_corner, selection_set};
 
 const PIVOT_EDIT_ERROR: &str = "We can't make this change for the selected cells because it will affect a PivotTable.";
