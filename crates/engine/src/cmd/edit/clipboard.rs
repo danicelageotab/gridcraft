@@ -341,13 +341,23 @@ pub(super) fn range_move(s: &mut Session, p: &Json) -> Result<Json> {
 fn paste_text(s: &mut Session, p: &Json, text: &str) -> Result<Json> {
     let sheet = target_sheet(s, p)?;
     let at = cell_param_on(s, p, "at", sheet)?.unwrap_or(s.doc()?.selection.current().start);
-    let rows: Vec<Vec<String>> = parse_tsv(text);
+    let html = str_param(p, "html");
+    let (rows, html) = match html.and_then(|html| crate::clip_html::table_layout(text, html)) {
+        // A web page's table that reached the text one cell per line: laid out as in its HTML.
+        Some(laid_out) => laid_out,
+        None => {
+            let rows = parse_tsv(text);
+            let (h, w) = (rows.len(), rows.iter().map(Vec::len).max().unwrap_or(0));
+            // The HTML flavour, when the host passed it: the number behind each cell's shown text.
+            // Read only as far as the text's own shape, so spans in the markup can't expand
+            // without bound.
+            let cells = html.map(|html| crate::clip_html::table_cells(html, h, w)).unwrap_or_default();
+            (rows, cells)
+        }
+    };
     let h = rows.len();
     let w = rows.iter().map(Vec::len).max().unwrap_or(0);
     check_pivot_writes(s.doc()?.wb.sheet(sheet), row_write_ranges(at, rows.iter().map(Vec::len)))?;
-    // The HTML flavour, when the host passed it: the number behind each cell's shown text. Read
-    // only as far as the text's own shape, so spans in the markup can't expand without bound.
-    let html = str_param(p, "html").map(|html| crate::clip_html::table_cells(html, h, w)).unwrap_or_default();
     edit(s, |cx| {
         cx.entry = true;
         for (ri, row) in rows.iter().enumerate() {

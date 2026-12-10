@@ -66,7 +66,11 @@ pub fn start() {
                     {
                         let _ = session.execute("file.new", serde_json::json!({"sample": name}));
                     }
-                    let mut services = services(inbox.clone(), cc.egui_ctx.clone());
+                    let paste = crate::paste::Paste::default();
+                    if let Err(e) = paste.install(cc.egui_ctx.clone()) {
+                        log::warn!("pastes can't read the clipboard's HTML; they paste its text alone: {e:?}");
+                    }
+                    let mut services = services(inbox.clone(), cc.egui_ctx.clone(), paste.clone());
                     if let Some(bridge) = &app_bridge {
                         bridge.connect(&mut services, inbox.clone(), cc.egui_ctx.clone());
                     }
@@ -103,7 +107,7 @@ pub fn start() {
                         }
                         bridge.post_ready();
                     }
-                    Ok(Box::new(WebShell { app, inbox, bridge: app_bridge, prefs, last_title: String::new() }))
+                    Ok(Box::new(WebShell { app, inbox, bridge: app_bridge, prefs, paste, last_title: String::new() }))
                 }),
             )
             .await;
@@ -138,6 +142,7 @@ struct WebShell {
     inbox: Inbox,
     bridge: Option<crate::host::Bridge>,
     prefs: crate::prefs::PrefsSync,
+    paste: crate::paste::Paste,
     last_title: String,
 }
 
@@ -187,6 +192,7 @@ impl eframe::App for WebShell {
 
     /// Forwards a browser frame's raw input to the shared app before eframe handles it.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.paste.deliver(raw);
         self.app.raw_input_hook(ctx, raw);
         self.app.before_input(ctx);
     }
@@ -208,11 +214,12 @@ impl eframe::App for WebShell {
     }
 }
 
-fn services(inbox: Inbox, ctx: egui::Context) -> Services {
+fn services(inbox: Inbox, ctx: egui::Context, paste: crate::paste::Paste) -> Services {
     let open_inbox = inbox.clone();
     let picture_ctx = ctx.clone();
     Services {
         copy_html: Some(Box::new(copy_html)),
+        paste_html: Some(Box::new(move || paste.take_html())),
         open_async: Some(Box::new(move || {
             let inbox = open_inbox.clone();
             let ctx = ctx.clone();

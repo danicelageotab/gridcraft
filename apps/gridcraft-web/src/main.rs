@@ -29,6 +29,8 @@ mod host;
 mod host_save;
 #[cfg(any(target_arch = "wasm32", test))]
 mod hostmode;
+#[cfg(target_arch = "wasm32")]
+mod paste;
 #[cfg(any(target_arch = "wasm32", test))]
 mod prefs;
 #[cfg(any(target_arch = "wasm32", test))]
