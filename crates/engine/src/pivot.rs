@@ -232,26 +232,45 @@ fn resolve_inner(wb: &Workbook, text: &str, default_sheet: usize, depth: u32) ->
 const FIELD_NAME_ERR: &str =
     "The PivotTable field name is not valid. To create a PivotTable, you must use data that is organized as a list with labeled columns.";
 
-/// Reads the source list.
+/// What a PivotTable source is read for, which decides how a blank header reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Read {
+    /// Arranging or querying an existing report. Excel does that from the PivotTable's cache, not
+    /// the source, so a column whose header became blank after the last refresh (or that was
+    /// inserted into the list without one) doesn't stop it: the column takes the name the saved
+    /// cache gives it, `Column` and its position in the list (the XLSX pivot cache writer).
+    Layout,
+    /// Creating a report, changing its source or refreshing it: Excel refuses a list with a blank
+    /// header ([`FIELD_NAME_ERR`]). A consolidation or scenario PivotTable reloads its ranges.
+    Refresh,
+}
+
+/// Reads the source list to create a PivotTable from it.
 pub fn read_source(wb: &Workbook, text: &str, default_sheet: usize) -> Result<Source, String> {
-    read_range(wb, resolve_source(wb, text, default_sheet)?)
+    read_range(wb, resolve_source(wb, text, default_sheet)?, Read::Refresh)
 }
 
 /// Reads the source list of `pt`, a PivotTable on the `host`th sheet ([`resolve_pivot`]), or, for
-/// one made from consolidation ranges or scenarios, its records ([`cached`]).
+/// one made from consolidation ranges or scenarios, its records ([`cached`]), to arrange or query
+/// its report: a blank header takes the name the saved cache gives it (`Read::Layout`).
 pub fn read_pivot_source(wb: &Workbook, pt: &PivotTable, host: usize) -> Result<Source, String> {
-    pivot_source(wb, pt, host, false)
+    pivot_source(wb, pt, host, Read::Layout)
 }
 
-fn pivot_source(wb: &Workbook, pt: &PivotTable, host: usize, reload: bool) -> Result<Source, String> {
+/// Reads the source list of `pt` as Refresh does, refusing a blank header ([`Read::Refresh`]).
+pub(crate) fn reread_pivot_source(wb: &Workbook, pt: &PivotTable, host: usize) -> Result<Source, String> {
+    pivot_source(wb, pt, host, Read::Refresh)
+}
+
+fn pivot_source(wb: &Workbook, pt: &PivotTable, host: usize, read: Read) -> Result<Source, String> {
     if let Some(c) = &pt.cached {
-        return cached::cached_source(wb, host, c, reload);
+        return cached::cached_source(wb, host, c, read == Read::Refresh);
     }
-    read_range(wb, resolve_pivot(wb, pt, host)?)
+    read_range(wb, resolve_pivot(wb, pt, host)?, read)
 }
 
 /// Reads the source list in range `r` of the `si`th sheet.
-fn read_range(wb: &Workbook, (si, r): (usize, RangeRef)) -> Result<Source, String> {
+fn read_range(wb: &Workbook, (si, r): (usize, RangeRef), read: Read) -> Result<Source, String> {
     let sh = wb.sheet(si).ok_or("The reference isn't valid.")?;
     if r.end.row <= r.start.row {
         return Err(INVALID.into());
@@ -266,10 +285,13 @@ fn read_range(wb: &Workbook, (si, r): (usize, RangeRef)) -> Result<Source, Strin
     let mut next_suffix: HashMap<String, usize> = HashMap::new();
     let mut first_row_formats = Vec::new();
     let mut cf = crate::cf::CfCache::new();
-    for c in r.start.col..=r.end.col {
-        let h = crate::display::cell_text_with_cf(wb, si, sh, CellRef::new(r.start.row, c), &mut cf).trim().to_string();
+    for (i, c) in (r.start.col..=r.end.col).enumerate() {
+        let mut h = crate::display::cell_text_with_cf(wb, si, sh, CellRef::new(r.start.row, c), &mut cf).trim().to_string();
         if h.is_empty() {
-            return Err(FIELD_NAME_ERR.into());
+            if read == Read::Refresh {
+                return Err(FIELD_NAME_ERR.into());
+            }
+            h = format!("Column{}", i + 1);
         }
         let key = h.to_ascii_lowercase();
         let mut n = h.clone();
@@ -365,14 +387,14 @@ pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Re
 /// format-only empty cells so styled templates and empty-location exports still refresh.
 pub(crate) fn refresh_on_open(wb: &mut Workbook, sheet: usize, idx: usize) -> Result<RangeRef, String> {
     let pt = wb.sheet(sheet).and_then(|s| s.pivots.get(idx)).ok_or("There's no such PivotTable.")?;
-    let src = read_pivot_source(wb, pt, sheet)?;
+    let src = reread_pivot_source(wb, pt, sheet)?;
     render_report_with(wb, sheet, idx, ConflictPolicy::ContentOnly, src)
 }
 
 /// Explicit Refresh (as opposed to re-rendering after a layout edit).
 pub(crate) fn reload(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Result<usize, String> {
     let pt = wb.sheet(sheet).and_then(|s| s.pivots.get(idx)).ok_or("There's no such PivotTable.")?;
-    let src = pivot_source(wb, pt, sheet, true)?;
+    let src = reread_pivot_source(wb, pt, sheet)?;
     let count = src.rows.len();
     let policy = if replace { ConflictPolicy::ReplaceAll } else { ConflictPolicy::AnyCell };
     render_report_with(wb, sheet, idx, policy, src)?;
